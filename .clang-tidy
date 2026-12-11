@@ -1,0 +1,16 @@
+# Run on Host C/C++ sources and ABI headers (.h, .c, .cpp).
+# Device CUDA kernels (.cu) are checked via nvcc -Xcompiler -Wall,-Wextra,
+# ptxas -v (zero spills), and compute-sanitizer (--tool memcheck/racecheck/synccheck).
+Checks: >-
+  -*,
+  bugprone-*,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-narrowing-conversions,
+  clang-analyzer-core.*,
+  clang-analyzer-deadcode.*,
+  clang-analyzer-security.*,
+  performance-*,
+  readability-braces-around-statements,
+  modernize-use-nullptr
+WarningsAsErrors: '*'
+HeaderFilterRegex: '(include|examples)/.*\.(h|hpp)$'

@@ -1,0 +1,27 @@
+# Build artifacts
+target/
+examples/minimal_offload/build/
+**/*.rs.bk
+
+# Compiled device/CPU kernel binaries and object files
+*.cubin
+*.hsaco
+*.metallib
+*.ptx
+*.so
+*.o
+*.a
+
+# Weight packs and large local outputs
+*.kew/
+*.kew
+*.safetensors
+
+# Editor / OS clutter
+.DS_Store
+*.swp
+*~
+
+# Python cache
+__pycache__/
+*.pyc

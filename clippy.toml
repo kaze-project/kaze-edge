@@ -1,0 +1,11 @@
+too-many-arguments-threshold = 10
+
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "iteration order is randomized; use BTreeMap for determinism (or explicitly allow on non-iterated hot paths)" },
+    { path = "std::collections::HashSet", reason = "iteration order is randomized; use BTreeSet for determinism" },
+]
+
+disallowed-methods = [
+    { path = "std::process::exit", reason = "skips Drop (leaks CUDA VMM handles, worker threads, and O_DIRECT files); return ExitCode from main" },
+    { path = "std::process::abort", reason = "skips Drop (leaks CUDA VMM handles, worker threads, and O_DIRECT files); return an error or ExitCode" },
+]
