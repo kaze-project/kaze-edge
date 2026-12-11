@@ -1,0 +1,59 @@
+#ifndef KERN_EDGE_CPU_ABI_H
+#define KERN_EDGE_CPU_ABI_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define KERN_EDGE_CPU_ABI_VERSION 1u
+
+// Per-chunk work callback invoked by `parallel_for` and `parallel_steal`.
+// Signature: task_fn(worker_idx, chunk_id, user_ctx).
+typedef void (*kern_cpu_task_fn_t)(uint32_t worker_idx, uint32_t chunk_id, void* user_ctx);
+
+// Resident physical-core thread-pool context passed to CPU kernels (zero-allocation, spin-wake).
+typedef struct KernCpuCtx {
+    uint32_t abi_version;    // Must equal KERN_EDGE_CPU_ABI_VERSION.
+    uint32_t struct_size;    // sizeof(KernCpuCtx) set by the runtime for forward extensibility.
+    uint32_t num_workers;    // Active physical worker threads for this dispatch.
+    uint32_t numa_node;      // NUMA node ID bound to this worker pool.
+    uint32_t num_numa_nodes; // Total NUMA nodes participating when `numa_tp` is enabled.
+    uint32_t flags;          // Reserved dispatch flags (0 in ABI v1).
+    uint64_t step_id;        // Monotonic step counter (diagnostics only; never affect numerics).
+    uint64_t watch_value;    // 64-bit doorbell payload that triggered this dispatch.
+    void* pool_handle;       // Opaque runtime-owned thread-pool handle.
+    // Optional cooperative cancellation flag (non-zero => abort early; may be NULL).
+    const volatile uint32_t* cancel_flag;
+    uint64_t reserved[2]; // Reserved for future ABI v1 extensions (zero-initialized).
+
+    // Static contiguous work partitioning for uniform workloads.
+    void (*parallel_for)(void* pool_handle, uint32_t total_chunks, kern_cpu_task_fn_t fn, void* user_ctx);
+
+    // Lock-free atomic work stealing (`fetch_add(1)`) for skewed workloads such as routed MoE.
+    void (*parallel_steal)(void* pool_handle, uint32_t total_chunks, kern_cpu_task_fn_t fn, void* user_ctx);
+
+    // Returns a 64B-aligned per-worker L1/L2-hot scratch buffer (e.g. for activation quant or partial sums).
+    void* (*thread_scratch)(void* pool_handle, uint32_t worker_idx, size_t* out_bytes);
+} KernCpuCtx;
+
+// Standard CPU kernel entry signature:
+// - args_pack: read-only byte slice packed by the manifest `pack` layout (pointers, scalars, calib values).
+//              Guaranteed to be at least 8-byte aligned by the runtime.
+// - args_size: byte length of `args_pack` (equals manifest `pack.size`, or C-struct size when `pack` is omitted).
+// - ctx:       runtime-owned resident thread-pool context (`ctx->struct_size >= sizeof(KernCpuCtx)`).
+// Returns 0 on success, non-zero on error.
+typedef int32_t (*kern_cpu_op_fn_t)(const uint8_t* args_pack, uint32_t args_size, const KernCpuCtx* ctx);
+
+// MANDATORY symbol exported by every `cpu_cabi` `.so` module for fail-closed ABI version checking
+// at load time. Modules missing this symbol or returning a value != KERN_EDGE_CPU_ABI_VERSION are
+// rejected at load time.
+uint32_t kern_edge_cpu_abi_version(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // KERN_EDGE_CPU_ABI_H

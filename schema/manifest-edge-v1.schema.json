@@ -1,0 +1,2777 @@
+{
+  "$defs": {
+    "Arena": {
+      "description": "Physical memory domain declaration (internally tagged by `\"tier\"`).",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Fixed GPU VRAM allocation.",
+          "properties": {
+            "tier": {
+              "const": "vram_static",
+              "type": "string"
+            }
+          },
+          "required": [
+            "tier"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Elastic CUDA VMM arena with invariant virtual base address.",
+          "properties": {
+            "chunk_mib": {
+              "default": 256,
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "min_mib": {
+              "default": 0,
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "tier": {
+              "const": "vram_vmm",
+              "type": "string"
+            }
+          },
+          "required": [
+            "tier"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Pinned host DRAM (`Pin-After-Fill`, NUMA affinity, `--ram-budget`).",
+          "properties": {
+            "numa": {
+              "$ref": "#/$defs/NumaPolicy",
+              "default": "gpu_local"
+            },
+            "pin_strategy": {
+              "$ref": "#/$defs/PinStrategy",
+              "default": "pin_after_fill"
+            },
+            "respect_ram_budget": {
+              "default": true,
+              "type": "boolean"
+            },
+            "tier": {
+              "const": "host_pinned",
+              "type": "string"
+            },
+            "wddm_fallback": {
+              "$ref": "#/$defs/WddmFallback",
+              "default": "staging"
+            }
+          },
+          "required": [
+            "tier"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Coherent mapped host memory holding both `host_ptr` and `CUdeviceptr` (64B doorbells / bridges).",
+          "properties": {
+            "coherent": {
+              "default": true,
+              "type": "boolean"
+            },
+            "numa": {
+              "$ref": "#/$defs/NumaPolicy",
+              "default": "gpu_local"
+            },
+            "tier": {
+              "const": "host_mapped",
+              "type": "string"
+            }
+          },
+          "required": [
+            "tier"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "`O_DIRECT` NVMe storage tier accessible only to `nvme` workers.",
+          "properties": {
+            "align_bytes": {
+              "default": 4096,
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "io_engine": {
+              "$ref": "#/$defs/IoEngine",
+              "default": "auto"
+            },
+            "tier": {
+              "const": "nvme_direct",
+              "type": "string"
+            }
+          },
+          "required": [
+            "tier"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "BindEntry": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/BindSegment"
+        }
+      ],
+      "description": "One checkpoint tensor binding entry (bare tensor name or structured slice)."
+    },
+    "BindSegment": {
+      "additionalProperties": false,
+      "description": "Structured checkpoint tensor slice bound into a `weight` or `source` buffer.",
+      "properties": {
+        "cols": {
+          "items": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "interleave": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/InterleaveSpec"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "rows": {
+          "items": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "tensor": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "tensor"
+      ],
+      "type": "object"
+    },
+    "Bound": {
+      "anyOf": [
+        {
+          "format": "int64",
+          "type": "integer"
+        },
+        {
+          "format": "double",
+          "type": "number"
+        },
+        {
+          "$ref": "#/$defs/Expr"
+        }
+      ],
+      "description": "Numeric or expression bound used inside [`Domain`]."
+    },
+    "BufferKind": {
+      "description": "All 6 supported buffer lifetimes / roles.",
+      "enum": [
+        "input",
+        "output",
+        "weight",
+        "source",
+        "workspace",
+        "carry"
+      ],
+      "type": "string"
+    },
+    "BufferSpec": {
+      "additionalProperties": false,
+      "description": "Typed buffer declaration bound to an arena.",
+      "properties": {
+        "align": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "arena": {
+          "type": "string"
+        },
+        "bind": {
+          "items": {
+            "$ref": "#/$defs/BindEntry"
+          },
+          "type": "array"
+        },
+        "domain": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Domain"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "dtype": {
+          "$ref": "#/$defs/DType"
+        },
+        "fill": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Fill"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/BufferKind"
+        },
+        "overflow_arena": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "preserve_on_reset": {
+          "description": "Marks a `carry` buffer whose contents survive per-sequence resets when `preserve_expert_cache == true`.\nValid only when `kind == BufferKind::Carry`.",
+          "type": "boolean"
+        },
+        "reset_before_exec": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "shape": {
+          "items": {
+            "$ref": "#/$defs/Dim"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "arena",
+        "dtype",
+        "shape",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "BuiltinLaunch": {
+      "additionalProperties": false,
+      "description": "Launch of a runtime built-in (`memop:*` or `extern:*`).",
+      "properties": {
+        "algo": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GemmAlgo"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "args": {
+          "items": {
+            "$ref": "#/$defs/LaunchArg"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "entry": {
+          "type": "string"
+        },
+        "params": {
+          "items": {
+            "$ref": "#/$defs/ParamType"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "when": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/When"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "entry"
+      ],
+      "type": "object"
+    },
+    "CalibDType": {
+      "description": "Allowed scalar types for load-time `calib` constants.",
+      "enum": [
+        "u32",
+        "i32",
+        "u64",
+        "i64",
+        "f32"
+      ],
+      "type": "string"
+    },
+    "CalibRole": {
+      "description": "Semantic role of a calibrated constant so runtime, pool, and CLI never sniff calib names.",
+      "enum": [
+        "offload_frac_q16",
+        "cpu_workers",
+        "kv_resident_pages",
+        "kv_backing_pages",
+        "prefill_cpu_threshold"
+      ],
+      "type": "string"
+    },
+    "CalibSpec": {
+      "additionalProperties": false,
+      "description": "Declaration of one machine-calibrated constant.",
+      "properties": {
+        "default": {
+          "$ref": "#/$defs/ConstValue"
+        },
+        "dtype": {
+          "$ref": "#/$defs/CalibDType"
+        },
+        "max": {
+          "$ref": "#/$defs/ConstValue"
+        },
+        "min": {
+          "$ref": "#/$defs/ConstValue"
+        },
+        "role": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CalibRole"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "dtype",
+        "default",
+        "min",
+        "max"
+      ],
+      "type": "object"
+    },
+    "Call": {
+      "additionalProperties": false,
+      "description": "One sequential operator call inside a [`ProgramSpec`].",
+      "properties": {
+        "after": {
+          "description": "0-based indices of strictly earlier calls in the same program (`idx < current_call_index`).",
+          "items": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "args": {
+          "items": {
+            "$ref": "#/$defs/CallArg"
+          },
+          "type": "array"
+        },
+        "bypass_signals": {
+          "description": "Mailbox completion signals bypassed directly by this call when worker work is empty.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "label": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lane": {
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "op": {
+          "type": "string"
+        },
+        "preserve_on_reset": {
+          "description": "When `true` inside an `init: true` program, skips this call during sequence resets\nwhenever `preserve_expert_cache == true`. Valid only inside `init: true` programs.",
+          "type": "boolean"
+        },
+        "triggers_worker": {
+          "description": "Resident worker armed/triggered by this doorbell publish call.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "update_on": {
+          "description": "`update_node` vars whose change triggers `cuGraphExecKernelNodeSetParams_v2` on this node.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "op",
+        "args"
+      ],
+      "type": "object"
+    },
+    "CallArg": {
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "buf": {
+              "type": "string"
+            },
+            "offset": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "buf"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "offset": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "state": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "var": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "var"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "calib": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "calib"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "constant": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "constant"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "expr": {
+              "$ref": "#/$defs/Expr"
+            }
+          },
+          "required": [
+            "expr"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "i32": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "i32"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "u32": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "u32"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "i64": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "i64"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "u64": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "u64"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "f32": {
+              "format": "float",
+              "type": "number"
+            }
+          },
+          "required": [
+            "f32"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "u8": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "u8"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "i8": {
+              "format": "int8",
+              "maximum": 127,
+              "minimum": -128,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "i8"
+          ],
+          "type": "object"
+        }
+      ],
+      "description": "Call-site argument in a program call."
+    },
+    "ChatConfig": {
+      "additionalProperties": false,
+      "description": "Declarative frontend parser selection (opaque to runtime executor).",
+      "properties": {
+        "reasoning_parser": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReasoningParser"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Reasoning / thinking parser identifier (`\"none\"`, `\"think_tags\"`, `\"auto\"`)."
+        },
+        "tool_call_end_token": {
+          "description": "Optional closing tag token string that signals tool-call completion for VRAM TTL pinning\n(e.g. `\"</tool_call>\"`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tool_parser": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ToolParser"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Tool-call parser identifier (`\"none\"`, `\"qwen3_coder\"`, `\"hermes\"`, `\"auto\"`)."
+        }
+      },
+      "type": "object"
+    },
+    "ConstValue": {
+      "anyOf": [
+        {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "format": "int64",
+          "type": "integer"
+        },
+        {
+          "format": "double",
+          "type": "number"
+        }
+      ],
+      "description": "A numeric constant value used in `constants`, `calib`, and `machine.toml`."
+    },
+    "DType": {
+      "enum": [
+        "bf16",
+        "f16",
+        "f32",
+        "fp8e4m3",
+        "fp8e5m2",
+        "fp8e8m0",
+        "i8",
+        "u8",
+        "i32",
+        "u32",
+        "i64",
+        "u64"
+      ],
+      "type": "string"
+    },
+    "Dim": {
+      "anyOf": [
+        {
+          "description": "Fixed extent, e.g. `2048`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "description": "Constant or dynamic var name, e.g. `\"tokens\"` or `\"EXPERT_BYTES\"`.",
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Calibrated constant extent, e.g. `{\"calib\": \"KV_RESIDENT_PAGES\"}`.",
+          "properties": {
+            "calib": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "calib"
+          ],
+          "type": "object"
+        }
+      ],
+      "description": "One buffer/scratch shape dimension: integer constant, constant/var identifier, or calib reference."
+    },
+    "Domain": {
+      "additionalProperties": false,
+      "description": "Optional domain metadata for inputs, capacity scalars, and test synthesis.",
+      "properties": {
+        "capacity_of": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "index_into": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Bound"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "min": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Bound"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "monotone": {
+          "type": "boolean"
+        },
+        "stride": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Expr": {
+      "anyOf": [
+        {
+          "description": "Non-negative integer literal, e.g. `64`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "description": "Bare identifier resolving to a declared `constant` or `var`, e.g. `\"tokens\"` or `\"EXPERT_BYTES\"`.",
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Explicit build-time constant reference, e.g. `{\"constant\": \"EXPERT_BYTES\"}`.",
+          "properties": {
+            "constant": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "constant"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Explicit dynamic var reference, e.g. `{\"var\": \"tokens\"}`.",
+          "properties": {
+            "var": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "var"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Machine-calibrated load-time constant reference, e.g. `{\"calib\": \"CPU_WORKERS\"}`.",
+          "properties": {
+            "calib": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "calib"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "`ceil(a / b)`, e.g. `{\"ceil_div\": [\"tokens\", 128]}`.",
+          "properties": {
+            "ceil_div": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/Expr"
+                },
+                {
+                  "$ref": "#/$defs/Expr"
+                }
+              ],
+              "type": "array"
+            }
+          },
+          "required": [
+            "ceil_div"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "`a * b`, e.g. `{\"mul\": [\"tokens\", 32]}`.",
+          "properties": {
+            "mul": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/Expr"
+                },
+                {
+                  "$ref": "#/$defs/Expr"
+                }
+              ],
+              "type": "array"
+            }
+          },
+          "required": [
+            "mul"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "`a + b`, e.g. `{\"add\": [{\"ceil_div\": [\"tokens\", 64]}, \"seqs\"]}`.",
+          "properties": {
+            "add": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/Expr"
+                },
+                {
+                  "$ref": "#/$defs/Expr"
+                }
+              ],
+              "type": "array"
+            }
+          },
+          "required": [
+            "add"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "`min(max(x - start, 0), len)`, e.g. `{\"clamp\": [\"tokens\", 4096, 4096]}`.",
+          "properties": {
+            "clamp": {
+              "maxItems": 3,
+              "minItems": 3,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/Expr"
+                },
+                {
+                  "$ref": "#/$defs/Expr"
+                },
+                {
+                  "$ref": "#/$defs/Expr"
+                }
+              ],
+              "type": "array"
+            }
+          },
+          "required": [
+            "clamp"
+          ],
+          "type": "object"
+        }
+      ],
+      "description": "A closed, control-flow-free integer scalar expression:\n`int` / `constant` / `var` / `calib` / `ceil_div` / `mul` / `add` / `clamp`."
+    },
+    "Fill": {
+      "description": "Closed set of serving-protocol buffer fill roles.",
+      "oneOf": [
+        {
+          "const": "input_tokens",
+          "description": "Input token IDs (`[total_tokens]` or `[num_seqs]` anchor for speculative steps).",
+          "type": "string"
+        },
+        {
+          "const": "position",
+          "description": "Token position indices (`[total_tokens]` for 1D RoPE or `[W, total_tokens]` e.g. 3D mRoPE).",
+          "type": "string"
+        },
+        {
+          "const": "valid",
+          "description": "Per-row validity mask (`0` = padding, `1` = active).",
+          "type": "string"
+        },
+        {
+          "const": "slot",
+          "description": "KV/state slot mapping per row or per sequence.",
+          "type": "string"
+        },
+        {
+          "const": "seq_len",
+          "description": "Per-sequence context length including current step.",
+          "type": "string"
+        },
+        {
+          "const": "cu_seqlens",
+          "description": "Cumulative sequence lengths (`[num_seqs + 1]`).",
+          "type": "string"
+        },
+        {
+          "const": "temperature",
+          "description": "Per-sequence sampling temperature (`f32`, `0.0` = greedy).",
+          "type": "string"
+        },
+        {
+          "const": "top_k",
+          "description": "Per-sequence sampling top-k (`i32`, `<= 0` = disabled).",
+          "type": "string"
+        },
+        {
+          "const": "top_p",
+          "description": "Per-sequence sampling top-p (`f32`, `1.0` = disabled).",
+          "type": "string"
+        },
+        {
+          "const": "min_p",
+          "description": "Per-sequence sampling min-p (`f32`, `0.0` = disabled).",
+          "type": "string"
+        },
+        {
+          "const": "seed",
+          "description": "Per-sequence deterministic PRNG seed (`i64`).",
+          "type": "string"
+        },
+        {
+          "const": "output_tokens",
+          "description": "Output emitted token IDs (`[num_seqs]` or `[num_seqs, tokens_per_seq]`).",
+          "type": "string"
+        },
+        {
+          "const": "accepted_count",
+          "description": "Output number of accepted tokens per sequence in a speculative step (`[num_seqs]`).",
+          "type": "string"
+        },
+        {
+          "const": "logits",
+          "description": "First-class vocabulary logits output (`[vocab]`, `[num_seqs, vocab]`, or `[total_tokens, vocab]`).",
+          "type": "string"
+        },
+        {
+          "const": "state_capacity",
+          "description": "Live mapped physical capacity in bytes for an elastic `vram_vmm` state (`[1]` `u64`).",
+          "type": "string"
+        },
+        {
+          "const": "offload_policy",
+          "description": "Dynamic runtime offload policy updated outside CUDA Graph on VMM resize (`[frac_q16, promote_min_k]`).",
+          "type": "string"
+        },
+        {
+          "const": "ngram_ids",
+          "description": "Recent token IDs for 1-step-ahead N-gram / token-indexed table / auxiliary state prefetch.",
+          "type": "string"
+        },
+        {
+          "const": "cache_slot_owner",
+          "description": "Persistent `carry` cache slot-owner table inspected for cache eviction / preservation tests.",
+          "type": "string"
+        }
+      ]
+    },
+    "GemmAlgo": {
+      "additionalProperties": false,
+      "description": "Pinned cuBLASLt algorithm configuration for `extern:cublaslt_*` launches.",
+      "properties": {
+        "cluster_shape": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "custom": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "id": {
+          "format": "int32",
+          "type": "integer"
+        },
+        "inner_shape": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reduction": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "split_k": {
+          "format": "int32",
+          "type": "integer"
+        },
+        "stages": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "swizzle": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tile": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "tile",
+        "stages",
+        "split_k",
+        "reduction",
+        "swizzle",
+        "custom",
+        "inner_shape",
+        "cluster_shape"
+      ],
+      "type": "object"
+    },
+    "GraphMode": {
+      "description": "How a variable interacts with `graph: true` CUDA Graph capture/replay.",
+      "enum": [
+        "bucket",
+        "update_node",
+        "dynamic"
+      ],
+      "type": "string"
+    },
+    "InterleaveSpec": {
+      "additionalProperties": false,
+      "description": "Interleave specification for pairing two checkpoint tensors by row blocks.",
+      "properties": {
+        "rows": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "with": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "with",
+        "rows"
+      ],
+      "type": "object"
+    },
+    "IoEngine": {
+      "description": "Direct NVMe I/O engine preference.",
+      "enum": [
+        "auto",
+        "io_uring",
+        "aio",
+        "pread"
+      ],
+      "type": "string"
+    },
+    "Launch": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ModuleLaunch"
+        },
+        {
+          "$ref": "#/$defs/BuiltinLaunch"
+        }
+      ],
+      "description": "One launch inside `op.impl.launches`."
+    },
+    "LaunchArg": {
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "param": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "param"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "scratch": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "scratch"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "var": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "var"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "calib": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "calib"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "constant": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "constant"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "expr": {
+              "$ref": "#/$defs/Expr"
+            }
+          },
+          "required": [
+            "expr"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "i32": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "i32"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "u32": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "u32"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "i64": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "i64"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "u64": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "u64"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "f32": {
+              "format": "float",
+              "type": "number"
+            }
+          },
+          "required": [
+            "f32"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "u8": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "u8"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "i8": {
+              "format": "int8",
+              "maximum": 127,
+              "minimum": -128,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "i8"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "pack": {
+              "$ref": "#/$defs/Pack"
+            }
+          },
+          "required": [
+            "pack"
+          ],
+          "type": "object"
+        }
+      ],
+      "description": "Launch-level argument wiring."
+    },
+    "ModuleLaunch": {
+      "additionalProperties": false,
+      "description": "Launch of a compiled module symbol (GPU `.cubin`/`.hsaco`/`.metallib` or CPU `cpu_cabi`).",
+      "properties": {
+        "args": {
+          "items": {
+            "$ref": "#/$defs/LaunchArg"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "block": {
+          "items": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "entry": {
+          "type": "string"
+        },
+        "grid": {
+          "items": {
+            "$ref": "#/$defs/Expr"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "module": {
+          "type": "string"
+        },
+        "params": {
+          "items": {
+            "$ref": "#/$defs/ParamType"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "shared_mem": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "when": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/When"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "module",
+        "entry"
+      ],
+      "type": "object"
+    },
+    "ModuleSpec": {
+      "additionalProperties": false,
+      "description": "SHA-256 pinned compiled module declaration.",
+      "properties": {
+        "sha256": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "target": {
+          "$ref": "#/$defs/ModuleTarget"
+        }
+      },
+      "required": [
+        "target",
+        "source",
+        "sha256"
+      ],
+      "type": "object"
+    },
+    "ModuleTarget": {
+      "description": "Compilation target of a SHA-256 pinned kernel module.",
+      "enum": [
+        "cubin",
+        "hsaco",
+        "metallib",
+        "cpu_cabi",
+        "tvm_ffi"
+      ],
+      "type": "string"
+    },
+    "MoeConfig": {
+      "additionalProperties": false,
+      "description": "Optional Mixture-of-Experts routing geometry used by pool scheduling and concurrency gating.",
+      "properties": {
+        "num_experts_per_layer": {
+          "description": "Total routed experts per MoE layer (`>= 1`).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "top_k": {
+          "description": "Active routed experts selected per token (`1 <= top_k <= num_experts_per_layer`).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "num_experts_per_layer",
+        "top_k"
+      ],
+      "type": "object"
+    },
+    "NumaPolicy": {
+      "description": "NUMA placement strategy for host memory arenas and CPU workers.",
+      "enum": [
+        "gpu_local",
+        "numa_tp",
+        "any"
+      ],
+      "type": "string"
+    },
+    "OpImpl": {
+      "additionalProperties": false,
+      "description": "Implementation block of an operator.",
+      "properties": {
+        "launches": {
+          "items": {
+            "$ref": "#/$defs/Launch"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "launches"
+      ],
+      "type": "object"
+    },
+    "OpSpec": {
+      "additionalProperties": false,
+      "description": "Typed operator declaration.",
+      "properties": {
+        "impl": {
+          "$ref": "#/$defs/OpImpl"
+        },
+        "params": {
+          "items": {
+            "$ref": "#/$defs/ParamType"
+          },
+          "type": "array"
+        },
+        "scratch": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ScratchSpec"
+          },
+          "type": "object"
+        }
+      },
+      "required": [
+        "params",
+        "impl"
+      ],
+      "type": "object"
+    },
+    "Pack": {
+      "additionalProperties": false,
+      "description": "Struct-packing blueprint for a `bytes<n>` argument (shared by GPU `.cubin` and CPU `cpu_cabi`).",
+      "properties": {
+        "fields": {
+          "items": {
+            "$ref": "#/$defs/PackField"
+          },
+          "type": "array"
+        },
+        "size": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "size",
+        "fields"
+      ],
+      "type": "object"
+    },
+    "PackField": {
+      "description": "One field of a `bytes<n>` `pack` argument specifying `at`, optional `width`, and strictly one of the 14 value sources.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "at": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "param": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "width": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "at",
+            "param"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "at": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "scratch": {
+              "type": "string"
+            },
+            "width": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "at",
+            "scratch"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "at": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "var": {
+              "type": "string"
+            },
+            "width": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "at",
+            "var"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "at": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "calib": {
+              "type": "string"
+            },
+            "width": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "at",
+            "calib"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "at": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "constant": {
+              "type": "string"
+            },
+            "width": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "at",
+            "constant"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "at": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "expr": {
+              "$ref": "#/$defs/Expr"
+            },
+            "width": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "at",
+            "expr"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "at": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "i32": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "width": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "at",
+            "i32"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "at": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "u32": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "width": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "at",
+            "u32"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "at": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "i64": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "width": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "at",
+            "i64"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "at": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "u64": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "width": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "at",
+            "u64"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "at": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "f32": {
+              "format": "float",
+              "type": "number"
+            },
+            "width": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "at",
+            "f32"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "at": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "u8": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "width": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "at",
+            "u8"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "at": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "i8": {
+              "format": "int8",
+              "maximum": 127,
+              "minimum": -128,
+              "type": "integer"
+            },
+            "width": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "at",
+            "i8"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "at": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "tensormap": {
+              "$ref": "#/$defs/TensorMapSpec"
+            },
+            "width": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "at",
+            "tensormap"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ParamType": {
+      "description": "Typed parameter: scalar (`i32`|`u32`|`i64`|`u64`|`f32`|`u8`|`i8`), `bytes<N>`, or `(in|out|inout) (buffer<dtype>|state)[@arena_or_tier]`",
+      "pattern": "^(i32|u32|i64|u64|f32|u8|i8|bytes<[1-9][0-9]*>|(in|out|inout) (buffer<(bf16|f16|f32|fp8e4m3|fp8e5m2|fp8e8m0|i8|u8|i32|u32|i64|u64)>|state)(@[A-Za-z0-9_-]+)?)$",
+      "type": "string"
+    },
+    "PinStrategy": {
+      "description": "Host memory pinning strategy for `host_pinned` arenas.",
+      "enum": [
+        "pin_after_fill",
+        "eager",
+        "none"
+      ],
+      "type": "string"
+    },
+    "ProgramRole": {
+      "description": "Semantic role of an auxiliary (non-`derive`/`init`/`step`) program.",
+      "enum": [
+        "draft",
+        "encode_vision"
+      ],
+      "type": "string"
+    },
+    "ProgramSpec": {
+      "additionalProperties": false,
+      "description": "Flat call program (`derive`, `init`, `step`, or auxiliary non-serving program).",
+      "properties": {
+        "active_workers": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "calls": {
+          "items": {
+            "$ref": "#/$defs/Call"
+          },
+          "type": "array"
+        },
+        "derive": {
+          "type": "boolean"
+        },
+        "graph": {
+          "type": "boolean"
+        },
+        "init": {
+          "type": "boolean"
+        },
+        "role": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProgramRole"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "step": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StepSpec"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "calls"
+      ],
+      "type": "object"
+    },
+    "ReasoningParser": {
+      "description": "Closed set of declarative reasoning / thinking output parsers.",
+      "enum": [
+        "none",
+        "think_tags",
+        "auto"
+      ],
+      "type": "string"
+    },
+    "ScratchSpec": {
+      "additionalProperties": false,
+      "description": "Op-private scratch buffer declaration.",
+      "properties": {
+        "align": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "arena": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dtype": {
+          "$ref": "#/$defs/DType"
+        },
+        "shape": {
+          "items": {
+            "$ref": "#/$defs/Dim"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "dtype",
+        "shape"
+      ],
+      "type": "object"
+    },
+    "SignalMode": {
+      "description": "Completion signaling mode for `worker.signal`.",
+      "enum": [
+        "store_release_u64",
+        "store_release_u32",
+        "stream_write_u32",
+        "stream_write_u64"
+      ],
+      "type": "string"
+    },
+    "SignalSpecialValue": {
+      "description": "Symbolic completion signal payload referencing the triggering doorbell value.",
+      "enum": [
+        "watch_seq",
+        "watch_value"
+      ],
+      "type": "string"
+    },
+    "SignalValue": {
+      "anyOf": [
+        {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "$ref": "#/$defs/SignalSpecialValue"
+        }
+      ],
+      "description": "Completion signal value written by a worker (`1`, `\"watch_seq\"`, `\"watch_value\"`)."
+    },
+    "SpillPolicy": {
+      "description": "DRAM -> NVMe spill admission policy.",
+      "enum": [
+        "spill_cost",
+        "always",
+        "never"
+      ],
+      "type": "string"
+    },
+    "StateSpec": {
+      "description": "Cross-step persistent state declaration (internally tagged by `\"kind\"`).",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Paged token state (KV cache) with optional DRAM backing and NVMe spill.",
+          "properties": {
+            "arena": {
+              "type": "string"
+            },
+            "backing_arena": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "backing_pages": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Expr"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "bytes_per_token": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "initial_pages": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Expr"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "kind": {
+              "const": "paged_tokens",
+              "type": "string"
+            },
+            "page_tokens": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "spill_arena": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "spill_policy": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SpillPolicy"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "arena",
+            "bytes_per_token",
+            "page_tokens"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Fixed per-sequence recurrent state (GDN / KDA / Mamba / SWA; slot 0 is null).",
+          "properties": {
+            "anchor_tokens": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "arena": {
+              "type": "string"
+            },
+            "backing_arena": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "bytes_per_seq": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "per_seq",
+              "type": "string"
+            },
+            "spill_arena": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "spill_policy": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SpillPolicy"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "arena",
+            "bytes_per_seq"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Contiguous elastic byte pool (e.g. global MoE expert cache).",
+          "properties": {
+            "arena": {
+              "type": "string"
+            },
+            "backing_arena": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "byte_pool",
+              "type": "string"
+            },
+            "max_bytes": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Expr"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "min_bytes": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "shrink_tail_first": {
+              "default": false,
+              "type": "boolean"
+            },
+            "spill_arena": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "spill_policy": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SpillPolicy"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "arena",
+            "min_bytes"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "StepSpec": {
+      "additionalProperties": false,
+      "description": "Step shape for serving-callable forward programs (`prefill` / `decode` / `spec_decode`).",
+      "properties": {
+        "max_seqs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tokens_per_seq": {
+          "$ref": "#/$defs/TokensPerSeq"
+        }
+      },
+      "required": [
+        "max_seqs",
+        "tokens_per_seq"
+      ],
+      "type": "object"
+    },
+    "TensorMapSpec": {
+      "additionalProperties": false,
+      "description": "Optional 128-byte TMA descriptor packed into a `bytes<n>` param (Hopper/Blackwell targets).",
+      "properties": {
+        "box_shape": {
+          "items": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "dtype": {
+          "$ref": "#/$defs/DType"
+        },
+        "interleave": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "l2_promotion": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "oob_fill": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "param": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "shape": {
+          "items": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "strides": {
+          "items": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "swizzle": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "param",
+        "dtype",
+        "shape",
+        "box_shape"
+      ],
+      "type": "object"
+    },
+    "TokensPerSeq": {
+      "anyOf": [
+        {
+          "description": "Fixed tokens per sequence (`1` for plain decode, `K > 1` for fused speculative decode).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "$ref": "#/$defs/VarTokensMarker",
+          "description": "Variable tokens per sequence (`\"var\"` for chunked prefill)."
+        }
+      ],
+      "description": "Per-sequence token count accepted by a serving `step` program."
+    },
+    "ToolParser": {
+      "description": "Closed set of declarative tool-call output parsers.",
+      "enum": [
+        "none",
+        "qwen3_coder",
+        "hermes",
+        "auto"
+      ],
+      "type": "string"
+    },
+    "VarRole": {
+      "description": "Explicit serving-protocol role of a dynamic variable.",
+      "oneOf": [
+        {
+          "const": "total_tokens",
+          "description": "Total query token rows processed in this call (`num_seqs * tokens_per_seq` or prefill chunk).",
+          "type": "string"
+        },
+        {
+          "const": "num_seqs",
+          "description": "Number of concurrent sequences in this call.",
+          "type": "string"
+        },
+        {
+          "const": "max_context",
+          "description": "Maximum history KV length across sequences in this call.",
+          "type": "string"
+        }
+      ]
+    },
+    "VarSpec": {
+      "additionalProperties": false,
+      "description": "Per-step dynamic scalar variable declaration.",
+      "properties": {
+        "buckets": {
+          "description": "Required for `bucket`; optional tier ceilings for `update_node` (e.g. `[2048, 8192, ...]`).",
+          "items": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "graph_mode": {
+          "$ref": "#/$defs/GraphMode",
+          "default": "dynamic"
+        },
+        "max": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "role": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VarRole"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "max"
+      ],
+      "type": "object"
+    },
+    "VarTokensMarker": {
+      "description": "Literal `\"var\"` marker for variable-length per-sequence token counts (prefill chunks).",
+      "enum": [
+        "var"
+      ],
+      "type": "string"
+    },
+    "WatchMode": {
+      "description": "Doorbell polling mode for `worker.watch`.",
+      "enum": [
+        "nonzero_u64",
+        "nonzero_u32",
+        "monotonic_u32",
+        "monotonic_u64"
+      ],
+      "type": "string"
+    },
+    "WddmFallback": {
+      "description": "Behavior when WDDM / OS limits prevent direct pinning.",
+      "enum": [
+        "staging",
+        "error"
+      ],
+      "type": "string"
+    },
+    "When": {
+      "additionalProperties": false,
+      "description": "Inclusive var range guard selecting a launch implementation.",
+      "properties": {
+        "max": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "min": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "var": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "var"
+      ],
+      "type": "object"
+    },
+    "WorkerArg": {
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "watch_value": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "watch_value"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/CallArg"
+        }
+      ],
+      "description": "Argument passed to a worker op (`CallArg` or `{\"watch_value\": true}`)."
+    },
+    "WorkerDevice": {
+      "description": "Coprocessor hardware class of a resident worker.",
+      "enum": [
+        "cpu",
+        "dma",
+        "nvme"
+      ],
+      "type": "string"
+    },
+    "WorkerSignal": {
+      "additionalProperties": false,
+      "description": "Completion signal specification for a resident worker.",
+      "properties": {
+        "buf": {
+          "type": "string"
+        },
+        "mode": {
+          "$ref": "#/$defs/SignalMode"
+        },
+        "value": {
+          "$ref": "#/$defs/SignalValue"
+        }
+      },
+      "required": [
+        "buf",
+        "mode",
+        "value"
+      ],
+      "type": "object"
+    },
+    "WorkerSpec": {
+      "additionalProperties": false,
+      "description": "Resident out-of-graph asynchronous worker declaration.",
+      "properties": {
+        "args": {
+          "items": {
+            "$ref": "#/$defs/WorkerArg"
+          },
+          "type": "array"
+        },
+        "cancelable": {
+          "type": "boolean"
+        },
+        "device": {
+          "$ref": "#/$defs/WorkerDevice"
+        },
+        "numa": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NumaPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "op": {
+          "type": "string"
+        },
+        "queue_depth": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "reads": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "signal": {
+          "$ref": "#/$defs/WorkerSignal"
+        },
+        "spin_budget": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "threads": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "watch": {
+          "$ref": "#/$defs/WorkerWatch"
+        },
+        "writes": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "device",
+        "watch",
+        "reads",
+        "writes",
+        "op",
+        "args",
+        "signal"
+      ],
+      "type": "object"
+    },
+    "WorkerWatch": {
+      "additionalProperties": false,
+      "description": "Doorbell watch specification for a resident worker.",
+      "properties": {
+        "buf": {
+          "type": "string"
+        },
+        "clear_on_ack": {
+          "type": "boolean"
+        },
+        "mode": {
+          "$ref": "#/$defs/WatchMode"
+        }
+      },
+      "required": [
+        "buf",
+        "mode"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Top-level `manifest.json` (`edge-1`) contract.",
+  "properties": {
+    "arenas": {
+      "additionalProperties": {
+        "$ref": "#/$defs/Arena"
+      },
+      "description": "Five-tier physical memory domains.",
+      "type": "object"
+    },
+    "buffers": {
+      "additionalProperties": {
+        "$ref": "#/$defs/BufferSpec"
+      },
+      "description": "Typed tensors bound to specific arenas.",
+      "type": "object"
+    },
+    "calib": {
+      "additionalProperties": {
+        "$ref": "#/$defs/CalibSpec"
+      },
+      "description": "Optional machine-calibrated load-time constants bound from `machine.toml`.",
+      "type": "object"
+    },
+    "chat": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ChatConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Optional frontend template / tool / reasoning parser hints (opaque to executor)."
+    },
+    "constants": {
+      "additionalProperties": {
+        "$ref": "#/$defs/ConstValue"
+      },
+      "description": "Optional build-time `UPPER_SNAKE_CASE` numeric constants.",
+      "type": "object"
+    },
+    "model": {
+      "description": "Free-form model name exposed by serving endpoints; opaque to runtime.",
+      "type": "string"
+    },
+    "modules": {
+      "additionalProperties": {
+        "$ref": "#/$defs/ModuleSpec"
+      },
+      "description": "SHA-256 pinned multi-target compiled kernel binaries.",
+      "type": "object"
+    },
+    "moe": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/MoeConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Optional MoE routing geometry (`num_experts_per_layer`, `top_k`) for concurrency gating."
+    },
+    "ops": {
+      "additionalProperties": {
+        "$ref": "#/$defs/OpSpec"
+      },
+      "description": "Typed operators (device kernel launches, `memop:*`, `extern:*`, `cpu_cabi`).",
+      "type": "object"
+    },
+    "programs": {
+      "additionalProperties": {
+        "$ref": "#/$defs/ProgramSpec"
+      },
+      "description": "Flat sequential call programs (`derive`, `init`, `step`, or auxiliary).",
+      "type": "object"
+    },
+    "schema_version": {
+      "const": "edge-1",
+      "description": "Must equal `\"edge-1\"`.",
+      "type": "string"
+    },
+    "states": {
+      "additionalProperties": {
+        "$ref": "#/$defs/StateSpec"
+      },
+      "description": "Cross-step persistent states (`paged_tokens`, `per_seq`, `byte_pool`).",
+      "type": "object"
+    },
+    "vars": {
+      "additionalProperties": {
+        "$ref": "#/$defs/VarSpec"
+      },
+      "description": "Per-step dynamic scalar variables with explicit serving roles and CUDA Graph modes.",
+      "type": "object"
+    },
+    "workers": {
+      "additionalProperties": {
+        "$ref": "#/$defs/WorkerSpec"
+      },
+      "description": "Out-of-graph resident asynchronous coprocessor reactors (`cpu`, `dma`, `nvme`).",
+      "type": "object"
+    }
+  },
+  "required": [
+    "schema_version",
+    "model",
+    "arenas",
+    "buffers",
+    "modules",
+    "ops",
+    "programs"
+  ],
+  "title": "kern-edge manifest edge-1",
+  "type": "object"
+}
