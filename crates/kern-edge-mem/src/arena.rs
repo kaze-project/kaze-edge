@@ -1,0 +1,1188 @@
+//! Five-tier physical memory allocators, `--ram-budget` ledger, CUDA VMM (`vram_vmm`),
+//! NUMA-aware `Pin-After-Fill` (`host_pinned`), and 64B cache-line isolated `host_mapped`
+//! mailbox arenas.
+
+use crate::cuda_driver::{
+    CUdeviceptr, CUmemAccessDesc, CUmemAllocationProp, CUmemGenericAllocationHandle, CUmemLocation, CUstream,
+    CudaContext, CU_MEMHOSTALLOC_DEVICEMAP, CU_MEMHOSTALLOC_PORTABLE, CU_MEMHOSTREGISTER_DEVICEMAP,
+    CU_MEMHOSTREGISTER_PORTABLE, CU_MEM_ACCESS_FLAGS_PROT_READWRITE, CU_MEM_ALLOCATION_TYPE_PINNED,
+    CU_MEM_ALLOC_GRANULARITY_MINIMUM, CU_MEM_HANDLE_TYPE_NONE, CU_MEM_LOCATION_TYPE_DEVICE,
+};
+use crate::numa::{advise_hugepage, detect_numa_topology, mbind_pages, mmap_anonymous, munmap_region, NumaBindTarget};
+use crate::MemError;
+use kern_edge_manifest::{align_up, ArenaTier, NumaPolicy, MAILBOX_CACHE_LINE_BYTES};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+/// Serializes CUDA VMM unmap/release teardown against driver-internal heap races.
+static VMM_TEARDOWN_LOCK: Mutex<()> = Mutex::new(());
+
+// ---------------------------------------------------------------------------
+// `--ram-budget` Accounting Ledger
+// ---------------------------------------------------------------------------
+
+/// Hard-cap accounting ledger for `host_pinned` (`respect_ram_budget: true`) allocations.
+///
+/// `limit_bytes == 0` means unrestricted.
+#[derive(Debug)]
+pub struct RamBudgetLedger {
+    limit_bytes: u64,
+    used_bytes: AtomicU64,
+}
+
+/// RAII reservation guard automatically refunding bytes to [`RamBudgetLedger`] on drop.
+#[derive(Debug)]
+pub struct RamBudgetGuard {
+    ledger: Arc<RamBudgetLedger>,
+    bytes: u64,
+}
+
+impl Drop for RamBudgetGuard {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.ledger.release(self.bytes);
+        }
+    }
+}
+
+impl RamBudgetLedger {
+    pub fn new(limit_bytes: u64) -> Arc<Self> {
+        Arc::new(Self { limit_bytes, used_bytes: AtomicU64::new(0) })
+    }
+
+    pub fn limit_bytes(&self) -> u64 {
+        self.limit_bytes
+    }
+
+    pub fn is_unrestricted(&self) -> bool {
+        self.limit_bytes == 0
+    }
+
+    pub fn used_bytes(&self) -> u64 {
+        self.used_bytes.load(Ordering::Acquire)
+    }
+
+    pub fn remaining_bytes(&self) -> u64 {
+        if self.limit_bytes == 0 {
+            u64::MAX
+        } else {
+            self.limit_bytes.saturating_sub(self.used_bytes())
+        }
+    }
+
+    pub fn would_fit(&self, bytes: u64) -> bool {
+        if self.limit_bytes == 0 {
+            return true;
+        }
+        self.used_bytes().checked_add(bytes).is_some_and(|n| n <= self.limit_bytes)
+    }
+
+    /// Atomically reserves `bytes` against the `--ram-budget` cap, or fails closed with
+    /// [`MemError::RamBudgetExceeded`].
+    pub fn try_reserve(self: &Arc<Self>, bytes: u64) -> Result<RamBudgetGuard, MemError> {
+        let mut cur = self.used_bytes.load(Ordering::Acquire);
+        loop {
+            let next = cur.checked_add(bytes).ok_or(MemError::RamBudgetExceeded {
+                requested_bytes: bytes,
+                remaining_bytes: self.remaining_bytes(),
+            })?;
+            if self.limit_bytes > 0 && next > self.limit_bytes {
+                return Err(MemError::RamBudgetExceeded {
+                    requested_bytes: bytes,
+                    remaining_bytes: self.limit_bytes.saturating_sub(cur),
+                });
+            }
+            match self.used_bytes.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    return Ok(RamBudgetGuard { ledger: Arc::clone(self), bytes });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn release(&self, bytes: u64) {
+        self.used_bytes.fetch_sub(bytes, Ordering::AcqRel);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tier 1: `vram_static`
+// ---------------------------------------------------------------------------
+
+/// Standalone GPU static VRAM allocation (`cuMemAlloc_v2`), freed on drop.
+pub struct VramBuffer {
+    ctx: Arc<CudaContext>,
+    dev_ptr: CUdeviceptr,
+    bytes: u64,
+}
+
+// SAFETY: `VramBuffer` owns a unique GPU device allocation; CUDA Driver API calls are thread-safe.
+unsafe impl Send for VramBuffer {}
+// SAFETY: Shared references perform bounds-checked CUDA operations on the retained context.
+unsafe impl Sync for VramBuffer {}
+
+impl VramBuffer {
+    pub fn alloc(ctx: Arc<CudaContext>, bytes: u64) -> Result<Self, MemError> {
+        ctx.bind_to_thread()?;
+        let alloc_bytes = bytes.max(1) as usize;
+        let mut dev_ptr: CUdeviceptr = 0;
+        let drv = ctx.driver();
+        drv.check(
+            // SAFETY: Context is bound above and `&mut dev_ptr` is valid writable storage.
+            unsafe { (drv.cuMemAlloc_v2)(&mut dev_ptr, alloc_bytes) },
+            "cuMemAlloc_v2",
+        )?;
+        Ok(Self { ctx, dev_ptr, bytes })
+    }
+
+    pub fn alloc_zeroed(ctx: Arc<CudaContext>, bytes: u64) -> Result<Self, MemError> {
+        let buf = Self::alloc(ctx, bytes)?;
+        buf.zero()?;
+        Ok(buf)
+    }
+
+    pub fn dev_ptr(&self) -> u64 {
+        self.dev_ptr
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    pub fn zero(&self) -> Result<(), MemError> {
+        self.ctx.bind_to_thread()?;
+        let drv = self.ctx.driver();
+        drv.check(
+            // SAFETY: `self.dev_ptr` owns `self.bytes.max(1)` bytes of device memory.
+            unsafe { (drv.cuMemsetD8_v2)(self.dev_ptr, 0, self.bytes.max(1) as usize) },
+            "cuMemsetD8_v2",
+        )
+    }
+
+    pub fn copy_from_host(&self, offset: u64, src: &[u8]) -> Result<(), MemError> {
+        let end = offset
+            .checked_add(src.len() as u64)
+            .ok_or_else(|| MemError::InvalidArgument("H2D offset overflow".into()))?;
+        if end > self.bytes {
+            return Err(MemError::InvalidArgument(format!(
+                "H2D copy [{offset}, {end}) exceeds buffer size {}",
+                self.bytes
+            )));
+        }
+        if src.is_empty() {
+            return Ok(());
+        }
+        self.ctx.bind_to_thread()?;
+        let drv = self.ctx.driver();
+        drv.check(
+            // SAFETY: Bounds check above verifies `[offset, end) <= self.bytes`, and `src` is readable.
+            unsafe { (drv.cuMemcpyHtoD_v2)(self.dev_ptr + offset, src.as_ptr().cast::<c_void>(), src.len()) },
+            "cuMemcpyHtoD_v2",
+        )
+    }
+
+    pub fn copy_to_host(&self, offset: u64, dst: &mut [u8]) -> Result<(), MemError> {
+        let end = offset
+            .checked_add(dst.len() as u64)
+            .ok_or_else(|| MemError::InvalidArgument("D2H offset overflow".into()))?;
+        if end > self.bytes {
+            return Err(MemError::InvalidArgument(format!(
+                "D2H copy [{offset}, {end}) exceeds buffer size {}",
+                self.bytes
+            )));
+        }
+        if dst.is_empty() {
+            return Ok(());
+        }
+        self.ctx.bind_to_thread()?;
+        let drv = self.ctx.driver();
+        drv.check(
+            // SAFETY: Bounds check above verifies `[offset, end) <= self.bytes`, and `dst` is writable.
+            unsafe { (drv.cuMemcpyDtoH_v2)(dst.as_mut_ptr().cast::<c_void>(), self.dev_ptr + offset, dst.len()) },
+            "cuMemcpyDtoH_v2",
+        )
+    }
+
+    /// Asynchronous host-to-device copy on `stream`.
+    ///
+    /// # Safety
+    /// `stream` must be a valid `CUstream` (or null) and `src` must remain valid until `stream` completes.
+    pub unsafe fn copy_from_host_async(&self, offset: u64, src: &[u8], stream: CUstream) -> Result<(), MemError> {
+        let end = offset
+            .checked_add(src.len() as u64)
+            .ok_or_else(|| MemError::InvalidArgument("H2D async offset overflow".into()))?;
+        if end > self.bytes {
+            return Err(MemError::InvalidArgument(format!(
+                "H2D async copy [{offset}, {end}) exceeds buffer size {}",
+                self.bytes
+            )));
+        }
+        if src.is_empty() {
+            return Ok(());
+        }
+        self.ctx.bind_to_thread()?;
+        let drv = self.ctx.driver();
+        drv.check(
+            // SAFETY: Bounds check verifies device destination range; caller guarantees `stream`
+            // is valid and `src` outlives the asynchronous copy.
+            unsafe {
+                (drv.cuMemcpyHtoDAsync_v2)(self.dev_ptr + offset, src.as_ptr().cast::<c_void>(), src.len(), stream)
+            },
+            "cuMemcpyHtoDAsync_v2",
+        )
+    }
+}
+
+impl Drop for VramBuffer {
+    fn drop(&mut self) {
+        if self.dev_ptr != 0 {
+            let _ = self.ctx.bind_to_thread();
+            // SAFETY: `self.dev_ptr` was allocated by `cuMemAlloc_v2` and is freed once on drop.
+            unsafe {
+                let _ = (self.ctx.driver().cuMemFree_v2)(self.dev_ptr);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tier 2: `vram_vmm` (CUDA VMM with invariant virtual `base_ptr`)
+// ---------------------------------------------------------------------------
+
+struct VmmChunk {
+    offset: u64,
+    size: u64,
+    handle: CUmemGenericAllocationHandle,
+}
+
+/// Elastic CUDA VMM pool (`cuMemAddressReserve` + `cuMemCreate`/`cuMemMap`/`cuMemUnmap`).
+///
+/// Guarantees `base_ptr` NEVER changes across [`grow_to`] and [`shrink_tail_to`],
+/// keeping captured CUDA Graph pointers permanently valid while exposing live
+/// [`active_bytes`] for `fill: "state_capacity"`.
+pub struct VramVmmPool {
+    ctx: Arc<CudaContext>,
+    base_ptr: CUdeviceptr,
+    reserved_bytes: u64,
+    granularity: u64,
+    chunk_bytes: u64,
+    active_bytes: u64,
+    chunks: Vec<VmmChunk>,
+}
+
+// SAFETY: `VramVmmPool` owns its CUDA VA reservation and physical handles; mutations require `&mut self`.
+unsafe impl Send for VramVmmPool {}
+// SAFETY: Shared references only inspect immutable/integer metadata.
+unsafe impl Sync for VramVmmPool {}
+
+impl VramVmmPool {
+    fn alloc_prop(device: i32) -> CUmemAllocationProp {
+        CUmemAllocationProp {
+            type_: CU_MEM_ALLOCATION_TYPE_PINNED,
+            requestedHandleTypes: CU_MEM_HANDLE_TYPE_NONE,
+            location: CUmemLocation { type_: CU_MEM_LOCATION_TYPE_DEVICE, id: device },
+            win32HandleMetaData: std::ptr::null_mut(),
+            ..Default::default()
+        }
+    }
+
+    /// Queries the device's minimum VMM allocation granularity (typically 2 MiB on CUDA GPUs).
+    pub fn query_granularity(ctx: &CudaContext) -> Result<u64, MemError> {
+        let prop = Self::alloc_prop(ctx.device());
+        let mut gran: usize = 0;
+        let drv = ctx.driver();
+        drv.check(
+            // SAFETY: `&mut gran` and `&prop` are valid pointers with matching CUDA ABI layout.
+            unsafe { (drv.cuMemGetAllocationGranularity)(&mut gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) },
+            "cuMemGetAllocationGranularity",
+        )?;
+        Ok((gran as u64).max(1))
+    }
+
+    /// Reserves `reserve_bytes` of contiguous GPU virtual address space (rounded up to
+    /// `chunk_bytes`, which itself is rounded up to device granularity) and initially maps
+    /// `initial_mapped_bytes`.
+    pub fn new(
+        ctx: Arc<CudaContext>,
+        reserve_bytes: u64,
+        initial_mapped_bytes: u64,
+        chunk_bytes: u64,
+    ) -> Result<Self, MemError> {
+        ctx.bind_to_thread()?;
+        let gran = Self::query_granularity(&ctx)?;
+        let chunk_bytes = align_up(chunk_bytes.max(gran), gran)
+            .ok_or_else(|| MemError::InvalidArgument("VMM chunk_bytes overflow".into()))?;
+        let reserved_bytes = align_up(reserve_bytes.max(chunk_bytes), chunk_bytes)
+            .ok_or_else(|| MemError::InvalidArgument("VMM reserve_bytes overflow".into()))?;
+
+        let mut base_ptr: CUdeviceptr = 0;
+        let drv = ctx.driver();
+        drv.check(
+            // SAFETY: Context is bound above; `reserved_bytes` and `gran` are granularity-aligned.
+            unsafe { (drv.cuMemAddressReserve)(&mut base_ptr, reserved_bytes as usize, gran as usize, 0, 0) },
+            "cuMemAddressReserve",
+        )?;
+
+        let mut pool =
+            Self { ctx, base_ptr, reserved_bytes, granularity: gran, chunk_bytes, active_bytes: 0, chunks: Vec::new() };
+
+        if initial_mapped_bytes > 0 {
+            if let Err(e) = pool.grow_to(initial_mapped_bytes.min(reserved_bytes)) {
+                drop(pool);
+                return Err(e);
+            }
+        }
+        Ok(pool)
+    }
+
+    /// Invariant virtual base pointer (NEVER changes across grow/shrink).
+    pub fn base_ptr(&self) -> u64 {
+        self.base_ptr
+    }
+
+    pub fn reserved_bytes(&self) -> u64 {
+        self.reserved_bytes
+    }
+
+    /// Live physically mapped byte count (fed into `fill: "state_capacity"`).
+    pub fn active_bytes(&self) -> u64 {
+        self.active_bytes
+    }
+
+    pub fn granularity(&self) -> u64 {
+        self.granularity
+    }
+
+    pub fn chunk_bytes(&self) -> u64 {
+        self.chunk_bytes
+    }
+
+    /// Maps additional physical chunks at the tail until `active_bytes >= target_bytes`.
+    /// Returns the new `active_bytes`.
+    pub fn grow_to(&mut self, target_bytes: u64) -> Result<u64, MemError> {
+        let aligned_target = align_up(target_bytes, self.granularity)
+            .ok_or_else(|| MemError::InvalidArgument("VMM grow_to target overflow".into()))?;
+        if aligned_target > self.reserved_bytes {
+            return Err(MemError::InvalidArgument(format!(
+                "VMM grow_to({aligned_target}) exceeds reserved_bytes ({})",
+                self.reserved_bytes
+            )));
+        }
+        if aligned_target <= self.active_bytes {
+            return Ok(self.active_bytes);
+        }
+
+        self.ctx.bind_to_thread()?;
+        let drv = self.ctx.driver();
+        let prop = Self::alloc_prop(self.ctx.device());
+        let access = CUmemAccessDesc {
+            location: CUmemLocation { type_: CU_MEM_LOCATION_TYPE_DEVICE, id: self.ctx.device() },
+            flags: CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
+        };
+
+        while self.active_bytes < aligned_target {
+            let rem = aligned_target - self.active_bytes;
+            let step = rem.min(self.chunk_bytes);
+            let step = align_up(step, self.granularity).unwrap_or(self.chunk_bytes);
+            let offset = self.active_bytes;
+
+            let mut handle: CUmemGenericAllocationHandle = 0;
+            drv.check(
+                // SAFETY: Context is bound and `step` is aligned to device VMM granularity.
+                unsafe { (drv.cuMemCreate)(&mut handle, step as usize, &prop, 0) },
+                "cuMemCreate",
+            )?;
+
+            if let Err(e) = drv.check(
+                // SAFETY: `[offset, offset + step)` lies inside the unmapped reserved VA range.
+                unsafe { (drv.cuMemMap)(self.base_ptr + offset, step as usize, 0, handle, 0) },
+                "cuMemMap",
+            ) {
+                // SAFETY: Releases the physical handle created above on map failure.
+                unsafe {
+                    let _ = (drv.cuMemRelease)(handle);
+                }
+                return Err(e);
+            }
+
+            if let Err(e) = drv.check(
+                // SAFETY: `[self.base_ptr + offset, +step)` was just mapped above; `&access` has len 1.
+                unsafe { (drv.cuMemSetAccess)(self.base_ptr + offset, step as usize, &access, 1) },
+                "cuMemSetAccess",
+            ) {
+                // SAFETY: Rolls back the map and physical handle on access-permission failure.
+                unsafe {
+                    let _ = (drv.cuMemUnmap)(self.base_ptr + offset, step as usize);
+                    let _ = (drv.cuMemRelease)(handle);
+                }
+                return Err(e);
+            }
+
+            // Zero newly mapped chunk cleanly so fresh state starts deterministic.
+            if let Err(e) = drv.check(
+                // SAFETY: Range is mapped with read/write access on the current device.
+                unsafe { (drv.cuMemsetD8_v2)(self.base_ptr + offset, 0, step as usize) },
+                "cuMemsetD8_v2(vmm_grow)",
+            ) {
+                // SAFETY: Rolls back mapping and handle if zeroing fails.
+                unsafe {
+                    let _ = (drv.cuMemUnmap)(self.base_ptr + offset, step as usize);
+                    let _ = (drv.cuMemRelease)(handle);
+                }
+                return Err(e);
+            }
+
+            self.chunks.push(VmmChunk { offset, size: step, handle });
+            self.active_bytes += step;
+        }
+
+        Ok(self.active_bytes)
+    }
+
+    /// Unmaps high-address tail chunks down to `<= target_bytes` (rounded up to chunk boundaries),
+    /// preserving all low-address data and keeping `base_ptr` invariant!
+    pub fn shrink_tail_to(&mut self, target_bytes: u64) -> Result<u64, MemError> {
+        if target_bytes >= self.active_bytes {
+            return Ok(self.active_bytes);
+        }
+        self.ctx.bind_to_thread()?;
+        let drv = self.ctx.driver();
+        let _serial = VMM_TEARDOWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        while let Some(top) = self.chunks.last() {
+            if top.offset >= target_bytes {
+                let chunk = self.chunks.pop().expect("checked last");
+                if let Err(e) = drv.check(
+                    // SAFETY: `chunk` describes an actively mapped VMM range inside `self.base_ptr`.
+                    unsafe { (drv.cuMemUnmap)(self.base_ptr + chunk.offset, chunk.size as usize) },
+                    "cuMemUnmap",
+                ) {
+                    self.chunks.push(chunk);
+                    return Err(e);
+                }
+                // VA range is now unmapped; update active_bytes before cuMemRelease so state stays consistent.
+                self.active_bytes -= chunk.size;
+                drv.check(
+                    // SAFETY: `chunk.handle` was unmapped above and is owned exclusively by `self`.
+                    unsafe { (drv.cuMemRelease)(chunk.handle) },
+                    "cuMemRelease",
+                )?;
+            } else {
+                break;
+            }
+        }
+        Ok(self.active_bytes)
+    }
+
+    /// Resizes active physical mappings to `target_bytes` (growing or tail-shrinking as needed).
+    pub fn resize_to(&mut self, target_bytes: u64) -> Result<u64, MemError> {
+        if target_bytes > self.active_bytes {
+            self.grow_to(target_bytes)
+        } else {
+            self.shrink_tail_to(target_bytes)
+        }
+    }
+}
+
+impl Drop for VramVmmPool {
+    fn drop(&mut self) {
+        let _serial = VMM_TEARDOWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self.ctx.bind_to_thread();
+        let drv = self.ctx.driver();
+        for chunk in self.chunks.drain(..).rev() {
+            // SAFETY: Each chunk in `self.chunks` was mapped and created by `self` and is torn down once.
+            unsafe {
+                let _ = (drv.cuMemUnmap)(self.base_ptr + chunk.offset, chunk.size as usize);
+                let _ = (drv.cuMemRelease)(chunk.handle);
+            }
+        }
+        if self.base_ptr != 0 {
+            // SAFETY: All mapped chunks were unmapped above; frees the original VA reservation.
+            unsafe {
+                let _ = (drv.cuMemAddressFree)(self.base_ptr, self.reserved_bytes as usize);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tier 3: `host_pinned` (NUMA `mbind` + Pin-After-Fill `cuMemHostRegister_v2`)
+// ---------------------------------------------------------------------------
+
+/// Strategy used to allocate and pin `host_pinned` (`ram_pool`) buffers.
+///
+/// - [`PinMode::PinAfterFill`] (default): `mmap` + `MADV_HUGEPAGE` + `SYS_mbind` -> parallel
+///   disk read -> pipelined `cuMemHostRegister_v2(DEVICEMAP | PORTABLE)`. Bypasses
+///   `cuMemHostAlloc` single-threaded zero-fill tax and guarantees NUMA residency.
+/// - [`PinMode::NaiveHostAlloc`]: baseline `cuMemHostAlloc(DEVICEMAP | PORTABLE)` upfront
+///   before reading from disk (useful for cold-start A/B benchmarking).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PinMode {
+    #[default]
+    PinAfterFill,
+    NaiveHostAlloc,
+}
+
+impl std::fmt::Display for PinMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            PinMode::PinAfterFill => "pin-after-fill",
+            PinMode::NaiveHostAlloc => "naive-host-alloc",
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostPinnedBacking {
+    /// Anonymous `mmap` + `mbind` (+ `MADV_HUGEPAGE`), optionally registered via `cuMemHostRegister_v2`.
+    Mmap,
+    /// Allocated directly by NVIDIA driver via `cuMemHostAlloc` (freed via `cuMemFreeHost`).
+    NaiveCudaHostAlloc,
+}
+
+/// NUMA-placed host memory region supporting **Pin-After-Fill** (and optional baseline `NaiveHostAlloc`):
+/// 1. `mmap(MAP_PRIVATE | MAP_ANONYMOUS)` + `madvise(MADV_HUGEPAGE)` (for `>= 2 MiB`)
+/// 2. `mbind(MPOL_BIND / MPOL_INTERLEAVE)` via `SYS_mbind` (NEVER calls POSIX `mlock`!)
+/// 3. Caller fills pages directly (first-touch lands on bound NUMA node!)
+/// 4. [`pin`] calls `cuMemHostRegister_v2(DEVICEMAP | PORTABLE)` + `cuMemHostGetDevicePointer_v2`!
+pub struct HostPinnedRegion {
+    ctx: Arc<CudaContext>,
+    backing: HostPinnedBacking,
+    host_ptr: *mut u8,
+    mapped_len: usize,
+    logical_bytes: usize,
+    dev_ptr: u64,
+    pinned: bool,
+    allow_pin: bool,
+    numa_policy: NumaPolicy,
+    numa_node: i32,
+    _budget_guard: Option<RamBudgetGuard>,
+}
+
+// SAFETY: `HostPinnedRegion` exclusively owns its anonymous/CUDA-pinned host slab.
+unsafe impl Send for HostPinnedRegion {}
+// SAFETY: Shared references only allow immutable slice/pointer reads; mutations require `&mut self`.
+unsafe impl Sync for HostPinnedRegion {}
+
+impl HostPinnedRegion {
+    /// Allocates an unpinned, NUMA-policy-bound anonymous mapping (Step 1 of Pin-After-Fill).
+    /// Checks and reserves from `budget` if `Some`.
+    pub fn alloc_unpinned(
+        ctx: Arc<CudaContext>,
+        logical_bytes: usize,
+        numa_policy: NumaPolicy,
+        gpu_numa_node: i32,
+        budget: Option<&Arc<RamBudgetLedger>>,
+    ) -> Result<Self, MemError> {
+        let budget_guard = match budget {
+            Some(ledger) => Some(ledger.try_reserve(logical_bytes as u64)?),
+            None => None,
+        };
+
+        let (host_ptr, mapped_len) = mmap_anonymous(logical_bytes)?;
+        // SAFETY: `(host_ptr, mapped_len)` is a fresh page-aligned anonymous mapping from `mmap_anonymous`.
+        unsafe { advise_hugepage(host_ptr, mapped_len) };
+
+        let topo = detect_numa_topology();
+        let effective_gpu_node = if gpu_numa_node >= 0 { gpu_numa_node } else { ctx.numa_node() };
+        let target = NumaBindTarget::from_policy(numa_policy, effective_gpu_node, topo.num_nodes);
+        // SAFETY: `(host_ptr, mapped_len)` is a valid page-aligned anonymous mapping.
+        if let Err(e) = unsafe { mbind_pages(host_ptr, mapped_len, target) } {
+            if topo.num_nodes > 1 && matches!(target, NumaBindTarget::SingleNode(_)) {
+                // SAFETY: Unmaps the fresh mapping on fatal NUMA bind failure before returning.
+                unsafe { munmap_region(host_ptr, mapped_len) };
+                return Err(e);
+            }
+        }
+
+        Ok(Self {
+            ctx,
+            backing: HostPinnedBacking::Mmap,
+            host_ptr,
+            mapped_len,
+            logical_bytes,
+            dev_ptr: 0,
+            pinned: false,
+            allow_pin: true,
+            numa_policy,
+            numa_node: effective_gpu_node,
+            _budget_guard: budget_guard,
+        })
+    }
+
+    /// Baseline naive allocator using `cuMemHostAlloc(DEVICEMAP | PORTABLE)` upfront.
+    /// Returns `(region, alloc_ms)` for `Pin-After-Fill` vs `cuMemHostAlloc` benchmarking.
+    pub fn alloc_naive_host_alloc(
+        ctx: Arc<CudaContext>,
+        logical_bytes: usize,
+        numa_policy: NumaPolicy,
+        gpu_numa_node: i32,
+        budget: Option<&Arc<RamBudgetLedger>>,
+    ) -> Result<(Self, u64), MemError> {
+        let budget_guard = match budget {
+            Some(ledger) => Some(ledger.try_reserve(logical_bytes as u64)?),
+            None => None,
+        };
+        ctx.bind_to_thread()?;
+        let drv = ctx.driver();
+        let alloc_len = align_up(logical_bytes.max(4096) as u64, 4096)
+            .ok_or_else(|| MemError::InvalidArgument("naive host alloc size overflow".into()))?
+            as usize;
+        let t0 = Instant::now();
+        let mut raw_ptr: *mut c_void = std::ptr::null_mut();
+        drv.check(
+            // SAFETY: Context is bound above and `&mut raw_ptr` is valid writable storage.
+            unsafe {
+                (drv.cuMemHostAlloc)(&mut raw_ptr, alloc_len, CU_MEMHOSTALLOC_DEVICEMAP | CU_MEMHOSTALLOC_PORTABLE)
+            },
+            "cuMemHostAlloc(naive)",
+        )?;
+        let mut dev_ptr: CUdeviceptr = 0;
+        if let Err(e) = drv.check(
+            // SAFETY: `raw_ptr` was just allocated with `CU_MEMHOSTALLOC_DEVICEMAP`.
+            unsafe { (drv.cuMemHostGetDevicePointer_v2)(&mut dev_ptr, raw_ptr, 0) },
+            "cuMemHostGetDevicePointer_v2(naive)",
+        ) {
+            // SAFETY: Releases the allocation above on failure.
+            unsafe {
+                let _ = (drv.cuMemFreeHost)(raw_ptr);
+            }
+            return Err(e);
+        }
+        let alloc_ms = t0.elapsed().as_millis() as u64;
+        let effective_gpu_node = if gpu_numa_node >= 0 { gpu_numa_node } else { ctx.numa_node() };
+        Ok((
+            Self {
+                ctx,
+                backing: HostPinnedBacking::NaiveCudaHostAlloc,
+                host_ptr: raw_ptr.cast::<u8>(),
+                mapped_len: alloc_len,
+                logical_bytes,
+                dev_ptr,
+                pinned: true,
+                allow_pin: true,
+                numa_policy,
+                numa_node: effective_gpu_node,
+                _budget_guard: budget_guard,
+            },
+            alloc_ms,
+        ))
+    }
+
+    /// Allocates, touches/zeros on the bound NUMA node, and immediately pins (`PinStrategy::Eager`).
+    pub fn alloc_pinned_zeroed(
+        ctx: Arc<CudaContext>,
+        logical_bytes: usize,
+        numa_policy: NumaPolicy,
+        gpu_numa_node: i32,
+        budget: Option<&Arc<RamBudgetLedger>>,
+    ) -> Result<Self, MemError> {
+        let mut reg = Self::alloc_unpinned(ctx, logical_bytes, numa_policy, gpu_numa_node, budget)?;
+        reg.touch_pages_zero();
+        reg.pin()?;
+        Ok(reg)
+    }
+
+    /// Faults all mapped pages (one volatile write per 4 KiB page) so the Linux kernel
+    /// allocates zeroed physical frames on the `mbind`ed NUMA node before pinning.
+    pub fn touch_pages_zero(&mut self) {
+        if self.backing == HostPinnedBacking::NaiveCudaHostAlloc {
+            return;
+        }
+        let ps = crate::numa::page_size();
+        let mut off = 0usize;
+        while off < self.mapped_len {
+            // SAFETY: `off < self.mapped_len` stays inside the owned writable anonymous mapping.
+            unsafe {
+                std::ptr::write_volatile(self.host_ptr.add(off), 0u8);
+            }
+            off += ps;
+        }
+    }
+
+    /// Pins the already-filled mapping via `cuMemHostRegister_v2(DEVICEMAP | PORTABLE)` and
+    /// resolves its UVA `CUdeviceptr` via `cuMemHostGetDevicePointer_v2`.
+    /// Idempotent if already pinned.
+    pub fn pin(&mut self) -> Result<u64, MemError> {
+        self.pin_timed().map(|(dp, _)| dp)
+    }
+
+    /// Like [`pin`], also returning the elapsed registration time in milliseconds.
+    /// Returns `(0, 0)` without registering if pinning is disallowed (`PinStrategy::None`).
+    pub fn pin_timed(&mut self) -> Result<(u64, u64), MemError> {
+        if self.pinned || !self.allow_pin {
+            return Ok((self.dev_ptr, 0));
+        }
+        let t0 = Instant::now();
+        let dev_ptr = Self::register_raw_range(&self.ctx, self.host_ptr, self.mapped_len)?;
+        let elapsed_ms = t0.elapsed().as_millis() as u64;
+        self.dev_ptr = dev_ptr;
+        self.pinned = true;
+        Ok((dev_ptr, elapsed_ms))
+    }
+
+    /// Registers a raw page-aligned host range with CUDA (`cuMemHostRegister_v2` +
+    /// `cuMemHostGetDevicePointer_v2`), usable from a background pinning thread.
+    pub(crate) fn register_raw_range(ctx: &CudaContext, host_ptr: *mut u8, mapped_len: usize) -> Result<u64, MemError> {
+        ctx.bind_to_thread()?;
+        let drv = ctx.driver();
+        drv.check(
+            // SAFETY: Callers pass a live page-aligned `mmap` region owned by `HostPinnedRegion`.
+            unsafe {
+                (drv.cuMemHostRegister_v2)(
+                    host_ptr.cast::<c_void>(),
+                    mapped_len,
+                    CU_MEMHOSTREGISTER_DEVICEMAP | CU_MEMHOSTREGISTER_PORTABLE,
+                )
+            },
+            "cuMemHostRegister_v2",
+        )?;
+
+        let mut dev_ptr: CUdeviceptr = 0;
+        if let Err(e) = drv.check(
+            // SAFETY: `host_ptr` was just registered with `CU_MEMHOSTREGISTER_DEVICEMAP`.
+            unsafe { (drv.cuMemHostGetDevicePointer_v2)(&mut dev_ptr, host_ptr.cast::<c_void>(), 0) },
+            "cuMemHostGetDevicePointer_v2",
+        ) {
+            // SAFETY: Rolls back the host registration above on failure.
+            unsafe {
+                let _ = (drv.cuMemHostUnregister)(host_ptr.cast::<c_void>());
+            }
+            return Err(e);
+        }
+        Ok(dev_ptr)
+    }
+
+    /// Marks this region as already registered by [`Self::register_raw_range`] on a helper thread.
+    pub(crate) fn mark_externally_pinned(&mut self, dev_ptr: u64) {
+        self.dev_ptr = dev_ptr;
+        self.pinned = true;
+    }
+
+    /// Configures whether post-allocation CUDA host pinning is permitted (false for `PinStrategy::None`).
+    pub fn set_allow_pin(&mut self, allow_pin: bool) {
+        self.allow_pin = allow_pin;
+    }
+
+    /// Returns `true` if CUDA host pinning is permitted for this region (`pin_strategy != "none"`).
+    pub fn allows_pin(&self) -> bool {
+        self.allow_pin
+    }
+
+    pub fn host_ptr(&self) -> *mut u8 {
+        self.host_ptr
+    }
+
+    pub fn dev_ptr(&self) -> Option<u64> {
+        self.pinned.then_some(self.dev_ptr)
+    }
+
+    pub fn is_pinned(&self) -> bool {
+        self.pinned
+    }
+
+    pub fn logical_bytes(&self) -> usize {
+        self.logical_bytes
+    }
+
+    pub fn mapped_len(&self) -> usize {
+        self.mapped_len
+    }
+
+    pub fn numa_policy(&self) -> NumaPolicy {
+        self.numa_policy
+    }
+
+    pub fn numa_node(&self) -> i32 {
+        self.numa_node
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: `self` owns `[self.host_ptr, +self.logical_bytes)` with `logical_bytes <= mapped_len`.
+        unsafe { std::slice::from_raw_parts(self.host_ptr, self.logical_bytes) }
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: `&mut self` grants exclusive access to `[self.host_ptr, +self.logical_bytes)`.
+        unsafe { std::slice::from_raw_parts_mut(self.host_ptr, self.logical_bytes) }
+    }
+}
+
+impl Drop for HostPinnedRegion {
+    fn drop(&mut self) {
+        match self.backing {
+            HostPinnedBacking::Mmap => {
+                if self.pinned {
+                    let _ = self.ctx.bind_to_thread();
+                    // SAFETY: Unregisters the region registered via `cuMemHostRegister_v2` before unmap.
+                    unsafe {
+                        let _ = (self.ctx.driver().cuMemHostUnregister)(self.host_ptr.cast::<c_void>());
+                    }
+                }
+                // SAFETY: Releases the `mmap_anonymous` mapping once on drop after unregistering.
+                unsafe {
+                    munmap_region(self.host_ptr, self.mapped_len);
+                }
+            }
+            HostPinnedBacking::NaiveCudaHostAlloc => {
+                let _ = self.ctx.bind_to_thread();
+                // SAFETY: Releases the `cuMemHostAlloc` allocation once on drop.
+                unsafe {
+                    let _ = (self.ctx.driver().cuMemFreeHost)(self.host_ptr.cast::<c_void>());
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tier 4: `host_mapped` (64B Cache-Line Isolated Coherent Mailbox)
+// ---------------------------------------------------------------------------
+
+/// Handle representing a 64B-aligned coherent `host_mapped` allocation exposing both
+/// CPU (`host_ptr`) and GPU (`dev_ptr` from `cuMemHostGetDevicePointer_v2`) addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MappedRegion {
+    pub host_ptr: usize,
+    pub dev_ptr: u64,
+    pub bytes: usize,
+}
+
+impl MappedRegion {
+    #[inline]
+    pub fn as_mut_ptr(&self) -> *mut u8 {
+        self.host_ptr as *mut u8
+    }
+
+    /// Reads the first `u64` with `Acquire` ordering (for doorbell polling).
+    ///
+    /// # Safety
+    /// Region must be valid and at least 8 bytes wide and 8-byte aligned.
+    #[inline]
+    pub unsafe fn load_u64_acquire(&self) -> u64 {
+        // SAFETY: Caller guarantees `self.host_ptr` points to a valid 8-byte-aligned atomic `u64`.
+        unsafe { (*(self.host_ptr as *const AtomicU64)).load(Ordering::Acquire) }
+    }
+
+    /// Writes the first `u64` with `Release` ordering (for worker completion signal).
+    ///
+    /// # Safety
+    /// Region must be valid and at least 8 bytes wide and 8-byte aligned.
+    #[inline]
+    pub unsafe fn store_u64_release(&self, val: u64) {
+        // SAFETY: Caller guarantees `self.host_ptr` points to a valid 8-byte-aligned atomic `u64`.
+        unsafe { (*(self.host_ptr as *const AtomicU64)).store(val, Ordering::Release) }
+    }
+
+    /// Writes the first `u64` with `SeqCst` ordering (for `reset_before_exec`).
+    ///
+    /// # Safety
+    /// Region must be valid and at least 8 bytes wide and 8-byte aligned.
+    #[inline]
+    pub unsafe fn store_u64_seqcst(&self, val: u64) {
+        // SAFETY: Caller guarantees `self.host_ptr` points to a valid 8-byte-aligned atomic `u64`.
+        unsafe { (*(self.host_ptr as *const AtomicU64)).store(val, Ordering::SeqCst) }
+    }
+
+    /// Reads the first `u32` with `Acquire` ordering.
+    ///
+    /// # Safety
+    /// Region must be valid and at least 4 bytes wide and 4-byte aligned.
+    #[inline]
+    pub unsafe fn load_u32_acquire(&self) -> u32 {
+        // SAFETY: Caller guarantees `self.host_ptr` points to a valid 4-byte-aligned atomic `u32`.
+        unsafe { (*(self.host_ptr as *const AtomicU32)).load(Ordering::Acquire) }
+    }
+
+    /// Writes the first `u32` with `Release` ordering.
+    ///
+    /// # Safety
+    /// Region must be valid and at least 4 bytes wide and 4-byte aligned.
+    #[inline]
+    pub unsafe fn store_u32_release(&self, val: u32) {
+        // SAFETY: Caller guarantees `self.host_ptr` points to a valid 4-byte-aligned atomic `u32`.
+        unsafe { (*(self.host_ptr as *const AtomicU32)).store(val, Ordering::Release) }
+    }
+
+    /// Writes the first `u32` with `SeqCst` ordering (for `reset_before_exec`).
+    ///
+    /// # Safety
+    /// Region must be valid and at least 4 bytes wide and 4-byte aligned.
+    #[inline]
+    pub unsafe fn store_u32_seqcst(&self, val: u32) {
+        // SAFETY: Caller guarantees `self.host_ptr` points to a valid 4-byte-aligned atomic `u32`.
+        unsafe { (*(self.host_ptr as *const AtomicU32)).store(val, Ordering::SeqCst) }
+    }
+}
+
+enum MappedBacking {
+    MmapRegistered { host_ptr: *mut u8, mapped_len: usize },
+    CudaHostAlloc { host_ptr: *mut u8 },
+}
+
+struct ResetEntry {
+    region: MappedRegion,
+    value: u64,
+}
+
+/// Coherent 64B-cache-line-isolated `host_mapped` arena placed on GPU-local NUMA node `G`.
+pub struct HostMappedArena {
+    ctx: Arc<CudaContext>,
+    backing: MappedBacking,
+    host_base: usize,
+    dev_base: u64,
+    capacity_bytes: usize,
+    cursor: usize,
+    resets: Vec<ResetEntry>,
+}
+
+// SAFETY: `HostMappedArena` exclusively owns its coherent mapped slab; bump allocation needs `&mut self`.
+unsafe impl Send for HostMappedArena {}
+// SAFETY: Shared references only run atomic `reset_before_exec_all` before execution starts.
+unsafe impl Sync for HostMappedArena {}
+
+impl HostMappedArena {
+    pub fn new(
+        ctx: Arc<CudaContext>,
+        capacity_bytes: usize,
+        numa_policy: NumaPolicy,
+        gpu_numa_node: i32,
+    ) -> Result<Self, MemError> {
+        ctx.bind_to_thread()?;
+        let cap = capacity_bytes.max(4096);
+        let drv = ctx.driver();
+
+        // Primary path: mmap + mbind(G) + touch + cuMemHostRegister_v2 (guarantees NUMA node G!)
+        let (backing, host_base, dev_base, actual_cap) = match mmap_anonymous(cap) {
+            Ok((ptr, mapped_len)) => {
+                let topo = detect_numa_topology();
+                let eff_node = if gpu_numa_node >= 0 { gpu_numa_node } else { ctx.numa_node() };
+                let target = NumaBindTarget::from_policy(numa_policy, eff_node, topo.num_nodes);
+                // SAFETY: `(ptr, mapped_len)` is a fresh page-aligned anonymous mapping.
+                let _ = unsafe { mbind_pages(ptr, mapped_len, target) };
+                // SAFETY: Zeroes the entire newly mapped anonymous region to fault pages on the bound node.
+                unsafe {
+                    std::ptr::write_bytes(ptr, 0, mapped_len);
+                }
+
+                // SAFETY: Registers the live page-aligned anonymous mapping with CUDA.
+                let reg_rc = unsafe {
+                    (drv.cuMemHostRegister_v2)(
+                        ptr.cast::<c_void>(),
+                        mapped_len,
+                        CU_MEMHOSTREGISTER_DEVICEMAP | CU_MEMHOSTREGISTER_PORTABLE,
+                    )
+                };
+                if reg_rc == crate::cuda_driver::CUDA_SUCCESS {
+                    let mut dev_ptr: CUdeviceptr = 0;
+                    if let Err(e) = drv.check(
+                        // SAFETY: `ptr` was just registered with `CU_MEMHOSTREGISTER_DEVICEMAP`.
+                        unsafe { (drv.cuMemHostGetDevicePointer_v2)(&mut dev_ptr, ptr.cast::<c_void>(), 0) },
+                        "cuMemHostGetDevicePointer_v2",
+                    ) {
+                        // SAFETY: Rolls back CUDA host registration and anonymous mapping on error.
+                        unsafe {
+                            let _ = (drv.cuMemHostUnregister)(ptr.cast::<c_void>());
+                            munmap_region(ptr, mapped_len);
+                        }
+                        return Err(e);
+                    }
+                    (MappedBacking::MmapRegistered { host_ptr: ptr, mapped_len }, ptr as usize, dev_ptr, mapped_len)
+                } else {
+                    // SAFETY: Registration failed; unmap the unused anonymous region before fallback.
+                    unsafe { munmap_region(ptr, mapped_len) };
+                    Self::alloc_via_cuda_host_alloc(&ctx, cap)?
+                }
+            }
+            Err(_) => Self::alloc_via_cuda_host_alloc(&ctx, cap)?,
+        };
+
+        Ok(Self { ctx, backing, host_base, dev_base, capacity_bytes: actual_cap, cursor: 0, resets: Vec::new() })
+    }
+
+    fn alloc_via_cuda_host_alloc(
+        ctx: &CudaContext,
+        cap: usize,
+    ) -> Result<(MappedBacking, usize, u64, usize), MemError> {
+        let drv = ctx.driver();
+        let mut raw_ptr: *mut c_void = std::ptr::null_mut();
+        drv.check(
+            // SAFETY: Context is bound and `&mut raw_ptr` is valid writable storage.
+            unsafe { (drv.cuMemHostAlloc)(&mut raw_ptr, cap, CU_MEMHOSTALLOC_DEVICEMAP | CU_MEMHOSTALLOC_PORTABLE) },
+            "cuMemHostAlloc",
+        )?;
+        // SAFETY: `raw_ptr` points to `cap` writable bytes just allocated by `cuMemHostAlloc`.
+        unsafe {
+            std::ptr::write_bytes(raw_ptr.cast::<u8>(), 0, cap);
+        }
+        let mut dev_ptr: CUdeviceptr = 0;
+        if let Err(e) = drv.check(
+            // SAFETY: `raw_ptr` was allocated with `CU_MEMHOSTALLOC_DEVICEMAP`.
+            unsafe { (drv.cuMemHostGetDevicePointer_v2)(&mut dev_ptr, raw_ptr, 0) },
+            "cuMemHostGetDevicePointer_v2",
+        ) {
+            // SAFETY: Frees `raw_ptr` on error before returning.
+            unsafe {
+                let _ = (drv.cuMemFreeHost)(raw_ptr);
+            }
+            return Err(e);
+        }
+        Ok((MappedBacking::CudaHostAlloc { host_ptr: raw_ptr.cast::<u8>() }, raw_ptr as usize, dev_ptr, cap))
+    }
+
+    pub fn host_base(&self) -> usize {
+        self.host_base
+    }
+
+    pub fn dev_base(&self) -> u64 {
+        self.dev_base
+    }
+
+    pub fn capacity_bytes(&self) -> usize {
+        self.capacity_bytes
+    }
+
+    /// Allocates a sub-region strictly aligned to `max(align, 64)` bytes and padded on the tail
+    /// to a 64-byte cache-line boundary so adjacent allocations NEVER share a cache line.
+    pub fn alloc_isolated(
+        &mut self,
+        bytes: usize,
+        align: u64,
+        reset_before_exec: Option<u64>,
+    ) -> Result<MappedRegion, MemError> {
+        if align == 0 || !align.is_power_of_two() {
+            return Err(MemError::InvalidAlignment { tier: ArenaTier::HostMapped, align });
+        }
+        let eff_align = align.max(MAILBOX_CACHE_LINE_BYTES);
+        let off = align_up(self.cursor as u64, eff_align)
+            .ok_or_else(|| MemError::InvalidArgument("host_mapped offset overflow".into()))? as usize;
+        let padded_end = align_up(
+            (off as u64)
+                .checked_add(bytes.max(1) as u64)
+                .ok_or_else(|| MemError::InvalidArgument("host_mapped size overflow".into()))?,
+            MAILBOX_CACHE_LINE_BYTES,
+        )
+        .ok_or_else(|| MemError::InvalidArgument("host_mapped pad overflow".into()))? as usize;
+
+        if padded_end > self.capacity_bytes {
+            return Err(MemError::InvalidArgument(format!(
+                "host_mapped arena exhausted: need {padded_end} B > capacity {} B",
+                self.capacity_bytes
+            )));
+        }
+
+        self.cursor = padded_end;
+        let region = MappedRegion { host_ptr: self.host_base + off, dev_ptr: self.dev_base + off as u64, bytes };
+        if let Some(val) = reset_before_exec {
+            self.resets.push(ResetEntry { region, value: val });
+        }
+        Ok(region)
+    }
+
+    /// Registers a sub-region inside `self`'s owned mapped slab for `reset_before_exec`.
+    ///
+    /// Fails closed if `[region.host_ptr, region.host_ptr + region.bytes)` does not lie within
+    /// `self`'s mapped slab or lacks the alignment required for atomic `SeqCst` resets.
+    pub fn register_reset(&mut self, region: MappedRegion, value: u64) -> Result<(), MemError> {
+        let slab_start = self.host_base;
+        let slab_end = slab_start
+            .checked_add(self.capacity_bytes)
+            .ok_or_else(|| MemError::InvalidArgument("host_mapped slab range overflow".into()))?;
+        let reg_end = region
+            .host_ptr
+            .checked_add(region.bytes)
+            .ok_or_else(|| MemError::InvalidArgument("register_reset region range overflow".into()))?;
+        if region.host_ptr < slab_start || reg_end > slab_end {
+            return Err(MemError::InvalidArgument(format!(
+                "register_reset region [{:#x}, {:#x}) lies outside HostMappedArena slab [{:#x}, {:#x})",
+                region.host_ptr, reg_end, slab_start, slab_end
+            )));
+        }
+        if region.bytes == 4 && region.host_ptr % std::mem::align_of::<AtomicU32>() != 0 {
+            return Err(MemError::InvalidAlignment {
+                tier: ArenaTier::HostMapped,
+                align: std::mem::align_of::<AtomicU32>() as u64,
+            });
+        }
+        if region.bytes >= 8 && region.host_ptr % std::mem::align_of::<AtomicU64>() != 0 {
+            return Err(MemError::InvalidAlignment {
+                tier: ArenaTier::HostMapped,
+                align: std::mem::align_of::<AtomicU64>() as u64,
+            });
+        }
+        self.resets.push(ResetEntry { region, value });
+        Ok(())
+    }
+
+    /// Removes any registered `reset_before_exec` entry starting at `host_ptr`.
+    pub(crate) fn remove_reset_at(&mut self, host_ptr: usize) {
+        self.resets.retain(|e| e.region.host_ptr != host_ptr);
+    }
+
+    /// Step 1 of the 5-step CUDA Graph lifecycle: resets every registered `reset_before_exec`
+    /// mailbox signal buffer on the Host using strictly atomic stores followed by a `SeqCst`
+    /// fence before graph launch/replay so `&self` under `Sync` is data-race-free.
+    pub fn reset_before_exec_all(&self) {
+        for entry in &self.resets {
+            // SAFETY: Every `ResetEntry` was created by `alloc_isolated` (64B-aligned) or validated
+            // by `register_reset` to lie within `self`'s live mapped slab with 4B alignment for
+            // `bytes == 4` and 8B alignment for `bytes >= 8` (hence `host_ptr + 8` is also 8B-aligned).
+            // All writes use atomic stores (`AtomicU32`/`AtomicU64`/`AtomicU8`) ordered before the
+            // trailing `SeqCst` fence, ensuring strict race freedom under `unsafe impl Sync`.
+            unsafe {
+                if entry.region.bytes == 4 {
+                    entry.region.store_u32_seqcst(entry.value as u32);
+                } else if entry.region.bytes >= 8 {
+                    entry.region.store_u64_seqcst(entry.value);
+                    if entry.region.bytes > 8 && entry.value == 0 {
+                        let tail_start = entry.region.host_ptr + 8;
+                        let tail_len = entry.region.bytes - 8;
+                        let qwords = tail_len / 8;
+                        let qptr = tail_start as *const AtomicU64;
+                        for i in 0..qwords {
+                            (*qptr.add(i)).store(0, Ordering::Relaxed);
+                        }
+                        let rem_start = tail_start + qwords * 8;
+                        let rem_len = tail_len % 8;
+                        let bptr = rem_start as *const AtomicU8;
+                        for i in 0..rem_len {
+                            (*bptr.add(i)).store(0, Ordering::Relaxed);
+                        }
+                    }
+                } else if entry.region.bytes > 0 {
+                    let byte = entry.value as u8;
+                    let bptr = entry.region.host_ptr as *const AtomicU8;
+                    for i in 0..entry.region.bytes {
+                        (*bptr.add(i)).store(byte, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+        std::sync::atomic::fence(Ordering::SeqCst);
+    }
+}
+
+impl Drop for HostMappedArena {
+    fn drop(&mut self) {
+        let _ = self.ctx.bind_to_thread();
+        let drv = self.ctx.driver();
+        match self.backing {
+            MappedBacking::MmapRegistered { host_ptr, mapped_len } => {
+                // SAFETY: Unregisters and unmaps the `MmapRegistered` backing once on drop.
+                unsafe {
+                    let _ = (drv.cuMemHostUnregister)(host_ptr.cast::<c_void>());
+                    munmap_region(host_ptr, mapped_len);
+                }
+            }
+            MappedBacking::CudaHostAlloc { host_ptr } => {
+                // SAFETY: Frees the `cuMemHostAlloc` backing once on drop.
+                unsafe {
+                    let _ = (drv.cuMemFreeHost)(host_ptr.cast::<c_void>());
+                }
+            }
+        }
+    }
+}
