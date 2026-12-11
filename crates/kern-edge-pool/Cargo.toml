@@ -1,0 +1,13 @@
+[package]
+name = "kern-edge-pool"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+kern-edge-manifest.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
