@@ -14,7 +14,10 @@ pub mod types;
 pub mod verify;
 
 pub use expr::{ConstValue, Dim, EvalEnv, EvalError, Expr};
-pub use kew::{KewBufferEntry, KewIndex, KewShardMeta, KEW_ALIGN_BYTES, KEW_FORMAT_VERSION, KEW_INDEX_FILENAME};
+pub use kew::{
+    canonical_manifest_sha256, kew_fingerprint_matches, kew_weights_fingerprint, KewBufferEntry, KewIndex,
+    KewShardMeta, KEW_ALIGN_BYTES, KEW_FORMAT_VERSION, KEW_INDEX_FILENAME,
+};
 pub use layout::{
     abi_param_sizes, align_up, build_eval_maps, compute_layout, compute_layout_with_calib, effective_buffer_align,
     resolve_buffer_bytes, resolve_scratch_bytes, resolve_shape_bytes, ArenaLayout, BufferLayout, LayoutError,
@@ -3345,5 +3348,95 @@ CPU_WORKERS = 6
         assert_eq!(unsorted.bucket_index(3), 0);
         assert_eq!(unsorted.bucket_index(10), 1);
         assert_eq!(unsorted.bucket_index(17), 2);
+    }
+
+    #[test]
+    fn kew_weights_fingerprint_allows_kernel_edits_and_rejects_weight_or_derive_changes() {
+        let json = r#"{
+          "schema_version": "edge-1",
+          "model": "kew-fp-model",
+          "constants": { "COLD_ROWS": 4096, "UNRELATED_CACHE_SLOTS": 1024 },
+          "arenas": {
+            "vram":   { "tier": "vram_static" },
+            "ssd_ro": { "tier": "nvme_direct", "io_engine": "auto", "align_bytes": 4096 }
+          },
+          "buffers": {
+            "w_cold":    { "arena": "ssd_ro", "dtype": "u8", "shape": ["COLD_ROWS"], "align": 4096, "kind": "weight", "bind": ["cold.w"] },
+            "src_w":     { "arena": "vram",   "dtype": "u8", "shape": [64], "kind": "source", "bind": ["src.w"] },
+            "derived_w": { "arena": "vram",   "dtype": "u8", "shape": [64], "kind": "weight" }
+          },
+          "modules": {
+            "derive_mod": { "target": "cubin", "source": "derive.cubin", "sha256": "1111111111111111111111111111111111111111111111111111111111111111" },
+            "decode_mod": { "target": "cubin", "source": "decode.cubin", "sha256": "2222222222222222222222222222222222222222222222222222222222222222" }
+          },
+          "ops": {
+            "op_derive": { "params": ["in buffer<u8>@vram", "out buffer<u8>@vram"], "impl": { "launches": [{ "module": "derive_mod", "entry": "d", "grid": [1,1,1], "block": [32,1,1] }] } },
+            "op_decode": { "params": ["in buffer<u8>@vram", "in buffer<u8>@ssd_ro"], "impl": { "launches": [{ "module": "decode_mod", "entry": "k", "grid": [1,1,1], "block": [32,1,1] }] } }
+          },
+          "programs": {
+            "derive": { "derive": true, "calls": [{ "op": "op_derive", "args": [{ "buf": "src_w" }, { "buf": "derived_w" }] }] },
+            "decode": { "step": { "max_seqs": 1, "tokens_per_seq": 1 }, "calls": [{ "op": "op_decode", "args": [{ "buf": "derived_w" }, { "buf": "w_cold" }] }] }
+          }
+        }"#;
+        let base = Manifest::from_json_str(json).unwrap();
+        let fp_cold = kew_weights_fingerprint(&base, ["w_cold"], false);
+        let fp_post_derive = kew_weights_fingerprint(&base, ["w_cold", "derived_w"], true);
+
+        // 1. Editing decode `.cubin` SHA-256 and unrelated constants preserves BOTH fingerprints!
+        let mut kernel_opt = base.clone();
+        kernel_opt.modules.get_mut("decode_mod").unwrap().sha256 = "f".repeat(64);
+        kernel_opt.constants.insert("UNRELATED_CACHE_SLOTS".into(), ConstValue::Uint(2048));
+        assert_eq!(kew_weights_fingerprint(&kernel_opt, ["w_cold"], false), fp_cold);
+        // For post-derive, `decode_mod` edit alone preserves fingerprint when constants stay unchanged.
+        let mut decode_only = base.clone();
+        decode_only.modules.get_mut("decode_mod").unwrap().sha256 = "f".repeat(64);
+        assert_eq!(kew_weights_fingerprint(&decode_only, ["w_cold", "derived_w"], true), fp_post_derive);
+
+        // 2. Changing packed buffer `bind`, `dtype`, or referenced `COLD_ROWS` invalidates `fp_cold`.
+        let mut bind_changed = base.clone();
+        bind_changed.buffers.get_mut("w_cold").unwrap().bind = vec![BindEntry::Tensor("cold.v2".into())];
+        assert_ne!(kew_weights_fingerprint(&bind_changed, ["w_cold"], false), fp_cold);
+
+        let mut shape_const_changed = base.clone();
+        shape_const_changed.constants.insert("COLD_ROWS".into(), ConstValue::Uint(8192));
+        assert_ne!(kew_weights_fingerprint(&shape_const_changed, ["w_cold"], false), fp_cold);
+
+        let mut dtype_changed = base.clone();
+        dtype_changed.buffers.get_mut("w_cold").unwrap().dtype = DType::Fp8E4m3;
+        assert_ne!(kew_weights_fingerprint(&dtype_changed, ["w_cold"], false), fp_cold);
+
+        // 3. Changing `derive_mod` `.cubin` SHA-256 invalidates `fp_post_derive` (fail-closed)
+        //    while leaving pre-derive `fp_cold` unaffected.
+        let mut derive_changed = base.clone();
+        derive_changed.modules.get_mut("derive_mod").unwrap().sha256 = "e".repeat(64);
+        assert_eq!(kew_weights_fingerprint(&derive_changed, ["w_cold"], false), fp_cold);
+        assert_ne!(kew_weights_fingerprint(&derive_changed, ["w_cold", "derived_w"], true), fp_post_derive);
+
+        // 4. `kew_fingerprint_matches` accepts kernel-edited manifest against `.kew` stamped with `fp_cold`,
+        //    and rejects weight-changed manifest even when caller passes raw manifest SHA-256.
+        let mut bufs = BTreeMap::new();
+        bufs.insert(
+            "w_cold".into(),
+            KewBufferEntry {
+                shard: 0,
+                offset: 0,
+                logical_bytes: 4096,
+                disk_bytes: 4096,
+                dtype: DType::U8,
+                sha256: None,
+            },
+        );
+        let idx = KewIndex {
+            format_version: KEW_FORMAT_VERSION,
+            model: base.model.clone(),
+            align_bytes: KEW_ALIGN_BYTES,
+            partial: true,
+            derive_completed: false,
+            manifest_sha256: Some(fp_cold),
+            shards: vec![KewShardMeta { file: "shard_0000.kew".into(), total_bytes: 4096 }],
+            buffers: bufs,
+        };
+        kew_fingerprint_matches(&idx, &kernel_opt, Some("deadbeef")).expect("kernel edit must reuse .kew");
+        assert!(kew_fingerprint_matches(&idx, &bind_changed, Some("deadbeef")).is_err());
     }
 }

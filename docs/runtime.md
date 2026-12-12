@@ -31,7 +31,7 @@
   - `kern-edge pack --only-tier nvme_direct` materializes **only** `nvme_direct` (and `overflow_arena` targeting `nvme_direct`) buffers into `.kew`, avoiding duplicating an entire checkpoint on SSD.
   - `kern-edge pack --all` packs every bound weight buffer for maximum `O_DIRECT` cold-start speed.
   - At load time, `MemoryManager` resolves each buffer from `.kew` if present (zero-copy `O_DIRECT`) and transparently falls back to `.safetensors` for unpacked buffers.
-- **Post-`derive` Caching & Integrity**: With `--run-derive`, `pack` executes `derive: true` programs once offline (respecting `--ram-budget`) and persists the finalized `weight` buffers into `.kew` (omitting transient `source` buffers). Subsequent runs verify `index.model`, `index.manifest_sha256`, `entry.logical_bytes`, and `entry.dtype` fail-closed before trusting `derive_completed` or loading shards.
+- **Post-`derive` Caching & Integrity**: With `--run-derive`, `pack` executes `derive: true` programs once offline (respecting `--ram-budget`) and persists the finalized `weight` buffers into `.kew` (omitting transient `source` buffers). `index.manifest_sha256` records a deterministic weight/layout fingerprint (plus `derive` programs and `derive` module SHA-256s when `derive_completed: true`) so compute-kernel optimizations can share `.kew` caches across `test span` and `bench --compare` without repacking, while any change to materialized weight bindings, shapes, dtypes, or `derive` kernels fails closed alongside `index.model`, `entry.logical_bytes`, and `entry.dtype`.
 
 ---
 

@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Instant;
 
-use kern_edge_exec::{sha256_hex, Engine, EngineOptions, SharedMemoryManager};
+use kern_edge_exec::{Engine, EngineOptions, SharedMemoryManager};
 use kern_edge_manifest::{verify, ArenaTier, ConstValue, MachineConfig, Manifest};
 use kern_edge_mem::{
     pack_kew_from_memory, pack_kew_selective, parse_byte_size, LoadOptions, MemConfig, MemoryManager, PackMode,
@@ -45,7 +45,6 @@ pub fn parse_arena_tier(raw: &str) -> Result<ArenaTier, String> {
 pub fn run(opts: PackOpts<'_>) -> Result<(), String> {
     let manifest_bytes =
         std::fs::read(opts.manifest).map_err(|e| format!("read manifest `{}`: {e}", opts.manifest.display()))?;
-    let manifest_sha256 = sha256_hex(&manifest_bytes);
     let m = Manifest::from_json_str(
         std::str::from_utf8(&manifest_bytes).map_err(|e| format!("manifest utf-8 error: {e}"))?,
     )
@@ -94,7 +93,7 @@ pub fn run(opts: PackOpts<'_>) -> Result<(), String> {
             pin_mode: PinMode::PinAfterFill,
             pre_evict_page_cache: false,
             num_threads: None,
-            manifest_sha256: Some(manifest_sha256.clone()),
+            manifest_sha256: None,
         };
         if overlays.is_empty() {
             mgr.load_weights_with_options(&verified, opts.weights, load_opts)
@@ -118,16 +117,9 @@ pub fn run(opts: PackOpts<'_>) -> Result<(), String> {
         engine.run_derive_programs(false).map_err(|e| format!("derive execution failed: {e}"))?;
 
         let guard = shared.0.read().map_err(|_| "SharedMemoryManager lock poisoned".to_string())?;
-        let packed = pack_kew_from_memory(
-            engine.verified(),
-            &guard,
-            opts.out,
-            DEFAULT_MAX_SHARD_BYTES,
-            mode,
-            true,
-            Some(manifest_sha256),
-        )
-        .map_err(|e| format!("pack (post-derive) failed: {e}"))?;
+        let packed =
+            pack_kew_from_memory(engine.verified(), &guard, opts.out, DEFAULT_MAX_SHARD_BYTES, mode, true, None)
+                .map_err(|e| format!("pack (post-derive) failed: {e}"))?;
         drop(guard);
         drop(engine);
         packed
@@ -140,7 +132,7 @@ pub fn run(opts: PackOpts<'_>) -> Result<(), String> {
             opts.out,
             DEFAULT_MAX_SHARD_BYTES,
             mode,
-            Some(manifest_sha256),
+            None,
         )
         .map_err(|e| format!("pack failed: {e}"))?
     };

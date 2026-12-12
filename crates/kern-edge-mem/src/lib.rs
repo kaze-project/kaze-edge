@@ -741,7 +741,12 @@ mod tests {
         // 2. Test `pack_kew` -> Rule 8 verify_artifacts -> zero-copy O_DIRECT KewReader load.
         let kew_idx = pack_kew(&verified, None, &st_dir, &kew_dir, DEFAULT_MAX_SHARD_BYTES).unwrap();
         assert_eq!(kew_idx.buffers.len(), 2);
-        assert_eq!(kew_idx.manifest_sha256.as_deref(), Some(canonical_manifest_sha256(&m).as_str()));
+        let expected_fp = kern_edge_manifest::kew_weights_fingerprint(
+            &m,
+            kew_idx.buffers.keys().map(String::as_str),
+            kew_idx.derive_completed,
+        );
+        assert_eq!(kew_idx.manifest_sha256.as_deref(), Some(expected_fp.as_str()));
         verify_artifacts(&verified, None, Some(&kew_dir)).expect("packed .kew passes Rule 8");
 
         let mut mgr_kew = MemoryManager::allocate_on_gpu(gpu, &verified, MemConfig::default(), &calib, Some(cap_4mib))

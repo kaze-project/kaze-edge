@@ -3916,23 +3916,9 @@ fn verify_kew_dir(
         );
     }
 
-    if let Some(expected) = manifest_sha256 {
-        match kew.manifest_sha256.as_deref() {
-            Some(actual) if expected.eq_ignore_ascii_case(actual) => {}
-            Some(actual) => {
-                report.push(
-                    "E08_KEW_MANIFEST_MISMATCH",
-                    "weights",
-                    format!(".kew manifest_sha256 `{actual}` does not match manifest SHA-256 `{expected}`"),
-                );
-            }
-            None => {
-                report.push(
-                    "E08_KEW_MANIFEST_MISMATCH",
-                    "weights",
-                    format!(".kew index is missing required `manifest_sha256` (expected `{expected}`)"),
-                );
-            }
+    if manifest_sha256.is_some() || kew.manifest_sha256.is_some() {
+        if let Err(msg) = crate::kew::kew_fingerprint_matches(&kew, manifest, manifest_sha256) {
+            report.push("E08_KEW_MANIFEST_MISMATCH", "weights", msg);
         }
     }
 

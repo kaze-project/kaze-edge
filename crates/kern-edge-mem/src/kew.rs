@@ -15,9 +15,11 @@ use crate::nvme::{AlignedBuf, DirectFile, NvmeBacking, NvmeDirectEngine};
 use crate::os::fadvise_dontneed;
 use crate::safetensors::{clip_copies_to_window, SafetensorsIndex};
 use crate::MemError;
+pub use kern_edge_manifest::canonical_manifest_sha256;
 use kern_edge_manifest::{
-    align_up, compute_layout, sha256_hex, ArenaTier, BufferKind, BufferSpec, DType, IoEngine, KewBufferEntry, KewIndex,
-    KewShardMeta, MachineConfig, Manifest, Verified, KEW_ALIGN_BYTES, KEW_FORMAT_VERSION, KEW_INDEX_FILENAME,
+    align_up, compute_layout, kew_fingerprint_matches, kew_weights_fingerprint, ArenaTier, BufferKind, BufferSpec,
+    DType, IoEngine, KewBufferEntry, KewIndex, KewShardMeta, MachineConfig, Manifest, Verified, KEW_ALIGN_BYTES,
+    KEW_FORMAT_VERSION, KEW_INDEX_FILENAME,
 };
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -28,12 +30,6 @@ use std::time::Instant;
 /// Default maximum shard size (`8 GiB`).
 pub const DEFAULT_MAX_SHARD_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const KEW_PACK_STREAM_WINDOW_BYTES: usize = 64 * 1024 * 1024; // 64 MiB bounded RAM for large packs
-
-/// Computes the deterministic SHA-256 hex digest of `manifest`'s canonical JSON serialization.
-pub fn canonical_manifest_sha256(manifest: &Manifest) -> String {
-    let bytes = serde_json::to_vec(manifest).expect("manifest serializes canonically");
-    sha256_hex(&bytes)
-}
 
 /// Controls which weight buffers are materialized into a `.kew` cache directory.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -223,7 +219,9 @@ impl KewShardWriter {
             self.shards[idx].total_bytes = self.cur_offset;
         }
 
-        let resolved_sha256 = Some(manifest_sha256.unwrap_or_else(|| canonical_manifest_sha256(manifest)));
+        let resolved_sha256 = Some(manifest_sha256.unwrap_or_else(|| {
+            kew_weights_fingerprint(manifest, self.buffers.keys().map(String::as_str), derive_completed)
+        }));
         let index = KewIndex {
             format_version: KEW_FORMAT_VERSION,
             model: manifest.model.clone(),
@@ -258,7 +256,7 @@ pub fn pack_kew(
 /// Offline-packs selected bound weight/source buffers from `.safetensors` (+ optional overlays)
 /// into 4096B-aligned `.kew` shards + `index.json` using bounded <= 64 MiB staging RAM.
 ///
-/// When `manifest_sha256` is `None`, automatically records [`canonical_manifest_sha256`].
+/// When `manifest_sha256` is `None`, automatically records [`kew_weights_fingerprint`].
 #[allow(clippy::too_many_arguments)]
 pub fn pack_kew_selective(
     verified: &Verified,
@@ -318,7 +316,7 @@ pub fn pack_kew_selective(
 /// (including derived weights whose `bind` is empty) while transient `BufferKind::Source` buffers
 /// are intentionally omitted so future cold starts can skip `derive` completely.
 ///
-/// When `manifest_sha256` is `None`, automatically records [`canonical_manifest_sha256`].
+/// When `manifest_sha256` is `None`, automatically records [`kew_weights_fingerprint`].
 #[allow(clippy::too_many_arguments)]
 pub fn pack_kew_from_memory(
     verified: &Verified,
@@ -393,8 +391,8 @@ impl KewReader {
 
     /// Validates that this `.kew` cache belongs to `manifest`:
     /// - `index.model == manifest.model`, and
-    /// - `index.manifest_sha256` is present and matches either `expected_manifest_sha256` (if
-    ///   supplied, e.g. raw file hash) or [`canonical_manifest_sha256(manifest)`].
+    /// - `index.manifest_sha256` is present and matches `manifest`'s weight/derive fingerprint
+    ///   ([`kew_weights_fingerprint`]), [`canonical_manifest_sha256`], or `expected_manifest_sha256`.
     ///
     /// Must be called before honoring `index.derive_completed` or loading any shard data.
     pub fn validate_against_manifest(
@@ -408,22 +406,8 @@ impl KewReader {
                 self.index.model, manifest.model
             )));
         }
-        let canonical = canonical_manifest_sha256(manifest);
-        let Some(actual) = self.index.manifest_sha256.as_deref() else {
-            return Err(MemError::Weights(format!(
-                ".kew index `{}` is missing required `manifest_sha256`",
-                self.kew_dir.display()
-            )));
-        };
-        let matches_canonical = actual.eq_ignore_ascii_case(&canonical);
-        let matches_passed = expected_manifest_sha256.is_some_and(|exp| actual.eq_ignore_ascii_case(exp));
-        if !matches_canonical && !matches_passed {
-            let expected_desc = expected_manifest_sha256.unwrap_or(&canonical);
-            return Err(MemError::Weights(format!(
-                ".kew manifest_sha256 `{actual}` does not match manifest SHA-256 `{expected_desc}`"
-            )));
-        }
-        Ok(())
+        kew_fingerprint_matches(&self.index, manifest, expected_manifest_sha256)
+            .map_err(|msg| MemError::Weights(format!("{} (kew dir `{}`)", msg, self.kew_dir.display())))
     }
 
     pub fn index(&self) -> &KewIndex {
