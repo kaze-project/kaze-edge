@@ -24,8 +24,8 @@ pub const DEFAULT_VMM_GRANULARITY_BYTES: u64 = 2 * 1024 * 1024;
 /// captured CUDA Graphs adapt without recapture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OffloadPolicy {
-    /// Q0.16 fixed-point fraction (`0..=65535`) of missed experts promoted over PCIe
-    /// rather than executed on the CPU worker.
+    /// Q0.16 fixed-point fraction (`0..=65536`, where `65536 == 1.0`) of missed experts
+    /// promoted over PCIe rather than executed on the CPU worker.
     pub frac_q16: u32,
     /// Minimum missed-expert count required to promote over PCIe (`0`, `1`, or `2`),
     /// avoiding high-residency hybrid crossover and small-`m` CPU starvation.
@@ -528,20 +528,20 @@ impl ElasticVmmLedger {
     /// `expert_cache` residency `r = expert_mapped_bytes / total_experts_bytes`:
     /// - `total_experts_bytes == 0` or `r < 0.55`: keeps calibrated `base_frac_q16` with
     ///   `promote_min_k = 0`.
-    /// - `0.55 <= r < 0.95`: smoothly raises `frac_q16` toward `r * 65535` and sets
+    /// - `0.55 <= r < 0.95`: smoothly raises `frac_q16` toward `r * 65536` and sets
     ///   `promote_min_k = 1` (`2` for `r >= 0.75`) to avoid high-residency hybrid crossover
     ///   and small-`m` CPU starvation.
-    /// - `r >= 0.95`: shifts fully to GPU promotion (`frac_q16 = 65535`, `promote_min_k = 2`)
+    /// - `r >= 0.95`: shifts fully to GPU promotion (`frac_q16 = 65536`, `promote_min_k = 2`)
     ///   to avoid wasteful tiny CPU dispatches.
     pub fn recommended_offload_policy(&self, base_frac_q16: u32, total_experts_bytes: u64) -> OffloadPolicy {
         let r = (self.expert_mapped_bytes as f64 / total_experts_bytes.max(1) as f64).clamp(0.0, 1.0);
         if total_experts_bytes == 0 || r < 0.55 {
-            return OffloadPolicy { frac_q16: base_frac_q16.min(65_535), promote_min_k: 0 };
+            return OffloadPolicy { frac_q16: base_frac_q16.min(65_536), promote_min_k: 0 };
         }
         if r >= 0.95 {
-            return OffloadPolicy { frac_q16: 65_535, promote_min_k: 2 };
+            return OffloadPolicy { frac_q16: 65_536, promote_min_k: 2 };
         }
-        let frac_q16 = base_frac_q16.max((r * 65_535.0) as u32).min(65_535);
+        let frac_q16 = base_frac_q16.max((r * 65_536.0) as u32).min(65_536);
         let promote_min_k = if r >= 0.75 { 2 } else { 1 };
         OffloadPolicy { frac_q16, promote_min_k }
     }

@@ -294,7 +294,7 @@ pub fn calibrate_machine(gpu_index: u32, nvme_dir: Option<&Path>) -> Result<Mach
     // 5. Emit hardware-measured initial calib recommendations via typed CalibRole & canonical keys
     let denom = pcie_h2d_overlap_gbps + cpu_moe_overlap_gbps;
     let frac_q16 = if denom > 0.0 {
-        ((65536.0 * (pcie_h2d_overlap_gbps / denom)).round() as u64).clamp(1024, 65535)
+        ((65536.0 * (pcie_h2d_overlap_gbps / denom)).round() as u64).clamp(1024, 65536)
     } else {
         16384
     };

@@ -16,8 +16,8 @@
 - When sessions demote to DRAM or external reservations release, chunks immediately return to `expert_cache`.
 - **Dynamic `offload_policy` (`frac_q16`, `promote_min_k`) Recommendation**: Whenever VMM resizes `expert_cache`, `recommended_offload_policy` recomputes the live residency ratio $r$ and updates the `offload_policy` scalar passed into the CUDA Graph without recapturing:
   - `total_experts_bytes == 0` or `r < 0.55`: keeps calibrated `base_frac_q16` with `promote_min_k = 0`, balancing PCIe vs CPU bandwidth according to calibrated $p_{\text{ov}} / (p_{\text{ov}} + c_{\text{ov}})$.
-  - `0.55 <= r < 0.95`: raises `frac_q16` to $\max(\text{base\_frac\_q16}, \lfloor r \cdot 65535 \rfloor)$ with `promote_min_k = 1` (`0.55 <= r < 0.75`) or `promote_min_k = 2` (`r >= 0.75`) to avoid high-residency hybrid crossover and small-miss CPU starvation.
-  - `r >= 0.95`: shifts fully to GPU promotion (`frac_q16 = 65535`, `promote_min_k = 2`).
+  - `0.55 <= r < 0.95`: raises `frac_q16` to $\max(\text{base\_frac\_q16}, \lfloor r \cdot 65536 \rfloor)$ with `promote_min_k = 1` (`0.55 <= r < 0.75`) or `promote_min_k = 2` (`r >= 0.75`) to avoid high-residency hybrid crossover and small-miss CPU starvation.
+  - `r >= 0.95`: shifts fully to GPU promotion (`frac_q16 = 65536`, `promote_min_k = 2`).
 
 ---
 

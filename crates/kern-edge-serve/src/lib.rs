@@ -915,12 +915,12 @@ mod tests {
         assert!(r2["offload_frac_q16"].as_u64().unwrap() > 40_000);
         assert_eq!(r2["promote_min_k"], 2);
 
-        // 3. Release all reservation (`reserve_mib: 0`) -> 100% residency (>= 0.95) -> frac_q16=65535 & full concurrency!
+        // 3. Release all reservation (`reserve_mib: 0`) -> 100% residency (>= 0.95) -> frac_q16=65536 & full concurrency!
         let (st, r3) = http_json(addr, "POST", "/v1/vram", &[], Some(json!({ "reserve_mib": 0 })));
         assert_eq!(st, 200);
         assert_eq!(r3["expert_cache_bytes"], 16 * GIB);
         assert!((r3["expert_residency"].as_f64().unwrap() - 1.0).abs() < 1e-4);
-        assert_eq!(r3["offload_frac_q16"], 65_535);
+        assert_eq!(r3["offload_frac_q16"], 65_536);
         assert_eq!(r3["promote_min_k"], 2);
 
         let (_, status_full) = http_json(addr, "GET", "/v1/pool/status", &[], None);
@@ -933,7 +933,7 @@ mod tests {
         let trace = backend.trace_snapshot();
         assert_eq!(trace.offload_policies.len(), 3);
         assert_eq!(trace.offload_policies[0], (16_384, 0));
-        assert_eq!(trace.offload_policies[2], (65_535, 2));
+        assert_eq!(trace.offload_policies[2], (65_536, 2));
 
         server.shutdown();
     }

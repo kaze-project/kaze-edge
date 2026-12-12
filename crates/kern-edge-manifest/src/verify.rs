@@ -2818,8 +2818,15 @@ fn verify_call_args(
             (CallArg::State { state, .. }, ParamType::State { arena, .. }) => {
                 if let Some(sspec) = manifest.states.get(state) {
                     ctx.used.states.insert(state.clone());
+                    let mut effective_arena = sspec.arena();
                     if let Some(req) = arena {
-                        if !arena_matches_constraint(manifest, sspec.arena(), req) {
+                        if arena_matches_constraint(manifest, sspec.arena(), req) {
+                            effective_arena = sspec.arena();
+                        } else if let Some(ba) =
+                            sspec.backing_arena().filter(|ba| arena_matches_constraint(manifest, ba, req))
+                        {
+                            effective_arena = ba;
+                        } else {
                             ctx.report.push(
                                 "E02_ARENA_MISMATCH",
                                 &aloc,
@@ -2831,7 +2838,7 @@ fn verify_call_args(
                             );
                         }
                     }
-                    if let Some(aspec) = manifest.arenas.get(sspec.arena()) {
+                    if let Some(aspec) = manifest.arenas.get(effective_arena) {
                         let tier = aspec.tier();
                         if (kinds.has_gpu_launch || kinds.has_dma_extern) && tier == ArenaTier::NvmeDirect {
                             ctx.report.push(
@@ -3305,8 +3312,17 @@ fn verify_rule1_unused_decls(ctx: &mut VerifyCtx<'_>) {
             );
         }
     }
-    for name in manifest.calib.keys() {
-        if !ctx.used.calibs.contains(name) {
+    let has_offload_policy_fill = manifest.buffers.values().any(|b| b.fill == Some(Fill::OffloadPolicy));
+    let has_cpu_worker = manifest.workers.values().any(|w| w.device == WorkerDevice::Cpu);
+    for (name, cspec) in &manifest.calib {
+        let consumed_by_runtime_role = matches!(
+            cspec.role,
+            Some(CalibRole::OffloadFracQ16) if has_offload_policy_fill
+        ) || matches!(
+            cspec.role,
+            Some(CalibRole::CpuWorkers) if has_cpu_worker
+        );
+        if !consumed_by_runtime_role && !ctx.used.calibs.contains(name) {
             ctx.report.push(
                 "E01_UNUSED_DECL",
                 format!("calib.{name}"),

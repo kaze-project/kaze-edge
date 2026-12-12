@@ -3439,4 +3439,113 @@ CPU_WORKERS = 6
         kew_fingerprint_matches(&idx, &kernel_opt, Some("deadbeef")).expect("kernel edit must reuse .kew");
         assert!(kew_fingerprint_matches(&idx, &bind_changed, Some("deadbeef")).is_err());
     }
+
+    #[test]
+    fn verify_accepts_backing_arena_state_runtime_calib_roles_and_largest_kv_state() {
+        let json = r#"{
+          "schema_version": "edge-1",
+          "model": "dual-tier-state-model",
+          "vars": {
+            "tokens":  { "role": "total_tokens", "max": 64, "graph_mode": "bucket", "buckets": [1, 64] },
+            "seqs":    { "role": "num_seqs", "max": 1, "graph_mode": "bucket", "buckets": [1] },
+            "max_ctx": { "role": "max_context", "max": 1024, "graph_mode": "update_node" }
+          },
+          "calib": {
+            "OFFLOAD_FRAC": { "role": "offload_frac_q16", "dtype": "u32", "default": 65536, "min": 0, "max": 65536 },
+            "KV_RES":       { "role": "kv_resident_pages", "dtype": "u32", "default": 16, "min": 1, "max": 64 },
+            "KV_BACK":      { "role": "kv_backing_pages", "dtype": "u32", "default": 64, "min": 16, "max": 1024 }
+          },
+          "arenas": {
+            "vram":     { "tier": "vram_static" },
+            "vram_vmm": { "tier": "vram_vmm", "chunk_mib": 2 },
+            "ram_pool": { "tier": "host_pinned", "numa": "gpu_local", "pin_strategy": "pin_after_fill" }
+          },
+          "states": {
+            "idx_cache": {
+              "kind": "paged_tokens",
+              "arena": "vram_vmm",
+              "backing_arena": "ram_pool",
+              "bytes_per_token": 640,
+              "page_tokens": 16,
+              "initial_pages": { "calib": "KV_RES" },
+              "backing_pages": { "calib": "KV_BACK" }
+            },
+            "kv_cache": {
+              "kind": "paged_tokens",
+              "arena": "vram_vmm",
+              "backing_arena": "ram_pool",
+              "bytes_per_token": 20480,
+              "page_tokens": 16,
+              "initial_pages": { "calib": "KV_RES" },
+              "backing_pages": { "calib": "KV_BACK" }
+            }
+          },
+          "buffers": {
+            "token_ids": { "arena": "vram", "dtype": "i64", "shape": ["tokens"], "kind": "input", "fill": "input_tokens" },
+            "position":  { "arena": "vram", "dtype": "i32", "shape": ["tokens"], "kind": "input", "fill": "position" },
+            "slot":      { "arena": "vram", "dtype": "i32", "shape": ["seqs"],   "kind": "input", "fill": "slot" },
+            "policy":    { "arena": "vram", "dtype": "u32", "shape": [2],        "kind": "input", "fill": "offload_policy" },
+            "logits":    { "arena": "vram", "dtype": "f32", "shape": ["tokens", 32], "kind": "output", "fill": "logits" }
+          },
+          "modules": {
+            "gpu_m": { "target": "cubin", "source": "gpu.cubin", "sha256": "1111111111111111111111111111111111111111111111111111111111111111" }
+          },
+          "ops": {
+            "step_op": {
+              "params": [
+                "in buffer<i64>@vram",
+                "in buffer<i32>@vram",
+                "in buffer<i32>@vram",
+                "in buffer<u32>@vram",
+                "inout state@vram_vmm",
+                "inout state@ram_pool",
+                "inout state@vram_vmm",
+                "inout state@ram_pool",
+                "out buffer<f32>@vram",
+                "u32",
+                "u32"
+              ],
+              "impl": {
+                "launches": [{
+                  "module": "gpu_m",
+                  "entry": "step",
+                  "grid": [1, 1, 1],
+                  "block": [32, 1, 1]
+                }]
+              }
+            }
+          },
+          "programs": {
+            "prefill": {
+              "step": { "max_seqs": 1, "tokens_per_seq": "var" },
+              "calls": [{
+                "op": "step_op",
+                "args": [
+                  { "buf": "token_ids" }, { "buf": "position" }, { "buf": "slot" }, { "buf": "policy" },
+                  { "state": "kv_cache" }, { "state": "kv_cache" },
+                  { "state": "idx_cache" }, { "state": "idx_cache" },
+                  { "buf": "logits" }, { "var": "tokens" }, { "var": "max_ctx" }
+                ]
+              }]
+            },
+            "decode": {
+              "step": { "max_seqs": 1, "tokens_per_seq": 1 },
+              "calls": [{
+                "op": "step_op",
+                "args": [
+                  { "buf": "token_ids" }, { "buf": "position" }, { "buf": "slot" }, { "buf": "policy" },
+                  { "state": "kv_cache" }, { "state": "kv_cache" },
+                  { "state": "idx_cache" }, { "state": "idx_cache" },
+                  { "buf": "logits" }, { "var": "tokens" }, { "var": "max_ctx" }
+                ]
+              }]
+            }
+          }
+        }"#;
+        let m = Manifest::from_json_str(json).expect("parse dual-tier state manifest");
+        let verified = verify(&m, None).expect("state@backing_arena and runtime-consumed calib role must pass verify");
+        let proto = Protocol::check(&verified).expect("protocol check must pass");
+        // Must pick `kv_cache` (20480 B/tok) over alphabetically earlier `idx_cache` (640 B/tok).
+        assert_eq!(proto.kv_state.as_deref(), Some("kv_cache"));
+    }
 }

@@ -1008,7 +1008,7 @@ mod tests {
         let l_mid = make_ledger(65 * 64 * MIB);
         assert_eq!(
             l_mid.recommended_offload_policy(base_frac, total_experts),
-            OffloadPolicy { frac_q16: (0.65 * 65_535.0) as u32, promote_min_k: 1 }
+            OffloadPolicy { frac_q16: (0.65 * 65_536.0) as u32, promote_min_k: 1 }
         );
         // Never drops below a higher calibrated base_frac_q16 in [0.55, 0.95).
         assert_eq!(
@@ -1020,14 +1020,14 @@ mod tests {
         let l_high = make_ledger(80 * 64 * MIB);
         assert_eq!(
             l_high.recommended_offload_policy(base_frac, total_experts),
-            OffloadPolicy { frac_q16: (0.80 * 65_535.0) as u32, promote_min_k: 2 }
+            OffloadPolicy { frac_q16: (0.80 * 65_536.0) as u32, promote_min_k: 2 }
         );
 
-        // 4. Full residency (r = 0.98 >= 0.95) -> frac_q16 = 65535, promote_min_k = 2.
+        // 4. Full residency (r = 0.98 >= 0.95) -> frac_q16 = 65536 (1.0 in Q0.16), promote_min_k = 2.
         let mut l_full = make_ledger(98 * 64 * MIB);
         assert_eq!(
             l_full.recommended_offload_policy(base_frac, total_experts),
-            OffloadPolicy { frac_q16: 65_535, promote_min_k: 2 }
+            OffloadPolicy { frac_q16: 65_536, promote_min_k: 2 }
         );
 
         // 5. Dynamic slide: growing KV shrinks expert_cache from r=0.98 -> r=0.48 -> policy drops back!
@@ -1036,10 +1036,10 @@ mod tests {
             l_full.recommended_offload_policy(base_frac, total_experts),
             OffloadPolicy { frac_q16: base_frac, promote_min_k: 0 }
         );
-        // Clamping safety when base_frac_q16 > 65535.
+        // Clamping safety when base_frac_q16 > 65536.
         assert_eq!(
             l_full.recommended_offload_policy(99_999, total_experts),
-            OffloadPolicy { frac_q16: 65_535, promote_min_k: 0 }
+            OffloadPolicy { frac_q16: 65_536, promote_min_k: 0 }
         );
     }
 

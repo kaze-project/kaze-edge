@@ -467,7 +467,22 @@ fn project_states(m: &Manifest) -> ProjectedStates {
             .or_else(|| names.first())
             .cloned()
     };
-    let kv_state = pick_primary(&paged_states);
+    let kv_state = paged_states
+        .iter()
+        .max_by_key(|n| {
+            let st = m.states.get(*n);
+            let tier_rank: u8 = match st {
+                Some(s) if is_elastic(s) => 2,
+                Some(s) if s.backing_arena().is_some() => 1,
+                _ => 0,
+            };
+            let bpt: u64 = match st {
+                Some(StateSpec::PagedTokens { bytes_per_token, .. }) => *bytes_per_token,
+                _ => 0,
+            };
+            (tier_rank, bpt, std::cmp::Reverse((*n).as_str()))
+        })
+        .cloned();
     let per_seq_state = pick_primary(&per_seq_states);
     let byte_pool_state = pick_primary(&byte_pool_states);
     ProjectedStates { states, kv_state, per_seq_state, byte_pool_state, paged_states, per_seq_states, byte_pool_states }
