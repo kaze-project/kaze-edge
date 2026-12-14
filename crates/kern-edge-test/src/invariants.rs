@@ -315,7 +315,7 @@ pub fn check_vmm_resize_invariance<T: ReplayTarget + ?Sized>(
             name: "vmm_resize_invariance".to_string(),
             status: InvariantStatus::Skipped,
             detail: format!(
-                "state `{state_name}` cannot shrink: shrink_bytes ({shrink_bytes}) >= orig_active ({orig_active}); increase capacity above min_bytes to test VMM unmap/remap"
+                "state `{state_name}` cannot shrink: shrink_bytes ({shrink_bytes}) >= orig_active ({orig_active}); set byte_pool `min_bytes >= 67108864` (64 MiB auto-size threshold) or increase capacity above `min_bytes` to test VMM unmap/remap"
             ),
             logits_metrics: None,
             tensor_metrics: None,

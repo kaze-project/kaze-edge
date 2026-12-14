@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use kern_edge_exec::{sha256_hex, Engine, ExecError, ExecMemory};
-use kern_edge_manifest::{Call, ConstValue, Manifest, Protocol, StateSpec};
+use kern_edge_manifest::{resolve_buffer_bytes, Arena, Call, ConstValue, EvalEnv, Manifest, Protocol, StateSpec};
 use kern_edge_test::{
     capture_span_reference, check_eager_vs_graph_invariance, check_forced_lru_eviction_invariance,
     check_prefill_chunk_invariance, check_ram_budget_overflow_invariance, check_spill_cost_admissibility_invariant,
@@ -742,18 +742,32 @@ pub fn run_invariants(opts: TestInvariantsOpts) -> Result<i32, String> {
                     )?,
                 };
                 let first_overflowed = !load_tel.overflowed_buffers.is_empty();
+                let overflow_probe_budget = if first_overflowed {
+                    Some("0".to_string())
+                } else {
+                    compute_overflow_probe_budget(&manifest, &engine)
+                };
                 drop(engine);
 
                 // If the initial engine already overflowed (tight `--ram-budget` or `machine.host.ram_budget_mib`),
                 // force unlimited RAM (`"0"`) on Pass 2 instead of `None` (which falls back to `machine.toml`);
-                // otherwise force overflow with a tight `1M` budget.
-                let second_budget = if first_overflowed { Some("0") } else { Some("1M") };
+                // otherwise compute a tight budget that fits mandatory `respect_ram_budget: true` buffers
+                // while forcing at least one overflowable buffer to spill to `nvme_direct`.
+                let Some(second_budget) = overflow_probe_budget else {
+                    report.push(skipped_invariant(
+                        "ram_budget_overflow_invariance",
+                        "manifest declares `overflow_arena` buffers only on arenas with `respect_ram_budget: false` (cannot trigger overflow)",
+                    ));
+                    let code = report.exit_code();
+                    println!("{}", format_json_output(&report, opts.json)?);
+                    return Ok(code);
+                };
                 let (mut eng2, tel2) = build_engine(&EngineLoadOpts {
                     manifest_path,
                     machine_path: opts.machine.as_deref(),
                     gpu: opts.gpu,
                     kernels_dir,
-                    ram_budget: second_budget,
+                    ram_budget: Some(second_budget.as_str()),
                     nvme_dir: &opts.nvme_dir,
                     expert_cache_mib: None,
                     kv_resident: None,
@@ -1049,10 +1063,95 @@ fn capture_logits_recording(
     Ok((recording, summary))
 }
 
+/// Pure helper choosing a Pass 2 `--ram-budget` byte cap that accommodates all mandatory
+/// `respect_ram_budget: true` `host_pinned` buffers (those without `overflow_arena`) while
+/// forcing at least one overflowable buffer to spill to `nvme_direct`.
+fn select_overflow_probe_budget_bytes(
+    mandatory_buf_bytes: u64,
+    state_backing_bytes: u64,
+    total_overflowable_bytes: u64,
+    max_overflowable_bytes: u64,
+) -> Option<u64> {
+    if max_overflowable_bytes == 0 {
+        return None;
+    }
+    let with_backing = mandatory_buf_bytes.saturating_add(state_backing_bytes);
+    let cap = if total_overflowable_bytes > state_backing_bytes && with_backing > 0 {
+        with_backing
+    } else if mandatory_buf_bytes > 0 {
+        mandatory_buf_bytes
+    } else {
+        (max_overflowable_bytes / 2).max(1)
+    };
+    Some(cap)
+}
+
+fn compute_overflow_probe_budget(manifest: &Manifest, engine: &Engine) -> Option<String> {
+    let vars_max: BTreeMap<String, u64> = manifest.vars.iter().map(|(k, v)| (k.clone(), v.max)).collect();
+    let eval_env = EvalEnv { constants: &manifest.constants, vars: &vars_max, calib: &engine.resolved_calib };
+
+    let mut mandatory_buf_bytes: u64 = 0;
+    let mut total_overflowable_bytes: u64 = 0;
+    let mut max_overflowable_bytes: u64 = 0;
+    for (bname, bspec) in &manifest.buffers {
+        let respects_budget =
+            matches!(manifest.arenas.get(&bspec.arena), Some(Arena::HostPinned { respect_ram_budget: true, .. }));
+        if !respects_budget {
+            continue;
+        }
+        // Fallback to static `resolve_buffer_bytes` so `BufferKind::Source` buffers released by
+        // Pass 1's `derive: true` programs are still accounted for in Pass 2's pre-derive budget.
+        let bytes = engine
+            .memory()
+            .buffer(bname)
+            .map(|b| b.bytes)
+            .or_else(|| resolve_buffer_bytes(bspec, &eval_env).ok())
+            .unwrap_or(0);
+        if bspec.overflow_arena.is_some() {
+            total_overflowable_bytes = total_overflowable_bytes.saturating_add(bytes);
+            max_overflowable_bytes = max_overflowable_bytes.max(bytes);
+        } else {
+            mandatory_buf_bytes = mandatory_buf_bytes.saturating_add(bytes);
+        }
+    }
+    let mut state_backing_bytes: u64 = 0;
+    for (sname, st) in &manifest.states {
+        if let Some(ba) = st.backing_arena() {
+            if matches!(manifest.arenas.get(ba), Some(Arena::HostPinned { respect_ram_budget: true, .. })) {
+                state_backing_bytes =
+                    state_backing_bytes.saturating_add(engine.memory().state(sname).map_or(0, |s| s.backing_bytes));
+            }
+        }
+    }
+    select_overflow_probe_budget_bytes(
+        mandatory_buf_bytes,
+        state_backing_bytes,
+        total_overflowable_bytes,
+        max_overflowable_bytes,
+    )
+    .map(|b| b.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use kern_edge_manifest::DType;
+
+    #[test]
+    fn overflow_probe_budget_preserves_mandatory_ram_and_triggers_spill() {
+        let gib = 1024u64 * 1024 * 1024;
+        // 1. Only overflowable buffer (no mandatory RAM): cap strictly below buffer size.
+        assert_eq!(select_overflow_probe_budget_bytes(0, 0, 16 * 1024 * 1024, 16 * 1024 * 1024), Some(8 * 1024 * 1024));
+        // 2. Mandatory ram_pool (16 GiB) + overflowable cold table (19 GiB), no state backing.
+        assert_eq!(select_overflow_probe_budget_bytes(16 * gib, 0, 19 * gib, 19 * gib), Some(16 * gib));
+        // 3. Mandatory ram_pool (16 GiB) + budgeted KV backing (2 GiB) + overflowable cold table (19 GiB).
+        assert_eq!(select_overflow_probe_budget_bytes(16 * gib, 2 * gib, 19 * gib, 19 * gib), Some(18 * gib));
+        // 4. Tiny overflowable buffer (4 MiB) + huge state backing (2 GiB): fall back to mandatory_buf_bytes.
+        let mib = 1024u64 * 1024;
+        assert_eq!(select_overflow_probe_budget_bytes(16 * gib, 2 * gib, 4 * mib, 4 * mib), Some(16 * gib));
+        // 5. No budgeted overflowable buffers -> None.
+        assert_eq!(select_overflow_probe_budget_bytes(16 * gib, 0, 0, 0), None);
+    }
 
     #[test]
     fn resolve_logits_check_inputs_propagates_recording_corruption_instead_of_falling_through() {
