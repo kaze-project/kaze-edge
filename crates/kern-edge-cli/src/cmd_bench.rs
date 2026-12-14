@@ -43,7 +43,24 @@ pub struct BenchOpts {
     pub out: Option<PathBuf>,
     pub compare: Option<PathBuf>,
     pub compare_kernels: Option<PathBuf>,
+    pub compare_weights: Option<PathBuf>,
+    pub compare_draft_weights: Option<PathBuf>,
+    pub compare_kew_cache: Option<PathBuf>,
+    pub compare_ram_budget: Option<String>,
+    pub compare_workload: Option<PathBuf>,
+    pub no_prewarm: bool,
     pub abba_rounds: usize,
+}
+
+#[derive(Clone, Copy)]
+struct BenchSide<'a> {
+    manifest: &'a Path,
+    kernels: &'a Path,
+    weights: Option<&'a Path>,
+    draft_weights: Option<&'a Path>,
+    kew_cache: Option<&'a Path>,
+    ram_budget: Option<&'a str>,
+    scenarios: &'a [toml::Value],
 }
 
 #[derive(Debug, Clone)]
@@ -68,21 +85,26 @@ struct ScenarioRun {
     nvme_unique_sectors: u64,
 }
 
-pub fn run(opts: BenchOpts) -> Result<(), String> {
-    let workload_text = std::fs::read_to_string(&opts.workload)
-        .map_err(|e| format!("failed to read `{}`: {e}", opts.workload.display()))?;
-    let workload: toml::Value = toml::from_str(&workload_text).map_err(|e| format!("invalid workload.toml: {e}"))?;
+fn load_and_validate_workload(path: &Path) -> Result<Vec<toml::Value>, String> {
+    let workload_text =
+        std::fs::read_to_string(path).map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
+    let workload: toml::Value =
+        toml::from_str(&workload_text).map_err(|e| format!("invalid workload `{}`: {e}", path.display()))?;
     let scenarios = workload
         .get("scenarios")
         .and_then(|v| v.as_array())
-        .ok_or_else(|| "workload.toml missing `[[scenarios]]` array".to_string())?;
+        .ok_or_else(|| format!("workload `{}` missing `[[scenarios]]` array", path.display()))?;
     if scenarios.is_empty() {
-        return Err("workload.toml `[[scenarios]]` array is empty".to_string());
+        return Err(format!("workload `{}` `[[scenarios]]` array is empty", path.display()));
     }
 
-    // Validate scenario phases up front (fail closed before allocating GPU arenas).
+    // Validate scenario names and phases up front (fail closed before allocating GPU arenas).
+    let mut seen_names = std::collections::BTreeSet::new();
     for (idx, sc) in scenarios.iter().enumerate() {
         let name = sc.get("name").and_then(|v| v.as_str()).unwrap_or("unnamed");
+        if !seen_names.insert(name) {
+            return Err(format!("workload `{}` contains duplicate scenario name `{name}`", path.display()));
+        }
         let phase = sc.get("phase").and_then(|v| v.as_str()).ok_or_else(|| {
             format!("bench scenario #{idx} (`{name}`) missing required `phase` (expected `prefill`, `decode`, or `spec_decode`)")
         })?;
@@ -92,13 +114,32 @@ pub fn run(opts: BenchOpts) -> Result<(), String> {
             ));
         }
     }
+    Ok(scenarios.clone())
+}
+
+pub fn run(opts: BenchOpts) -> Result<(), String> {
+    let scenarios = load_and_validate_workload(&opts.workload)?;
 
     if let Some(ref cand_manifest) = opts.compare {
-        let report = run_compare_abba(&opts, scenarios, cand_manifest)?;
+        let cand_scenarios = match opts.compare_workload.as_deref() {
+            Some(cw) => Some(load_and_validate_workload(cw)?),
+            None => None,
+        };
+        let report =
+            run_compare_abba(&opts, &scenarios, cand_manifest, cand_scenarios.as_deref().unwrap_or(&scenarios))?;
         return emit_report(opts.out.as_deref(), &report);
     }
 
-    let report = run_single_manifest(&opts, scenarios, &opts.manifest, &opts.kernels)?;
+    let side = BenchSide {
+        manifest: &opts.manifest,
+        kernels: &opts.kernels,
+        weights: opts.weights.as_deref(),
+        draft_weights: opts.draft_weights.as_deref(),
+        kew_cache: opts.kew_cache.as_deref(),
+        ram_budget: opts.ram_budget.as_deref(),
+        scenarios: &scenarios,
+    };
+    let report = run_single_manifest(&opts, side)?;
     emit_report(opts.out.as_deref(), &report)
 }
 
@@ -116,37 +157,32 @@ fn emit_report(out_path: Option<&Path>, report: &serde_json::Value) -> Result<()
     Ok(())
 }
 
-/// Shared benchmark engine initializer used by single-manifest, thermal-prewarm,
-/// and ABBA comparison passes.
-fn init_bench_engine(
-    opts: &BenchOpts,
-    scenarios: &[toml::Value],
-    manifest_path: &Path,
-    kernels_dir: &Path,
-) -> Result<(Engine, LoadTelemetry), String> {
+/// Shared benchmark engine initializer used by single-manifest and ABBA comparison passes.
+fn init_bench_engine(opts: &BenchOpts, side: BenchSide<'_>) -> Result<(Engine, LoadTelemetry), String> {
     let manifest_sha256 =
-        sha256_file(manifest_path).map_err(|e| format!("hash manifest `{}`: {e}", manifest_path.display()))?;
-    let (verified, machine) = load_verified_manifest(manifest_path, opts.machine.as_deref())?;
+        sha256_file(side.manifest).map_err(|e| format!("hash manifest `{}`: {e}", side.manifest.display()))?;
+    let (verified, machine) = load_verified_manifest(side.manifest, opts.machine.as_deref())?;
     let proto = Protocol::check_with_machine(&verified, machine.as_ref()).ok();
-    let effective_kv_backing = compute_effective_kv_backing(opts, verified.manifest(), proto.as_ref(), scenarios);
+    let effective_kv_backing =
+        compute_effective_kv_backing(opts, side.ram_budget, verified.manifest(), proto.as_ref(), side.scenarios);
 
     let (mut engine, load_tel) = build_engine_from_verified(
         verified,
         machine,
         Some(manifest_sha256),
         &EngineLoadOpts {
-            manifest_path,
+            manifest_path: side.manifest,
             machine_path: opts.machine.as_deref(),
             gpu: opts.gpu,
-            kernels_dir,
-            ram_budget: opts.ram_budget.as_deref(),
+            kernels_dir: side.kernels,
+            ram_budget: side.ram_budget,
             nvme_dir: &opts.nvme_dir,
             expert_cache_mib: opts.expert_cache_mib,
             kv_resident: opts.kv_resident,
             kv_backing_pages: effective_kv_backing,
-            weights_dir: opts.weights.as_deref(),
-            draft_weights_dir: opts.draft_weights.as_deref(),
-            kew_cache_dir: opts.kew_cache.as_deref(),
+            weights_dir: side.weights,
+            draft_weights_dir: side.draft_weights,
+            kew_cache_dir: side.kew_cache,
             numa_node_override: opts.numa_node,
             cpu_threads_override: opts.cpu_threads,
             pin_mode: opts.pin_mode,
@@ -158,56 +194,80 @@ fn init_bench_engine(
     Ok((engine, load_tel))
 }
 
-/// Executes a brief thermal prewarm pass on the reference manifest before ABBA measurement
-/// rounds so GPU clocks and memory caches stabilize before pass 0.
-fn run_thermal_prewarm(opts: &BenchOpts, scenarios: &[toml::Value]) -> Result<(), String> {
-    let Some(first_sc) = scenarios.first() else {
-        return Ok(());
-    };
-    let prewarm_opts = BenchOpts {
-        test_spill_cost: false,
-        warmup: opts.warmup.clamp(1, 3),
-        iters: 2,
-        out: None,
-        compare: None,
-        compare_kernels: None,
-        abba_rounds: 1,
-        ..opts.clone()
-    };
-    let (mut engine, _load_tel) =
-        init_bench_engine(&prewarm_opts, std::slice::from_ref(first_sc), &opts.manifest, &opts.kernels)?;
-    let _ = execute_scenarios(&mut engine, &prewarm_opts, std::slice::from_ref(first_sc))?;
+fn scenario_weight(sc: &toml::Value) -> f64 {
+    sc.get("weight").and_then(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64))).unwrap_or(1.0)
+}
+
+fn validate_compare_workloads(ref_scenarios: &[toml::Value], cand_scenarios: &[toml::Value]) -> Result<(), String> {
+    let ref_weights: BTreeMap<&str, f64> = ref_scenarios
+        .iter()
+        .map(|sc| (sc.get("name").and_then(|v| v.as_str()).unwrap_or("unnamed"), scenario_weight(sc)))
+        .collect();
+    let mut matched = 0usize;
+    for sc in cand_scenarios {
+        let name = sc.get("name").and_then(|v| v.as_str()).unwrap_or("unnamed");
+        if let Some(&rw) = ref_weights.get(name) {
+            let cw = scenario_weight(sc);
+            if (rw - cw).abs() > 1e-6 {
+                return Err(format!(
+                    "scenario `{name}` weight mismatch between reference ({rw}) and candidate ({cw}) workloads"
+                ));
+            }
+            matched += 1;
+        }
+    }
+    if matched == 0 {
+        return Err("no matching scenario names between reference and candidate workloads for `--compare`".to_string());
+    }
     Ok(())
 }
 
 /// Runs thermal-prewarmed ABBA interleaved comparison (`A, B, B, A` when `abba_rounds >= 2`,
 /// or `A, B` when `abba_rounds == 1`) safely dropping each engine between passes so full
-/// multi-layer models never exceed single-GPU VRAM.
+/// multi-layer models never exceed single-GPU VRAM. Prewarm runs in-place on pass 0's loaded
+/// engine (then resets sequence/cache state) to avoid an extra full-model disk reload.
 fn run_compare_abba(
     opts: &BenchOpts,
-    scenarios: &[toml::Value],
+    ref_scenarios: &[toml::Value],
     cand_manifest: &Path,
+    cand_scenarios: &[toml::Value],
 ) -> Result<serde_json::Value, String> {
-    let cand_kernels = opts.compare_kernels.as_deref().unwrap_or(opts.kernels.as_path());
+    // Fail closed on disjoint scenario sets or weight mismatches before loading any GPU engine.
+    validate_compare_workloads(ref_scenarios, cand_scenarios)?;
+    let ref_side = BenchSide {
+        manifest: opts.manifest.as_path(),
+        kernels: opts.kernels.as_path(),
+        weights: opts.weights.as_deref(),
+        draft_weights: opts.draft_weights.as_deref(),
+        kew_cache: opts.kew_cache.as_deref(),
+        ram_budget: opts.ram_budget.as_deref(),
+        scenarios: ref_scenarios,
+    };
+    let cand_side = BenchSide {
+        manifest: cand_manifest,
+        kernels: opts.compare_kernels.as_deref().unwrap_or(opts.kernels.as_path()),
+        weights: opts.compare_weights.as_deref(),
+        draft_weights: opts.compare_draft_weights.as_deref(),
+        kew_cache: opts.compare_kew_cache.as_deref(),
+        ram_budget: opts.compare_ram_budget.as_deref(),
+        scenarios: cand_scenarios,
+    };
     let rounds = opts.abba_rounds.clamp(1, 4);
-    let schedule: Vec<(&str, &Path, &Path)> = if rounds == 1 {
-        vec![("ref", opts.manifest.as_path(), opts.kernels.as_path()), ("cand", cand_manifest, cand_kernels)]
+    let schedule: Vec<(&str, BenchSide<'_>)> = if rounds == 1 {
+        vec![("ref", ref_side), ("cand", cand_side)]
     } else {
         let mut seq = Vec::with_capacity(rounds * 2);
         for r in 0..rounds {
             if r % 2 == 0 {
-                seq.push(("ref", opts.manifest.as_path(), opts.kernels.as_path()));
-                seq.push(("cand", cand_manifest, cand_kernels));
+                seq.push(("ref", ref_side));
+                seq.push(("cand", cand_side));
             } else {
-                seq.push(("cand", cand_manifest, cand_kernels));
-                seq.push(("ref", opts.manifest.as_path(), opts.kernels.as_path()));
+                seq.push(("cand", cand_side));
+                seq.push(("ref", ref_side));
             }
         }
         seq
     };
-
-    // Thermal prewarm before pass 0 so ref and cand measure at comparable GPU thermal/clock states.
-    run_thermal_prewarm(opts, scenarios)?;
 
     let mut ref_runs: BTreeMap<String, Vec<ScenarioRun>> = BTreeMap::new();
     let mut cand_runs: BTreeMap<String, Vec<ScenarioRun>> = BTreeMap::new();
@@ -215,9 +275,10 @@ fn run_compare_abba(
     let mut cand_model = String::new();
     let mut pass_summaries = Vec::new();
 
-    for (idx, &(side, mpath, kdir)) in schedule.iter().enumerate() {
-        let (model_name, sc_runs, weighted_score) = measure_manifest_scenarios(opts, scenarios, mpath, kdir)?;
-        if side == "ref" {
+    for (idx, &(side_label, side)) in schedule.iter().enumerate() {
+        let do_prewarm = idx == 0 && !opts.no_prewarm;
+        let (model_name, sc_runs, weighted_score) = measure_manifest_scenarios(opts, side, do_prewarm)?;
+        if side_label == "ref" {
             ref_model = model_name.clone();
             for sr in &sc_runs {
                 ref_runs.entry(sr.name.clone()).or_default().push(sr.clone());
@@ -230,7 +291,7 @@ fn run_compare_abba(
         }
         pass_summaries.push(serde_json::json!({
             "pass": idx,
-            "side": side,
+            "side": side_label,
             "model": model_name,
             "weighted_score": round3(weighted_score),
         }));
@@ -247,13 +308,15 @@ fn run_compare_abba(
         };
         let ref_med_us = compute_median(&r_list.iter().map(|s| s.median_us).collect::<Vec<_>>());
         let cand_med_us = compute_median(&c_list.iter().map(|s| s.median_us).collect::<Vec<_>>());
-        let ref_rows = r_list.first().map_or(1, |s| s.total_rows) as f64;
-        let cand_rows = c_list.first().map_or(1, |s| s.total_rows) as f64;
+        let ref_first = r_list.first();
+        let cand_first = c_list.first();
+        let ref_rows = ref_first.map_or(1, |s| s.total_rows) as f64;
+        let cand_rows = cand_first.map_or(1, |s| s.total_rows) as f64;
         // Derive tok/s directly from exact median latency so median_ms and tok_s are always consistent.
         let ref_tps = if ref_med_us > 0.0 { ref_rows / (ref_med_us * 1e-6) } else { 0.0 };
         let cand_tps = if cand_med_us > 0.0 { cand_rows / (cand_med_us * 1e-6) } else { 0.0 };
         let speedup = if ref_tps > 0.0 { cand_tps / ref_tps } else { 0.0 };
-        let w = r_list.first().map_or(1.0, |s| s.weight);
+        let w = cand_first.or(ref_first).map_or(1.0, |s| s.weight);
         if ref_tps > 0.0 && cand_tps > 0.0 && w > 0.0 {
             ref_log_sum += w * ref_tps.ln();
             cand_log_sum += w * cand_tps.ln();
@@ -261,9 +324,16 @@ fn run_compare_abba(
         }
         let ref_tel = median_telemetry(&r_list.iter().map(|s| s.telemetry_median.clone()).collect::<Vec<_>>());
         let cand_tel = median_telemetry(&c_list.iter().map(|s| s.telemetry_median.clone()).collect::<Vec<_>>());
-        comparisons.push(serde_json::json!({
+        let geom = cand_first.or(ref_first);
+        let mut entry = serde_json::json!({
             "name": name,
-            "phase": r_list.first().map_or("decode", |s| s.phase.as_str()),
+            "phase": geom.map_or("decode", |s| s.phase.as_str()),
+            "rows": geom.map_or(1, |s| s.rows),
+            "total_rows": geom.map_or(1, |s| s.total_rows),
+            "seqs": geom.map_or(1, |s| s.seqs),
+            "chunks": geom.map_or(1, |s| s.chunks),
+            "context": geom.map_or(1, |s| s.context),
+            "weight": w,
             "ref_median_ms": round3(ref_med_us / 1e3),
             "cand_median_ms": round3(cand_med_us / 1e3),
             "ref_tok_s": round2(ref_tps),
@@ -272,7 +342,28 @@ fn run_compare_abba(
             "delta_pct": round2((speedup - 1.0) * 100.0),
             "ref_telemetry": ref_tel,
             "cand_telemetry": cand_tel,
-        }));
+        });
+        if let (Some(rf), Some(cf)) = (ref_first, cand_first) {
+            if rf.phase != cf.phase || rf.rows != cf.rows || rf.total_rows != cf.total_rows {
+                entry["ref_phase"] = serde_json::json!(rf.phase);
+                entry["ref_rows"] = serde_json::json!(rf.rows);
+                entry["ref_total_rows"] = serde_json::json!(rf.total_rows);
+            }
+            if rf.context != cf.context {
+                entry["ref_context"] = serde_json::json!(rf.context);
+            }
+            if rf.seqs != cf.seqs {
+                entry["ref_seqs"] = serde_json::json!(rf.seqs);
+            }
+            if rf.chunks != cf.chunks {
+                entry["ref_chunks"] = serde_json::json!(rf.chunks);
+            }
+        }
+        comparisons.push(entry);
+    }
+
+    if comparisons.is_empty() {
+        return Err("no matching scenario names between reference and candidate workloads for `--compare`".to_string());
     }
 
     let ref_score = if weight_total > 0.0 { (ref_log_sum / weight_total).exp() } else { 0.0 };
@@ -296,16 +387,11 @@ fn run_compare_abba(
     }))
 }
 
-fn run_single_manifest(
-    opts: &BenchOpts,
-    scenarios: &[toml::Value],
-    manifest_path: &Path,
-    kernels_dir: &Path,
-) -> Result<serde_json::Value, String> {
-    let (mut engine, load_tel) = init_bench_engine(opts, scenarios, manifest_path, kernels_dir)?;
+fn run_single_manifest(opts: &BenchOpts, side: BenchSide<'_>) -> Result<serde_json::Value, String> {
+    let (mut engine, load_tel) = init_bench_engine(opts, side)?;
     let manifest = engine.manifest().clone();
 
-    let (sc_runs, weighted_score) = execute_scenarios(&mut engine, opts, scenarios)?;
+    let (sc_runs, weighted_score) = execute_scenarios(&mut engine, opts, side.scenarios)?;
 
     let spill_json = if opts.test_spill_cost {
         Some(run_engine_spill_cost_check(&manifest, &mut engine, &opts.nvme_dir)?)
@@ -395,13 +481,42 @@ fn run_single_manifest(
 
 fn measure_manifest_scenarios(
     opts: &BenchOpts,
-    scenarios: &[toml::Value],
-    manifest_path: &Path,
-    kernels_dir: &Path,
+    side: BenchSide<'_>,
+    do_prewarm: bool,
 ) -> Result<(String, Vec<ScenarioRun>, f64), String> {
-    let (mut engine, _load_tel) = init_bench_engine(opts, scenarios, manifest_path, kernels_dir)?;
+    let (mut engine, _load_tel) = init_bench_engine(opts, side)?;
+    if do_prewarm {
+        if let Some(first_sc) = side.scenarios.first() {
+            // Strip per-scenario `warmup`/`iters` overrides so thermal prewarm always stays brief.
+            let mut prewarm_sc = first_sc.clone();
+            if let Some(tbl) = prewarm_sc.as_table_mut() {
+                tbl.remove("warmup");
+                tbl.remove("iters");
+            }
+            let prewarm_opts = BenchOpts {
+                test_spill_cost: false,
+                warmup: opts.warmup.clamp(1, 3),
+                iters: 2,
+                out: None,
+                compare: None,
+                compare_kernels: None,
+                compare_weights: None,
+                compare_draft_weights: None,
+                compare_kew_cache: None,
+                compare_ram_budget: None,
+                compare_workload: None,
+                no_prewarm: true,
+                abba_rounds: 1,
+                ..opts.clone()
+            };
+            let _ = execute_scenarios(&mut engine, &prewarm_opts, std::slice::from_ref(&prewarm_sc))?;
+            engine
+                .reset_sequence_state(false)
+                .map_err(|e| format!("reset_sequence_state after thermal prewarm failed: {e}"))?;
+        }
+    }
     let model = engine.manifest().model.clone();
-    let (runs, score) = execute_scenarios(&mut engine, opts, scenarios)?;
+    let (runs, score) = execute_scenarios(&mut engine, opts, side.scenarios)?;
     Ok((model, runs, score))
 }
 
@@ -437,6 +552,7 @@ fn decode_step_window(
 
 fn compute_effective_kv_backing(
     opts: &BenchOpts,
+    side_ram_budget: Option<&str>,
     manifest: &Manifest,
     protocol: Option<&Protocol>,
     scenarios: &[toml::Value],
@@ -444,7 +560,7 @@ fn compute_effective_kv_backing(
     if opts.kv_backing_pages.is_some() {
         return opts.kv_backing_pages;
     }
-    if opts.ram_budget.is_some() {
+    if side_ram_budget.is_some() {
         return None;
     }
     let backing_calib_name = calib_name_for_role(manifest, protocol, CalibRole::KvBackingPages)?;
@@ -558,8 +674,7 @@ fn execute_scenarios(
             opts.context_override
                 .unwrap_or_else(|| sc.get("context").and_then(|v| v.as_integer()).unwrap_or(16).max(1) as u64)
         };
-        let weight =
-            sc.get("weight").and_then(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64))).unwrap_or(1.0);
+        let weight = scenario_weight(sc);
         let sc_warmup = sc.get("warmup").and_then(|v| v.as_integer()).map(|x| x.max(0) as usize).unwrap_or(opts.warmup);
         let sc_iters = sc.get("iters").and_then(|v| v.as_integer()).map(|x| x.max(1) as usize).unwrap_or(opts.iters);
 
@@ -812,7 +927,13 @@ mod tests {
             out: None,
             compare: None,
             compare_kernels: None,
+            compare_weights: None,
+            compare_draft_weights: None,
+            compare_kew_cache: None,
+            compare_ram_budget: None,
+            compare_workload: None,
             abba_rounds: 2,
+            no_prewarm: false,
         }
     }
 
@@ -928,7 +1049,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        let pages = compute_effective_kv_backing(&opts, &m, Some(&proto), &[sc_small]);
+        let pages = compute_effective_kv_backing(&opts, opts.ram_budget.as_deref(), &m, Some(&proto), &[sc_small]);
         assert_eq!(pages, Some(6), "must include warmup+iters beyond page-aligned context");
 
         // Context 2048 at max_context_var=2048 with seqs=2 clamps per-seq peak to 2048 -> 2*2048/16 = 256 pages.
@@ -941,7 +1062,63 @@ mod tests {
             "#,
         )
         .unwrap();
-        let pages_max = compute_effective_kv_backing(&opts, &m, Some(&proto), &[sc_max]);
+        let pages_max = compute_effective_kv_backing(&opts, opts.ram_budget.as_deref(), &m, Some(&proto), &[sc_max]);
         assert_eq!(pages_max, Some(256));
+    }
+
+    #[test]
+    fn validate_compare_workloads_fails_closed_before_gpu_load() {
+        let a: Vec<toml::Value> = toml::from_str::<toml::Value>(
+            r#"
+            [[scenarios]]
+            name = "s1"
+            phase = "decode"
+            weight = 0.4
+            "#,
+        )
+        .unwrap()["scenarios"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let b_ok: Vec<toml::Value> = toml::from_str::<toml::Value>(
+            r#"
+            [[scenarios]]
+            name = "s1"
+            phase = "spec_decode"
+            weight = 0.4
+            "#,
+        )
+        .unwrap()["scenarios"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let b_disjoint: Vec<toml::Value> = toml::from_str::<toml::Value>(
+            r#"
+            [[scenarios]]
+            name = "s_other"
+            phase = "decode"
+            weight = 0.4
+            "#,
+        )
+        .unwrap()["scenarios"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let b_weight: Vec<toml::Value> = toml::from_str::<toml::Value>(
+            r#"
+            [[scenarios]]
+            name = "s1"
+            phase = "decode"
+            weight = 0.7
+            "#,
+        )
+        .unwrap()["scenarios"]
+            .as_array()
+            .unwrap()
+            .clone();
+
+        assert!(validate_compare_workloads(&a, &b_ok).is_ok());
+        assert!(validate_compare_workloads(&a, &b_disjoint).unwrap_err().contains("no matching scenario names"));
+        assert!(validate_compare_workloads(&a, &b_weight).unwrap_err().contains("weight mismatch"));
     }
 }

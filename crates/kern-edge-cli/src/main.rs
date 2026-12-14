@@ -328,9 +328,25 @@ enum Command {
         /// Optional candidate manifest for thermal-prewarmed ABBA paired speedup comparison.
         #[arg(long)]
         compare: Option<PathBuf>,
-        /// Optional compiled kernels directory for `--compare` (defaults to `--kernels`).
+        /// Optional named target in `kern-edge.toml` (`[targets.<name>]`) providing candidate
+        /// manifest, kernels, weights, draft weights, `.kew` cache, RAM budget, and workload for ABBA comparison.
+        #[arg(long)]
+        compare_target: Option<String>,
+        /// Optional compiled kernels directory for `--compare` (defaults to `--compare-target` or `--kernels`).
         #[arg(long)]
         compare_kernels: Option<PathBuf>,
+        /// Optional draft weights directory for `--compare` (defaults to `--compare-target` or `--draft-weights`).
+        #[arg(long)]
+        compare_draft_weights: Option<PathBuf>,
+        /// Optional `.kew` cache directory for `--compare` (defaults to `--compare-target` or `--kew-cache`).
+        #[arg(long)]
+        compare_kew_cache: Option<PathBuf>,
+        /// Optional workload TOML for `--compare` (defaults to `--compare-target` or `--workload`).
+        #[arg(long)]
+        compare_workload: Option<PathBuf>,
+        /// Skip the brief thermal prewarm on pass 0 during `--compare`.
+        #[arg(long, default_value_t = false)]
+        no_prewarm: bool,
         /// Number of ABBA pairs when `--compare` is set (default 2 -> A,B,B,A).
         #[arg(long, default_value_t = 2)]
         abba_rounds: usize,
@@ -554,7 +570,8 @@ fn main() -> ExitCode {
 }
 
 fn dispatch(cli: Cli) -> Result<i32, String> {
-    let target_cfg = match LoadedConfig::discover(cli.config.as_deref())? {
+    let loaded_cfg = LoadedConfig::discover(cli.config.as_deref())?;
+    let target_cfg = match loaded_cfg.as_ref() {
         Some(loaded) => loaded.resolve_target(cli.target.as_deref())?,
         None => {
             if cli.target.is_some() {
@@ -666,10 +683,70 @@ fn dispatch(cli: Cli) -> Result<i32, String> {
             iters,
             out,
             compare,
+            compare_target,
             compare_kernels,
+            compare_draft_weights,
+            compare_kew_cache,
+            compare_workload,
+            no_prewarm,
             abba_rounds,
         } => {
+            let cli_weights = engine.paths.base.artifacts.weights.clone();
+            let cli_ram_budget = engine.paths.base.ram_budget.clone();
             let eng = engine.resolve(&target_cfg)?;
+            let compare_cfg = match compare_target.as_deref() {
+                Some(ct) => {
+                    let loaded = loaded_cfg
+                        .as_ref()
+                        .ok_or_else(|| "`--compare-target` specified but no `kern-edge.toml` was found".to_string())?;
+                    Some(loaded.resolve_target(Some(ct))?)
+                }
+                None => None,
+            };
+            let eff_compare = compare.or_else(|| compare_cfg.as_ref().and_then(|c| c.manifest.clone()));
+            if let Some(ref ct) = compare_target {
+                if eff_compare.is_none() {
+                    return Err(format!(
+                        "target `{ct}` in `kern-edge.toml` does not define `manifest` for `--compare-target`"
+                    ));
+                }
+            }
+            if eff_compare.is_none()
+                && (compare_kernels.is_some()
+                    || compare_draft_weights.is_some()
+                    || compare_kew_cache.is_some()
+                    || compare_workload.is_some())
+            {
+                return Err(
+                    "`--compare-kernels`, `--compare-draft-weights`, `--compare-kew-cache`, and `--compare-workload` require `--compare` or `--compare-target`"
+                        .to_string(),
+                );
+            }
+            let (
+                eff_compare_kernels,
+                eff_compare_weights,
+                eff_compare_draft,
+                eff_compare_kew,
+                eff_compare_ram_budget,
+                eff_compare_workload,
+            ) = match &compare_cfg {
+                Some(ccfg) => (
+                    compare_kernels.or_else(|| ccfg.kernels.clone()),
+                    cli_weights.or_else(|| ccfg.weights.clone()),
+                    compare_draft_weights.or_else(|| ccfg.draft_weights.clone()),
+                    compare_kew_cache.or_else(|| ccfg.kew_cache.clone()),
+                    cli_ram_budget.or_else(|| ccfg.ram_budget.clone()),
+                    compare_workload.or_else(|| workload.clone()).or_else(|| ccfg.workload.clone()),
+                ),
+                None => (
+                    compare_kernels,
+                    eng.paths.weights.clone(),
+                    compare_draft_weights.or_else(|| eng.paths.draft_weights.clone()),
+                    compare_kew_cache.or_else(|| eng.paths.kew_cache.clone()),
+                    eng.paths.ram_budget.clone(),
+                    compare_workload,
+                ),
+            };
             cmd_bench::run(BenchOpts {
                 manifest: eng.paths.manifest,
                 kernels: eng.paths.kernels,
@@ -693,8 +770,14 @@ fn dispatch(cli: Cli) -> Result<i32, String> {
                 warmup,
                 iters,
                 out,
-                compare,
-                compare_kernels,
+                compare: eff_compare,
+                compare_kernels: eff_compare_kernels,
+                compare_weights: eff_compare_weights,
+                compare_draft_weights: eff_compare_draft,
+                compare_kew_cache: eff_compare_kew,
+                compare_ram_budget: eff_compare_ram_budget,
+                compare_workload: eff_compare_workload,
+                no_prewarm,
                 abba_rounds,
             })?;
             Ok(0)
