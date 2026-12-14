@@ -118,14 +118,9 @@ pub fn worker_changes(
         .collect()
 }
 
-pub fn call_access(m: &Manifest, prog: &str, range: Range<usize>) -> AccessSet {
+fn calls_access(m: &Manifest, calls: &[Call]) -> AccessSet {
     let mut acc = AccessSet::default();
-    let Some(p) = m.programs.get(prog) else {
-        return acc;
-    };
-    let end = range.end.min(p.calls.len());
-    let start = range.start.min(end);
-    for c in &p.calls[start..end] {
+    for c in calls {
         if let Some(op) = m.ops.get(&c.op) {
             for (arg, param) in c.args.iter().zip(&op.params) {
                 match (arg, param) {
@@ -188,6 +183,15 @@ pub fn call_access(m: &Manifest, prog: &str, range: Range<usize>) -> AccessSet {
         }
     }
     acc
+}
+
+pub fn call_access(m: &Manifest, prog: &str, range: Range<usize>) -> AccessSet {
+    let Some(p) = m.programs.get(prog) else {
+        return AccessSet::default();
+    };
+    let end = range.end.min(p.calls.len());
+    let start = range.start.min(end);
+    calls_access(m, &p.calls[start..end])
 }
 
 pub fn frontier_inputs(m: &Manifest, prog: &str, range: Range<usize>) -> BTreeSet<String> {
@@ -366,8 +370,70 @@ pub fn align_calls(pa: &[Call], pb: &[Call], changed: &BTreeMap<String, &str>) -
     align_calls_with_taints(pa, pb, changed, &[], &[])
 }
 
+fn call_writes_observable_buffer(m: &Manifest, call: &Call) -> bool {
+    let worker_doorbells = call
+        .triggers_worker
+        .as_deref()
+        .and_then(|wname| m.workers.get(wname))
+        .map(|w| (w.watch.buf.as_str(), w.signal.buf.as_str()));
+
+    if let Some(op) = m.ops.get(&call.op) {
+        for (arg, param) in call.args.iter().zip(&op.params) {
+            if let (CallArg::Buf { buf, .. }, ParamType::Buf { dir: Dir::Out | Dir::InOut, .. }) = (arg, param) {
+                if worker_doorbells.is_none_or(|(watch, sig)| buf != watch && buf != sig) {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Some(wname) = call.triggers_worker.as_deref() {
+        if let Some(w) = m.workers.get(wname) {
+            if w.writes.iter().any(|name| !m.states.contains_key(name)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Scans forward from `after_idx` propagating state dependencies across intermediate state-only
+/// calls until it finds the earliest call that reads a tainted state AND writes at least one
+/// observable (non-doorbell) output buffer. Returns `None` if no such consumer exists, so the
+/// caller keeps the span tight and fails closed as `Inconclusive` instead of pulling in unrelated
+/// intermediate buffer writes.
+fn find_state_consumer(
+    m: &Manifest,
+    calls: &[Call],
+    after_idx: usize,
+    written_states: &BTreeSet<String>,
+) -> Option<usize> {
+    if written_states.is_empty() || after_idx >= calls.len() {
+        return None;
+    }
+    let mut tainted_states = written_states.clone();
+    for idx in after_idx..calls.len() {
+        let c_acc = calls_access(m, &calls[idx..idx + 1]);
+        if !c_acc.state_reads.is_disjoint(&tainted_states) {
+            if call_writes_observable_buffer(m, &calls[idx]) {
+                return Some(idx);
+            }
+            tainted_states.extend(c_acc.state_writes);
+        } else if !c_acc.state_writes.is_empty() {
+            // Pure overwrite (`dir: out` without reading) kills prior tainted definitions.
+            for killed in &c_acc.state_writes {
+                tainted_states.remove(killed);
+            }
+            if tainted_states.is_empty() {
+                break;
+            }
+        }
+    }
+    None
+}
+
 /// Aligns two program call sequences, marking calls that trigger changed workers and expanding
-/// differing spans forward to cover each triggered worker's matching `memop:wait` consumer call.
+/// differing spans forward to cover each triggered worker's matching `memop:wait` consumer call
+/// as well as the earliest downstream consumer of state-only differing spans.
 pub fn align_program_calls(
     ma: &Manifest,
     mb: &Manifest,
@@ -414,6 +480,35 @@ pub fn align_program_calls(
                     if !tainted_b[wi] {
                         tainted_b[idx] = true;
                         newly_tainted = true;
+                    }
+                }
+            }
+            // Coalesce state-only spans (no written buffers, only persistent state mutations)
+            // forward to the earliest downstream call that reads any mutated state so replay
+            // can compare observable output buffers without dumping entire state arenas.
+            if !ra.is_empty() {
+                let acc_a = calls_access(ma, &pa[ra.clone()]);
+                if acc_a.writes.is_empty() && !acc_a.state_writes.is_empty() {
+                    if let Some(consumer) = find_state_consumer(ma, pa, ra.end, &acc_a.state_writes) {
+                        for slot in &mut tainted_a[ra.end..=consumer] {
+                            if !*slot {
+                                *slot = true;
+                                newly_tainted = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !rb.is_empty() {
+                let acc_b = calls_access(mb, &pb[rb.clone()]);
+                if acc_b.writes.is_empty() && !acc_b.state_writes.is_empty() {
+                    if let Some(consumer) = find_state_consumer(mb, pb, rb.end, &acc_b.state_writes) {
+                        for slot in &mut tainted_b[rb.end..=consumer] {
+                            if !*slot {
+                                *slot = true;
+                                newly_tainted = true;
+                            }
+                        }
                     }
                 }
             }

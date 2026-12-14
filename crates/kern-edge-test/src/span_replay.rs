@@ -394,8 +394,16 @@ fn plan_span_reference<A: ReplayTarget + ?Sized>(
         return inconclusive("empty call range on reference or candidate side of span".into());
     }
 
-    let writes = call_access(manifest_a, program, span.a_range()).writes;
+    let acc = call_access(manifest_a, program, span.a_range());
+    let writes = acc.writes;
     if writes.is_empty() {
+        if !acc.state_writes.is_empty() {
+            let names: Vec<&str> = acc.state_writes.iter().map(String::as_str).collect();
+            return inconclusive(format!(
+                "span writes only persistent state(s) [{}] with no downstream buffer-writing consumer in program `{program}`",
+                names.join(", ")
+            ));
+        }
         return inconclusive("span writes no comparable output buffers".into());
     }
 

@@ -1877,4 +1877,365 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn state_only_differing_op_coalesces_to_downstream_consumer_and_reports_trailing_state_only() {
+        let make_state_manifest = |writer_entry: &str, consumer_reads_state: bool| {
+            let (second_op, second_call) = if consumer_reads_state {
+                (
+                    r#""read_kv": {
+                      "params": ["in buffer<f32>@vram", "in state@vmm", "out buffer<f32>@vram"],
+                      "impl": { "launches": [{ "module": "m_gpu", "entry": "read_kv_k", "grid": [1,1,1], "block": [32,1,1] }] }
+                    }"#,
+                    r#"{ "op": "read_kv", "args": [{ "buf": "x" }, { "state": "kv" }, { "buf": "y" }] }"#,
+                )
+            } else {
+                (
+                    r#""copy_buf": {
+                      "params": ["in buffer<f32>@vram", "out buffer<f32>@vram"],
+                      "impl": { "launches": [{ "module": "m_gpu", "entry": "copy_buf_k", "grid": [1,1,1], "block": [32,1,1] }] }
+                    }"#,
+                    r#"{ "op": "copy_buf", "args": [{ "buf": "x" }, { "buf": "y" }] }"#,
+                )
+            };
+            let raw = format!(
+                r#"{{
+                  "schema_version": "edge-1",
+                  "model": "state-only-span-test",
+                  "arenas": {{
+                    "vram": {{ "tier": "vram_static" }},
+                    "vmm":  {{ "tier": "vram_vmm" }}
+                  }},
+                  "states": {{
+                    "kv": {{ "arena": "vmm", "kind": "byte_pool", "min_bytes": 4096 }}
+                  }},
+                  "buffers": {{
+                    "x": {{ "arena": "vram", "dtype": "f32", "shape": [4], "kind": "input" }},
+                    "y": {{ "arena": "vram", "dtype": "f32", "shape": [4], "kind": "output" }}
+                  }},
+                  "modules": {{
+                    "m_gpu": {{
+                      "target": "cubin",
+                      "source": "m.cubin",
+                      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+                    }}
+                  }},
+                  "ops": {{
+                    "write_kv": {{
+                      "params": ["in buffer<f32>@vram", "inout state@vmm"],
+                      "impl": {{ "launches": [{{ "module": "m_gpu", "entry": "{writer_entry}", "grid": [1,1,1], "block": [32,1,1] }}] }}
+                    }},
+                    {second_op}
+                  }},
+                  "programs": {{
+                    "decode": {{
+                      "step": {{ "max_seqs": 1, "tokens_per_seq": 1 }},
+                      "graph": true,
+                      "calls": [
+                        {{ "op": "write_kv", "args": [{{ "buf": "x" }}, {{ "state": "kv" }}] }},
+                        {second_call}
+                      ]
+                    }}
+                  }}
+                }}"#
+            );
+            let m = Manifest::from_json_str(&raw).unwrap();
+            verify(&m, None).expect("state-only test manifest verifies");
+            m
+        };
+
+        struct StateMockTarget {
+            manifest: Manifest,
+            calib: BTreeMap<String, ConstValue>,
+            buffers: BTreeMap<String, Vec<u8>>,
+            kv_state: Vec<f32>,
+        }
+        impl StateMockTarget {
+            fn new(manifest: Manifest) -> Self {
+                let mut buffers = BTreeMap::new();
+                buffers.insert("x".into(), [1.0f32, 2.0, 3.0, 4.0].iter().flat_map(|v| v.to_le_bytes()).collect());
+                buffers.insert("y".into(), vec![0u8; 16]);
+                Self { manifest, calib: BTreeMap::new(), buffers, kv_state: vec![0.0; 4] }
+            }
+            fn eval(&mut self, c: &Call) {
+                let x: Vec<f32> =
+                    self.buffers["x"].chunks_exact(4).map(|ch| f32::from_le_bytes(ch.try_into().unwrap())).collect();
+                match c.op.as_str() {
+                    "write_kv" => {
+                        for (dst, &src) in self.kv_state.iter_mut().zip(&x) {
+                            *dst = src * 2.0;
+                        }
+                    }
+                    "read_kv" => {
+                        let out: Vec<u8> =
+                            self.kv_state.iter().zip(&x).flat_map(|(&k, &xv)| (k + xv).to_le_bytes()).collect();
+                        self.buffers.insert("y".into(), out);
+                    }
+                    "copy_buf" => {
+                        let data = self.buffers["x"].clone();
+                        self.buffers.insert("y".into(), data);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        impl BufferAccess for StateMockTarget {
+            fn copy_d2h(&self, buf_name: &str, dst: &mut [u8]) -> Result<(), TestError> {
+                let src =
+                    self.buffers.get(buf_name).ok_or_else(|| TestError::Invalid(format!("missing `{buf_name}`")))?;
+                dst.copy_from_slice(&src[..dst.len()]);
+                Ok(())
+            }
+            fn copy_h2d(&mut self, buf_name: &str, src: &[u8]) -> Result<(), TestError> {
+                let dst = self
+                    .buffers
+                    .get_mut(buf_name)
+                    .ok_or_else(|| TestError::Invalid(format!("missing `{buf_name}`")))?;
+                dst[..src.len()].copy_from_slice(src);
+                Ok(())
+            }
+        }
+        impl ReplayTarget for StateMockTarget {
+            fn manifest(&self) -> &Manifest {
+                &self.manifest
+            }
+            fn resolved_calib(&self) -> &BTreeMap<String, ConstValue> {
+                &self.calib
+            }
+            fn buffer_size(&self, name: &str) -> Result<usize, TestError> {
+                self.buffers.get(name).map(Vec::len).ok_or_else(|| TestError::Invalid(format!("missing `{name}`")))
+            }
+            fn set_force_eager(&mut self, _force: bool) {}
+            fn run_program(&mut self, name: &str, _vars: &BTreeMap<String, u64>) -> Result<(), TestError> {
+                let calls = self.manifest.programs[name].calls.clone();
+                for c in &calls {
+                    self.eval(c);
+                }
+                Ok(())
+            }
+            fn run_program_with_hook(
+                &mut self,
+                name: &str,
+                _vars: &BTreeMap<String, u64>,
+                hook: &mut dyn FnMut(usize, &Call, &mut dyn BufferAccess) -> Result<(), TestError>,
+            ) -> Result<(), TestError> {
+                let calls = self.manifest.programs[name].calls.clone();
+                for (cidx, c) in calls.iter().enumerate() {
+                    self.eval(c);
+                    hook(cidx, c, self)?;
+                }
+                Ok(())
+            }
+            fn reset_sequence_state(&mut self, _preserve_expert_cache: bool) -> Result<(), TestError> {
+                self.kv_state.fill(0.0);
+                self.buffers.insert("y".into(), vec![0u8; 16]);
+                Ok(())
+            }
+            fn state_info(&self, _state_name: &str) -> Option<(u64, u64)> {
+                None
+            }
+            fn set_state_active_bytes(&mut self, state_name: &str, _target_bytes: u64) -> Result<u64, TestError> {
+                Err(TestError::Invalid(format!("unknown state `{state_name}`")))
+            }
+            fn graph_stats(&self) -> (u64, u64, u64) {
+                (0, 0, 0)
+            }
+        }
+
+        // Case A: State-only differing op with downstream reader coalesces cleanly to `0..2` and passes replay.
+        let ref_a = make_state_manifest("write_kv_v1", true);
+        let cand_a = make_state_manifest("write_kv_v2", true);
+        let diff_a = diff_manifests(&ref_a, &cand_a);
+        assert_eq!(diff_a.programs.len(), 1);
+        assert_eq!(diff_a.programs[0].spans.len(), 1);
+        assert_eq!((diff_a.programs[0].spans[0].a_start, diff_a.programs[0].spans[0].a_end), (0, 2));
+        assert_eq!((diff_a.programs[0].spans[0].b_start, diff_a.programs[0].spans[0].b_end), (0, 2));
+        assert!(diff_a.programs[0].spans[0].frontier_match);
+
+        let cfg = SpanReplayConfig { program: "decode".into(), vars: BTreeMap::new(), ..SpanReplayConfig::default() };
+        let mut rt_a = StateMockTarget::new(ref_a);
+        let mut ct_a = StateMockTarget::new(cand_a);
+        let rep_a = run_span_replay(&mut rt_a, &mut ct_a, &cfg).unwrap();
+        assert_eq!(rep_a.verdict, SpanReplayVerdict::Pass, "coalesced state-only span should pass: {rep_a:?}");
+        assert_eq!(rep_a.spans.len(), 1);
+        assert_eq!(rep_a.spans[0].outputs.len(), 1);
+        assert_eq!(rep_a.spans[0].outputs[0].buffer, "y");
+
+        // Case B: Trailing state-only differing op with no downstream reader stays tight (`0..1`) and reports
+        // an informative persistent-state `Inconclusive` reason.
+        let ref_b = make_state_manifest("write_kv_v1", false);
+        let cand_b = make_state_manifest("write_kv_v2", false);
+        let diff_b = diff_manifests(&ref_b, &cand_b);
+        assert_eq!(diff_b.programs[0].spans.len(), 1);
+        assert_eq!((diff_b.programs[0].spans[0].a_start, diff_b.programs[0].spans[0].a_end), (0, 1));
+        assert_eq!((diff_b.programs[0].spans[0].b_start, diff_b.programs[0].spans[0].b_end), (0, 1));
+
+        let mut rt_b = StateMockTarget::new(ref_b);
+        let mut ct_b = StateMockTarget::new(cand_b);
+        let rep_b = run_span_replay(&mut rt_b, &mut ct_b, &cfg).unwrap();
+        assert_eq!(rep_b.verdict, SpanReplayVerdict::Inconclusive);
+        assert!(
+            rep_b.spans[0].reason.contains("kv") && rep_b.spans[0].reason.contains("persistent state"),
+            "unexpected inconclusive reason: {}",
+            rep_b.spans[0].reason
+        );
+
+        // Case C & D: Intervening unrelated buffer-writing op + state-only chain:
+        //   - Case C (`write_kv -> copy_buf(out z) -> update_kv(inout kv) -> read_kv(in kv, out y)`):
+        //     must coalesce all the way to `0..4` (NOT stop at `update_kv` `0..3` where only unrelated `z`
+        //     would be compared!) and catch a broken candidate `write_kv`.
+        //   - Case D (`write_kv -> copy_buf(out z) -> update_kv(inout kv)` with NO buffer-writing state
+        //     consumer): must stay tight (`0..1`) and return `Inconclusive`, never falsely passing on `z`.
+        let make_chain_manifest = |writer_entry: &str, with_final_reader: bool| {
+            let final_op = if with_final_reader {
+                r#",
+                    "read_kv": {
+                      "params": ["in buffer<f32>@vram", "in state@vmm", "out buffer<f32>@vram"],
+                      "impl": { "launches": [{ "module": "m_gpu", "entry": "read_kv_k", "grid": [1,1,1], "block": [32,1,1] }] }
+                    }"#
+            } else {
+                ""
+            };
+            let final_call = if with_final_reader {
+                r#",
+                        { "op": "read_kv", "args": [{ "buf": "x" }, { "state": "kv" }, { "buf": "y" }] }"#
+            } else {
+                ""
+            };
+            let y_buf = if with_final_reader {
+                r#",
+                    "y": { "arena": "vram", "dtype": "f32", "shape": [4], "kind": "output" }"#
+            } else {
+                ""
+            };
+            let raw = format!(
+                r#"{{
+                  "schema_version": "edge-1",
+                  "model": "state-chain-span-test",
+                  "arenas": {{
+                    "vram": {{ "tier": "vram_static" }},
+                    "vmm":  {{ "tier": "vram_vmm" }}
+                  }},
+                  "states": {{
+                    "kv": {{ "arena": "vmm", "kind": "byte_pool", "min_bytes": 4096 }}
+                  }},
+                  "buffers": {{
+                    "x": {{ "arena": "vram", "dtype": "f32", "shape": [4], "kind": "input" }},
+                    "z": {{ "arena": "vram", "dtype": "f32", "shape": [4], "kind": "output" }}{y_buf}
+                  }},
+                  "modules": {{
+                    "m_gpu": {{
+                      "target": "cubin",
+                      "source": "m.cubin",
+                      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+                    }}
+                  }},
+                  "ops": {{
+                    "write_kv": {{
+                      "params": ["in buffer<f32>@vram", "inout state@vmm"],
+                      "impl": {{ "launches": [{{ "module": "m_gpu", "entry": "{writer_entry}", "grid": [1,1,1], "block": [32,1,1] }}] }}
+                    }},
+                    "copy_buf": {{
+                      "params": ["in buffer<f32>@vram", "out buffer<f32>@vram"],
+                      "impl": {{ "launches": [{{ "module": "m_gpu", "entry": "copy_buf_k", "grid": [1,1,1], "block": [32,1,1] }}] }}
+                    }},
+                    "update_kv": {{
+                      "params": ["inout state@vmm"],
+                      "impl": {{ "launches": [{{ "module": "m_gpu", "entry": "update_kv_k", "grid": [1,1,1], "block": [32,1,1] }}] }}
+                    }}{final_op}
+                  }},
+                  "programs": {{
+                    "decode": {{
+                      "step": {{ "max_seqs": 1, "tokens_per_seq": 1 }},
+                      "graph": true,
+                      "calls": [
+                        {{ "op": "write_kv", "args": [{{ "buf": "x" }}, {{ "state": "kv" }}] }},
+                        {{ "op": "copy_buf", "args": [{{ "buf": "x" }}, {{ "buf": "z" }}] }},
+                        {{ "op": "update_kv", "args": [{{ "state": "kv" }}] }}{final_call}
+                      ]
+                    }}
+                  }}
+                }}"#
+            );
+            let m = Manifest::from_json_str(&raw).unwrap();
+            verify(&m, None).expect("state-chain test manifest verifies");
+            m
+        };
+
+        let ref_c = make_chain_manifest("write_kv_v1", true);
+        let cand_c = make_chain_manifest("write_kv_v2", true);
+        let diff_c = diff_manifests(&ref_c, &cand_c);
+        assert_eq!(diff_c.programs[0].spans.len(), 1);
+        assert_eq!((diff_c.programs[0].spans[0].a_start, diff_c.programs[0].spans[0].a_end), (0, 4));
+        assert_eq!((diff_c.programs[0].spans[0].b_start, diff_c.programs[0].spans[0].b_end), (0, 4));
+        assert!(diff_c.programs[0].spans[0].frontier_match);
+
+        let ref_d = make_chain_manifest("write_kv_v1", false);
+        let cand_d = make_chain_manifest("write_kv_v2", false);
+        let diff_d = diff_manifests(&ref_d, &cand_d);
+        assert_eq!(diff_d.programs[0].spans.len(), 1);
+        assert_eq!((diff_d.programs[0].spans[0].a_start, diff_d.programs[0].spans[0].a_end), (0, 1));
+        assert_eq!((diff_d.programs[0].spans[0].b_start, diff_d.programs[0].spans[0].b_end), (0, 1));
+
+        // Case E: Pure-overwrite (`out state@vmm`) between `write_kv` and `read_kv` kills the
+        // tainted state definition so `write_kv` does NOT coalesce across the overwrite into `read_kv`.
+        let make_kill_manifest = |writer_entry: &str| {
+            let raw = format!(
+                r#"{{
+                  "schema_version": "edge-1",
+                  "model": "state-kill-span-test",
+                  "arenas": {{
+                    "vram": {{ "tier": "vram_static" }},
+                    "vmm":  {{ "tier": "vram_vmm" }}
+                  }},
+                  "states": {{
+                    "kv": {{ "arena": "vmm", "kind": "byte_pool", "min_bytes": 4096 }}
+                  }},
+                  "buffers": {{
+                    "x": {{ "arena": "vram", "dtype": "f32", "shape": [4], "kind": "input" }},
+                    "y": {{ "arena": "vram", "dtype": "f32", "shape": [4], "kind": "output" }}
+                  }},
+                  "modules": {{
+                    "m_gpu": {{
+                      "target": "cubin",
+                      "source": "m.cubin",
+                      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+                    }}
+                  }},
+                  "ops": {{
+                    "write_kv": {{
+                      "params": ["in buffer<f32>@vram", "inout state@vmm"],
+                      "impl": {{ "launches": [{{ "module": "m_gpu", "entry": "{writer_entry}", "grid": [1,1,1], "block": [32,1,1] }}] }}
+                    }},
+                    "clear_kv": {{
+                      "params": ["out state@vmm"],
+                      "impl": {{ "launches": [{{ "module": "m_gpu", "entry": "clear_kv_k", "grid": [1,1,1], "block": [32,1,1] }}] }}
+                    }},
+                    "read_kv": {{
+                      "params": ["in buffer<f32>@vram", "in state@vmm", "out buffer<f32>@vram"],
+                      "impl": {{ "launches": [{{ "module": "m_gpu", "entry": "read_kv_k", "grid": [1,1,1], "block": [32,1,1] }}] }}
+                    }}
+                  }},
+                  "programs": {{
+                    "decode": {{
+                      "step": {{ "max_seqs": 1, "tokens_per_seq": 1 }},
+                      "graph": true,
+                      "calls": [
+                        {{ "op": "write_kv", "args": [{{ "buf": "x" }}, {{ "state": "kv" }}] }},
+                        {{ "op": "clear_kv", "args": [{{ "state": "kv" }}] }},
+                        {{ "op": "read_kv", "args": [{{ "buf": "x" }}, {{ "state": "kv" }}, {{ "buf": "y" }}] }}
+                      ]
+                    }}
+                  }}
+                }}"#
+            );
+            let m = Manifest::from_json_str(&raw).unwrap();
+            verify(&m, None).expect("state-kill test manifest verifies");
+            m
+        };
+        let diff_e = diff_manifests(&make_kill_manifest("write_kv_v1"), &make_kill_manifest("write_kv_v2"));
+        assert_eq!(diff_e.programs[0].spans.len(), 1);
+        assert_eq!((diff_e.programs[0].spans[0].a_start, diff_e.programs[0].spans[0].a_end), (0, 1));
+        assert_eq!((diff_e.programs[0].spans[0].b_start, diff_e.programs[0].spans[0].b_end), (0, 1));
+    }
 }
