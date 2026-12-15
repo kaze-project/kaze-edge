@@ -128,8 +128,7 @@ impl MachineConfig {
     ///
     /// 1. Exact manifest name in `[calib]` (validated strictly without clamping).
     /// 2. If `spec.role` is declared: `[calib_roles]` by [`CalibRole`], then `[calib]`
-    ///    by [`CalibRole::machine_key`], then `[calib]` by [`CalibRole::legacy_machine_key`]
-    ///    (dtype-validated and clamped to `[spec.min, spec.max]`).
+    ///    by [`CalibRole::machine_key`] (dtype-validated and clamped to `[spec.min, spec.max]`).
     /// 3. Fallback to `spec.default`.
     pub fn resolve_calib(
         &self,
@@ -141,12 +140,8 @@ impl MachineConfig {
                 validate_calib_value(name, exact, spec)?;
                 exact
             } else if let Some(role) = spec.role {
-                let role_val = self
-                    .calib_roles
-                    .get(&role)
-                    .copied()
-                    .or_else(|| self.calib.get(role.machine_key()).copied())
-                    .or_else(|| role.legacy_machine_key().and_then(|k| self.calib.get(k).copied()));
+                let role_val =
+                    self.calib_roles.get(&role).copied().or_else(|| self.calib.get(role.machine_key()).copied());
                 if let Some(raw) = role_val {
                     validate_calib_dtype(name, raw, spec.dtype)?;
                     let clamped = clamp_to_spec_range(raw, spec);

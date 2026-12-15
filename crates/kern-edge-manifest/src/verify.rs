@@ -14,20 +14,23 @@
 //! 8. Binary & storage reconciliation (`verify_artifacts`: module SHA-256, ELF magic, ABI hooks, `.kew` 4096B alignment for `nvme_direct`)
 
 use crate::expr::{ConstValue, Dim, EvalEnv, Expr};
-use crate::kew::{KewIndex, KEW_ALIGN_BYTES, KEW_INDEX_FILENAME};
+use crate::kew::{
+    kew_fingerprint_matches_with_context, KewFingerprintContext, KewIndex, KEW_ALIGN_BYTES, KEW_INDEX_FILENAME,
+    MAX_SAFETENSORS_HEADER_BYTES,
+};
 use crate::layout::{
-    build_eval_maps, compute_layout_raw, resolve_buffer_bytes, resolve_scratch_bytes, PackPlan,
+    build_eval_maps, compute_layout_raw, resolve_buffer_bytes, resolve_scratch_bytes, LayoutError, PackPlan,
     MAILBOX_CACHE_LINE_BYTES,
 };
 use crate::machine::{self, MachineConfig};
-use crate::protocol::Verified;
-use crate::sha256::sha256_file;
+use crate::protocol::{derive_written_buffers, launch_references_param, Verified};
+use crate::sha256::{sha256_file, Sha256};
 use crate::types::*;
 use crate::VerifyReport;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::Read;
-use std::path::Path;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Component, Path};
 
 const MAX_GRID_X: u64 = (1 << 31) - 1;
 const MAX_GRID_YZ: u64 = 65_535;
@@ -61,45 +64,88 @@ pub fn is_known_extern(entry: &str) -> bool {
     KNOWN_EXTERN_OPS.contains(&entry)
 }
 
-fn max_shared_mem_for_sm(sm: Option<&str>) -> u64 {
+fn max_shared_mem_for_sm(sm: Option<&str>) -> (u64, Option<&str>) {
     let Some(raw_sm) = sm else {
         // Without a pinned machine.toml, allow up to the highest known SM opt-in cap.
-        return MAX_SHARED_MEM_227K;
+        return (MAX_SHARED_MEM_227K, None);
     };
+    let trimmed = raw_sm.trim();
     // Strip trailing ASCII alphabetic feature suffixes (e.g. `sm_90a`, `sm_120a`, `sm_120f`, `sm_121a`).
-    let base_sm = raw_sm.trim().trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let base_sm = trimmed.trim_end_matches(|c: char| c.is_ascii_alphabetic());
     match base_sm {
-        "sm_60" | "sm_61" | "sm_62" => MAX_SHARED_MEM_48K,
-        "sm_75" => MAX_SHARED_MEM_64K,
-        "sm_70" | "sm_72" => MAX_SHARED_MEM_96K,
-        "sm_86" | "sm_89" | "sm_120" | "sm_121" => MAX_SHARED_MEM_99K,
-        "sm_80" | "sm_87" => MAX_SHARED_MEM_163K,
-        "sm_90" | "sm_100" | "sm_103" | "sm_110" => MAX_SHARED_MEM_227K,
+        "sm_60" | "sm_61" | "sm_62" => (MAX_SHARED_MEM_48K, None),
+        "sm_75" => (MAX_SHARED_MEM_64K, None),
+        "sm_70" | "sm_72" => (MAX_SHARED_MEM_96K, None),
+        "sm_86" | "sm_89" | "sm_120" | "sm_121" => (MAX_SHARED_MEM_99K, None),
+        "sm_80" | "sm_87" => (MAX_SHARED_MEM_163K, None),
+        "sm_90" | "sm_100" | "sm_103" | "sm_110" => (MAX_SHARED_MEM_227K, None),
         // Fail closed to the conservative 48 KiB CUDA floor for unrecognized explicit SM targets.
-        _ => MAX_SHARED_MEM_48K,
+        _ => (MAX_SHARED_MEM_48K, Some(trimmed)),
     }
 }
 
-fn effective_max_shared_mem(machine: Option<&MachineConfig>) -> u64 {
-    machine
-        .and_then(|m| m.gpu.max_shared_mem_bytes)
-        .unwrap_or_else(|| max_shared_mem_for_sm(machine.map(|m| m.gpu.sm.as_str())))
+fn effective_max_shared_mem(machine: Option<&MachineConfig>) -> (u64, Option<&str>) {
+    if let Some(bytes) = machine.and_then(|m| m.gpu.max_shared_mem_bytes) {
+        return (bytes, None);
+    }
+    max_shared_mem_for_sm(machine.map(|m| m.gpu.sm.as_str()))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct MemOpInfo {
-    is_wait: bool,
-    dtype: DType,
+/// Parsed `memop:*` built-in operator metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MemOpInfo {
+    pub is_wait: bool,
+    pub is_eq: bool,
+    pub dtype: DType,
 }
 
-fn parse_memop(entry: &str) -> Option<MemOpInfo> {
+/// Parses a `memop:*` built-in entry name (`wait_u32_ge`, `wait_u32_eq`, `wait_u64_ge`,
+/// `wait_u64_eq`, `write_u32`, `write_u64`).
+pub fn parse_memop(entry: &str) -> Option<MemOpInfo> {
     match entry {
-        "memop:wait_u64_ge" | "memop:wait_u64_eq" => Some(MemOpInfo { is_wait: true, dtype: DType::U64 }),
-        "memop:wait_u32_ge" | "memop:wait_u32_eq" => Some(MemOpInfo { is_wait: true, dtype: DType::U32 }),
-        "memop:write_u64" => Some(MemOpInfo { is_wait: false, dtype: DType::U64 }),
-        "memop:write_u32" => Some(MemOpInfo { is_wait: false, dtype: DType::U32 }),
+        "memop:wait_u64_ge" => Some(MemOpInfo { is_wait: true, is_eq: false, dtype: DType::U64 }),
+        "memop:wait_u64_eq" => Some(MemOpInfo { is_wait: true, is_eq: true, dtype: DType::U64 }),
+        "memop:wait_u32_ge" => Some(MemOpInfo { is_wait: true, is_eq: false, dtype: DType::U32 }),
+        "memop:wait_u32_eq" => Some(MemOpInfo { is_wait: true, is_eq: true, dtype: DType::U32 }),
+        "memop:write_u64" => Some(MemOpInfo { is_wait: false, is_eq: false, dtype: DType::U64 }),
+        "memop:write_u32" => Some(MemOpInfo { is_wait: false, is_eq: false, dtype: DType::U32 }),
         _ => None,
     }
+}
+
+/// Validates that a manifest artifact path (`module.source` or `.kew` `shard.file`) is a
+/// safe relative path with no NUL bytes, backslashes, root/drive prefix, or `..` traversal.
+pub fn validate_relative_artifact_path(raw: &str) -> Result<(), String> {
+    if raw.trim().is_empty() {
+        return Err("artifact path must not be empty".to_string());
+    }
+    if raw.contains('\0') {
+        return Err("artifact path must not contain NUL bytes".to_string());
+    }
+    if raw.starts_with('/') || raw.starts_with('\\') || raw.contains('\\') {
+        return Err(format!("artifact path `{raw}` must be a clean relative POSIX path"));
+    }
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        return Err(format!("artifact path `{raw}` must be relative, not absolute"));
+    }
+    let mut saw_normal = false;
+    for comp in path.components() {
+        match comp {
+            Component::Normal(_) => saw_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(format!("artifact path `{raw}` must not contain `..` parent traversal"));
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("artifact path `{raw}` must be relative, not rooted"));
+            }
+        }
+    }
+    if !saw_normal {
+        return Err(format!("artifact path `{raw}` must refer to a file"));
+    }
+    Ok(())
 }
 
 fn is_upper_snake_case(s: &str) -> bool {
@@ -115,7 +161,9 @@ fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn parse_arena_tier_name(s: &str) -> Option<ArenaTier> {
+/// Parses a canonical arena tier name (`vram_static`, `vram_vmm`, `host_pinned`,
+/// `host_mapped`, `nvme_direct`).
+pub fn parse_arena_tier_name(s: &str) -> Option<ArenaTier> {
     match s {
         "vram_static" => Some(ArenaTier::VramStatic),
         "vram_vmm" => Some(ArenaTier::VramVmm),
@@ -126,11 +174,13 @@ fn parse_arena_tier_name(s: &str) -> Option<ArenaTier> {
     }
 }
 
-fn resolve_arena_tier(manifest: &Manifest, arena_or_tier: &str) -> Option<ArenaTier> {
+/// Resolves an `@<arena_or_tier>` annotation against `manifest.arenas` or canonical tier names.
+pub fn resolve_arena_tier(manifest: &Manifest, arena_or_tier: &str) -> Option<ArenaTier> {
     manifest.arenas.get(arena_or_tier).map(Arena::tier).or_else(|| parse_arena_tier_name(arena_or_tier))
 }
 
-fn arena_matches_constraint(manifest: &Manifest, actual_arena: &str, req: &str) -> bool {
+/// Returns `true` if `actual_arena` satisfies an `@<req>` arena-name or tier-name constraint.
+pub fn arena_matches_constraint(manifest: &Manifest, actual_arena: &str, req: &str) -> bool {
     if actual_arena == req {
         return true;
     }
@@ -138,6 +188,18 @@ fn arena_matches_constraint(manifest: &Manifest, actual_arena: &str, req: &str) 
         return actual.tier() == req_tier;
     }
     false
+}
+
+fn buffer_worst_case_tier(manifest: &Manifest, bspec: &BufferSpec) -> Option<ArenaTier> {
+    if bspec.overflow_arena.is_some() {
+        Some(ArenaTier::NvmeDirect)
+    } else {
+        manifest.arenas.get(&bspec.arena).map(Arena::tier)
+    }
+}
+
+fn arena_is_unpinned_host(manifest: &Manifest, arena_name: &str) -> bool {
+    matches!(manifest.arenas.get(arena_name), Some(Arena::HostPinned { pin_strategy: PinStrategy::None, .. }))
 }
 
 fn worker_forbids_tier(device: WorkerDevice, tier: ArenaTier) -> bool {
@@ -383,6 +445,7 @@ struct VerifyCtx<'a> {
     total_tokens_vars: Vec<&'a str>,
     num_seqs_vars: Vec<&'a str>,
     buffer_max_bytes: BTreeMap<String, u64>,
+    state_max_bytes: BTreeMap<String, u64>,
     signal_buf_accesses: BTreeMap<String, Vec<(u64, String)>>,
     replay_reset_required: BTreeMap<String, String>,
 }
@@ -401,6 +464,7 @@ impl<'a> VerifyCtx<'a> {
             total_tokens_vars: Vec::new(),
             num_seqs_vars: Vec::new(),
             buffer_max_bytes: BTreeMap::new(),
+            state_max_bytes: BTreeMap::new(),
             signal_buf_accesses: BTreeMap::new(),
             replay_reset_required: BTreeMap::new(),
         }
@@ -534,12 +598,19 @@ fn verify_rule1_top_level(ctx: &mut VerifyCtx<'_>) {
     // Arenas
     for (name, arena) in &manifest.arenas {
         match arena {
-            Arena::VramVmm { chunk_mib, .. } => {
-                if *chunk_mib == 0 || !chunk_mib.is_power_of_two() {
+            Arena::VramVmm { chunk_mib, min_mib } => {
+                if *chunk_mib == 0 || !chunk_mib.is_power_of_two() || chunk_mib.checked_mul(1024 * 1024).is_none() {
                     ctx.report.push(
                         "E01_ARENA_VMM_CHUNK",
                         format!("arenas.{name}"),
-                        format!("vram_vmm chunk_mib ({chunk_mib}) must be a power of two >= 1"),
+                        format!("vram_vmm chunk_mib ({chunk_mib}) must be a power of two >= 1 without byte overflow"),
+                    );
+                }
+                if min_mib.checked_mul(1024 * 1024).is_none() {
+                    ctx.report.push(
+                        "E01_ARENA_VMM_MIN",
+                        format!("arenas.{name}"),
+                        format!("vram_vmm min_mib ({min_mib}) overflows u64 bytes"),
                     );
                 }
             }
@@ -648,21 +719,57 @@ fn verify_rule1_states(ctx: &mut VerifyCtx<'_>) {
     let env_max = EvalEnv { constants: &manifest.constants, vars: &ctx.vars_max, calib: &ctx.calib_max };
     let env_min = EvalEnv { constants: &manifest.constants, vars: &ctx.vars_min, calib: &ctx.calib_min };
 
+    let max_seqs_overall = ctx
+        .num_seqs_vars
+        .first()
+        .and_then(|v| manifest.vars.get(*v))
+        .map(|v| v.max)
+        .into_iter()
+        .chain(manifest.programs.values().filter_map(|p| p.step.map(|s| s.max_seqs)))
+        .max()
+        .unwrap_or(1)
+        .max(1);
+
+    let forbid_state_expr_vars = |expr: &Expr, loc: &str, report: &mut VerifyReport| {
+        let mut evars = Vec::new();
+        collect_expr_vars(expr, manifest, &mut evars);
+        if !evars.is_empty() {
+            report.push(
+                "E01_STATE_DYNAMIC_VAR",
+                loc,
+                format!("state sizing expression cannot reference dynamic vars {evars:?} (use constants or calib)"),
+            );
+        }
+    };
+
     for (name, st) in &manifest.states {
         let loc = format!("states.{name}");
-        if manifest.arenas.contains_key(st.arena()) {
+        let primary_tier = if let Some(arena) = manifest.arenas.get(st.arena()) {
             ctx.used.arenas.insert(st.arena().to_string());
+            let tier = arena.tier();
+            if !matches!(tier, ArenaTier::VramStatic | ArenaTier::VramVmm) {
+                ctx.report.push(
+                    "E01_STATE_ARENA",
+                    &loc,
+                    format!(
+                        "state `{name}` arena `{}` must have tier `vram_static` or `vram_vmm`, found `{tier}`",
+                        st.arena()
+                    ),
+                );
+            }
+            Some(tier)
         } else {
             ctx.report.push("E01_UNKNOWN_ARENA", &loc, format!("unknown arena `{}`", st.arena()));
-        }
+            None
+        };
         if let Some(ba) = st.backing_arena() {
             if let Some(arena) = manifest.arenas.get(ba) {
                 ctx.used.arenas.insert(ba.to_string());
-                if arena.tier() == ArenaTier::NvmeDirect {
+                if arena.tier() != ArenaTier::HostPinned {
                     ctx.report.push(
                         "E01_STATE_BACKING_ARENA",
                         &loc,
-                        format!("backing_arena `{ba}` should be host memory, not nvme_direct"),
+                        format!("backing_arena `{ba}` must have tier `host_pinned`, found `{}`", arena.tier()),
                     );
                 }
             } else {
@@ -670,8 +777,15 @@ fn verify_rule1_states(ctx: &mut VerifyCtx<'_>) {
             }
         }
         if let Some(sa) = st.spill_arena() {
-            if manifest.arenas.contains_key(sa) {
+            if let Some(arena) = manifest.arenas.get(sa) {
                 ctx.used.arenas.insert(sa.to_string());
+                if arena.tier() != ArenaTier::NvmeDirect {
+                    ctx.report.push(
+                        "E01_STATE_SPILL_ARENA",
+                        &loc,
+                        format!("spill_arena `{sa}` must have tier `nvme_direct`, found `{}`", arena.tier()),
+                    );
+                }
             } else {
                 ctx.report.push("E01_UNKNOWN_ARENA", &loc, format!("unknown spill_arena `{sa}`"));
             }
@@ -706,53 +820,89 @@ fn verify_rule1_states(ctx: &mut VerifyCtx<'_>) {
                     }
                 };
                 if let Some(expr) = initial_pages {
+                    let iloc = format!("{loc}.initial_pages");
                     ctx.used.mark_expr(expr, manifest);
-                    if let Err(e) = expr.eval(&env_min) {
-                        ctx.report.push(
-                            "E01_EXPR_EVAL",
-                            format!("{loc}.initial_pages"),
-                            format!("initial_pages failed at lower bounds: {e}"),
-                        );
-                    }
-                    match expr.eval(&env_max) {
+                    forbid_state_expr_vars(expr, &iloc, &mut ctx.report);
+                    match expr.eval(&env_min) {
                         Ok(0) => ctx.report.push(
                             "E01_STATE_SIZE",
-                            format!("{loc}.initial_pages"),
-                            "paged_tokens initial_pages upper bound must be >= 1",
+                            &iloc,
+                            "paged_tokens initial_pages lower bound must be >= 1",
                         ),
                         Ok(pages) => {
                             if let Some(pb) = page_bytes {
                                 if pb.checked_mul(pages).is_none() {
                                     ctx.report.push(
                                         "E01_STATE_OVERFLOW",
-                                        format!("{loc}.initial_pages"),
-                                        "paged_tokens initial_pages * page_bytes overflows u64",
+                                        &iloc,
+                                        "paged_tokens initial_pages lower bound * page_bytes overflows u64",
                                     );
                                 }
                             }
                         }
                         Err(e) => ctx.report.push(
                             "E01_EXPR_EVAL",
-                            format!("{loc}.initial_pages"),
+                            &iloc,
+                            format!("initial_pages failed at lower bounds: {e}"),
+                        ),
+                    }
+                    match expr.eval(&env_max) {
+                        Ok(0) => ctx.report.push(
+                            "E01_STATE_SIZE",
+                            &iloc,
+                            "paged_tokens initial_pages upper bound must be >= 1",
+                        ),
+                        Ok(pages) => {
+                            if let Some(pb) = page_bytes {
+                                match pb.checked_mul(pages) {
+                                    Some(total) => {
+                                        if primary_tier == Some(ArenaTier::VramStatic) {
+                                            ctx.state_max_bytes.insert(name.clone(), total);
+                                        }
+                                    }
+                                    None => ctx.report.push(
+                                        "E01_STATE_OVERFLOW",
+                                        &iloc,
+                                        "paged_tokens initial_pages * page_bytes overflows u64",
+                                    ),
+                                }
+                            }
+                        }
+                        Err(e) => ctx.report.push(
+                            "E01_EXPR_EVAL",
+                            &iloc,
                             format!("initial_pages failed at upper bounds: {e}"),
                         ),
                     }
                 }
                 if let Some(expr) = backing_pages {
+                    let bloc = format!("{loc}.backing_pages");
                     ctx.used.mark_expr(expr, manifest);
+                    forbid_state_expr_vars(expr, &bloc, &mut ctx.report);
                     if backing_arena.is_none() {
                         ctx.report.push(
                             "E01_STATE_BACKING_ARENA",
-                            format!("{loc}.backing_pages"),
+                            &bloc,
                             "paged_tokens `backing_pages` requires `backing_arena`",
                         );
                     }
-                    if let Err(e) = expr.eval(&env_min) {
-                        ctx.report.push(
+                    match expr.eval(&env_min) {
+                        Ok(pages) => {
+                            if let Some(pb) = page_bytes {
+                                if pb.checked_mul(pages).is_none() {
+                                    ctx.report.push(
+                                        "E01_STATE_OVERFLOW",
+                                        &bloc,
+                                        "paged_tokens backing_pages lower bound * page_bytes overflows u64",
+                                    );
+                                }
+                            }
+                        }
+                        Err(e) => ctx.report.push(
                             "E01_EXPR_EVAL",
-                            format!("{loc}.backing_pages"),
+                            &bloc,
                             format!("backing_pages failed at lower bounds: {e}"),
-                        );
+                        ),
                     }
                     match expr.eval(&env_max) {
                         Ok(pages) => {
@@ -760,7 +910,7 @@ fn verify_rule1_states(ctx: &mut VerifyCtx<'_>) {
                                 if pb.checked_mul(pages).is_none() {
                                     ctx.report.push(
                                         "E01_STATE_OVERFLOW",
-                                        format!("{loc}.backing_pages"),
+                                        &bloc,
                                         "paged_tokens backing_pages * page_bytes overflows u64",
                                     );
                                 }
@@ -768,7 +918,7 @@ fn verify_rule1_states(ctx: &mut VerifyCtx<'_>) {
                         }
                         Err(e) => ctx.report.push(
                             "E01_EXPR_EVAL",
-                            format!("{loc}.backing_pages"),
+                            &bloc,
                             format!("backing_pages failed at upper bounds: {e}"),
                         ),
                     }
@@ -777,33 +927,59 @@ fn verify_rule1_states(ctx: &mut VerifyCtx<'_>) {
             StateSpec::PerSeq { bytes_per_seq, .. } => {
                 if *bytes_per_seq == 0 {
                     ctx.report.push("E01_STATE_SIZE", &loc, "per_seq bytes_per_seq must be >= 1");
+                } else {
+                    match max_seqs_overall.checked_add(1).and_then(|slots| bytes_per_seq.checked_mul(slots)) {
+                        Some(total) => {
+                            ctx.state_max_bytes.insert(name.clone(), total);
+                        }
+                        None => {
+                            ctx.report.push(
+                                "E01_STATE_OVERFLOW",
+                                &loc,
+                                format!(
+                                    "per_seq bytes_per_seq ({bytes_per_seq}) * (max_seqs ({max_seqs_overall}) + 1) overflows u64"
+                                ),
+                            );
+                        }
+                    }
                 }
             }
             StateSpec::BytePool { min_bytes, max_bytes, .. } => {
                 if let Some(expr) = max_bytes {
+                    let mloc = format!("{loc}.max_bytes");
                     ctx.used.mark_expr(expr, manifest);
-                    if let Err(e) = expr.eval(&env_min) {
-                        ctx.report.push(
-                            "E01_EXPR_EVAL",
-                            format!("{loc}.max_bytes"),
-                            format!("byte_pool max_bytes failed at lower bounds: {e}"),
-                        );
-                    }
-                    match expr.eval(&env_max) {
-                        Ok(0) => ctx.report.push(
+                    forbid_state_expr_vars(expr, &mloc, &mut ctx.report);
+                    match expr.eval(&env_min) {
+                        Ok(0) => {
+                            ctx.report.push("E01_STATE_SIZE", &mloc, "byte_pool max_bytes lower bound must be >= 1")
+                        }
+                        Ok(min_v) if min_v < *min_bytes => ctx.report.push(
                             "E01_STATE_SIZE",
-                            format!("{loc}.max_bytes"),
-                            "byte_pool max_bytes upper bound must be >= 1",
-                        ),
-                        Ok(max_v) if max_v < *min_bytes => ctx.report.push(
-                            "E01_STATE_SIZE",
-                            format!("{loc}.max_bytes"),
-                            format!("byte_pool max_bytes upper bound ({max_v}) is less than min_bytes ({min_bytes})"),
+                            &mloc,
+                            format!("byte_pool max_bytes lower bound ({min_v}) is less than min_bytes ({min_bytes})"),
                         ),
                         Ok(_) => {}
                         Err(e) => ctx.report.push(
                             "E01_EXPR_EVAL",
-                            format!("{loc}.max_bytes"),
+                            &mloc,
+                            format!("byte_pool max_bytes failed at lower bounds: {e}"),
+                        ),
+                    }
+                    match expr.eval(&env_max) {
+                        Ok(0) => {
+                            ctx.report.push("E01_STATE_SIZE", &mloc, "byte_pool max_bytes upper bound must be >= 1")
+                        }
+                        Ok(max_v) if max_v < *min_bytes => ctx.report.push(
+                            "E01_STATE_SIZE",
+                            &mloc,
+                            format!("byte_pool max_bytes upper bound ({max_v}) is less than min_bytes ({min_bytes})"),
+                        ),
+                        Ok(max_v) => {
+                            ctx.state_max_bytes.insert(name.clone(), max_v);
+                        }
+                        Err(e) => ctx.report.push(
+                            "E01_EXPR_EVAL",
+                            &mloc,
                             format!("byte_pool max_bytes failed at upper bounds: {e}"),
                         ),
                     }
@@ -821,6 +997,41 @@ fn verify_rule1_buffers(ctx: &mut VerifyCtx<'_>) {
     let manifest = ctx.manifest;
     let env_max = EvalEnv { constants: &manifest.constants, vars: &ctx.vars_max, calib: &ctx.calib_max };
     let env_min = EvalEnv { constants: &manifest.constants, vars: &ctx.vars_min, calib: &ctx.calib_min };
+    // Minimum allocated buffer extent across all valid machine calibrations (vars at max, calib at min).
+    let env_min_alloc = EvalEnv { constants: &manifest.constants, vars: &ctx.vars_max, calib: &ctx.calib_min };
+    let derive_written = derive_written_buffers(manifest);
+
+    let max_tokens =
+        ctx.total_tokens_vars.first().and_then(|v| manifest.vars.get(*v)).map(|v| v.max).unwrap_or_else(|| {
+            manifest
+                .programs
+                .values()
+                .filter_map(|p| p.step)
+                .map(|s| match s.tokens_per_seq {
+                    TokensPerSeq::Fixed(k) => s.max_seqs.saturating_mul(k),
+                    TokensPerSeq::Var(_) => s.max_seqs.max(1),
+                })
+                .max()
+                .unwrap_or(1)
+        });
+    let max_seqs = ctx
+        .num_seqs_vars
+        .first()
+        .and_then(|v| manifest.vars.get(*v))
+        .map(|v| v.max)
+        .into_iter()
+        .chain(manifest.programs.values().filter_map(|p| p.step.map(|s| s.max_seqs)))
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let max_spec_k = manifest
+        .programs
+        .values()
+        .filter_map(|p| p.step.and_then(|s| s.tokens_per_seq.fixed()))
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let has_prefill = manifest.programs.values().any(|p| p.step.is_some_and(|s| s.tokens_per_seq.is_var()));
 
     for (name, buf) in &manifest.buffers {
         let loc = format!("buffers.{name}");
@@ -845,19 +1056,48 @@ fn verify_rule1_buffers(ctx: &mut VerifyCtx<'_>) {
                     );
                 }
                 if let Some(primary) = arena_spec {
-                    if primary.tier() != ArenaTier::HostPinned {
-                        ctx.report.push(
-                            "E01_OVERFLOW_ARENA",
-                            &loc,
-                            format!(
-                                "buffer with `overflow_arena` must have primary arena tier `host_pinned`, found `{}`",
-                                primary.tier()
-                            ),
-                        );
+                    match primary {
+                        Arena::HostPinned { respect_ram_budget: true, .. } => {}
+                        Arena::HostPinned { respect_ram_budget: false, .. } => {
+                            ctx.report.push(
+                                "E01_OVERFLOW_ARENA",
+                                &loc,
+                                format!(
+                                    "buffer `{name}` with `overflow_arena` requires primary `host_pinned` arena `{}` to set `respect_ram_budget: true`",
+                                    buf.arena
+                                ),
+                            );
+                        }
+                        other => {
+                            ctx.report.push(
+                                "E01_OVERFLOW_ARENA",
+                                &loc,
+                                format!(
+                                    "buffer with `overflow_arena` must have primary arena tier `host_pinned`, found `{}`",
+                                    other.tier()
+                                ),
+                            );
+                        }
                     }
                 }
             } else {
                 ctx.report.push("E01_UNKNOWN_ARENA", &loc, format!("unknown overflow_arena `{oa}`"));
+            }
+        }
+
+        if buf.reset_before_exec.is_some() {
+            if let Some(aspec) = arena_spec {
+                if aspec.tier() != ArenaTier::HostMapped {
+                    ctx.report.push(
+                        "E01_RESET_BEFORE_EXEC_ARENA",
+                        &loc,
+                        format!(
+                            "`reset_before_exec` is only supported on `host_mapped` buffers, found `{}` arena `{}`",
+                            aspec.tier(),
+                            buf.arena
+                        ),
+                    );
+                }
             }
         }
 
@@ -871,6 +1111,9 @@ fn verify_rule1_buffers(ctx: &mut VerifyCtx<'_>) {
 
         for dim in &buf.shape {
             ctx.used.mark_dim(dim, manifest);
+        }
+        if let Err(err) = resolve_buffer_bytes(buf, &env_min) {
+            ctx.report.push("E01_BUFFER_SIZE", &loc, format!("invalid shape or overflow at lower bounds: {err}"));
         }
         match resolve_buffer_bytes(buf, &env_max) {
             Ok(bytes) => {
@@ -893,7 +1136,7 @@ fn verify_rule1_buffers(ctx: &mut VerifyCtx<'_>) {
             }
         }
 
-        // Fill validation
+        // Fill validation (all 18 roles: kind, dtype, arena, rank & capacity at min/max)
         if let Some(fill) = buf.fill {
             let expected_kind = fill.expected_buffer_kind();
             if buf.kind != expected_kind {
@@ -914,6 +1157,13 @@ fn verify_rule1_buffers(ctx: &mut VerifyCtx<'_>) {
                     ),
                 );
             }
+            if arena_spec.is_some_and(|a| a.tier() == ArenaTier::NvmeDirect) || buf.overflow_arena.is_some() {
+                ctx.report.push(
+                    "E01_FILL_ARENA",
+                    &loc,
+                    format!("fill `{fill}` buffer `{name}` cannot reside in or overflow to `nvme_direct`"),
+                );
+            }
             if fill == Fill::StateCapacity {
                 let cap_state = buf.domain.as_ref().and_then(|d| d.capacity_of.as_deref());
                 if cap_state.is_none() {
@@ -924,17 +1174,25 @@ fn verify_rule1_buffers(ctx: &mut VerifyCtx<'_>) {
                     );
                 }
             }
-            if fill == Fill::Position {
-                verify_position_fill_shape(buf, manifest, &ctx.total_tokens_vars, &loc, &mut ctx.report);
-            }
-            if fill == Fill::NgramIds {
-                verify_ngram_ids_fill_shape(buf, manifest, &ctx.total_tokens_vars, &loc, &mut ctx.report);
-            }
+            verify_fill_shape(
+                fill,
+                buf,
+                manifest,
+                &ctx.total_tokens_vars,
+                max_tokens.max(1),
+                max_seqs,
+                max_spec_k,
+                has_prefill,
+                &env_min_alloc,
+                &env_max,
+                &loc,
+                &mut ctx.report,
+            );
         }
 
         // Domain validation
         if let Some(dom) = &buf.domain {
-            verify_buffer_domain(dom, manifest, &env_min, &env_max, &mut ctx.used, &loc, &mut ctx.report);
+            verify_buffer_domain(buf, dom, manifest, &env_min, &env_max, &mut ctx.used, &loc, &mut ctx.report);
         }
 
         // Bind validation
@@ -945,16 +1203,257 @@ fn verify_rule1_buffers(ctx: &mut VerifyCtx<'_>) {
                 format!("`bind` is only valid on `weight` or `source` buffers, found `{}`", buf.kind),
             );
         }
+        if buf.bind.is_empty() {
+            if buf.kind == BufferKind::Weight && !derive_written.contains(name.as_str()) {
+                ctx.report.push(
+                    "E01_UNBOUND_WEIGHT",
+                    &loc,
+                    format!(
+                        "weight buffer `{name}` has empty `bind: []` and is not written by any `derive: true` program"
+                    ),
+                );
+            } else if buf.kind == BufferKind::Source {
+                ctx.report.push(
+                    "E01_UNBOUND_WEIGHT",
+                    &loc,
+                    format!("source buffer `{name}` must declare non-empty `bind`"),
+                );
+            }
+        }
         for (bi, entry) in buf.bind.iter().enumerate() {
             verify_bind_entry(entry, &format!("{loc}.bind[{bi}]"), &mut ctx.report);
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn verify_fill_shape(
+    fill: Fill,
+    buf: &BufferSpec,
+    manifest: &Manifest,
+    total_tokens_vars: &[&str],
+    max_tokens: u64,
+    max_seqs: u64,
+    max_spec_k: u64,
+    has_prefill: bool,
+    env_min_alloc: &EvalEnv<'_>,
+    env_max: &EvalEnv<'_>,
+    loc: &str,
+    report: &mut VerifyReport,
+) {
+    let eval_1d_min_cap = |min_required: u64, role_label: &str, rep: &mut VerifyReport| {
+        if buf.shape.len() != 1 {
+            rep.push(
+                "E01_FILL_SHAPE",
+                loc,
+                format!("fill `{role_label}` requires a 1D shape (found {}D)", buf.shape.len()),
+            );
+            return;
+        }
+        if let Ok(lo) = buf.shape[0].eval(env_min_alloc) {
+            if lo < min_required {
+                rep.push(
+                    "E01_FILL_SHAPE",
+                    loc,
+                    format!(
+                        "fill `{role_label}` minimum allocated length ({lo}) is smaller than required capacity ({min_required})"
+                    ),
+                );
+            }
+        }
+        if let Ok(hi) = buf.shape[0].eval(env_max) {
+            if hi < min_required {
+                rep.push(
+                    "E01_FILL_SHAPE",
+                    loc,
+                    format!(
+                        "fill `{role_label}` maximum allocated length ({hi}) is smaller than required capacity ({min_required})"
+                    ),
+                );
+            }
+        }
+    };
+
+    match fill {
+        Fill::InputTokens => {
+            let min_req = if has_prefill { max_tokens } else { max_seqs };
+            eval_1d_min_cap(min_req, "input_tokens", report);
+        }
+        Fill::Position => {
+            verify_position_fill_shape(
+                buf,
+                manifest,
+                total_tokens_vars,
+                max_tokens,
+                env_min_alloc,
+                env_max,
+                loc,
+                report,
+            );
+        }
+        Fill::Valid => {
+            eval_1d_min_cap(max_tokens, "valid", report);
+        }
+        Fill::Slot => {
+            eval_1d_min_cap(max_seqs, "slot", report);
+        }
+        Fill::SeqLen => {
+            eval_1d_min_cap(max_seqs, "seq_len", report);
+        }
+        Fill::CuSeqlens => {
+            eval_1d_min_cap(max_seqs.saturating_add(1), "cu_seqlens", report);
+        }
+        Fill::Temperature => {
+            eval_1d_min_cap(max_seqs, "temperature", report);
+        }
+        Fill::TopK => {
+            eval_1d_min_cap(max_seqs, "top_k", report);
+        }
+        Fill::TopP => {
+            eval_1d_min_cap(max_seqs, "top_p", report);
+        }
+        Fill::MinP => {
+            eval_1d_min_cap(max_seqs, "min_p", report);
+        }
+        Fill::Seed => {
+            eval_1d_min_cap(max_seqs, "seed", report);
+        }
+        Fill::StateCapacity => {
+            eval_1d_min_cap(1, "state_capacity", report);
+        }
+        Fill::OffloadPolicy => {
+            eval_1d_min_cap(2, "offload_policy", report);
+        }
+        Fill::AcceptedCount => {
+            eval_1d_min_cap(max_seqs, "accepted_count", report);
+        }
+        Fill::OutputTokens => {
+            match buf.shape.as_slice() {
+                [d0] => {
+                    let min_req = max_seqs.saturating_mul(max_spec_k).max(1);
+                    if let Ok(lo) = d0.eval(env_min_alloc) {
+                        if lo < min_req {
+                            report.push(
+                            "E01_FILL_SHAPE",
+                            loc,
+                            format!(
+                                "1D fill `output_tokens` minimum length ({lo}) is smaller than max_seqs*max_tokens_per_seq ({min_req})"
+                            ),
+                        );
+                        }
+                    }
+                    if let Ok(hi) = d0.eval(env_max) {
+                        if hi < min_req {
+                            report.push(
+                            "E01_FILL_SHAPE",
+                            loc,
+                            format!(
+                                "1D fill `output_tokens` length ({hi}) is smaller than max_seqs*max_tokens_per_seq ({min_req})"
+                            ),
+                        );
+                        }
+                    }
+                }
+                [d0, d1] => {
+                    for (tag, env) in [("minimum", env_min_alloc), ("maximum", env_max)] {
+                        if let Ok(s) = d0.eval(env) {
+                            if s < max_seqs {
+                                report.push(
+                                "E01_FILL_SHAPE",
+                                loc,
+                                format!("2D fill `output_tokens` axis 0 {tag} ({s}) is smaller than max_seqs ({max_seqs})"),
+                            );
+                            }
+                        }
+                        if let Ok(k) = d1.eval(env) {
+                            if k < max_spec_k {
+                                report.push(
+                                "E01_FILL_SHAPE",
+                                loc,
+                                format!(
+                                    "2D fill `output_tokens` axis 1 {tag} ({k}) is smaller than max tokens_per_seq ({max_spec_k})"
+                                ),
+                            );
+                            }
+                        }
+                    }
+                }
+                _ => report.push(
+                    "E01_FILL_SHAPE",
+                    loc,
+                    format!("fill `output_tokens` requires a 1D or 2D shape (found {}D)", buf.shape.len()),
+                ),
+            }
+        }
+        Fill::Logits => {
+            if buf.shape.is_empty() || buf.shape.len() > 2 {
+                report.push(
+                    "E01_FILL_SHAPE",
+                    loc,
+                    format!(
+                        "fill `logits` requires a 1D `[VOCAB]` or 2D `[rows, VOCAB]` shape (found {}D)",
+                        buf.shape.len()
+                    ),
+                );
+                return;
+            }
+            let last_dim = buf.shape.last().expect("checked non-empty");
+            if let Dim::Ident(id) = last_dim {
+                if manifest.vars.contains_key(id) {
+                    report.push(
+                        "E01_FILL_SHAPE",
+                        loc,
+                        format!("fill `logits` last dimension (`VOCAB`) cannot be dynamic var `{id}`"),
+                    );
+                }
+            }
+            for (tag, env) in [("minimum", env_min_alloc), ("maximum", env_max)] {
+                if let Ok(v) = last_dim.eval(env) {
+                    if v == 0 {
+                        report.push("E01_FILL_SHAPE", loc, format!("fill `logits` {tag} vocab size must be >= 1"));
+                    }
+                }
+                if buf.shape.len() == 2 {
+                    if let Ok(rows) = buf.shape[0].eval(env) {
+                        if rows == 0 {
+                            report.push("E01_FILL_SHAPE", loc, format!("2D fill `logits` {tag} rows must be >= 1"));
+                        }
+                    }
+                }
+            }
+        }
+        Fill::NgramIds => {
+            verify_ngram_ids_fill_shape(
+                buf,
+                manifest,
+                total_tokens_vars,
+                max_tokens,
+                env_min_alloc,
+                env_max,
+                loc,
+                report,
+            );
+        }
+        Fill::CacheSlotOwner => {
+            if buf.shape.is_empty() || buf.shape.len() > 2 {
+                report.push(
+                    "E01_FILL_SHAPE",
+                    loc,
+                    format!("fill `cache_slot_owner` requires a 1D or 2D shape (found {}D)", buf.shape.len()),
+                );
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn verify_position_fill_shape(
     buf: &BufferSpec,
     manifest: &Manifest,
     total_tokens_vars: &[&str],
+    max_tokens: u64,
+    env_min_alloc: &EvalEnv<'_>,
+    env_max: &EvalEnv<'_>,
     loc: &str,
     report: &mut VerifyReport,
 ) {
@@ -969,28 +1468,51 @@ fn verify_position_fill_shape(
         );
         return;
     }
-    if buf.shape.len() == 2 {
-        // Axis 0 MUST be a static constant W >= 1 (never a dynamic var or calib).
-        let axis0_is_const = match &buf.shape[0] {
-            Dim::Const(w) => *w >= 1,
-            Dim::Ident(id) => manifest.constants.get(id).and_then(|c| c.as_u64()).is_some_and(|w| w >= 1),
-            Dim::Calib { .. } => false,
+    if buf.shape.len() == 1 {
+        if let Dim::Ident(id) = &buf.shape[0] {
+            if manifest.vars.contains_key(id) && !total_tokens_vars.contains(&id.as_str()) {
+                report.push(
+                    "E01_FILL_SHAPE",
+                    loc,
+                    format!("1D fill `position` var `{id}` must have role `total_tokens`"),
+                );
+            }
+        }
+        for (tag, env) in [("minimum", env_min_alloc), ("maximum", env_max)] {
+            if let Ok(n) = buf.shape[0].eval(env) {
+                if n < max_tokens {
+                    report.push(
+                        "E01_FILL_SHAPE",
+                        loc,
+                        format!(
+                            "1D fill `position` {tag} length ({n}) is smaller than total_tokens max ({max_tokens})"
+                        ),
+                    );
+                }
+            }
+        }
+    } else {
+        // Axis 0 MUST be a static constant W >= 2 (use 1D `[total_tokens]` for single-axis positions).
+        let axis0_val = match &buf.shape[0] {
+            Dim::Const(w) => Some(*w),
+            Dim::Ident(id) => manifest.constants.get(id).and_then(|c| c.as_u64()),
+            Dim::Calib { .. } => None,
         };
-        if !axis0_is_const {
+        if !axis0_val.is_some_and(|w| w >= 2) {
             report.push(
                 "E01_FILL_SHAPE",
                 loc,
-                "2D fill `position` must have shape `[W, total_tokens]` where axis 0 is a constant `W >= 1`",
+                "2D fill `position` must have shape `[W, total_tokens]` where axis 0 is a static constant `W >= 2`",
             );
         }
-        // Axis 1 MUST match the `total_tokens` var or a static constant count >= 1.
+        // Axis 1 MUST match the `total_tokens` var or a static constant count >= max_tokens.
         let axis1_ok = match &buf.shape[1] {
-            Dim::Const(n) => *n >= 1,
+            Dim::Const(n) => *n >= max_tokens,
             Dim::Ident(id) => {
                 if manifest.vars.contains_key(id) {
                     total_tokens_vars.contains(&id.as_str())
                 } else {
-                    manifest.constants.get(id).and_then(|c| c.as_u64()).is_some_and(|n| n >= 1)
+                    manifest.constants.get(id).and_then(|c| c.as_u64()).is_some_and(|n| n >= max_tokens)
                 }
             }
             Dim::Calib { .. } => false,
@@ -999,16 +1521,22 @@ fn verify_position_fill_shape(
             report.push(
                 "E01_FILL_SHAPE",
                 loc,
-                "2D fill `position` must have shape `[W, total_tokens]` where axis 1 matches the `total_tokens` var or a static count",
+                format!(
+                    "2D fill `position` must have shape `[W, total_tokens]` where axis 1 matches the `total_tokens` var or a static count >= {max_tokens}"
+                ),
             );
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_ngram_ids_fill_shape(
     buf: &BufferSpec,
     manifest: &Manifest,
     total_tokens_vars: &[&str],
+    max_tokens: u64,
+    env_min_alloc: &EvalEnv<'_>,
+    env_max: &EvalEnv<'_>,
     loc: &str,
     report: &mut VerifyReport,
 ) {
@@ -1023,20 +1551,6 @@ fn verify_ngram_ids_fill_shape(
         );
         return;
     }
-
-    let max_tokens =
-        total_tokens_vars.first().and_then(|v| manifest.vars.get(*v)).map(|v| v.max).unwrap_or_else(|| {
-            manifest
-                .programs
-                .values()
-                .filter_map(|p| p.step)
-                .map(|s| match s.tokens_per_seq {
-                    TokensPerSeq::Fixed(k) => s.max_seqs.saturating_mul(k),
-                    TokensPerSeq::Var(_) => 2,
-                })
-                .max()
-                .unwrap_or(1)
-        });
 
     let dim_is_pos_const = |dim: &Dim| -> Option<u64> {
         match dim {
@@ -1090,10 +1604,23 @@ fn verify_ngram_ids_fill_shape(
                 "2D fill `ngram_ids` must have shape `[total_tokens, N]` where axis 1 is a static constant `N >= 1`",
             );
         }
+        for env in [env_min_alloc, env_max] {
+            if let Ok(rows) = buf.shape[0].eval(env) {
+                if rows < max_tokens {
+                    report.push(
+                        "E01_FILL_SHAPE",
+                        loc,
+                        format!("2D fill `ngram_ids` rows ({rows}) is smaller than total_tokens max ({max_tokens})"),
+                    );
+                }
+            }
+        }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_buffer_domain(
+    buf: &BufferSpec,
     dom: &Domain,
     manifest: &Manifest,
     env_min: &EvalEnv<'_>,
@@ -1103,6 +1630,13 @@ fn verify_buffer_domain(
     report: &mut VerifyReport,
 ) {
     if let Some(st_name) = &dom.capacity_of {
+        if buf.fill != Some(Fill::StateCapacity) {
+            report.push(
+                "E01_DOMAIN_CAPACITY_OF",
+                loc,
+                format!("domain.capacity_of (`{st_name}`) is only valid on buffers with `fill: \"state_capacity\"`"),
+            );
+        }
         if manifest.states.contains_key(st_name) {
             used.states.insert(st_name.clone());
         } else {
@@ -1110,6 +1644,13 @@ fn verify_buffer_domain(
         }
     }
     if let Some(target) = &dom.index_into {
+        if !buf.dtype.is_integer() {
+            report.push(
+                "E01_DOMAIN_DTYPE",
+                loc,
+                format!("domain.index_into requires an integer buffer dtype, found `{}`", buf.dtype),
+            );
+        }
         if manifest.buffers.contains_key(target) {
             used.buffers.insert(target.clone());
         } else if manifest.states.contains_key(target) {
@@ -1121,34 +1662,46 @@ fn verify_buffer_domain(
     if let Some(0) = dom.stride {
         report.push("E01_DOMAIN_STRIDE", loc, "domain.stride must be >= 1");
     }
-    let eval_bound = |b: &Bound, env: &EvalEnv<'_>, used: &mut UsageTracker, rep: &mut VerifyReport| -> Option<f64> {
-        match b {
-            Bound::Int(v) => Some(*v as f64),
-            Bound::Float(v) => {
-                if !v.is_finite() {
-                    rep.push("E01_DOMAIN_BOUND", loc, "domain bound must be finite");
-                    None
-                } else {
-                    Some(*v)
-                }
+
+    let mark_bound = |b: &Bound, used: &mut UsageTracker| {
+        if let Bound::Expr(e) = b {
+            used.mark_expr(e, manifest);
+        }
+    };
+    if let Some(b) = &dom.min {
+        mark_bound(b, used);
+    }
+    if let Some(b) = &dom.max {
+        mark_bound(b, used);
+    }
+
+    let eval_bound = |b: &Bound, env: &EvalEnv<'_>, tag: &str, rep: &mut VerifyReport| -> Option<ConstValue> {
+        match b.eval(env) {
+            Ok(ConstValue::Float(v)) if !v.is_finite() => {
+                rep.push("E01_DOMAIN_BOUND", loc, format!("domain {tag} bound must be finite"));
+                None
             }
-            Bound::Expr(e) => {
-                used.mark_expr(e, manifest);
-                match e.eval(env) {
-                    Ok(v) => Some(v as f64),
-                    Err(err) => {
-                        rep.push("E01_DOMAIN_BOUND", loc, format!("domain bound expr error: {err}"));
-                        None
-                    }
-                }
+            Ok(val) => Some(val),
+            Err(err) => {
+                rep.push("E01_DOMAIN_BOUND", loc, format!("domain {tag} bound expr error: {err}"));
+                None
             }
         }
     };
-    let lo = dom.min.as_ref().and_then(|b| eval_bound(b, env_min, used, report));
-    let hi = dom.max.as_ref().and_then(|b| eval_bound(b, env_max, used, report));
-    if let (Some(l), Some(h)) = (lo, hi) {
-        if l > h {
-            report.push("E01_DOMAIN_RANGE", loc, format!("domain min ({l}) exceeds max ({h})"));
+
+    let lo_min = dom.min.as_ref().and_then(|b| eval_bound(b, env_min, "min (lower)", report));
+    let lo_max = dom.min.as_ref().and_then(|b| eval_bound(b, env_max, "min (upper)", report));
+    let hi_min = dom.max.as_ref().and_then(|b| eval_bound(b, env_min, "max (lower)", report));
+    let hi_max = dom.max.as_ref().and_then(|b| eval_bound(b, env_max, "max (upper)", report));
+
+    if let (Some(l), Some(h)) = (lo_min, hi_min) {
+        if l.cmp_num(h) == Some(std::cmp::Ordering::Greater) {
+            report.push("E01_DOMAIN_RANGE", loc, format!("domain min ({l}) exceeds max ({h}) at lower bounds"));
+        }
+    }
+    if let (Some(l), Some(h)) = (lo_max, hi_max) {
+        if l.cmp_num(h) == Some(std::cmp::Ordering::Greater) {
+            report.push("E01_DOMAIN_RANGE", loc, format!("domain min ({l}) exceeds max ({h}) at upper bounds"));
         }
     }
 }
@@ -1194,8 +1747,8 @@ fn verify_bind_entry(entry: &BindEntry, loc: &str, report: &mut VerifyReport) {
 fn verify_rule1_modules(ctx: &mut VerifyCtx<'_>) {
     for (name, mspec) in &ctx.manifest.modules {
         let loc = format!("modules.{name}");
-        if mspec.source.trim().is_empty() {
-            ctx.report.push("E01_MODULE_SOURCE", &loc, "module source must not be empty");
+        if let Err(msg) = validate_relative_artifact_path(&mspec.source) {
+            ctx.report.push("E01_MODULE_SOURCE", &loc, msg);
         }
         if !is_valid_sha256_hex(&mspec.sha256) {
             ctx.report.push(
@@ -1220,7 +1773,7 @@ fn verify_rule1_modules(ctx: &mut VerifyCtx<'_>) {
 
 fn verify_rule1_and_2_ops(ctx: &mut VerifyCtx<'_>) {
     let manifest = ctx.manifest;
-    let max_shared_mem = effective_max_shared_mem(ctx.machine);
+    let (max_shared_mem, unrecognized_sm) = effective_max_shared_mem(ctx.machine);
     let env_max = EvalEnv { constants: &manifest.constants, vars: &ctx.vars_max, calib: &ctx.calib_max };
     let env_min = EvalEnv { constants: &manifest.constants, vars: &ctx.vars_min, calib: &ctx.calib_min };
 
@@ -1248,14 +1801,28 @@ fn verify_rule1_and_2_ops(ctx: &mut VerifyCtx<'_>) {
         for (sname, sspec) in &op.scratch {
             let sloc = format!("{loc}.scratch.{sname}");
             if let Some(a) = &sspec.arena {
-                if manifest.arenas.contains_key(a) {
+                if let Some(aspec) = manifest.arenas.get(a) {
                     ctx.used.arenas.insert(a.clone());
+                    if aspec.tier() == ArenaTier::NvmeDirect {
+                        ctx.report.push(
+                            "E02_ARENA_ISOLATION",
+                            &sloc,
+                            format!("op scratch `{sname}` cannot reside in `nvme_direct` arena `{a}`"),
+                        );
+                    }
                 } else {
                     ctx.report.push("E01_UNKNOWN_ARENA", &sloc, format!("unknown scratch arena `{a}`"));
                 }
             }
             for dim in &sspec.shape {
                 ctx.used.mark_dim(dim, manifest);
+            }
+            if let Err(err) = resolve_scratch_bytes(sspec, &env_min) {
+                ctx.report.push(
+                    "E01_SCRATCH_SIZE",
+                    &sloc,
+                    format!("invalid scratch shape or overflow at lower bounds: {err}"),
+                );
             }
             if let Err(err) = resolve_scratch_bytes(sspec, &env_max) {
                 ctx.report.push(
@@ -1279,8 +1846,11 @@ fn verify_rule1_and_2_ops(ctx: &mut VerifyCtx<'_>) {
                 op,
                 launch,
                 max_shared_mem,
-                &env_min,
-                &env_max,
+                unrecognized_sm,
+                &ctx.vars_min,
+                &ctx.vars_max,
+                &ctx.calib_min,
+                &ctx.calib_max,
                 &loc,
                 &lloc,
                 &mut ctx.used,
@@ -1308,8 +1878,11 @@ fn verify_op_launch(
     op: &OpSpec,
     launch: &Launch,
     max_shared_mem: u64,
-    env_min: &EvalEnv<'_>,
-    env_max: &EvalEnv<'_>,
+    unrecognized_sm: Option<&str>,
+    vars_min_base: &BTreeMap<String, u64>,
+    vars_max_base: &BTreeMap<String, u64>,
+    calib_min: &BTreeMap<String, ConstValue>,
+    calib_max: &BTreeMap<String, ConstValue>,
     op_loc: &str,
     lloc: &str,
     used: &mut UsageTracker,
@@ -1337,9 +1910,14 @@ fn verify_op_launch(
         }
     }
 
+    let mut narrowed_min = vars_min_base.clone();
+    let mut narrowed_max = vars_max_base.clone();
     if let Some(w) = when_opt {
         if let Some(vspec) = manifest.vars.get(&w.var) {
             used.vars.insert(w.var.clone());
+            if let Some(0) = w.max {
+                report.push("E01_WHEN_RANGE", lloc, format!("when.max on var `{}` must be >= 1", w.var));
+            }
             if let (Some(lo), Some(hi)) = (w.min, w.max) {
                 if lo > hi {
                     report.push("E01_WHEN_RANGE", lloc, format!("when.min ({lo}) > when.max ({hi})"));
@@ -1354,19 +1932,41 @@ fn verify_op_launch(
                     );
                 }
             }
+            let eff_lo = w.min.unwrap_or(1).max(1);
+            let eff_hi = w.max.unwrap_or(vspec.max).min(vspec.max);
+            if eff_lo <= eff_hi && eff_lo <= vspec.max {
+                narrowed_min.insert(w.var.clone(), eff_lo);
+                narrowed_max.insert(w.var.clone(), eff_hi);
+            }
         } else {
             report.push("E01_UNKNOWN_VAR", lloc, format!("when references unknown var `{}`", w.var));
         }
     }
 
-    let is_builtin = match launch {
+    let env_min = EvalEnv { constants: &manifest.constants, vars: &narrowed_min, calib: calib_min };
+    let env_max = EvalEnv { constants: &manifest.constants, vars: &narrowed_max, calib: calib_max };
+
+    let (is_builtin, module_target) = match launch {
         Launch::Module(m) => {
-            verify_module_launch(manifest, op, m, max_shared_mem, env_min, env_max, op_loc, lloc, used, report);
-            false
+            let tgt = manifest.modules.get(&m.module).map(|ms| ms.target);
+            verify_module_launch(
+                manifest,
+                op,
+                m,
+                max_shared_mem,
+                unrecognized_sm,
+                &env_min,
+                &env_max,
+                op_loc,
+                lloc,
+                used,
+                report,
+            );
+            (false, tgt)
         }
         Launch::Builtin(b) => {
-            verify_builtin_launch(manifest, op, b, lloc, report);
-            true
+            verify_builtin_launch(manifest, op, b, &env_min, &env_max, lloc, report);
+            (true, None)
         }
     };
 
@@ -1378,12 +1978,154 @@ fn verify_op_launch(
             lparams_opt,
             largs,
             is_builtin,
-            env_max,
+            module_target,
+            &env_min,
+            &env_max,
             lloc,
             used,
             used_scratches,
             report,
         );
+    } else if let Some(lp) = lparams_opt {
+        // Symmetric `ml.args: None, ml.params: Some` check:
+        // When `args` is omitted, runtime forwards `op.params` 1:1 into the launch ABI, so
+        // `op.params` and `ml.params` must match exactly in arity and per-slot ABI width/type.
+        if op.params.len() != lp.len() {
+            report.push(
+                "E01_LAUNCH_ARITY",
+                lloc,
+                format!(
+                    "launch omits `args` (forwarding {} op params) but declares {} launch params",
+                    op.params.len(),
+                    lp.len()
+                ),
+            );
+        }
+        for (pi, (op_p, lp_p)) in op.params.iter().zip(lp.iter()).enumerate() {
+            verify_param_to_launch_param(manifest, op_p, lp_p, true, &format!("{lloc}.params[{pi}]"), report);
+        }
+    }
+}
+
+fn scalar_param_widening_compat(src: ScalarType, dst: ScalarType, exact_width: bool) -> bool {
+    if exact_width && src.bytes() != dst.bytes() {
+        return false;
+    }
+    if src == dst {
+        return true;
+    }
+    if exact_width {
+        return false;
+    }
+    matches!(
+        (src, dst),
+        (ScalarType::U8, ScalarType::U32 | ScalarType::I32 | ScalarType::U64 | ScalarType::I64)
+            | (ScalarType::I8, ScalarType::I32 | ScalarType::I64)
+            | (ScalarType::U32, ScalarType::U64 | ScalarType::I64)
+            | (ScalarType::I32, ScalarType::I64)
+    )
+}
+
+fn verify_param_to_launch_param(
+    manifest: &Manifest,
+    op_param: &ParamType,
+    launch_param: &ParamType,
+    exact_width: bool,
+    loc: &str,
+    report: &mut VerifyReport,
+) {
+    match (op_param, launch_param) {
+        (
+            ParamType::Buf { dir: op_dir, dtype: op_dt, arena: op_arena },
+            ParamType::Buf { dir: lp_dir, dtype: lp_dt, arena: lp_arena },
+        ) => {
+            if op_dt != lp_dt {
+                report.push(
+                    "E01_LAUNCH_ARG_TYPE",
+                    loc,
+                    format!("op param buffer<{op_dt}> is incompatible with launch param buffer<{lp_dt}>"),
+                );
+            }
+            if matches!(lp_dir, Dir::Out | Dir::InOut) && *op_dir == Dir::In {
+                report.push(
+                    "E01_LAUNCH_ARG_TYPE",
+                    loc,
+                    format!("read-only `in` op param cannot bind to writable `{lp_dir}` launch param"),
+                );
+            }
+            if let (Some(oa), Some(la)) = (op_arena.as_deref(), lp_arena.as_deref()) {
+                if manifest.arenas.contains_key(oa) && !arena_matches_constraint(manifest, oa, la) {
+                    report.push(
+                        "E02_ARENA_MISMATCH",
+                        loc,
+                        format!("op param arena `@{oa}` does not satisfy launch param constraint `@{la}`"),
+                    );
+                } else if let (Some(ot), Some(lt)) = (parse_arena_tier_name(oa), parse_arena_tier_name(la)) {
+                    if ot != lt {
+                        report.push(
+                            "E02_ARENA_MISMATCH",
+                            loc,
+                            format!("op param tier `@{oa}` does not match launch param tier `@{la}`"),
+                        );
+                    }
+                }
+            }
+        }
+        (ParamType::State { dir: op_dir, arena: op_arena }, ParamType::State { dir: lp_dir, arena: lp_arena }) => {
+            if matches!(lp_dir, Dir::Out | Dir::InOut) && *op_dir == Dir::In {
+                report.push(
+                    "E01_LAUNCH_ARG_TYPE",
+                    loc,
+                    format!("read-only `in` state param cannot bind to writable `{lp_dir}` launch param"),
+                );
+            }
+            if let (Some(oa), Some(la)) = (op_arena.as_deref(), lp_arena.as_deref()) {
+                if manifest.arenas.contains_key(oa) && !arena_matches_constraint(manifest, oa, la) {
+                    report.push(
+                        "E02_ARENA_MISMATCH",
+                        loc,
+                        format!("op state param arena `@{oa}` does not satisfy launch param constraint `@{la}`"),
+                    );
+                } else if let (Some(ot), Some(lt)) = (parse_arena_tier_name(oa), parse_arena_tier_name(la)) {
+                    if ot != lt {
+                        report.push(
+                            "E02_ARENA_MISMATCH",
+                            loc,
+                            format!("op state param tier `@{oa}` does not match launch param tier `@{la}`"),
+                        );
+                    }
+                }
+            }
+        }
+        (ParamType::Scalar(op_st), ParamType::Scalar(lp_st)) => {
+            if !scalar_param_widening_compat(*op_st, *lp_st, exact_width) {
+                report.push(
+                    "E01_LAUNCH_ARG_TYPE",
+                    loc,
+                    format!(
+                        "op scalar param `{op_st}` ({}B) is incompatible with launch param `{lp_st}` ({}B)",
+                        op_st.bytes(),
+                        lp_st.bytes()
+                    ),
+                );
+            }
+        }
+        (ParamType::Bytes(a), ParamType::Bytes(b)) => {
+            if a != b {
+                report.push(
+                    "E01_LAUNCH_ARG_TYPE",
+                    loc,
+                    format!("op param `bytes<{a}>` does not match launch param `bytes<{b}>`"),
+                );
+            }
+        }
+        _ => {
+            report.push(
+                "E01_LAUNCH_ARG_TYPE",
+                loc,
+                format!("op param `{op_param}` is incompatible with launch param `{launch_param}`"),
+            );
+        }
     }
 }
 
@@ -1393,6 +2135,7 @@ fn verify_module_launch(
     op: &OpSpec,
     m: &ModuleLaunch,
     max_shared_mem: u64,
+    unrecognized_sm: Option<&str>,
     env_min: &EvalEnv<'_>,
     env_max: &EvalEnv<'_>,
     op_loc: &str,
@@ -1418,8 +2161,16 @@ fn verify_module_launch(
                     let limits = [MAX_GRID_X, MAX_GRID_YZ, MAX_GRID_YZ];
                     for (axis, (gexpr, &lim)) in grid.iter().zip(&limits).enumerate() {
                         used.mark_expr(gexpr, manifest);
-                        if let Err(e) = gexpr.eval(env_min) {
-                            report.push("E01_GRID_EVAL", lloc, format!("grid[{axis}] failed at lower bounds: {e}"));
+                        match gexpr.eval(env_min) {
+                            Ok(v) if v == 0 || v > lim => report.push(
+                                "E01_GRID_LIMIT",
+                                lloc,
+                                format!("grid[{axis}] lower bound {v} outside [1, {lim}]"),
+                            ),
+                            Ok(_) => {}
+                            Err(e) => {
+                                report.push("E01_GRID_EVAL", lloc, format!("grid[{axis}] failed at lower bounds: {e}"))
+                            }
                         }
                         match gexpr.eval(env_max) {
                             Ok(v) if v == 0 || v > lim => report.push(
@@ -1465,11 +2216,16 @@ fn verify_module_launch(
                     report.push("E01_SMEM_EVAL", lloc, format!("shared_mem failed at lower bounds: {e}"));
                 }
                 match smem.eval(env_max) {
-                    Ok(v) if v > max_shared_mem => report.push(
-                        "E01_SMEM_LIMIT",
-                        lloc,
-                        format!("shared_mem upper bound {v} exceeds hardware cap {max_shared_mem}"),
-                    ),
+                    Ok(v) if v > max_shared_mem => {
+                        let msg = if let Some(sm) = unrecognized_sm {
+                            format!(
+                                "shared_mem upper bound {v} exceeds conservative 48 KiB fallback cap ({max_shared_mem}) for unrecognized SM `{sm}`; set `gpu.max_shared_mem_bytes` in `machine.toml` (via `kern-edge calibrate`)"
+                            )
+                        } else {
+                            format!("shared_mem upper bound {v} exceeds hardware cap {max_shared_mem}")
+                        };
+                        report.push("E01_SMEM_LIMIT", lloc, msg);
+                    }
                     Ok(_) => {}
                     Err(e) => report.push("E01_SMEM_OVERFLOW", lloc, format!("shared_mem failed at upper bounds: {e}")),
                 }
@@ -1481,6 +2237,15 @@ fn verify_module_launch(
                             "E02_ARENA_ISOLATION",
                             format!("{op_loc}.params[{pi}]"),
                             format!("GPU target module `{}` cannot access nvme_direct arena `@{a}`", m.module),
+                        );
+                    } else if arena_is_unpinned_host(manifest, a) {
+                        report.push(
+                            "E02_ARENA_ISOLATION",
+                            format!("{op_loc}.params[{pi}]"),
+                            format!(
+                                "GPU target module `{}` cannot access unpinned `pin_strategy: \"none\"` arena `@{a}`",
+                                m.module
+                            ),
                         );
                     }
                 }
@@ -1522,21 +2287,220 @@ fn verify_module_launch(
     }
 }
 
-fn verify_builtin_launch(manifest: &Manifest, op: &OpSpec, b: &BuiltinLaunch, lloc: &str, report: &mut VerifyReport) {
+fn verify_extern_ptr_arg(
+    op: &OpSpec,
+    arg: &LaunchArg,
+    expected_dtype: Option<DType>,
+    must_be_writable: bool,
+    role: &str,
+    entry: &str,
+    loc: &str,
+    report: &mut VerifyReport,
+) {
+    match arg {
+        LaunchArg::Param { param: pidx } => {
+            let Some(p) = op.params.get(*pidx) else {
+                // OOB reported in verify_launch_args.
+                return;
+            };
+            match p {
+                ParamType::Buf { dir, dtype, .. } => {
+                    if must_be_writable && *dir == Dir::In {
+                        report.push(
+                            "E01_EXTERN_ARG_TYPE",
+                            loc,
+                            format!("`{entry}` {role} param {pidx} must be `out` or `inout` (not `in`)"),
+                        );
+                    }
+                    if let Some(exp) = expected_dtype {
+                        if *dtype != exp {
+                            report.push(
+                                "E01_EXTERN_ARG_TYPE",
+                                loc,
+                                format!("`{entry}` {role} param {pidx} requires buffer<{exp}>, found buffer<{dtype}>"),
+                            );
+                        }
+                    }
+                }
+                ParamType::State { dir, .. } => {
+                    if must_be_writable && *dir == Dir::In {
+                        report.push(
+                            "E01_EXTERN_ARG_TYPE",
+                            loc,
+                            format!("`{entry}` {role} state param {pidx} must be `out` or `inout` (not `in`)"),
+                        );
+                    }
+                }
+                other => {
+                    report.push(
+                        "E01_EXTERN_ARG_TYPE",
+                        loc,
+                        format!("`{entry}` {role} param {pidx} must be a buffer/state pointer, found `{other}`"),
+                    );
+                }
+            }
+        }
+        LaunchArg::Scratch { scratch } => {
+            if let Some(sspec) = op.scratch.get(scratch) {
+                if let Some(exp) = expected_dtype {
+                    if sspec.dtype != exp {
+                        report.push(
+                            "E01_EXTERN_ARG_TYPE",
+                            loc,
+                            format!(
+                                "`{entry}` {role} scratch `{scratch}` has dtype `{}`, expected `{exp}`",
+                                sspec.dtype
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        other => {
+            report.push(
+                "E01_EXTERN_ARG_TYPE",
+                loc,
+                format!("`{entry}` {role} must be a buffer/state/scratch pointer, found `{other:?}`"),
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_extern_uint_arg(
+    manifest: &Manifest,
+    op: &OpSpec,
+    arg: &LaunchArg,
+    role: &str,
+    entry: &str,
+    env_min: &EvalEnv<'_>,
+    env_max: &EvalEnv<'_>,
+    loc: &str,
+    report: &mut VerifyReport,
+) -> Option<u64> {
+    match arg {
+        LaunchArg::Param { param: pidx } => {
+            if let Some(p) = op.params.get(*pidx) {
+                match p {
+                    ParamType::Scalar(
+                        ScalarType::I32
+                        | ScalarType::U32
+                        | ScalarType::I64
+                        | ScalarType::U64
+                        | ScalarType::U8
+                        | ScalarType::I8,
+                    ) => {}
+                    other => report.push(
+                        "E01_EXTERN_ARG_TYPE",
+                        loc,
+                        format!("`{entry}` {role} param {pidx} must be an integer scalar, found `{other}`"),
+                    ),
+                }
+            }
+            None
+        }
+        LaunchArg::U64 { u64: v } => Some(*v),
+        LaunchArg::U32 { u32: v } => Some(*v as u64),
+        LaunchArg::U8 { u8: v } => Some(*v as u64),
+        LaunchArg::I64 { i64: v } => {
+            if *v < 0 {
+                report.push("E01_EXTERN_ARG_TYPE", loc, format!("`{entry}` {role} must be >= 0 (found {v})"));
+                None
+            } else {
+                Some(*v as u64)
+            }
+        }
+        LaunchArg::I32 { i32: v } => {
+            if *v < 0 {
+                report.push("E01_EXTERN_ARG_TYPE", loc, format!("`{entry}` {role} must be >= 0 (found {v})"));
+                None
+            } else {
+                Some(*v as u64)
+            }
+        }
+        LaunchArg::I8 { i8: v } => {
+            if *v < 0 {
+                report.push("E01_EXTERN_ARG_TYPE", loc, format!("`{entry}` {role} must be >= 0 (found {v})"));
+                None
+            } else {
+                Some(*v as u64)
+            }
+        }
+        LaunchArg::Var { .. } => None,
+        LaunchArg::Constant { constant } => {
+            if let Some(val) = manifest.constants.get(constant) {
+                match val.as_u64() {
+                    Some(v) => Some(v),
+                    None => {
+                        report.push(
+                            "E01_EXTERN_ARG_TYPE",
+                            loc,
+                            format!("`{entry}` {role} constant `{constant}` must be a non-negative integer"),
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        }
+        LaunchArg::Calib { calib } => {
+            if let Some(cspec) = manifest.calib.get(calib) {
+                if cspec.dtype == CalibDType::F32 || cspec.min.as_u64().is_none() {
+                    report.push(
+                        "E01_EXTERN_ARG_TYPE",
+                        loc,
+                        format!("`{entry}` {role} calib `{calib}` must be a non-negative integer"),
+                    );
+                }
+            }
+            None
+        }
+        LaunchArg::Expr { expr } => {
+            let min_v = expr.eval(env_min).ok();
+            let max_v = expr.eval(env_max).ok();
+            if min_v.is_some() && min_v == max_v {
+                min_v
+            } else {
+                None
+            }
+        }
+        other => {
+            report.push(
+                "E01_EXTERN_ARG_TYPE",
+                loc,
+                format!("`{entry}` {role} must be a non-negative integer scalar, found `{other:?}`"),
+            );
+            None
+        }
+    }
+}
+
+fn verify_builtin_launch(
+    manifest: &Manifest,
+    op: &OpSpec,
+    b: &BuiltinLaunch,
+    env_min: &EvalEnv<'_>,
+    env_max: &EvalEnv<'_>,
+    lloc: &str,
+    report: &mut VerifyReport,
+) {
+    let default_args: Vec<LaunchArg>;
+    let largs: &[LaunchArg] = match &b.args {
+        Some(a) => a.as_slice(),
+        None => {
+            default_args = (0..op.params.len()).map(|param| LaunchArg::Param { param }).collect();
+            &default_args
+        }
+    };
+
     if b.entry.starts_with("memop:") {
+        if b.algo.is_some() {
+            report.push("E01_EXTERN_ALGO", lloc, "`algo` is only valid on `extern:cublaslt_*` launches");
+        }
         let Some(info) = parse_memop(&b.entry) else {
             report.push("E01_UNKNOWN_MEMOP", lloc, format!("unsupported memop `{}`", b.entry));
             return;
-        };
-        // Synthesize default `[Param(0), Param(1), ...]` matching `op.params` when `args` is omitted
-        // so omitted `memop:*` args never bypass arity, direction, width, or arena validation.
-        let default_args: Vec<LaunchArg>;
-        let largs: &[LaunchArg] = match &b.args {
-            Some(a) => a.as_slice(),
-            None => {
-                default_args = (0..op.params.len()).map(|param| LaunchArg::Param { param }).collect();
-                &default_args
-            }
         };
         if largs.len() != 2 {
             report.push(
@@ -1627,12 +2591,259 @@ fn verify_builtin_launch(manifest: &Manifest, op: &OpSpec, b: &BuiltinLaunch, ll
     } else if let Some(ext) = b.entry.strip_prefix("extern:") {
         if ext.is_empty() {
             report.push("E01_EXTERN_NAME", lloc, "extern op name must not be empty");
-        } else if !is_known_extern(&b.entry) {
+            return;
+        }
+        if !is_known_extern(&b.entry) {
             report.push(
                 "E01_UNKNOWN_EXTERN",
                 lloc,
                 format!("unsupported extern op `{}` (supported: {})", b.entry, KNOWN_EXTERN_OPS.join(", ")),
             );
+            return;
+        }
+        let is_cublaslt = ext.starts_with("cublaslt_");
+        if let Some(algo) = b.algo {
+            if !is_cublaslt {
+                report.push(
+                    "E01_EXTERN_ALGO",
+                    lloc,
+                    format!("`algo` is only valid on `extern:cublaslt_*`, not `{}`", b.entry),
+                );
+            } else if algo.id < 0 || algo.split_k < 0 {
+                report.push(
+                    "E01_EXTERN_ALGO",
+                    lloc,
+                    format!(
+                        "`{}` GemmAlgo requires id >= 0 and split_k >= 0 (found id={}, split_k={})",
+                        b.entry, algo.id, algo.split_k
+                    ),
+                );
+            }
+        }
+
+        match b.entry.as_str() {
+            "extern:cublaslt_bf16_tn"
+            | "extern:cublaslt_bf16_tn_acc"
+            | "extern:cublaslt_bf16_tn_f32"
+            | "extern:cublaslt_bf16_tn_f32_acc" => {
+                let c_dtype = if b.entry.contains("_f32") { DType::F32 } else { DType::Bf16 };
+                if !(6..=8).contains(&largs.len()) {
+                    report.push(
+                        "E01_EXTERN_ARITY",
+                        lloc,
+                        format!(
+                            "`{}` expects 6..=8 args [a, w, c, m, n, k, (ldc), (a_stride)], found {}",
+                            b.entry,
+                            largs.len()
+                        ),
+                    );
+                } else {
+                    verify_extern_ptr_arg(
+                        op,
+                        &largs[0],
+                        Some(DType::Bf16),
+                        false,
+                        "a",
+                        &b.entry,
+                        &format!("{lloc}.args[0]"),
+                        report,
+                    );
+                    verify_extern_ptr_arg(
+                        op,
+                        &largs[1],
+                        Some(DType::Bf16),
+                        false,
+                        "w",
+                        &b.entry,
+                        &format!("{lloc}.args[1]"),
+                        report,
+                    );
+                    verify_extern_ptr_arg(
+                        op,
+                        &largs[2],
+                        Some(c_dtype),
+                        true,
+                        "c",
+                        &b.entry,
+                        &format!("{lloc}.args[2]"),
+                        report,
+                    );
+                    let names = ["m", "n", "k", "ldc", "a_stride"];
+                    for (idx, role) in names.iter().enumerate() {
+                        if let Some(arg) = largs.get(3 + idx) {
+                            verify_extern_uint_arg(
+                                manifest,
+                                op,
+                                arg,
+                                role,
+                                &b.entry,
+                                env_min,
+                                env_max,
+                                &format!("{lloc}.args[{}]", 3 + idx),
+                                report,
+                            );
+                        }
+                    }
+                }
+            }
+            "extern:cublaslt_fp8_tn"
+            | "extern:cublaslt_fp8_tn_acc"
+            | "extern:cublaslt_fp8_tn_f32"
+            | "extern:cublaslt_fp8_tn_f32_acc" => {
+                let c_dtype = if b.entry.contains("_f32") { DType::F32 } else { DType::Bf16 };
+                if !(8..=9).contains(&largs.len()) {
+                    report.push(
+                        "E01_EXTERN_ARITY",
+                        lloc,
+                        format!(
+                            "`{}` expects 8 or 9 args [a, w, c, a_scale, w_scale, m, n, k, (ldc)], found {}",
+                            b.entry,
+                            largs.len()
+                        ),
+                    );
+                } else {
+                    verify_extern_ptr_arg(
+                        op,
+                        &largs[0],
+                        Some(DType::Fp8E4m3),
+                        false,
+                        "a",
+                        &b.entry,
+                        &format!("{lloc}.args[0]"),
+                        report,
+                    );
+                    verify_extern_ptr_arg(
+                        op,
+                        &largs[1],
+                        Some(DType::Fp8E4m3),
+                        false,
+                        "w",
+                        &b.entry,
+                        &format!("{lloc}.args[1]"),
+                        report,
+                    );
+                    verify_extern_ptr_arg(
+                        op,
+                        &largs[2],
+                        Some(c_dtype),
+                        true,
+                        "c",
+                        &b.entry,
+                        &format!("{lloc}.args[2]"),
+                        report,
+                    );
+                    verify_extern_ptr_arg(
+                        op,
+                        &largs[3],
+                        Some(DType::F32),
+                        false,
+                        "a_scale",
+                        &b.entry,
+                        &format!("{lloc}.args[3]"),
+                        report,
+                    );
+                    verify_extern_ptr_arg(
+                        op,
+                        &largs[4],
+                        Some(DType::F32),
+                        false,
+                        "w_scale",
+                        &b.entry,
+                        &format!("{lloc}.args[4]"),
+                        report,
+                    );
+                    let names = ["m", "n", "k", "ldc"];
+                    for (idx, role) in names.iter().enumerate() {
+                        if let Some(arg) = largs.get(5 + idx) {
+                            let val = verify_extern_uint_arg(
+                                manifest,
+                                op,
+                                arg,
+                                role,
+                                &b.entry,
+                                env_min,
+                                env_max,
+                                &format!("{lloc}.args[{}]", 5 + idx),
+                                report,
+                            );
+                            if *role == "k" {
+                                if let Some(kv) = val {
+                                    if kv > 0 && kv % 16 != 0 {
+                                        report.push(
+                                            "E01_EXTERN_ARG_TYPE",
+                                            format!("{lloc}.args[7]"),
+                                            format!("`{}` k ({kv}) must be a multiple of 16", b.entry),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "extern:dma_gather_2d" => {
+                if !matches!(largs.len(), 2 | 3 | 6) {
+                    report.push(
+                        "E01_EXTERN_ARITY",
+                        lloc,
+                        format!(
+                            "`extern:dma_gather_2d` expects 2, 3, or 6 args [src, dst, (copy_bytes | src_pitch, dst_pitch, width_bytes, height)], found {}",
+                            largs.len()
+                        ),
+                    );
+                } else {
+                    verify_extern_ptr_arg(
+                        op,
+                        &largs[0],
+                        None,
+                        false,
+                        "src",
+                        &b.entry,
+                        &format!("{lloc}.args[0]"),
+                        report,
+                    );
+                    verify_extern_ptr_arg(
+                        op,
+                        &largs[1],
+                        None,
+                        true,
+                        "dst",
+                        &b.entry,
+                        &format!("{lloc}.args[1]"),
+                        report,
+                    );
+                    if largs.len() == 3 {
+                        verify_extern_uint_arg(
+                            manifest,
+                            op,
+                            &largs[2],
+                            "copy_bytes",
+                            &b.entry,
+                            env_min,
+                            env_max,
+                            &format!("{lloc}.args[2]"),
+                            report,
+                        );
+                    } else if largs.len() == 6 {
+                        for (idx, role) in ["src_pitch", "dst_pitch", "width_bytes", "height"].iter().enumerate() {
+                            verify_extern_uint_arg(
+                                manifest,
+                                op,
+                                &largs[2 + idx],
+                                role,
+                                &b.entry,
+                                env_min,
+                                env_max,
+                                &format!("{lloc}.args[{}]", 2 + idx),
+                                report,
+                            );
+                        }
+                    }
+                }
+            }
+            // Worker-only externs (`extern:dma_gather_batch`, `extern:nvme_gather_fixed`) are
+            // rejected if called directly from a program in `classify_and_verify_call_op_launches`.
+            _ => {}
         }
     } else {
         report.push(
@@ -1644,6 +2855,207 @@ fn verify_builtin_launch(manifest: &Manifest, op: &OpSpec, b: &BuiltinLaunch, ll
 }
 
 #[allow(clippy::too_many_arguments)]
+fn verify_launch_arg_against_param(
+    manifest: &Manifest,
+    op: &OpSpec,
+    arg: &LaunchArg,
+    expected: &ParamType,
+    env_min: &EvalEnv<'_>,
+    env_max: &EvalEnv<'_>,
+    aloc: &str,
+    report: &mut VerifyReport,
+) {
+    match arg {
+        LaunchArg::Param { param } => {
+            if let Some(op_p) = op.params.get(*param) {
+                verify_param_to_launch_param(manifest, op_p, expected, false, aloc, report);
+            }
+        }
+        LaunchArg::Scratch { scratch } => {
+            if let Some(sspec) = op.scratch.get(scratch) {
+                match expected {
+                    ParamType::Buf { dtype, arena, .. } => {
+                        if sspec.dtype != *dtype {
+                            report.push(
+                                "E01_LAUNCH_ARG_TYPE",
+                                aloc,
+                                format!(
+                                    "scratch `{scratch}` has dtype `{}`, launch param expects `{dtype}`",
+                                    sspec.dtype
+                                ),
+                            );
+                        }
+                        if let (Some(sa), Some(req)) = (sspec.arena.as_deref(), arena.as_deref()) {
+                            if !arena_matches_constraint(manifest, sa, req) {
+                                report.push(
+                                    "E02_ARENA_MISMATCH",
+                                    aloc,
+                                    format!("scratch `{scratch}` is in arena `{sa}`, launch param requires `@{req}`"),
+                                );
+                            }
+                        }
+                    }
+                    other => {
+                        report.push(
+                            "E01_LAUNCH_ARG_TYPE",
+                            aloc,
+                            format!("scratch `{scratch}` must bind to buffer param, found `{other}`"),
+                        );
+                    }
+                }
+            }
+        }
+        LaunchArg::Var { var } => match expected {
+            ParamType::Scalar(st) => {
+                if let Some(vspec) = manifest.vars.get(var) {
+                    check_u64_fits_scalar(vspec.max, *st, &format!("var `{var}`"), aloc, report);
+                }
+            }
+            other => {
+                report.push(
+                    "E01_LAUNCH_ARG_TYPE",
+                    aloc,
+                    format!("var `{var}` must bind to scalar param, found `{other}`"),
+                );
+            }
+        },
+        LaunchArg::Calib { calib } => match expected {
+            ParamType::Scalar(st) => {
+                if let Some(cspec) = manifest.calib.get(calib) {
+                    let compat = matches!(
+                        (cspec.dtype, *st),
+                        (CalibDType::U32, ScalarType::U32 | ScalarType::U64 | ScalarType::I64)
+                            | (CalibDType::I32, ScalarType::I32 | ScalarType::I64)
+                            | (CalibDType::U64, ScalarType::U64)
+                            | (CalibDType::I64, ScalarType::I64)
+                            | (CalibDType::F32, ScalarType::F32)
+                    ) || (cspec.dtype == CalibDType::U32
+                        && *st == ScalarType::I32
+                        && cspec.max.as_u64().is_some_and(|v| v <= i32::MAX as u64));
+                    if !compat {
+                        report.push(
+                            "E01_LAUNCH_ARG_TYPE",
+                            aloc,
+                            format!("calib `{calib}` (`{}`) does not fit launch param `{st}`", cspec.dtype),
+                        );
+                    }
+                }
+            }
+            other => {
+                report.push(
+                    "E01_LAUNCH_ARG_TYPE",
+                    aloc,
+                    format!("calib `{calib}` must bind to scalar param, found `{other}`"),
+                );
+            }
+        },
+        LaunchArg::Constant { constant } => match expected {
+            ParamType::Scalar(st) => {
+                if let Some(val) = manifest.constants.get(constant) {
+                    match st {
+                        ScalarType::F32 => {
+                            if !val.as_f64().is_finite() {
+                                report.push("E01_ARG_VALUE", aloc, format!("constant `{constant}` is not finite"));
+                            }
+                        }
+                        _ => match val.as_u64() {
+                            Some(v) => check_u64_fits_scalar(v, *st, &format!("constant `{constant}`"), aloc, report),
+                            None => {
+                                if let Some(iv) = val.as_i64() {
+                                    let fits = match st {
+                                        ScalarType::I32 => iv >= i32::MIN as i64 && iv <= i32::MAX as i64,
+                                        ScalarType::I64 => true,
+                                        ScalarType::I8 => iv >= i8::MIN as i64 && iv <= i8::MAX as i64,
+                                        _ => false,
+                                    };
+                                    if !fits {
+                                        report.push(
+                                            "E01_ARG_RANGE",
+                                            aloc,
+                                            format!("constant `{constant}` ({iv}) does not fit `{st}`"),
+                                        );
+                                    }
+                                } else {
+                                    report.push(
+                                        "E01_LAUNCH_ARG_TYPE",
+                                        aloc,
+                                        format!("constant `{constant}` is not an integer for `{st}`"),
+                                    );
+                                }
+                            }
+                        },
+                    }
+                }
+            }
+            other => {
+                report.push(
+                    "E01_LAUNCH_ARG_TYPE",
+                    aloc,
+                    format!("constant `{constant}` must bind to scalar param, found `{other}`"),
+                );
+            }
+        },
+        LaunchArg::Expr { expr } => match expected {
+            ParamType::Scalar(st) => {
+                if let Ok(v) = expr.eval(env_min) {
+                    check_u64_fits_scalar(v, *st, "expression (lower)", aloc, report);
+                }
+                if let Ok(v) = expr.eval(env_max) {
+                    check_u64_fits_scalar(v, *st, "expression", aloc, report);
+                }
+            }
+            other => {
+                report.push(
+                    "E01_LAUNCH_ARG_TYPE",
+                    aloc,
+                    format!("expr arg must bind to scalar param, found `{other}`"),
+                );
+            }
+        },
+        LaunchArg::I32 { .. } => {
+            if !matches!(expected, ParamType::Scalar(ScalarType::I32 | ScalarType::I64)) {
+                report.push("E01_LAUNCH_ARG_TYPE", aloc, format!("expected `{expected}`, found `i32` literal"));
+            }
+        }
+        LaunchArg::U32 { .. } => {
+            if !matches!(expected, ParamType::Scalar(ScalarType::U32 | ScalarType::U64 | ScalarType::I64)) {
+                report.push("E01_LAUNCH_ARG_TYPE", aloc, format!("expected `{expected}`, found `u32` literal"));
+            }
+        }
+        LaunchArg::I64 { .. } => {
+            if !matches!(expected, ParamType::Scalar(ScalarType::I64)) {
+                report.push("E01_LAUNCH_ARG_TYPE", aloc, format!("expected `{expected}`, found `i64` literal"));
+            }
+        }
+        LaunchArg::U64 { .. } => {
+            if !matches!(expected, ParamType::Scalar(ScalarType::U64)) {
+                report.push("E01_LAUNCH_ARG_TYPE", aloc, format!("expected `{expected}`, found `u64` literal"));
+            }
+        }
+        LaunchArg::F32 { f32: v } => {
+            if !matches!(expected, ParamType::Scalar(ScalarType::F32)) {
+                report.push("E01_LAUNCH_ARG_TYPE", aloc, format!("expected `{expected}`, found `f32` literal"));
+            } else if !v.is_finite() {
+                report.push("E01_ARG_VALUE", aloc, "f32 launch argument must be finite");
+            }
+        }
+        LaunchArg::U8 { .. } => {
+            if !matches!(expected, ParamType::Scalar(ScalarType::U8)) {
+                report.push("E01_LAUNCH_ARG_TYPE", aloc, format!("expected `{expected}`, found `u8` literal"));
+            }
+        }
+        LaunchArg::I8 { .. } => {
+            if !matches!(expected, ParamType::Scalar(ScalarType::I8)) {
+                report.push("E01_LAUNCH_ARG_TYPE", aloc, format!("expected `{expected}`, found `i8` literal"));
+            }
+        }
+        LaunchArg::Pack { .. } => {
+            // Pack checks are handled directly in `verify_launch_args`.
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn verify_launch_args(
     manifest: &Manifest,
     machine: Option<&MachineConfig>,
@@ -1651,21 +3063,72 @@ fn verify_launch_args(
     lparams_opt: Option<&Vec<ParamType>>,
     largs: &[LaunchArg],
     is_builtin: bool,
+    module_target: Option<ModuleTarget>,
+    env_min: &EvalEnv<'_>,
     env_max: &EvalEnv<'_>,
     lloc: &str,
     used: &mut UsageTracker,
     used_scratches: &mut BTreeSet<String>,
     report: &mut VerifyReport,
 ) {
-    if let Some(lp) = lparams_opt {
-        if largs.len() != lp.len() {
+    // For module launches, resolve `expected_params = ml.params.as_deref().unwrap_or(&op.params)`
+    // symmetrically; for builtin launches, arity/types come from the builtin contract
+    // unless `b.params` is explicitly declared.
+    let expected_params: Option<&[ParamType]> = if is_builtin {
+        lparams_opt.map(Vec::as_slice)
+    } else {
+        Some(lparams_opt.map(Vec::as_slice).unwrap_or(&op.params))
+    };
+
+    if let Some(ep) = expected_params {
+        if largs.len() != ep.len() {
             report.push(
                 "E01_LAUNCH_ARITY",
                 lloc,
-                format!("launch specifies {} args but {} launch params", largs.len(), lp.len()),
+                format!("launch specifies {} args but expects {} params", largs.len(), ep.len()),
             );
         }
     }
+
+    let check_scratch_target = |sname: &str, aloc: &str, rep: &mut VerifyReport| {
+        let Some(sspec) = op.scratch.get(sname) else {
+            return;
+        };
+        match module_target {
+            Some(ModuleTarget::CpuCabi) => {
+                let is_host = sspec
+                    .arena
+                    .as_deref()
+                    .and_then(|a| manifest.arenas.get(a))
+                    .is_some_and(|a| matches!(a.tier(), ArenaTier::HostPinned | ArenaTier::HostMapped));
+                if !is_host {
+                    rep.push(
+                        "E02_ARENA_ISOLATION",
+                        aloc,
+                        format!(
+                            "cpu_cabi scratch `{sname}` must explicitly reside in `host_pinned` or `host_mapped` (found {:?})",
+                            sspec.arena
+                        ),
+                    );
+                }
+            }
+            Some(ModuleTarget::Cubin | ModuleTarget::Hsaco | ModuleTarget::Metallib) => {
+                if let Some(sa) = sspec.arena.as_deref() {
+                    if arena_is_unpinned_host(manifest, sa) {
+                        rep.push(
+                            "E02_ARENA_ISOLATION",
+                            aloc,
+                            format!(
+                                "GPU launch cannot access unpinned `pin_strategy: \"none\"` scratch `{sname}` in arena `{sa}`"
+                            ),
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    };
+
     for (ai, arg) in largs.iter().enumerate() {
         let aloc = format!("{lloc}.args[{ai}]");
         match arg {
@@ -1681,6 +3144,7 @@ fn verify_launch_args(
             LaunchArg::Scratch { scratch } => {
                 if op.scratch.contains_key(scratch) {
                     used_scratches.insert(scratch.clone());
+                    check_scratch_target(scratch, &aloc, report);
                 } else {
                     report.push("E01_UNKNOWN_SCRATCH", &aloc, format!("unknown op scratch `{scratch}`"));
                 }
@@ -1708,6 +3172,9 @@ fn verify_launch_args(
             }
             LaunchArg::Expr { expr } => {
                 used.mark_expr(expr, manifest);
+                if let Err(e) = expr.eval(env_min) {
+                    report.push("E01_EXPR_EVAL", &aloc, format!("expr lower-bound error: {e}"));
+                }
                 if let Err(e) = expr.eval(env_max) {
                     report.push("E01_EXPR_EVAL", &aloc, format!("expr upper-bound error: {e}"));
                 }
@@ -1747,6 +3214,7 @@ fn verify_launch_args(
                         PackFieldSrc::Scratch(s) => {
                             if op.scratch.contains_key(s) {
                                 used_scratches.insert(s.clone());
+                                check_scratch_target(s, &aloc, report);
                             } else {
                                 report.push(
                                     "E01_UNKNOWN_SCRATCH",
@@ -1782,6 +3250,9 @@ fn verify_launch_args(
                         }
                         PackFieldSrc::Expr(e) => {
                             used.mark_expr(e, manifest);
+                            if let Err(err) = e.eval(env_min) {
+                                report.push("E01_EXPR_EVAL", &aloc, format!("pack expr lower-bound error: {err}"));
+                            }
                             if let Err(err) = e.eval(env_max) {
                                 report.push("E01_EXPR_EVAL", &aloc, format!("pack expr upper-bound error: {err}"));
                             }
@@ -1813,6 +3284,10 @@ fn verify_launch_args(
             }
             _ => {}
         }
+
+        if let Some(exp_param) = expected_params.and_then(|ep| ep.get(ai)) {
+            verify_launch_arg_against_param(manifest, op, arg, exp_param, env_min, env_max, &aloc, report);
+        }
     }
 }
 
@@ -1836,15 +3311,48 @@ fn verify_rule2_3_5_workers(ctx: &mut VerifyCtx<'_>) {
             );
         }
 
+        // Enforce WatchMode <-> clear_on_ack invariant to prevent infinite dispatch storms.
+        match w.watch.mode {
+            WatchMode::NonzeroU32 | WatchMode::NonzeroU64 if !w.watch.clear_on_ack => {
+                ctx.report.push(
+                    "E04_WATCH_CLEAR_REQUIRED",
+                    format!("{loc}.watch"),
+                    format!(
+                        "worker `{wname}` watch mode `{:?}` requires `clear_on_ack: true` to prevent infinite re-dispatch storms",
+                        w.watch.mode
+                    ),
+                );
+            }
+            WatchMode::MonotonicU32 | WatchMode::MonotonicU64 if w.watch.clear_on_ack => {
+                ctx.report.push(
+                    "E04_WATCH_CLEAR_FORBIDDEN",
+                    format!("{loc}.watch"),
+                    format!("worker `{wname}` watch mode `{:?}` forbids `clear_on_ack: true`", w.watch.mode),
+                );
+            }
+            _ => {}
+        }
+
         if let Some(th) = &w.threads {
             ctx.used.mark_expr(th, manifest);
+            let mut tvars = Vec::new();
+            collect_expr_vars(th, manifest, &mut tvars);
+            if !tvars.is_empty() {
+                ctx.report.push(
+                    "E01_WORKER_VAR",
+                    &loc,
+                    format!("worker threads expression cannot reference dynamic vars {tvars:?}"),
+                );
+            }
             match th.eval(&env_max) {
                 Ok(0) => ctx.report.push("E01_WORKER_THREADS", &loc, "worker threads upper bound must be >= 1"),
                 Ok(_) => {}
                 Err(e) => ctx.report.push("E01_WORKER_THREADS", &loc, format!("worker threads expr error: {e}")),
             }
-            if let Err(e) = th.eval(&env_min) {
-                ctx.report.push("E01_WORKER_THREADS", &loc, format!("worker threads lower-bound error: {e}"));
+            match th.eval(&env_min) {
+                Ok(0) => ctx.report.push("E01_WORKER_THREADS", &loc, "worker threads lower bound must be >= 1"),
+                Ok(_) => {}
+                Err(e) => ctx.report.push("E01_WORKER_THREADS", &loc, format!("worker threads lower-bound error: {e}")),
             }
         }
 
@@ -1887,15 +3395,45 @@ fn verify_rule2_3_5_workers(ctx: &mut VerifyCtx<'_>) {
         }
 
         // Validate worker.reads & worker.writes existence and arena isolation
+        let used_in_derive = manifest.programs.values().any(|p| {
+            p.derive
+                && (p.active_workers.iter().any(|wn| wn == wname)
+                    || p.calls.iter().any(|c| c.triggers_worker.as_deref() == Some(wname.as_str())))
+        });
+        let used_outside_derive = manifest.programs.values().any(|p| {
+            !p.derive
+                && (p.active_workers.iter().any(|wn| wn == wname)
+                    || p.calls.iter().any(|c| c.triggers_worker.as_deref() == Some(wname.as_str())))
+        });
+        let derive_only_worker = used_in_derive && !used_outside_derive;
+
         let mut decl_reads: BTreeSet<String> = BTreeSet::new();
         let mut decl_writes: BTreeSet<String> = BTreeSet::new();
         for r in &w.reads {
             decl_reads.insert(r.clone());
-            check_worker_mem_tier(manifest, w.device, r, false, &loc, &mut ctx.used, &mut ctx.report);
+            check_worker_mem_tier(
+                manifest,
+                w.device,
+                r,
+                false,
+                derive_only_worker,
+                &loc,
+                &mut ctx.used,
+                &mut ctx.report,
+            );
         }
         for wr in &w.writes {
             decl_writes.insert(wr.clone());
-            check_worker_mem_tier(manifest, w.device, wr, true, &loc, &mut ctx.used, &mut ctx.report);
+            check_worker_mem_tier(
+                manifest,
+                w.device,
+                wr,
+                true,
+                derive_only_worker,
+                &loc,
+                &mut ctx.used,
+                &mut ctx.report,
+            );
         }
 
         // Validate worker.op and worker.args exact match with reads/writes
@@ -1904,9 +3442,13 @@ fn verify_rule2_3_5_workers(ctx: &mut VerifyCtx<'_>) {
                 manifest,
                 w,
                 ext,
+                derive_only_worker,
                 &ctx.buffer_max_bytes,
+                &ctx.state_max_bytes,
                 &decl_reads,
                 &decl_writes,
+                &env_min,
+                &env_max,
                 &loc,
                 &mut ctx.used,
                 &mut ctx.report,
@@ -1918,6 +3460,7 @@ fn verify_rule2_3_5_workers(ctx: &mut VerifyCtx<'_>) {
                 w,
                 op,
                 &ctx.buffer_max_bytes,
+                &ctx.state_max_bytes,
                 &decl_reads,
                 &decl_writes,
                 &env_min,
@@ -1981,43 +3524,81 @@ fn verify_worker_mailbox_buf(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_worker_mem_tier(
     manifest: &Manifest,
     device: WorkerDevice,
     mem_name: &str,
     is_write: bool,
+    derive_only_worker: bool,
     loc: &str,
     used: &mut UsageTracker,
     report: &mut VerifyReport,
 ) {
-    let arena_name = if let Some(b) = manifest.buffers.get(mem_name) {
+    if let Some(b) = manifest.buffers.get(mem_name) {
         used.buffers.insert(mem_name.to_string());
-        if is_write && matches!(b.kind, BufferKind::Weight | BufferKind::Source | BufferKind::Input) {
+        if is_write {
+            let allowed_write = match b.kind {
+                BufferKind::Workspace | BufferKind::Carry | BufferKind::Output => true,
+                BufferKind::Weight => derive_only_worker,
+                BufferKind::Input | BufferKind::Source => false,
+            };
+            if !allowed_write {
+                report.push(
+                    "E01_IMMUTABLE_WRITE",
+                    loc,
+                    format!("worker writes immutable `{}` buffer `{mem_name}`", b.kind),
+                );
+            }
+            if derive_only_worker && b.overflow_arena.is_some() {
+                report.push(
+                    "E02_ARENA_ISOLATION",
+                    loc,
+                    format!("derive worker cannot write buffer `{mem_name}` with `overflow_arena`"),
+                );
+            }
+        }
+        if b.kind == BufferKind::Source && !derive_only_worker {
             report.push(
-                "E01_IMMUTABLE_WRITE",
+                "E01_SOURCE_OUTSIDE_DERIVE",
                 loc,
-                format!("worker writes immutable `{}` buffer `{mem_name}`", b.kind),
+                format!("`source` buffer `{mem_name}` may only be read by a `derive: true` worker"),
             );
         }
-        Some(b.arena.as_str())
+        if let Some(worst_tier) = buffer_worst_case_tier(manifest, b) {
+            if worker_forbids_tier(device, worst_tier) {
+                let extra = if b.overflow_arena.is_some() { " (via overflow_arena)" } else { "" };
+                report.push(
+                    "E02_ARENA_ISOLATION",
+                    loc,
+                    format!("{device} worker cannot access `{mem_name}` in `{worst_tier}` arena `{}`{extra}", b.arena),
+                );
+            }
+        }
+        if device == WorkerDevice::Dma && arena_is_unpinned_host(manifest, &b.arena) {
+            report.push(
+                "E02_ARENA_ISOLATION",
+                loc,
+                format!(
+                    "dma worker cannot access unpinned `pin_strategy: \"none\"` buffer `{mem_name}` in arena `{}`",
+                    b.arena
+                ),
+            );
+        }
     } else if let Some(s) = manifest.states.get(mem_name) {
         used.states.insert(mem_name.to_string());
-        Some(s.arena())
-    } else {
-        report.push("E01_UNKNOWN_MEM", loc, format!("worker references unknown buffer/state `{mem_name}`"));
-        None
-    };
-    if let Some(aname) = arena_name {
-        if let Some(arena) = manifest.arenas.get(aname) {
+        if let Some(arena) = manifest.arenas.get(s.arena()) {
             let tier = arena.tier();
             if worker_forbids_tier(device, tier) {
                 report.push(
                     "E02_ARENA_ISOLATION",
                     loc,
-                    format!("{device} worker cannot access `{mem_name}` in `{tier}` arena `{aname}`"),
+                    format!("{device} worker cannot access state `{mem_name}` in `{tier}` arena `{}`", s.arena()),
                 );
             }
         }
+    } else {
+        report.push("E01_UNKNOWN_MEM", loc, format!("worker references unknown buffer/state `{mem_name}`"));
     }
 }
 
@@ -2026,9 +3607,13 @@ fn verify_worker_extern_op(
     manifest: &Manifest,
     w: &WorkerSpec,
     ext: &str,
+    derive_only_worker: bool,
     buffer_max_bytes: &BTreeMap<String, u64>,
+    state_max_bytes: &BTreeMap<String, u64>,
     decl_reads: &BTreeSet<String>,
     decl_writes: &BTreeSet<String>,
+    env_min: &EvalEnv<'_>,
+    env_max: &EvalEnv<'_>,
     loc: &str,
     used: &mut UsageTracker,
     report: &mut VerifyReport,
@@ -2042,6 +3627,9 @@ fn verify_worker_extern_op(
             format!("unsupported worker extern op `{}` (supported: {})", w.op, KNOWN_EXTERN_OPS.join(", ")),
         );
     }
+    let is_dma = ext == "dma_gather_batch" || ext == "dma_gather_2d";
+    let is_nvme = ext == "nvme_gather_fixed";
+
     if ext.starts_with("nvme_") && w.device != WorkerDevice::Nvme {
         report.push(
             "E02_ARENA_ISOLATION",
@@ -2061,20 +3649,65 @@ fn verify_worker_extern_op(
             format!("GPU extern op `{}` cannot run on `{}` worker", w.op, w.device),
         );
     }
-    if (ext.starts_with("dma_") || ext.starts_with("nvme_")) && w.args.len() < 3 {
+    if (is_dma || is_nvme) && !(3..=4).contains(&w.args.len()) {
         report.push(
             "E01_WORKER_ARITY",
             loc,
-            format!("extern op `{}` requires at least 3 args, found {}", w.op, w.args.len()),
+            format!("extern op `{}` expects 3 or 4 args, found {}", w.op, w.args.len()),
         );
     }
 
-    let mut arg_mem = BTreeSet::new();
+    let mut expected_reads: BTreeSet<String> = BTreeSet::new();
+    let mut expected_writes: BTreeSet<String> = BTreeSet::new();
+
     for (ai, warg) in w.args.iter().enumerate() {
         let aloc = format!("{loc}.args[{ai}]");
-        let is_dma_plan = ext.starts_with("dma_") && ai == 2;
-        let is_nvme_req = ext.starts_with("nvme_") && ai == 1;
-        let is_nvme_dst = ext.starts_with("nvme_") && ai == 2;
+        let is_dma_src = is_dma && ai == 0;
+        let is_dma_dst = is_dma && ai == 1;
+        let is_dma_plan = is_dma && ai == 2;
+        let is_nvme_src = is_nvme && ai == 0;
+        let is_nvme_req = is_nvme && ai == 1;
+        let is_nvme_dst = is_nvme && ai == 2;
+        let is_write_slot = is_dma_dst || is_nvme_dst;
+
+        // Validate exact per-slot arg kind for `dma_*` and `nvme_gather_fixed`.
+        if is_dma_src || is_dma_dst {
+            if !matches!(warg, WorkerArg::Call(CallArg::Buf { .. } | CallArg::State { .. })) {
+                report.push("E01_WORKER_ARG", &aloc, format!("`{}` arg[{ai}] must be a buffer or state", w.op));
+            }
+        } else if is_dma_plan || is_nvme_src || is_nvme_req || is_nvme_dst {
+            if !matches!(warg, WorkerArg::Call(CallArg::Buf { .. })) {
+                report.push(
+                    "E01_WORKER_ARG",
+                    &aloc,
+                    format!("`{}` arg[{ai}] must be a buffer (not state/scalar/watch_value)", w.op),
+                );
+            }
+        } else if (is_dma || is_nvme) && ai == 3 {
+            match warg {
+                WorkerArg::WatchValue { watch_value: true } => {}
+                WorkerArg::Call(
+                    CallArg::U64 { .. }
+                    | CallArg::U32 { .. }
+                    | CallArg::U8 { .. }
+                    | CallArg::I64 { .. }
+                    | CallArg::I32 { .. }
+                    | CallArg::I8 { .. }
+                    | CallArg::Constant { .. }
+                    | CallArg::Calib { .. }
+                    | CallArg::Expr { .. },
+                ) => {}
+                WorkerArg::WatchValue { watch_value: false } => {}
+                other => {
+                    report.push(
+                        "E01_WORKER_ARG",
+                        &aloc,
+                        format!("`{}` optional arg[3] must be `watch_value: true` or static integer scalar, found `{other:?}`", w.op),
+                    );
+                }
+            }
+        }
+
         match warg {
             WorkerArg::WatchValue { watch_value: true } => {}
             WorkerArg::WatchValue { watch_value: false } => {
@@ -2083,6 +3716,27 @@ fn verify_worker_extern_op(
             WorkerArg::Call(CallArg::Buf { buf, offset }) => {
                 if let Some(bspec) = manifest.buffers.get(buf) {
                     used.buffers.insert(buf.clone());
+                    if is_write_slot {
+                        let allowed_write = match bspec.kind {
+                            BufferKind::Workspace | BufferKind::Carry | BufferKind::Output => true,
+                            BufferKind::Weight => derive_only_worker,
+                            BufferKind::Input | BufferKind::Source => false,
+                        };
+                        if !allowed_write {
+                            report.push(
+                                "E01_IMMUTABLE_WRITE",
+                                &aloc,
+                                format!("worker extern op `{}` writes immutable `{}` buffer `{buf}`", w.op, bspec.kind),
+                            );
+                        }
+                    }
+                    if is_nvme_src && *offset != 0 {
+                        report.push(
+                            "E01_OFFSET_OOB",
+                            &aloc,
+                            format!("`extern:nvme_gather_fixed` src buffer `{buf}` requires offset 0 (found {offset})"),
+                        );
+                    }
                     if let Some(&max_b) = buffer_max_bytes.get(buf) {
                         if *offset >= max_b {
                             report.push(
@@ -2102,17 +3756,19 @@ fn verify_worker_extern_op(
                             ),
                         );
                     }
-                    if let Some(aspec) = manifest.arenas.get(&bspec.arena) {
-                        let tier = aspec.tier();
-                        if worker_forbids_tier(w.device, tier) {
+                    if let Some(worst_tier) = buffer_worst_case_tier(manifest, bspec) {
+                        if worker_forbids_tier(w.device, worst_tier) {
                             report.push(
                                 "E02_ARENA_ISOLATION",
                                 &aloc,
-                                format!("{} worker cannot pass `{buf}` in `{tier}` arena `{}`", w.device, bspec.arena),
+                                format!(
+                                    "{} worker cannot pass `{buf}` in `{worst_tier}` arena `{}`",
+                                    w.device, bspec.arena
+                                ),
                             );
                         }
                         if (is_dma_plan || is_nvme_req || is_nvme_dst)
-                            && !matches!(tier, ArenaTier::HostMapped | ArenaTier::HostPinned)
+                            && !matches!(worst_tier, ArenaTier::HostMapped | ArenaTier::HostPinned)
                         {
                             let role_label = if is_dma_plan {
                                 "dma worker plan"
@@ -2125,19 +3781,44 @@ fn verify_worker_extern_op(
                                 "E02_ARENA_ISOLATION",
                                 &aloc,
                                 format!(
-                                    "{role_label} buffer `{buf}` must reside in `host_mapped` or `host_pinned`, found `{tier}`"
+                                    "{role_label} buffer `{buf}` must stay in `host_mapped` or `host_pinned` (no overflow_arena), found `{worst_tier}`"
                                 ),
                             );
                         }
                     }
+                    if w.device == WorkerDevice::Dma && arena_is_unpinned_host(manifest, &bspec.arena) {
+                        report.push(
+                            "E02_ARENA_ISOLATION",
+                            &aloc,
+                            format!(
+                                "dma worker cannot pass unpinned `pin_strategy: \"none\"` buffer `{buf}` in arena `{}`",
+                                bspec.arena
+                            ),
+                        );
+                    }
                 } else {
                     report.push("E01_UNKNOWN_BUFFER", &aloc, format!("unknown buffer `{buf}`"));
                 }
-                arg_mem.insert(buf.clone());
+                if is_write_slot {
+                    expected_writes.insert(buf.clone());
+                } else if is_dma_src || is_dma_plan || is_nvme_src || is_nvme_req {
+                    expected_reads.insert(buf.clone());
+                }
             }
-            WorkerArg::Call(CallArg::State { state, .. }) => {
+            WorkerArg::Call(CallArg::State { state, offset }) => {
                 if let Some(sspec) = manifest.states.get(state) {
                     used.states.insert(state.clone());
+                    if *offset > 0 {
+                        if let Some(&max_b) = state_max_bytes.get(state) {
+                            if *offset >= max_b {
+                                report.push(
+                                    "E01_OFFSET_OOB",
+                                    &aloc,
+                                    format!("offset {offset} >= state `{state}` max bytes {max_b}"),
+                                );
+                            }
+                        }
+                    }
                     if let Some(aspec) = manifest.arenas.get(sspec.arena()) {
                         let tier = aspec.tier();
                         if worker_forbids_tier(w.device, tier) {
@@ -2155,14 +3836,11 @@ fn verify_worker_extern_op(
                 } else {
                     report.push("E01_UNKNOWN_STATE", &aloc, format!("unknown state `{state}`"));
                 }
-                if is_dma_plan {
-                    report.push(
-                        "E01_WORKER_ARG",
-                        &aloc,
-                        format!("dma worker plan arg[2] must be a host buffer, not state `{state}`"),
-                    );
+                if is_write_slot {
+                    expected_writes.insert(state.clone());
+                } else if is_dma_src {
+                    expected_reads.insert(state.clone());
                 }
-                arg_mem.insert(state.clone());
             }
             WorkerArg::Call(CallArg::Var { var }) => {
                 if manifest.vars.contains_key(var) {
@@ -2170,41 +3848,138 @@ fn verify_worker_extern_op(
                 } else {
                     report.push("E01_UNKNOWN_VAR", &aloc, format!("unknown var `{var}`"));
                 }
+                report.push(
+                    "E01_WORKER_VAR",
+                    &aloc,
+                    format!("worker extern args cannot reference dynamic var `{var}`"),
+                );
             }
             WorkerArg::Call(CallArg::Calib { calib }) => {
-                if manifest.calib.contains_key(calib) {
+                if let Some(cspec) = manifest.calib.get(calib) {
                     used.calibs.insert(calib.clone());
+                    if cspec.dtype == CalibDType::F32 || cspec.min.as_u64().is_none() {
+                        report.push(
+                            "E01_WORKER_ARG",
+                            &aloc,
+                            format!("worker extern scalar calib `{calib}` must be a non-negative integer"),
+                        );
+                    } else if is_nvme && ai == 3 && cspec.min.as_u64() == Some(0) {
+                        report.push(
+                            "E01_WORKER_ARG",
+                            &aloc,
+                            format!("`extern:nvme_gather_fixed` row_bytes calib `{calib}` lower bound must be >= 1"),
+                        );
+                    }
                 } else {
                     report.push("E01_UNKNOWN_CALIB", &aloc, format!("unknown calib `{calib}`"));
                 }
             }
             WorkerArg::Call(CallArg::Constant { constant }) => {
-                if manifest.constants.contains_key(constant) {
+                if let Some(val) = manifest.constants.get(constant) {
                     used.constants.insert(constant.clone());
+                    match val.as_u64() {
+                        Some(0) if is_nvme && ai == 3 => report.push(
+                            "E01_WORKER_ARG",
+                            &aloc,
+                            format!("`extern:nvme_gather_fixed` row_bytes constant `{constant}` must be >= 1"),
+                        ),
+                        Some(_) => {}
+                        None => report.push(
+                            "E01_WORKER_ARG",
+                            &aloc,
+                            format!("worker extern scalar constant `{constant}` must be a non-negative integer"),
+                        ),
+                    }
                 } else {
                     report.push("E01_UNKNOWN_CONSTANT", &aloc, format!("unknown constant `{constant}`"));
                 }
             }
             WorkerArg::Call(CallArg::Expr { expr }) => {
                 used.mark_expr(expr, manifest);
+                let mut evars = Vec::new();
+                collect_expr_vars(expr, manifest, &mut evars);
+                if !evars.is_empty() {
+                    report.push(
+                        "E01_WORKER_VAR",
+                        &aloc,
+                        format!("worker extern expr cannot reference dynamic vars {evars:?}"),
+                    );
+                }
+                match expr.eval(env_min) {
+                    Ok(0) if is_nvme && ai == 3 => report.push(
+                        "E01_WORKER_ARG",
+                        &aloc,
+                        "`extern:nvme_gather_fixed` row_bytes expr lower bound must be >= 1",
+                    ),
+                    Ok(_) => {}
+                    Err(e) => report.push("E01_EXPR_EVAL", &aloc, format!("worker extern expr lower-bound error: {e}")),
+                }
+                match expr.eval(env_max) {
+                    Ok(0) if is_nvme && ai == 3 => report.push(
+                        "E01_WORKER_ARG",
+                        &aloc,
+                        "`extern:nvme_gather_fixed` row_bytes expr upper bound must be >= 1",
+                    ),
+                    Ok(_) => {}
+                    Err(e) => report.push("E01_EXPR_EVAL", &aloc, format!("worker extern expr upper-bound error: {e}")),
+                }
+            }
+            WorkerArg::Call(CallArg::I64 { i64: v }) => {
+                if *v < 0 || (is_nvme && ai == 3 && *v == 0) {
+                    report.push("E01_WORKER_ARG", &aloc, format!("invalid worker extern integer literal {v}"));
+                }
+            }
+            WorkerArg::Call(CallArg::I32 { i32: v }) => {
+                if *v < 0 || (is_nvme && ai == 3 && *v == 0) {
+                    report.push("E01_WORKER_ARG", &aloc, format!("invalid worker extern integer literal {v}"));
+                }
+            }
+            WorkerArg::Call(CallArg::I8 { i8: v }) => {
+                if *v < 0 || (is_nvme && ai == 3 && *v == 0) {
+                    report.push("E01_WORKER_ARG", &aloc, format!("invalid worker extern integer literal {v}"));
+                }
+            }
+            WorkerArg::Call(CallArg::U64 { u64: 0 })
+            | WorkerArg::Call(CallArg::U32 { u32: 0 })
+            | WorkerArg::Call(CallArg::U8 { u8: 0 })
+                if is_nvme && ai == 3 =>
+            {
+                report.push("E01_WORKER_ARG", &aloc, "`extern:nvme_gather_fixed` row_bytes must be >= 1");
             }
             WorkerArg::Call(_) => {}
         }
     }
-    let decl_all: BTreeSet<String> = decl_reads.union(decl_writes).cloned().collect();
-    for extra in arg_mem.difference(&decl_all) {
-        report.push(
-            "E02_WORKER_RW_ESCAPE",
-            loc,
-            format!("worker.args references `{extra}`, which is not declared in worker.reads or worker.writes"),
-        );
-    }
-    for missing in decl_all.difference(&arg_mem) {
-        report.push(
-            "E02_WORKER_RW_MISMATCH",
-            loc,
-            format!("worker declares `{missing}` in reads/writes, but never passes it in worker.args"),
-        );
+
+    // Exact directed `reads` and `writes` reconciliation.
+    if is_dma || is_nvme {
+        for extra in expected_reads.difference(decl_reads) {
+            report.push(
+                "E02_WORKER_RW_ESCAPE",
+                loc,
+                format!("worker.args reads `{extra}`, which is missing from worker.reads"),
+            );
+        }
+        for missing in decl_reads.difference(&expected_reads) {
+            report.push(
+                "E02_WORKER_RW_MISMATCH",
+                loc,
+                format!("worker.reads declares `{missing}`, which is not read by worker.args"),
+            );
+        }
+        for extra in expected_writes.difference(decl_writes) {
+            report.push(
+                "E02_WORKER_RW_ESCAPE",
+                loc,
+                format!("worker.args writes `{extra}`, which is missing from worker.writes"),
+            );
+        }
+        for missing in decl_writes.difference(&expected_writes) {
+            report.push(
+                "E02_WORKER_RW_MISMATCH",
+                loc,
+                format!("worker.writes declares `{missing}`, which is not written by worker.args"),
+            );
+        }
     }
 }
 
@@ -2214,6 +3989,7 @@ fn verify_worker_manifest_op(
     w: &WorkerSpec,
     op: &OpSpec,
     buffer_max_bytes: &BTreeMap<String, u64>,
+    state_max_bytes: &BTreeMap<String, u64>,
     decl_reads: &BTreeSet<String>,
     decl_writes: &BTreeSet<String>,
     env_min: &EvalEnv<'_>,
@@ -2229,8 +4005,39 @@ fn verify_worker_manifest_op(
             format!("{} worker cannot reference manifest op `{}` (requires a matching `extern:*` op)", w.device, w.op),
         );
     }
+    if w.device == WorkerDevice::Cpu {
+        if op.implementation.launches.len() != 1 {
+            report.push(
+                "E01_WORKER_MULTI_LAUNCH",
+                loc,
+                format!(
+                    "cpu worker op `{}` must have exactly 1 launch (found {})",
+                    w.op,
+                    op.implementation.launches.len()
+                ),
+            );
+        }
+        if !op.scratch.is_empty() {
+            report.push(
+                "E01_WORKER_SCRATCH",
+                loc,
+                format!(
+                    "cpu worker op `{}` cannot declare op scratch ({:?})",
+                    w.op,
+                    op.scratch.keys().collect::<Vec<_>>()
+                ),
+            );
+        }
+    }
     for (li, launch) in op.implementation.launches.iter().enumerate() {
         let lloc = format!("{loc} (op `{}` launch[{li}])", w.op);
+        if w.device == WorkerDevice::Cpu && launch.when().is_some() {
+            report.push(
+                "E01_WORKER_WHEN",
+                &lloc,
+                format!("cpu worker op `{}` launch cannot have a `when` guard", w.op),
+            );
+        }
         match launch {
             Launch::Module(m) => {
                 if let Some(mspec) = manifest.modules.get(&m.module) {
@@ -2350,13 +4157,15 @@ fn verify_worker_manifest_op(
                             }
                         }
                     }
-                    if let Some(aspec) = manifest.arenas.get(&bspec.arena) {
-                        let tier = aspec.tier();
-                        if worker_forbids_tier(w.device, tier) {
+                    if let Some(worst_tier) = buffer_worst_case_tier(manifest, bspec) {
+                        if worker_forbids_tier(w.device, worst_tier) {
                             report.push(
                                 "E02_ARENA_ISOLATION",
                                 &aloc,
-                                format!("{} worker cannot pass `{buf}` in `{tier}` arena `{}`", w.device, bspec.arena),
+                                format!(
+                                    "{} worker cannot pass `{buf}` in `{worst_tier}` arena `{}`",
+                                    w.device, bspec.arena
+                                ),
                             );
                         }
                     }
@@ -2370,9 +4179,20 @@ fn verify_worker_manifest_op(
                     arg_writes.insert(buf.clone());
                 }
             }
-            (WorkerArg::Call(CallArg::State { state, .. }), ParamType::State { dir, arena }) => {
+            (WorkerArg::Call(CallArg::State { state, offset }), ParamType::State { dir, arena }) => {
                 if let Some(sspec) = manifest.states.get(state) {
                     used.states.insert(state.clone());
+                    if *offset > 0 {
+                        if let Some(&max_b) = state_max_bytes.get(state) {
+                            if *offset >= max_b {
+                                report.push(
+                                    "E01_OFFSET_OOB",
+                                    &aloc,
+                                    format!("offset {offset} >= state `{state}` max bytes {max_b}"),
+                                );
+                            }
+                        }
+                    }
                     if let Some(req) = arena {
                         if !arena_matches_constraint(manifest, sspec.arena(), req) {
                             report.push(
@@ -2393,6 +4213,27 @@ fn verify_worker_manifest_op(
                 }
             }
             (WorkerArg::Call(carg), ParamType::Scalar(st)) => {
+                match carg {
+                    CallArg::Var { var } => {
+                        report.push(
+                            "E01_WORKER_VAR",
+                            &aloc,
+                            format!("cpu worker args cannot reference dynamic var `{var}`"),
+                        );
+                    }
+                    CallArg::Expr { expr } => {
+                        let mut evars = Vec::new();
+                        collect_expr_vars(expr, manifest, &mut evars);
+                        if !evars.is_empty() {
+                            report.push(
+                                "E01_WORKER_VAR",
+                                &aloc,
+                                format!("cpu worker expr arg cannot reference dynamic vars {evars:?}"),
+                            );
+                        }
+                    }
+                    _ => {}
+                }
                 check_scalar_arg_compat(*st, carg, manifest, env_max, env_min, used, &aloc, report);
             }
             (WorkerArg::Call(carg), other) => {
@@ -2515,13 +4356,20 @@ fn verify_rule1_to_7_programs(ctx: &mut VerifyCtx<'_>) {
             }
         }
 
-        let mut call_waits: Vec<Vec<(String, u64)>> = vec![Vec::new(); prog.calls.len()];
+        let mut call_waits: Vec<Vec<CallWait>> = vec![Vec::new(); prog.calls.len()];
         for (ci, call) in prog.calls.iter().enumerate() {
             verify_program_call(ctx, pname, prog, ci, call, &active_worker_set, &mut call_waits[ci]);
         }
 
         verify_program_liveness_and_races(manifest, pname, prog, &active_worker_set, &call_waits, &mut ctx.report);
     }
+}
+
+#[derive(Debug, Clone)]
+struct CallWait {
+    sig_buf: String,
+    offset: u64,
+    when: Option<When>,
 }
 
 struct CallLaunchKinds {
@@ -2537,7 +4385,7 @@ fn verify_program_call<'a>(
     ci: usize,
     call: &'a Call,
     active_worker_set: &BTreeSet<String>,
-    call_waits_out: &mut Vec<(String, u64)>,
+    call_waits_out: &mut Vec<CallWait>,
 ) {
     let manifest = ctx.manifest;
     let ploc = format!("programs.{pname}");
@@ -2784,6 +4632,16 @@ fn verify_call_args(
                                 format!("cannot write `{}` buffer `{buf}` in program `{pname}`", bspec.kind),
                             );
                         }
+                        if prog.derive && bspec.overflow_arena.is_some() {
+                            ctx.report.push(
+                                "E02_ARENA_ISOLATION",
+                                &aloc,
+                                format!(
+                                    "derive program `{pname}` cannot write buffer `{buf}` with `overflow_arena` `{}` (derived buffers must reside in RAM/VRAM, not NVMe overflow)",
+                                    bspec.overflow_arena.as_deref().unwrap_or("")
+                                ),
+                            );
+                        }
                     }
                     if bspec.kind == BufferKind::Source && !prog.derive {
                         ctx.report.push(
@@ -2792,32 +4650,54 @@ fn verify_call_args(
                             format!("`source` buffer `{buf}` may only be read in a `derive: true` program"),
                         );
                     }
-                    if let Some(aspec) = manifest.arenas.get(&bspec.arena) {
-                        let tier = aspec.tier();
-                        if (kinds.has_gpu_launch || kinds.has_dma_extern) && tier == ArenaTier::NvmeDirect {
+                    if let Some(worst_tier) = buffer_worst_case_tier(manifest, bspec) {
+                        let extra = if bspec.overflow_arena.is_some() { " (via overflow_arena)" } else { "" };
+                        if (kinds.has_gpu_launch || kinds.has_dma_extern) && worst_tier == ArenaTier::NvmeDirect {
                             ctx.report.push(
                                 "E02_ARENA_ISOLATION",
                                 &aloc,
-                                format!("GPU/DMA op `{}` cannot access nvme_direct buffer `{buf}`", call.op),
+                                format!("GPU/DMA op `{}` cannot access nvme_direct buffer `{buf}`{extra}", call.op),
                             );
                         }
                         if kinds.has_cpu_launch
-                            && matches!(tier, ArenaTier::VramStatic | ArenaTier::VramVmm | ArenaTier::NvmeDirect)
+                            && matches!(worst_tier, ArenaTier::VramStatic | ArenaTier::VramVmm | ArenaTier::NvmeDirect)
                         {
                             ctx.report.push(
                                 "E02_ARENA_ISOLATION",
                                 &aloc,
-                                format!("cpu_cabi op `{}` cannot access `{tier}` buffer `{buf}`", call.op),
+                                format!("cpu_cabi op `{}` cannot access `{worst_tier}` buffer `{buf}`{extra}", call.op),
                             );
                         }
+                    }
+                    if (kinds.has_gpu_launch || kinds.has_dma_extern) && arena_is_unpinned_host(manifest, &bspec.arena)
+                    {
+                        ctx.report.push(
+                            "E02_ARENA_ISOLATION",
+                            &aloc,
+                            format!(
+                                "GPU/DMA op `{}` cannot access unpinned `pin_strategy: \"none\"` buffer `{buf}` in arena `{}`",
+                                call.op, bspec.arena
+                            ),
+                        );
                     }
                 } else {
                     ctx.report.push("E01_UNKNOWN_BUFFER", &aloc, format!("unknown buffer `{buf}`"));
                 }
             }
-            (CallArg::State { state, .. }, ParamType::State { arena, .. }) => {
+            (CallArg::State { state, offset }, ParamType::State { arena, .. }) => {
                 if let Some(sspec) = manifest.states.get(state) {
                     ctx.used.states.insert(state.clone());
+                    if *offset > 0 {
+                        if let Some(&max_b) = ctx.state_max_bytes.get(state) {
+                            if *offset >= max_b {
+                                ctx.report.push(
+                                    "E01_OFFSET_OOB",
+                                    &aloc,
+                                    format!("offset {offset} >= state `{state}` max bytes {max_b}"),
+                                );
+                            }
+                        }
+                    }
                     let mut effective_arena = sspec.arena();
                     if let Some(req) = arena {
                         if arena_matches_constraint(manifest, sspec.arena(), req) {
@@ -2857,6 +4737,18 @@ fn verify_call_args(
                             );
                         }
                     }
+                    if (kinds.has_gpu_launch || kinds.has_dma_extern)
+                        && arena_is_unpinned_host(manifest, effective_arena)
+                    {
+                        ctx.report.push(
+                            "E02_ARENA_ISOLATION",
+                            &aloc,
+                            format!(
+                                "GPU/DMA op `{}` cannot access unpinned `pin_strategy: \"none\"` state `{state}` in arena `{effective_arena}`",
+                                call.op
+                            ),
+                        );
+                    }
                 } else {
                     ctx.report.push("E01_UNKNOWN_STATE", &aloc, format!("unknown state `{state}`"));
                 }
@@ -2873,6 +4765,75 @@ fn verify_call_args(
             }
         }
     }
+
+    // `extern:dma_gather_2d` inside `graph: true` programs cannot perform H2H memcpy nodes.
+    if prog.graph && kinds.has_dma_extern {
+        for launch in &op.implementation.launches {
+            let Launch::Builtin(b) = launch else { continue };
+            if b.entry != "extern:dma_gather_2d" {
+                continue;
+            }
+            let default_args: Vec<LaunchArg>;
+            let largs: &[LaunchArg] = match &b.args {
+                Some(a) => a.as_slice(),
+                None => {
+                    default_args = (0..op.params.len()).map(|param| LaunchArg::Param { param }).collect();
+                    &default_args
+                }
+            };
+            if largs.len() >= 2 {
+                let src_tier = resolve_call_launch_arg_tier(manifest, op, call, &largs[0]);
+                let dst_tier = resolve_call_launch_arg_tier(manifest, op, call, &largs[1]);
+                if matches!(src_tier, Some(ArenaTier::HostPinned | ArenaTier::HostMapped))
+                    && matches!(dst_tier, Some(ArenaTier::HostPinned | ArenaTier::HostMapped))
+                {
+                    ctx.report.push(
+                        "E07_GRAPH_H2H_DMA",
+                        cloc,
+                        format!(
+                            "`extern:dma_gather_2d` in `graph: true` program `{pname}` cannot perform host-to-host copy (`{}` -> `{}`)",
+                            src_tier.expect("matched"),
+                            dst_tier.expect("matched"),
+                        ),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn resolve_call_launch_arg_tier(manifest: &Manifest, op: &OpSpec, call: &Call, larg: &LaunchArg) -> Option<ArenaTier> {
+    match larg {
+        LaunchArg::Param { param } => match call.args.get(*param) {
+            Some(CallArg::Buf { buf, .. }) => {
+                manifest.buffers.get(buf).and_then(|b| buffer_worst_case_tier(manifest, b))
+            }
+            Some(CallArg::State { state, .. }) => {
+                let sspec = manifest.states.get(state)?;
+                let effective = match op.params.get(*param) {
+                    Some(ParamType::State { arena: Some(req), .. })
+                        if !arena_matches_constraint(manifest, sspec.arena(), req) =>
+                    {
+                        sspec
+                            .backing_arena()
+                            .filter(|ba| arena_matches_constraint(manifest, ba, req))
+                            .unwrap_or_else(|| sspec.arena())
+                    }
+                    _ => sspec.arena(),
+                };
+                manifest.arenas.get(effective).map(|a| a.tier())
+            }
+            _ => None,
+        },
+        LaunchArg::Scratch { scratch } => {
+            let sspec = op.scratch.get(scratch)?;
+            match sspec.arena.as_deref() {
+                Some(a) => manifest.arenas.get(a).map(|ar| ar.tier()),
+                None => Some(ArenaTier::VramStatic),
+            }
+        }
+        _ => None,
+    }
 }
 
 fn verify_call_memop_launches(
@@ -2881,7 +4842,7 @@ fn verify_call_memop_launches(
     call: &Call,
     op: &OpSpec,
     cloc: &str,
-    call_waits_out: &mut Vec<(String, u64)>,
+    call_waits_out: &mut Vec<CallWait>,
 ) {
     let manifest = ctx.manifest;
     for launch in &op.implementation.launches {
@@ -2926,7 +4887,18 @@ fn verify_call_memop_launches(
                     format!("`{}` requires coherent host_mapped arena on `{buf}`", b.entry),
                 );
             }
-            Some(Arena::VramStatic {} | Arena::VramVmm { .. }) => {}
+            Some(Arena::VramStatic {} | Arena::VramVmm { .. }) => {
+                if prog.graph {
+                    ctx.report.push(
+                        "E05_REPLAY_UNSAFE",
+                        cloc,
+                        format!(
+                            "`{}` in `graph: true` program cannot target VRAM buffer `{buf}` (memop targets under `graph: true` must be coherent `host_mapped` with `reset_before_exec: 0`)",
+                            b.entry
+                        ),
+                    );
+                }
+            }
             Some(other) => {
                 ctx.report.push(
                     "E02_MEMOP_ARENA",
@@ -2941,7 +4913,7 @@ fn verify_call_memop_launches(
             None => {}
         }
         if minfo.is_wait {
-            call_waits_out.push((buf.clone(), *offset));
+            call_waits_out.push(CallWait { sig_buf: buf.clone(), offset: *offset, when: b.when.clone() });
         }
     }
 }
@@ -3229,41 +5201,51 @@ fn verify_rule3_mailbox_isolation(ctx: &mut VerifyCtx<'_>) {
         }
     }
 
-    if let Ok(layout) = compute_layout_raw(manifest, &ctx.vars_max, &ctx.calib_max) {
-        for arena_layout in layout.arenas.values() {
-            if arena_layout.tier != ArenaTier::HostMapped {
-                continue;
-            }
-            for i in 0..arena_layout.buffers.len() {
-                let a = &arena_layout.buffers[i];
-                let a_is_sig = ctx.signal_buf_accesses.contains_key(&a.name);
-                let a_cl_start = a.offset / MAILBOX_CACHE_LINE_BYTES;
-                let a_cl_end = (a.offset + a.bytes.max(1) - 1) / MAILBOX_CACHE_LINE_BYTES;
-                for b in &arena_layout.buffers[i + 1..] {
-                    let b_is_sig = ctx.signal_buf_accesses.contains_key(&b.name);
-                    if !a_is_sig && !b_is_sig {
-                        continue;
-                    }
-                    let b_cl_start = b.offset / MAILBOX_CACHE_LINE_BYTES;
-                    let b_cl_end = (b.offset + b.bytes.max(1) - 1) / MAILBOX_CACHE_LINE_BYTES;
-                    if a_cl_start <= b_cl_end && b_cl_start <= a_cl_end {
-                        ctx.report.push(
-                            "E03_FALSE_SHARING",
-                            format!("arenas.{}", arena_layout.name),
-                            format!(
-                                "mailbox buffers `{}` ([{}, {})) and `{}` ([{}, {})) overlap on a 64B cache line",
-                                a.name,
-                                a.offset,
-                                a.offset + a.bytes,
-                                b.name,
-                                b.offset,
-                                b.offset + b.bytes
-                            ),
-                        );
+    match compute_layout_raw(manifest, &ctx.vars_max, &ctx.calib_max) {
+        Ok(layout) => {
+            for arena_layout in layout.arenas.values() {
+                if arena_layout.tier != ArenaTier::HostMapped {
+                    continue;
+                }
+                for i in 0..arena_layout.buffers.len() {
+                    let a = &arena_layout.buffers[i];
+                    let a_is_sig = ctx.signal_buf_accesses.contains_key(&a.name);
+                    let a_cl_start = a.offset / MAILBOX_CACHE_LINE_BYTES;
+                    let a_cl_end = (a.offset + a.bytes.max(1) - 1) / MAILBOX_CACHE_LINE_BYTES;
+                    for b in &arena_layout.buffers[i + 1..] {
+                        let b_is_sig = ctx.signal_buf_accesses.contains_key(&b.name);
+                        if !a_is_sig && !b_is_sig {
+                            continue;
+                        }
+                        let b_cl_start = b.offset / MAILBOX_CACHE_LINE_BYTES;
+                        let b_cl_end = (b.offset + b.bytes.max(1) - 1) / MAILBOX_CACHE_LINE_BYTES;
+                        if a_cl_start <= b_cl_end && b_cl_start <= a_cl_end {
+                            ctx.report.push(
+                                "E03_FALSE_SHARING",
+                                format!("arenas.{}", arena_layout.name),
+                                format!(
+                                    "mailbox buffers `{}` ([{}, {})) and `{}` ([{}, {})) overlap on a 64B cache line",
+                                    a.name,
+                                    a.offset,
+                                    a.offset + a.bytes,
+                                    b.name,
+                                    b.offset,
+                                    b.offset + b.bytes
+                                ),
+                            );
+                        }
                     }
                 }
             }
         }
+        Err(LayoutError::ArenaOverflow { arena }) => {
+            ctx.report.push(
+                "E01_ARENA_OVERFLOW",
+                format!("arenas.{arena}"),
+                format!("total aligned buffer bytes in arena `{arena}` overflow u64"),
+            );
+        }
+        Err(_) => {}
     }
 }
 
@@ -3457,7 +5439,159 @@ fn worker_exec_touches<'a>(worker: &'a WorkerSpec, manifest: &'a Manifest) -> Ve
             if manifest.states.contains_key(w) { Resource::State(w.as_str()) } else { Resource::Buffer(w.as_str()) };
         *map.entry(res).or_insert(false) |= true;
     }
+    // Also derive directed accesses directly from worker.op + worker.args so forged
+    // worker.reads/writes declarations can never hide Rule 6 cross-device races.
+    let mark_arg = |map: &mut BTreeMap<Resource<'a>, bool>, arg: &'a WorkerArg, writes: bool| match arg {
+        WorkerArg::Call(CallArg::Buf { buf, .. }) => {
+            *map.entry(Resource::Buffer(buf.as_str())).or_insert(false) |= writes;
+        }
+        WorkerArg::Call(CallArg::State { state, .. }) => {
+            *map.entry(Resource::State(state.as_str())).or_insert(false) |= writes;
+        }
+        _ => {}
+    };
+    match worker.op.as_str() {
+        "extern:dma_gather_batch" | "extern:dma_gather_2d" => {
+            if let Some(a0) = worker.args.first() {
+                mark_arg(&mut map, a0, false);
+            }
+            if let Some(a1) = worker.args.get(1) {
+                mark_arg(&mut map, a1, true);
+            }
+            if let Some(a2) = worker.args.get(2) {
+                mark_arg(&mut map, a2, false);
+            }
+        }
+        "extern:nvme_gather_fixed" => {
+            if let Some(a0) = worker.args.first() {
+                mark_arg(&mut map, a0, false);
+            }
+            if let Some(a1) = worker.args.get(1) {
+                mark_arg(&mut map, a1, false);
+            }
+            if let Some(a2) = worker.args.get(2) {
+                mark_arg(&mut map, a2, true);
+            }
+        }
+        op_name => {
+            if let Some(op) = manifest.ops.get(op_name) {
+                for (warg, param) in worker.args.iter().zip(&op.params) {
+                    let writes = param.dir().is_some_and(|d| d != Dir::In);
+                    mark_arg(&mut map, warg, writes);
+                }
+            }
+        }
+    }
     map.into_iter().collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WatchWriteGuard {
+    None,
+    Unconditional,
+    Conditional(When),
+    MultipleConditional,
+}
+
+struct TriggerAnalysis {
+    watch_guard: WatchWriteGuard,
+    is_unconditional_memop_trigger: bool,
+    writable_buf_guards: BTreeMap<String, WatchWriteGuard>,
+}
+
+fn merge_write_guard(cur: WatchWriteGuard, when: Option<&When>) -> WatchWriteGuard {
+    match (cur, when) {
+        (_, None) | (WatchWriteGuard::Unconditional, _) => WatchWriteGuard::Unconditional,
+        (WatchWriteGuard::None, Some(w)) => WatchWriteGuard::Conditional(w.clone()),
+        (WatchWriteGuard::Conditional(existing), Some(w)) if existing == *w => WatchWriteGuard::Conditional(existing),
+        (WatchWriteGuard::Conditional(_), Some(_)) | (WatchWriteGuard::MultipleConditional, _) => {
+            WatchWriteGuard::MultipleConditional
+        }
+    }
+}
+
+fn analyze_trigger_call(op: &OpSpec, call: &Call, watch_buf: &str) -> TriggerAnalysis {
+    let mut watch_guard = WatchWriteGuard::None;
+    let mut has_module_launch = false;
+    let mut has_memop_watch_write = false;
+    let mut writable_buf_guards: BTreeMap<String, WatchWriteGuard> = BTreeMap::new();
+
+    for launch in &op.implementation.launches {
+        match launch {
+            Launch::Module(m) => {
+                has_module_launch = true;
+                for (pidx, (arg, param)) in call.args.iter().zip(&op.params).enumerate() {
+                    if !matches!(param, ParamType::Buf { dir: Dir::Out | Dir::InOut, .. }) {
+                        continue;
+                    }
+                    let CallArg::Buf { buf, offset: 0 } = arg else { continue };
+                    if !launch_references_param(launch, pidx) {
+                        continue;
+                    }
+                    let entry = writable_buf_guards.entry(buf.clone()).or_insert(WatchWriteGuard::None);
+                    let next = merge_write_guard(entry.clone(), m.when.as_ref());
+                    *entry = next;
+                    if buf == watch_buf {
+                        watch_guard = merge_write_guard(watch_guard, m.when.as_ref());
+                    }
+                }
+            }
+            Launch::Builtin(b) => {
+                if let Some(minfo) = parse_memop(&b.entry) {
+                    if minfo.is_wait {
+                        continue;
+                    }
+                    let target_pidx = match &b.args {
+                        Some(a) => match a.first() {
+                            Some(LaunchArg::Param { param }) => Some(*param),
+                            _ => None,
+                        },
+                        None => Some(0),
+                    };
+                    if let Some(pidx) = target_pidx {
+                        if matches!(op.params.get(pidx), Some(ParamType::Buf { dir: Dir::Out | Dir::InOut, .. })) {
+                            if let Some(CallArg::Buf { buf, offset: 0 }) = call.args.get(pidx) {
+                                let entry = writable_buf_guards.entry(buf.clone()).or_insert(WatchWriteGuard::None);
+                                let next = merge_write_guard(entry.clone(), b.when.as_ref());
+                                *entry = next;
+                                if buf == watch_buf {
+                                    has_memop_watch_write = true;
+                                    watch_guard = merge_write_guard(watch_guard, b.when.as_ref());
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for (pidx, (arg, param)) in call.args.iter().zip(&op.params).enumerate() {
+                        if !matches!(param, ParamType::Buf { dir: Dir::Out | Dir::InOut, .. }) {
+                            continue;
+                        }
+                        let CallArg::Buf { buf, offset: 0 } = arg else { continue };
+                        if !launch_references_param(launch, pidx) {
+                            continue;
+                        }
+                        let entry = writable_buf_guards.entry(buf.clone()).or_insert(WatchWriteGuard::None);
+                        let next = merge_write_guard(entry.clone(), b.when.as_ref());
+                        *entry = next;
+                        if buf == watch_buf {
+                            watch_guard = merge_write_guard(watch_guard, b.when.as_ref());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let is_unconditional_memop_trigger = !has_module_launch && has_memop_watch_write;
+    TriggerAnalysis { watch_guard, is_unconditional_memop_trigger, writable_buf_guards }
+}
+
+fn bypass_guard_covers(buf_guard: &WatchWriteGuard, trigger_guard: &WatchWriteGuard) -> bool {
+    match (buf_guard, trigger_guard) {
+        (WatchWriteGuard::Unconditional, _) => true,
+        (WatchWriteGuard::Conditional(bw), WatchWriteGuard::Conditional(tw)) => bw == tw,
+        _ => false,
+    }
 }
 
 fn verify_program_liveness_and_races(
@@ -3465,7 +5599,7 @@ fn verify_program_liveness_and_races(
     pname: &str,
     prog: &ProgramSpec,
     active_workers: &BTreeSet<String>,
-    call_waits: &[Vec<(String, u64)>],
+    call_waits: &[Vec<CallWait>],
     report: &mut VerifyReport,
 ) {
     let n = prog.calls.len();
@@ -3547,12 +5681,67 @@ fn verify_program_liveness_and_races(
         }
     }
 
-    // Step 2 (Rule 4): Match every `memop:wait(S)` to a fresh strictly preceding trigger call
+    // Step 2 (Rule 4): Validate trigger watch-buffer writes, match every `memop:wait(S)` to a
+    // fresh strictly preceding trigger call with matching `when` guards, and enforce bypass args
+    // on `.cubin` trigger ops.
+    let mut trigger_analyses: BTreeMap<usize, TriggerAnalysis> = BTreeMap::new();
+    for (ti, call) in prog.calls.iter().enumerate() {
+        let Some(wname) = call.triggers_worker.as_deref() else { continue };
+        let Some(wspec) = manifest.workers.get(wname) else { continue };
+        let Some(op) = manifest.ops.get(&call.op) else { continue };
+        let analysis = analyze_trigger_call(op, call, &wspec.watch.buf);
+        match &analysis.watch_guard {
+            WatchWriteGuard::None => {
+                report.push(
+                    "E04_TRIGGER_NO_WATCH_WRITE",
+                    call_desc(ti),
+                    format!(
+                        "call triggers worker `{wname}`, but op `{}` never writes watch buffer `{}` at offset 0",
+                        call.op, wspec.watch.buf
+                    ),
+                );
+            }
+            WatchWriteGuard::MultipleConditional => {
+                report.push(
+                    "E04_WHEN_MISMATCH",
+                    call_desc(ti),
+                    format!(
+                        "call triggers worker `{wname}` via multiple conditional launches with distinct `when` guards on watch buffer `{}`",
+                        wspec.watch.buf
+                    ),
+                );
+            }
+            WatchWriteGuard::Unconditional | WatchWriteGuard::Conditional(_) => {}
+        }
+        // On `.cubin`/module trigger ops, every declared `bypass_signals` buffer must be
+        // passed as a writable (`out`/`inout`) buffer arg at offset 0 bound to a launch.
+        if !analysis.is_unconditional_memop_trigger {
+            for sig in &call.bypass_signals {
+                let writable_ok = analysis
+                    .writable_buf_guards
+                    .get(sig)
+                    .is_some_and(|bg| bypass_guard_covers(bg, &analysis.watch_guard));
+                if !writable_ok {
+                    report.push(
+                        "E04_DEADLOCK_NO_BYPASS",
+                        call_desc(ti),
+                        format!(
+                            "trigger op `{}` declares bypass signal `{sig}`, but does not pass `{sig}` as a writable (`out`/`inout`) buffer arg at offset 0 bound to a launch",
+                            call.op
+                        ),
+                    );
+                }
+            }
+        }
+        trigger_analyses.insert(ti, analysis);
+    }
+
     let mut matched_wait_triggers: Vec<Vec<(usize, String)>> = vec![Vec::new(); n];
     let mut consumed_triggers: BTreeSet<(usize, String)> = BTreeSet::new();
 
     for (wi, waits) in call_waits.iter().enumerate() {
-        for (sig_buf, offset) in waits {
+        for wait in waits {
+            let sig_buf = &wait.sig_buf;
             let mut candidate: Option<(usize, String)> = None;
             for ti in (0..wi).rev() {
                 if !gpu_happens_before(ti, wi) {
@@ -3584,17 +5773,20 @@ fn verify_program_liveness_and_races(
                     );
                 }
                 Some((ti, wname)) => {
-                    if *offset != 0 {
+                    if wait.offset != 0 {
                         report.push(
                             "E04_WAIT_OFFSET_MISMATCH",
                             call_desc(wi),
                             format!(
-                                "memop:wait on `{sig_buf}` uses non-zero byte offset {offset}, which cannot match worker `{wname}` signal (workers always signal offset 0)"
+                                "memop:wait on `{sig_buf}` uses non-zero byte offset {}, which cannot match worker `{wname}` signal (workers always signal offset 0)",
+                                wait.offset
                             ),
                         );
                     }
                     consumed_triggers.insert((ti, sig_buf.clone()));
-                    if !prog.calls[ti].bypass_signals.iter().any(|s| s == sig_buf) {
+
+                    let is_memop_trigger = trigger_analyses.get(&ti).is_some_and(|a| a.is_unconditional_memop_trigger);
+                    if !is_memop_trigger && !prog.calls[ti].bypass_signals.iter().any(|s| s == sig_buf) {
                         report.push(
                             "E04_DEADLOCK_NO_BYPASS",
                             call_desc(ti),
@@ -3604,9 +5796,79 @@ fn verify_program_liveness_and_races(
                             ),
                         );
                     }
-                    matched_wait_triggers[wi].push((ti, wname));
+
+                    // Enforce matching `when` guards between trigger and wait; never inject
+                    // a happens-before edge for mismatched or unguarded conditional waits.
+                    let when_ok = match (trigger_analyses.get(&ti).map(|a| &a.watch_guard), &wait.when) {
+                        (Some(WatchWriteGuard::Unconditional), None) => true,
+                        (Some(WatchWriteGuard::Conditional(tw)), Some(ww)) if tw == ww => true,
+                        (Some(WatchWriteGuard::Unconditional), Some(ww)) => {
+                            report.push(
+                                "E04_WHEN_MISMATCH",
+                                call_desc(wi),
+                                format!(
+                                    "conditional memop:wait (`when: {}`) cannot synchronize unconditional trigger {} on `{sig_buf}`",
+                                    ww.var,
+                                    call_desc(ti)
+                                ),
+                            );
+                            false
+                        }
+                        (Some(WatchWriteGuard::Conditional(tw)), None) => {
+                            report.push(
+                                "E04_WHEN_MISMATCH",
+                                call_desc(wi),
+                                format!(
+                                    "unconditional memop:wait on `{sig_buf}` cannot pair with conditional trigger {} (`when: {}`) (deadlock when guard is false)",
+                                    call_desc(ti),
+                                    tw.var
+                                ),
+                            );
+                            false
+                        }
+                        (Some(WatchWriteGuard::Conditional(tw)), Some(ww)) => {
+                            report.push(
+                                "E04_WHEN_MISMATCH",
+                                call_desc(wi),
+                                format!(
+                                    "memop:wait `when` guard ({}: {:?}..={:?}) does not match trigger {} `when` guard ({}: {:?}..={:?})",
+                                    ww.var,
+                                    ww.min,
+                                    ww.max,
+                                    call_desc(ti),
+                                    tw.var,
+                                    tw.min,
+                                    tw.max
+                                ),
+                            );
+                            false
+                        }
+                        _ => false,
+                    };
+                    if when_ok {
+                        matched_wait_triggers[wi].push((ti, wname));
+                    }
                 }
             }
+        }
+    }
+
+    // Every trigger of a non-cancelable worker must be waited on before program exit.
+    for (ti, call) in prog.calls.iter().enumerate() {
+        let Some(wname) = call.triggers_worker.as_deref() else { continue };
+        if !active_workers.contains(wname) {
+            continue;
+        }
+        let Some(wspec) = manifest.workers.get(wname) else { continue };
+        if !wspec.cancelable && !consumed_triggers.contains(&(ti, wspec.signal.buf.clone())) {
+            report.push(
+                "E04_UNWAITED_TRIGGER",
+                call_desc(ti),
+                format!(
+                    "call triggers non-cancelable worker `{wname}`, but no subsequent `memop:wait` waits on signal `{}` before program exit",
+                    wspec.signal.buf
+                ),
+            );
         }
     }
 
@@ -3759,10 +6021,21 @@ pub fn verify_artifacts(
 /// Extended Rule 8 artifact verifier supporting `machine.toml`, selective `.kew` caches,
 /// `draft::` weight overlays, manifest SHA-256 checks, and optional ABI/SASS hooks.
 pub fn verify_artifacts_with_options(verified: &Verified, opts: &ArtifactCheckOptions<'_>) -> Result<(), VerifyReport> {
+    verify_artifacts_with_context(verified, opts, &KewFingerprintContext::default())
+}
+
+/// Extended Rule 8 artifact verifier accepting an explicit [`KewFingerprintContext`] (resolved
+/// calibration map and/or precomputed `.safetensors` source digest) for strict `.kew` staleness
+/// checks.
+pub fn verify_artifacts_with_context(
+    verified: &Verified,
+    opts: &ArtifactCheckOptions<'_>,
+    kew_ctx: &KewFingerprintContext<'_>,
+) -> Result<(), VerifyReport> {
     let manifest = verified.manifest();
     let mut report = VerifyReport::new();
 
-    // 1. Modules: existence, SHA-256, ELF magic, optional ABI hook
+    // 1. Modules: existence, relative path safety, SHA-256, ELF magic, optional ABI hook
     if let Some(kdir) = opts.kernels_dir {
         verify_modules_dir(manifest, kdir, opts.module_abi_hook, &mut report);
     }
@@ -3778,6 +6051,7 @@ pub fn verify_artifacts_with_options(verified: &Verified, opts: &ArtifactCheckOp
                 kew_dir,
                 opts.machine,
                 opts.manifest_sha256,
+                kew_ctx,
                 None,
                 true,
                 opts.draft_weights_dir.is_some(),
@@ -3805,6 +6079,7 @@ pub fn verify_artifacts_with_options(verified: &Verified, opts: &ArtifactCheckOp
             wdir,
             opts.machine,
             opts.manifest_sha256,
+            kew_ctx,
             Some(&kew_covered),
             false,
             opts.draft_weights_dir.is_some(),
@@ -3815,11 +6090,22 @@ pub fn verify_artifacts_with_options(verified: &Verified, opts: &ArtifactCheckOp
 
         // If `draft_weights_dir` was also supplied alongside a `.kew` base dir, verify any uncovered `draft::` bindings.
         if let Some(ddir) = opts.draft_weights_dir {
-            verify_safetensors_dirs(manifest, None, Some(ddir), &kew_covered, kew_derive_completed, &mut report);
+            verify_safetensors_dirs(
+                manifest,
+                opts.machine,
+                kew_ctx.resolved_calib,
+                None,
+                Some(ddir),
+                &kew_covered,
+                kew_derive_completed,
+                &mut report,
+            );
         }
     } else if opts.weights_dir.is_some() || opts.draft_weights_dir.is_some() {
         verify_safetensors_dirs(
             manifest,
+            opts.machine,
+            kew_ctx.resolved_calib,
             opts.weights_dir,
             opts.draft_weights_dir,
             &kew_covered,
@@ -3843,6 +6129,10 @@ fn verify_modules_dir(
 ) {
     for (mname, mspec) in &manifest.modules {
         let loc = format!("modules.{mname}");
+        if let Err(msg) = validate_relative_artifact_path(&mspec.source) {
+            report.push("E08_MODULE_PATH", &loc, format!("invalid module source path `{}`: {msg}", mspec.source));
+            continue;
+        }
         let path = kdir.join(&mspec.source);
         if !path.is_file() {
             report.push("E08_MODULE_MISSING", &loc, format!("compiled module file not found: `{}`", path.display()));
@@ -3894,6 +6184,30 @@ fn verify_modules_dir(
     }
 }
 
+fn sha256_file_range(path: &Path, offset: u64, len: u64) -> std::io::Result<String> {
+    let mut f = File::open(path)?;
+    f.seek(SeekFrom::Start(offset))?;
+    let mut limited = f.take(len);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65_536];
+    let mut total = 0u64;
+    loop {
+        let n = limited.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    if total != len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!("short read hashing `{}`: read {total} of {len} bytes at offset {offset}", path.display()),
+        ));
+    }
+    Ok(hasher.finalize_hex())
+}
+
 #[derive(Default)]
 struct KewVerifySummary {
     covered_buffers: BTreeSet<String>,
@@ -3906,6 +6220,7 @@ fn verify_kew_dir(
     wdir: &Path,
     machine: Option<&MachineConfig>,
     manifest_sha256: Option<&str>,
+    kew_ctx: &KewFingerprintContext<'_>,
     already_covered: Option<&BTreeSet<String>>,
     allow_partial: bool,
     has_draft_fallback: bool,
@@ -3932,10 +6247,13 @@ fn verify_kew_dir(
         );
     }
 
-    if manifest_sha256.is_some() || kew.manifest_sha256.is_some() {
-        if let Err(msg) = crate::kew::kew_fingerprint_matches(&kew, manifest, manifest_sha256) {
-            report.push("E08_KEW_MANIFEST_MISMATCH", "weights", msg);
-        }
+    // Always verify `.kew` fingerprint unconditionally (no skip when manifest_sha256 is None).
+    let effective_ctx = KewFingerprintContext {
+        resolved_calib: kew_ctx.resolved_calib.or_else(|| env_maps.as_ref().map(|(_, calib)| calib)),
+        source_digest: kew_ctx.source_digest,
+    };
+    if let Err(msg) = kew_fingerprint_matches_with_context(&kew, manifest, manifest_sha256, &effective_ctx) {
+        report.push("E08_KEW_MANIFEST_MISMATCH", "weights", msg);
     }
 
     if kew.align_bytes < KEW_ALIGN_BYTES || kew.align_bytes % KEW_ALIGN_BYTES != 0 {
@@ -3946,7 +6264,16 @@ fn verify_kew_dir(
         );
     }
 
+    let mut valid_shards = vec![false; kew.shards.len()];
     for (si, shard) in kew.shards.iter().enumerate() {
+        if let Err(msg) = validate_relative_artifact_path(&shard.file) {
+            report.push(
+                "E08_KEW_SHARD_PATH",
+                format!("weights.shards[{si}]"),
+                format!("invalid shard path `{}`: {msg}", shard.file),
+            );
+            continue;
+        }
         let spath = wdir.join(&shard.file);
         match std::fs::metadata(&spath) {
             Ok(meta) => {
@@ -3961,6 +6288,8 @@ fn verify_kew_dir(
                             shard.total_bytes
                         ),
                     );
+                } else {
+                    valid_shards[si] = true;
                 }
             }
             Err(e) => {
@@ -3973,6 +6302,7 @@ fn verify_kew_dir(
         }
     }
 
+    let derive_written = derive_written_buffers(manifest);
     for (bname, bspec) in &manifest.buffers {
         if !matches!(bspec.kind, BufferKind::Weight | BufferKind::Source) {
             continue;
@@ -3990,18 +6320,27 @@ fn verify_kew_dir(
             let is_draft_only = !bspec.bind.is_empty()
                 && bspec.bind.iter().all(|e| match e {
                     BindEntry::Tensor(t) => t.starts_with("draft::"),
-                    BindEntry::Segment(s) => s.tensor.starts_with("draft::"),
+                    BindEntry::Segment(s) => {
+                        s.tensor.starts_with("draft::")
+                            && s.interleave.as_ref().is_none_or(|i| i.with.starts_with("draft::"))
+                    }
                 });
-            let covered_elsewhere =
-                already_covered.is_some_and(|s| s.contains(bname)) || (has_draft_fallback && is_draft_only);
-            let partial_skip = kew.partial && allow_partial && !is_nvme;
-            let required = expected_in_full_kew && !partial_skip && !covered_elsewhere;
+            // A post-derive `.kew` cache MUST include every `derive`-written buffer, even
+            // when `partial: true`, because runtime skips re-running `derive` programs.
+            let must_include_derived = kew.derive_completed && derive_written.contains(bname);
+            let covered_elsewhere = already_covered.is_some_and(|s| s.contains(bname))
+                || (has_draft_fallback && is_draft_only && !must_include_derived);
+            let partial_skip = kew.partial && allow_partial && !is_nvme && !must_include_derived;
+            let required = (expected_in_full_kew || must_include_derived) && !partial_skip && !covered_elsewhere;
             if required {
-                report.push(
-                    "E08_KEW_BUFFER_MISSING",
-                    format!("buffers.{bname}"),
-                    format!("weight buffer `{bname}` is missing from `.kew` index"),
-                );
+                let msg = if must_include_derived {
+                    format!(
+                        "derive-written buffer `{bname}` is missing from post-derive `.kew` index (partial post-derive caches cannot omit derived buffers)"
+                    )
+                } else {
+                    format!("weight buffer `{bname}` is missing from `.kew` index")
+                };
+                report.push("E08_KEW_BUFFER_MISSING", format!("buffers.{bname}"), msg);
             }
             continue;
         };
@@ -4037,6 +6376,7 @@ fn verify_kew_dir(
                 ),
             );
         }
+        let mut span_in_bounds = false;
         if let Some(shard) = kew.shards.get(entry.shard) {
             if entry.offset.checked_add(entry.disk_bytes).is_none_or(|end| end > shard.total_bytes) {
                 report.push(
@@ -4047,6 +6387,8 @@ fn verify_kew_dir(
                         entry.offset, entry.disk_bytes, entry.shard, shard.total_bytes
                     ),
                 );
+            } else {
+                span_in_bounds = true;
             }
         } else {
             report.push(
@@ -4056,8 +6398,9 @@ fn verify_kew_dir(
             );
         }
 
-        if let Some((vars_max, calib_map)) = &env_maps {
-            let env = EvalEnv { constants: &manifest.constants, vars: vars_max, calib: calib_map };
+        if let Some((vars_max, default_calib)) = &env_maps {
+            let calib_ref = effective_ctx.resolved_calib.unwrap_or(default_calib);
+            let env = EvalEnv { constants: &manifest.constants, vars: vars_max, calib: calib_ref };
             if let Ok(expected_bytes) = resolve_buffer_bytes(bspec, &env) {
                 if entry.logical_bytes != expected_bytes {
                     report.push(
@@ -4071,20 +6414,70 @@ fn verify_kew_dir(
                 }
             }
         }
+
+        // Verify optional per-buffer SHA-256 digest against the shard slice when present.
+        if let Some(expected_sha) = entry.sha256.as_deref() {
+            if span_in_bounds && valid_shards.get(entry.shard).copied().unwrap_or(false) {
+                let spath = wdir.join(&kew.shards[entry.shard].file);
+                match sha256_file_range(&spath, entry.offset, entry.logical_bytes) {
+                    Ok(actual) => {
+                        if !actual.eq_ignore_ascii_case(expected_sha) {
+                            report.push(
+                                "E08_KEW_SHA256_MISMATCH",
+                                format!("buffers.{bname}"),
+                                format!(
+                                    ".kew buffer `{bname}` SHA-256 mismatch: index expects `{expected_sha}`, shard data has `{actual}`"
+                                ),
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        report.push(
+                            "E08_KEW_IO",
+                            format!("buffers.{bname}"),
+                            format!("failed to hash `.kew` buffer `{bname}` in `{}`: {e}", spath.display()),
+                        );
+                    }
+                }
+            }
+        }
     }
 
     summary
 }
 
+#[derive(Debug, Clone)]
+struct SafetensorsTensorHeader {
+    abs_offset: u64,
+    byte_len: u64,
+    dtype_raw: String,
+    dtype: Option<DType>,
+    shape: Vec<u64>,
+}
+
+fn safetensors_shape_as_matrix(shape: &[u64]) -> Option<(u64, u64)> {
+    match shape {
+        [] => Some((1, 1)),
+        [n] => Some((*n, 1)),
+        [r, rest @ ..] => {
+            let cols = rest.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d))?;
+            Some((*r, cols))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn verify_safetensors_dirs(
     manifest: &Manifest,
+    machine: Option<&MachineConfig>,
+    resolved_calib: Option<&BTreeMap<String, ConstValue>>,
     weights_dir: Option<&Path>,
     draft_weights_dir: Option<&Path>,
     kew_covered: &BTreeSet<String>,
     kew_derive_completed: bool,
     report: &mut VerifyReport,
 ) {
-    let mut headers: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    let mut headers: BTreeMap<String, SafetensorsTensorHeader> = BTreeMap::new();
     let mut base_empty = false;
     let mut draft_empty = false;
 
@@ -4109,8 +6502,8 @@ fn verify_safetensors_dirs(
         match scan_safetensors_headers(ddir) {
             Ok(dh) => {
                 draft_empty = dh.is_empty();
-                for (name, span) in dh {
-                    headers.insert(format!("draft::{name}"), span);
+                for (name, hdr) in dh {
+                    headers.insert(format!("draft::{name}"), hdr);
                 }
             }
             Err(e) => {
@@ -4134,14 +6527,28 @@ fn verify_safetensors_dirs(
             continue;
         }
         for entry in &bspec.bind {
-            let tname = match entry {
-                BindEntry::Tensor(t) => t.as_str(),
-                BindEntry::Segment(s) => s.tensor.as_str(),
-            };
-            if tname.starts_with("draft::") {
-                need_draft_st = true;
-            } else {
-                need_base_st = true;
+            match entry {
+                BindEntry::Tensor(t) => {
+                    if t.starts_with("draft::") {
+                        need_draft_st = true;
+                    } else {
+                        need_base_st = true;
+                    }
+                }
+                BindEntry::Segment(s) => {
+                    if s.tensor.starts_with("draft::") {
+                        need_draft_st = true;
+                    } else {
+                        need_base_st = true;
+                    }
+                    if let Some(inter) = &s.interleave {
+                        if inter.with.starts_with("draft::") {
+                            need_draft_st = true;
+                        } else {
+                            need_base_st = true;
+                        }
+                    }
+                }
             }
         }
     }
@@ -4171,6 +6578,8 @@ fn verify_safetensors_dirs(
         }
     }
 
+    let env_maps = build_eval_maps(manifest, machine, false).ok();
+
     for (bname, bspec) in &manifest.buffers {
         if bspec.bind.is_empty() {
             continue;
@@ -4185,51 +6594,223 @@ fn verify_safetensors_dirs(
             _ => KEW_ALIGN_BYTES,
         };
 
+        let mut total_bound_bytes = 0u64;
+        let mut all_entries_checked = true;
+
+        let check_dtype =
+            |hdr: &SafetensorsTensorHeader, tname: &str, eloc: &str, report: &mut VerifyReport| match hdr.dtype {
+                None => report.push(
+                    "E08_TENSOR_DTYPE",
+                    eloc,
+                    format!("bound tensor `{tname}` has unsupported safetensors dtype `{}`", hdr.dtype_raw),
+                ),
+                Some(dt) if bspec.dtype != DType::U8 && dt != bspec.dtype => report.push(
+                    "E08_TENSOR_DTYPE",
+                    eloc,
+                    format!("bound tensor `{tname}` has dtype `{dt}`, but buffer `{bname}` expects `{}`", bspec.dtype),
+                ),
+                Some(_) => {}
+            };
+
+        let check_nvme_align = |hdr: &SafetensorsTensorHeader, tname: &str, eloc: &str, report: &mut VerifyReport| {
+            if is_nvme && (hdr.abs_offset % req_align != 0 || hdr.byte_len % req_align != 0) {
+                report.push(
+                    "E08_NVME_ALIGNMENT",
+                    eloc,
+                    format!(
+                        "nvme_direct binding `{tname}` has safetensors file offset {} / len {}, which is not {req_align}B aligned (pack with `kern-edge pack --only-tier nvme_direct`)",
+                        hdr.abs_offset, hdr.byte_len
+                    ),
+                );
+            }
+        };
+
         for (bi, entry) in bspec.bind.iter().enumerate() {
-            let mut tensor_names: Vec<&str> = Vec::with_capacity(2);
+            let eloc = format!("buffers.{bname}.bind[{bi}]");
             match entry {
-                BindEntry::Tensor(t) => tensor_names.push(t.as_str()),
-                BindEntry::Segment(s) => {
-                    tensor_names.push(s.tensor.as_str());
-                    if let Some(inter) = &s.interleave {
-                        tensor_names.push(inter.with.as_str());
+                BindEntry::Tensor(tname) => {
+                    let is_draft = tname.starts_with("draft::");
+                    if weights_dir.is_none() && !is_draft {
+                        all_entries_checked = false;
+                        continue;
+                    }
+                    let src_dir = if is_draft {
+                        draft_weights_dir.or(weights_dir).expect("at least one dir present")
+                    } else {
+                        weights_dir.expect("checked weights_dir is_some")
+                    };
+                    let Some(hdr) = headers.get(tname) else {
+                        report.push(
+                            "E08_TENSOR_MISSING",
+                            &eloc,
+                            format!("bound tensor `{tname}` not found in `{}`", src_dir.display()),
+                        );
+                        all_entries_checked = false;
+                        continue;
+                    };
+                    check_dtype(hdr, tname, &eloc, report);
+                    check_nvme_align(hdr, tname, &eloc, report);
+                    match total_bound_bytes.checked_add(hdr.byte_len) {
+                        Some(v) => total_bound_bytes = v,
+                        None => {
+                            report.push("E08_TENSOR_SIZE", &eloc, format!("bound bytes overflow u64 for `{bname}`"));
+                            all_entries_checked = false;
+                        }
+                    }
+                }
+                BindEntry::Segment(seg) => {
+                    let is_draft = seg.tensor.starts_with("draft::");
+                    if weights_dir.is_none() && !is_draft {
+                        all_entries_checked = false;
+                        continue;
+                    }
+                    let src_dir = if is_draft {
+                        draft_weights_dir.or(weights_dir).expect("at least one dir present")
+                    } else {
+                        weights_dir.expect("checked weights_dir is_some")
+                    };
+                    let Some(hdr) = headers.get(&seg.tensor) else {
+                        report.push(
+                            "E08_TENSOR_MISSING",
+                            &eloc,
+                            format!("bound tensor `{}` not found in `{}`", seg.tensor, src_dir.display()),
+                        );
+                        all_entries_checked = false;
+                        continue;
+                    };
+                    check_dtype(hdr, &seg.tensor, &eloc, report);
+                    check_nvme_align(hdr, &seg.tensor, &eloc, report);
+
+                    let Some((total_rows, total_cols)) = safetensors_shape_as_matrix(&hdr.shape) else {
+                        report.push(
+                            "E08_TENSOR_SLICE",
+                            &eloc,
+                            format!("bound tensor `{}` shape {:?} overflows u64", seg.tensor, hdr.shape),
+                        );
+                        all_entries_checked = false;
+                        continue;
+                    };
+                    let [r0, r1] = seg.rows.unwrap_or([0, total_rows]);
+                    let [c0, c1] = seg.cols.unwrap_or([0, total_cols]);
+                    if r0 >= r1 || r1 > total_rows || c0 >= c1 || c1 > total_cols {
+                        report.push(
+                            "E08_TENSOR_SLICE",
+                            &eloc,
+                            format!(
+                                "segment `{}` slice rows=[{r0},{r1}) cols=[{c0},{c1}) out of bounds for [{total_rows}, {total_cols}]",
+                                seg.tensor
+                            ),
+                        );
+                        all_entries_checked = false;
+                        continue;
+                    }
+                    let sel_rows = r1 - r0;
+                    let sel_cols = c1 - c0;
+                    let elem_bytes = hdr.dtype.map_or_else(|| bspec.dtype.bytes(), DType::bytes);
+                    let mut seg_bytes = match sel_rows.checked_mul(sel_cols).and_then(|v| v.checked_mul(elem_bytes)) {
+                        Some(v) => v,
+                        None => {
+                            report.push(
+                                "E08_TENSOR_SIZE",
+                                &eloc,
+                                format!("segment `{}` byte size overflows u64", seg.tensor),
+                            );
+                            all_entries_checked = false;
+                            continue;
+                        }
+                    };
+
+                    if let Some(inter) = &seg.interleave {
+                        let is_draft2 = inter.with.starts_with("draft::");
+                        if weights_dir.is_none() && !is_draft2 {
+                            all_entries_checked = false;
+                            continue;
+                        }
+                        let src_dir2 = if is_draft2 {
+                            draft_weights_dir.or(weights_dir).expect("at least one dir present")
+                        } else {
+                            weights_dir.expect("checked weights_dir is_some")
+                        };
+                        let Some(hdr2) = headers.get(&inter.with) else {
+                            report.push(
+                                "E08_TENSOR_MISSING",
+                                &eloc,
+                                format!("interleave tensor `{}` not found in `{}`", inter.with, src_dir2.display()),
+                            );
+                            all_entries_checked = false;
+                            continue;
+                        };
+                        check_dtype(hdr2, &inter.with, &eloc, report);
+                        check_nvme_align(hdr2, &inter.with, &eloc, report);
+                        if hdr2.shape != hdr.shape || hdr2.dtype != hdr.dtype {
+                            report.push(
+                                "E08_TENSOR_INTERLEAVE",
+                                &eloc,
+                                format!(
+                                    "interleave tensor `{}` (shape {:?}, dtype `{}`) does not match `{}` (shape {:?}, dtype `{}`)",
+                                    inter.with, hdr2.shape, hdr2.dtype_raw, seg.tensor, hdr.shape, hdr.dtype_raw
+                                ),
+                            );
+                            all_entries_checked = false;
+                        }
+                        if inter.rows == 0 || sel_rows % inter.rows != 0 {
+                            report.push(
+                                "E08_TENSOR_INTERLEAVE",
+                                &eloc,
+                                format!(
+                                    "interleave rows ({}) must divide selected rows ({sel_rows}) for `{}`",
+                                    inter.rows, seg.tensor
+                                ),
+                            );
+                            all_entries_checked = false;
+                        }
+                        match seg_bytes.checked_mul(2) {
+                            Some(v) => seg_bytes = v,
+                            None => {
+                                report.push(
+                                    "E08_TENSOR_SIZE",
+                                    &eloc,
+                                    format!("interleaved segment `{}` byte size overflows u64", seg.tensor),
+                                );
+                                all_entries_checked = false;
+                                continue;
+                            }
+                        }
+                    }
+
+                    match total_bound_bytes.checked_add(seg_bytes) {
+                        Some(v) => total_bound_bytes = v,
+                        None => {
+                            report.push("E08_TENSOR_SIZE", &eloc, format!("bound bytes overflow u64 for `{bname}`"));
+                            all_entries_checked = false;
+                        }
                     }
                 }
             }
-            for tname in tensor_names {
-                let is_draft = tname.starts_with("draft::");
-                if weights_dir.is_none() && !is_draft {
-                    continue;
-                }
-                let src_dir = if is_draft {
-                    draft_weights_dir.or(weights_dir).expect("at least one dir present")
-                } else {
-                    weights_dir.expect("checked weights_dir is_some")
-                };
-                let Some(&(abs_off, byte_len)) = headers.get(tname) else {
-                    report.push(
-                        "E08_TENSOR_MISSING",
-                        format!("buffers.{bname}.bind[{bi}]"),
-                        format!("bound tensor `{tname}` not found in `{}`", src_dir.display()),
-                    );
-                    continue;
-                };
-                if is_nvme && (abs_off % req_align != 0 || byte_len % req_align != 0) {
-                    report.push(
-                        "E08_NVME_ALIGNMENT",
-                        format!("buffers.{bname}.bind[{bi}]"),
-                        format!(
-                            "nvme_direct binding `{tname}` has safetensors file offset {abs_off} / len {byte_len}, which is not {req_align}B aligned (pack with `kern-edge pack --only-tier nvme_direct`)"
-                        ),
-                    );
+        }
+
+        if all_entries_checked {
+            if let Some((vars_max, default_calib)) = &env_maps {
+                let calib_ref = resolved_calib.unwrap_or(default_calib);
+                let env = EvalEnv { constants: &manifest.constants, vars: vars_max, calib: calib_ref };
+                if let Ok(expected_bytes) = resolve_buffer_bytes(bspec, &env) {
+                    if total_bound_bytes != expected_bytes {
+                        report.push(
+                            "E08_TENSOR_SIZE",
+                            format!("buffers.{bname}"),
+                            format!(
+                                "bound safetensors total ({total_bound_bytes} B) does not match declared buffer `{bname}` size ({expected_bytes} B)"
+                            ),
+                        );
+                    }
                 }
             }
         }
     }
 }
 
-/// Scans `.safetensors` headers (zero bulk data read!) returning `tensor_name -> (abs_file_offset, byte_len)`.
-fn scan_safetensors_headers(path: &Path) -> Result<BTreeMap<String, (u64, u64)>, String> {
+/// Scans `.safetensors` headers (zero bulk data read!) returning validated tensor metadata.
+fn scan_safetensors_headers(path: &Path) -> Result<BTreeMap<String, SafetensorsTensorHeader>, String> {
     let mut files = Vec::new();
     if path.is_file() {
         files.push(path.to_path_buf());
@@ -4252,25 +6833,88 @@ fn scan_safetensors_headers(path: &Path) -> Result<BTreeMap<String, (u64, u64)>,
         let mut hdr_len_bytes = [0u8; 8];
         f.read_exact(&mut hdr_len_bytes).map_err(|e| format!("{}: header length: {e}", fpath.display()))?;
         let hdr_len = u64::from_le_bytes(hdr_len_bytes);
-        if hdr_len > file_len.saturating_sub(8) {
-            return Err(format!("{}: invalid safetensors header length {hdr_len}", fpath.display()));
+        if hdr_len == 0 || hdr_len > MAX_SAFETENSORS_HEADER_BYTES || hdr_len > file_len.saturating_sub(8) {
+            return Err(format!(
+                "{}: invalid safetensors header length {hdr_len} (file_len={file_len}, max={MAX_SAFETENSORS_HEADER_BYTES})",
+                fpath.display()
+            ));
         }
         let mut hdr_buf = vec![0u8; hdr_len as usize];
         f.read_exact(&mut hdr_buf).map_err(|e| format!("{}: header body: {e}", fpath.display()))?;
-        let data_start = 8 + hdr_len;
+        let data_start =
+            8u64.checked_add(hdr_len).ok_or_else(|| format!("{}: header offset overflow", fpath.display()))?;
         let parsed: BTreeMap<String, serde_json::Value> =
             serde_json::from_slice(&hdr_buf).map_err(|e| format!("{}: header JSON: {e}", fpath.display()))?;
         for (name, val) in parsed {
             if name == "__metadata__" {
                 continue;
             }
-            if let Some(arr) = val.get("data_offsets").and_then(|v| v.as_array()) {
-                if arr.len() == 2 {
-                    if let (Some(a), Some(b)) = (arr[0].as_u64(), arr[1].as_u64()) {
-                        out.insert(name, (data_start + a, b.saturating_sub(a)));
-                    }
+            let Some(arr) = val.get("data_offsets").and_then(|v| v.as_array()) else {
+                return Err(format!("{}: tensor `{name}` missing `data_offsets`", fpath.display()));
+            };
+            if arr.len() != 2 {
+                return Err(format!("{}: tensor `{name}` `data_offsets` must have 2 elements", fpath.display()));
+            }
+            let (Some(a), Some(b)) = (arr[0].as_u64(), arr[1].as_u64()) else {
+                return Err(format!("{}: tensor `{name}` `data_offsets` must be u64 integers", fpath.display()));
+            };
+            if a > b {
+                return Err(format!("{}: tensor `{name}` has inverted data_offsets [{a}, {b}]", fpath.display()));
+            }
+            let abs_offset = data_start
+                .checked_add(a)
+                .ok_or_else(|| format!("{}: tensor `{name}` start offset overflow", fpath.display()))?;
+            let abs_end = data_start
+                .checked_add(b)
+                .ok_or_else(|| format!("{}: tensor `{name}` end offset overflow", fpath.display()))?;
+            if abs_end > file_len {
+                return Err(format!(
+                    "{}: tensor `{name}` end offset {abs_end} exceeds file length {file_len}",
+                    fpath.display()
+                ));
+            }
+            let byte_len = b - a;
+
+            let Some(dtype_raw) = val.get("dtype").and_then(|v| v.as_str()) else {
+                return Err(format!("{}: tensor `{name}` missing string `dtype`", fpath.display()));
+            };
+            let dtype = DType::from_safetensors_str(dtype_raw);
+
+            let Some(shape_arr) = val.get("shape").and_then(|v| v.as_array()) else {
+                return Err(format!("{}: tensor `{name}` missing array `shape`", fpath.display()));
+            };
+            let mut shape = Vec::with_capacity(shape_arr.len());
+            for dim_val in shape_arr {
+                let Some(d) = dim_val.as_u64() else {
+                    return Err(format!("{}: tensor `{name}` shape contains non-u64 dim", fpath.display()));
+                };
+                shape.push(d);
+            }
+
+            if let Some(dt) = dtype {
+                let expected = shape
+                    .iter()
+                    .try_fold(1u64, |acc, &d| acc.checked_mul(d))
+                    .and_then(|elems| elems.checked_mul(dt.bytes()))
+                    .ok_or_else(|| {
+                        format!("{}: tensor `{name}` shape {:?} byte size overflows u64", fpath.display(), shape)
+                    })?;
+                if expected != byte_len {
+                    return Err(format!(
+                        "{}: tensor `{name}` byte_len {byte_len} does not match shape {:?} x `{dt}` ({expected})",
+                        fpath.display(),
+                        shape
+                    ));
                 }
             }
+
+            if out.contains_key(&name) {
+                return Err(format!("{}: duplicate tensor `{name}` across safetensors files", fpath.display()));
+            }
+            out.insert(
+                name,
+                SafetensorsTensorHeader { abs_offset, byte_len, dtype_raw: dtype_raw.to_string(), dtype, shape },
+            );
         }
     }
     Ok(out)

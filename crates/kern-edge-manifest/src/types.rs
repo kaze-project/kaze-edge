@@ -223,17 +223,6 @@ impl CalibRole {
     pub const fn machine_key(self) -> &'static str {
         self.as_str()
     }
-
-    /// Legacy `UPPER_SNAKE_CASE` key accepted in `[calib]` of existing `machine.toml` files.
-    pub const fn legacy_machine_key(self) -> Option<&'static str> {
-        match self {
-            CalibRole::OffloadFracQ16 => Some("FRAC_Q16"),
-            CalibRole::CpuWorkers => Some("CPU_WORKERS"),
-            CalibRole::KvResidentPages => Some("KV_RESIDENT_PAGES"),
-            CalibRole::KvBackingPages => Some("KV_BACKING_PAGES"),
-            CalibRole::PrefillCpuThreshold => Some("PREFILL_CPU_THRESHOLD"),
-        }
-    }
 }
 
 impl fmt::Display for CalibRole {
@@ -635,6 +624,30 @@ impl DType {
             DType::U64 => "u64",
         }
     }
+
+    /// Returns `true` if this dtype is a signed or unsigned integer element type.
+    pub const fn is_integer(self) -> bool {
+        matches!(self, DType::I8 | DType::U8 | DType::I32 | DType::U32 | DType::I64 | DType::U64)
+    }
+
+    /// Parses a Hugging Face `.safetensors` dtype string (e.g. `"BF16"`, `"F8_E4M3"`, `"I64"`).
+    pub fn from_safetensors_str(name: &str) -> Option<Self> {
+        Some(match name {
+            "BF16" => DType::Bf16,
+            "F16" => DType::F16,
+            "F32" => DType::F32,
+            "F8_E4M3" => DType::Fp8E4m3,
+            "F8_E5M2" => DType::Fp8E5m2,
+            "F8_E8M0" => DType::Fp8E8m0,
+            "I8" => DType::I8,
+            "U8" => DType::U8,
+            "I32" => DType::I32,
+            "U32" => DType::U32,
+            "I64" => DType::I64,
+            "U64" => DType::U64,
+            _ => return None,
+        })
+    }
 }
 
 impl fmt::Display for DType {
@@ -835,12 +848,69 @@ impl fmt::Display for Fill {
 }
 
 /// Numeric or expression bound used inside [`Domain`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 #[serde(untagged)]
 pub enum Bound {
     Int(i64),
     Float(f64),
     Expr(Expr),
+}
+
+impl Bound {
+    /// Evaluates this bound to an exact [`ConstValue`] under `env`, preserving 64-bit integer precision.
+    pub fn eval(&self, env: &crate::expr::EvalEnv<'_>) -> Result<ConstValue, crate::expr::EvalError> {
+        match self {
+            Bound::Int(v) => Ok(ConstValue::Int(*v)),
+            Bound::Float(v) => Ok(ConstValue::Float(*v)),
+            Bound::Expr(e) => e.eval(env).map(ConstValue::Uint),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Bound {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct BoundVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for BoundVisitor {
+            type Value = Bound;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a signed/unsigned integer, finite float, identifier, or Expr object")
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(Bound::Int(v))
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                // Preserve exact 64-bit precision for integers in `(i64::MAX, u64::MAX]` via
+                // `Bound::Expr(Expr::Int(v))` without altering the frozen `edge-1` JSON Schema.
+                if let Ok(iv) = i64::try_from(v) {
+                    Ok(Bound::Int(iv))
+                } else {
+                    Ok(Bound::Expr(Expr::Int(v)))
+                }
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(Bound::Float(v))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(Bound::Expr(Expr::Ident(v.to_owned())))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(Bound::Expr(Expr::Ident(v)))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                Expr::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Bound::Expr)
+            }
+        }
+
+        deserializer.deserialize_any(BoundVisitor)
+    }
 }
 
 /// Optional domain metadata for inputs, capacity scalars, and test synthesis.
@@ -1073,8 +1143,7 @@ impl FromStr for ParamType {
     type Err = String;
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        let s = raw.trim();
-        match s {
+        match raw {
             "i32" => return Ok(ParamType::Scalar(ScalarType::I32)),
             "u32" => return Ok(ParamType::Scalar(ScalarType::U32)),
             "i64" => return Ok(ParamType::Scalar(ScalarType::I64)),
@@ -1085,14 +1154,20 @@ impl FromStr for ParamType {
             _ => {}
         }
 
-        if let Some(n_str) = s.strip_prefix("bytes<").and_then(|r| r.strip_suffix('>')) {
+        if let Some(n_str) = raw.strip_prefix("bytes<").and_then(|r| r.strip_suffix('>')) {
+            // Strictly match JSON Schema regex `[1-9][0-9]*` (no whitespace, `+`, or leading zeros).
+            let valid_digits = n_str.as_bytes().first().is_some_and(|b| (b'1'..=b'9').contains(b))
+                && n_str.bytes().all(|b| b.is_ascii_digit());
+            if !valid_digits {
+                return Err(format!("invalid byte count in param type `{raw}`"));
+            }
             return match n_str.parse::<u32>() {
                 Ok(n) if n > 0 => Ok(ParamType::Bytes(n)),
                 _ => Err(format!("invalid byte count in param type `{raw}`")),
             };
         }
 
-        let (dir_str, rest) = s.split_once(' ').ok_or_else(|| format!("invalid param type `{raw}`"))?;
+        let (dir_str, rest) = raw.split_once(' ').ok_or_else(|| format!("invalid param type `{raw}`"))?;
         let dir = match dir_str {
             "in" => Dir::In,
             "out" => Dir::Out,
@@ -1100,7 +1175,6 @@ impl FromStr for ParamType {
             _ => return Err(format!("invalid direction `{dir_str}` in param type `{raw}`")),
         };
 
-        let rest = rest.trim();
         let (target, arena) = match rest.split_once('@') {
             Some((t, a)) => {
                 if a.is_empty() || !a.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
@@ -1755,6 +1829,20 @@ impl Launch {
             Launch::Builtin(b) => &b.params,
         };
         own.as_deref().unwrap_or(&op.params)
+    }
+
+    pub fn when(&self) -> Option<&When> {
+        match self {
+            Launch::Module(m) => m.when.as_ref(),
+            Launch::Builtin(b) => b.when.as_ref(),
+        }
+    }
+
+    pub fn args(&self) -> Option<&[LaunchArg]> {
+        match self {
+            Launch::Module(m) => m.args.as_deref(),
+            Launch::Builtin(b) => b.args.as_deref(),
+        }
     }
 }
 

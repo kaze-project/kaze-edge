@@ -162,6 +162,26 @@ pub fn compute_layout_with_calib(
     compute_layout_raw(verified.manifest(), vars_max, resolved_calib)
 }
 
+/// Canonical buffer allocation/layout ordering key shared by [`compute_layout`] and
+/// `MemoryManager`: `(is_overflowable as u8, bytes, buffer_name)`.
+///
+/// Non-overflowable buffers come first (smallest-first, then lexicographically by name),
+/// followed by overflowable `host_pinned` (`respect_ram_budget: true` + `overflow_arena: Some`)
+/// buffers so large overflowable tables spill cleanly under `--ram-budget` without starving
+/// mandatory host allocations and `host_mapped` slab offsets match 1:1.
+pub fn buffer_allocation_order_key<'a>(
+    manifest: &Manifest,
+    arena_name: &str,
+    overflow_arena: Option<&str>,
+    bytes: u64,
+    buf_name: &'a str,
+) -> (u8, u64, &'a str) {
+    let is_overflowable =
+        matches!(manifest.arenas.get(arena_name), Some(Arena::HostPinned { respect_ram_budget: true, .. }))
+            && overflow_arena.is_some();
+    (u8::from(is_overflowable), bytes, buf_name)
+}
+
 /// Internal layout computation used during static verification before [`Verified`] is constructed.
 pub(crate) fn compute_layout_raw(
     manifest: &Manifest,
@@ -178,7 +198,9 @@ pub(crate) fn compute_layout_raw(
         );
     }
 
-    let mut buffers: BTreeMap<String, BufferLayout> = BTreeMap::new();
+    // Resolve sizes & alignments first, then sort by `buffer_allocation_order_key` so
+    // `host_mapped` bump offsets match `MemoryManager::allocate_with_pin_mode` 1:1.
+    let mut pending: Vec<(&String, &BufferSpec, &Arena, u64, u64)> = Vec::with_capacity(manifest.buffers.len());
     for (buf_name, buf_spec) in &manifest.buffers {
         let arena_spec = manifest
             .arenas
@@ -192,7 +214,14 @@ pub(crate) fn compute_layout_raw(
         if align == 0 || !align.is_power_of_two() {
             return Err(LayoutError::InvalidAlignment { buffer: buf_name.clone(), align });
         }
+        pending.push((buf_name, buf_spec, arena_spec, bytes, align));
+    }
+    pending.sort_by_key(|(buf_name, buf_spec, _, bytes, _)| {
+        buffer_allocation_order_key(manifest, &buf_spec.arena, buf_spec.overflow_arena.as_deref(), *bytes, buf_name)
+    });
 
+    let mut buffers: BTreeMap<String, BufferLayout> = BTreeMap::new();
+    for (buf_name, buf_spec, arena_spec, bytes, align) in pending {
         let arena_layout = arenas.get_mut(&buf_spec.arena).expect("arena inserted above");
         let offset = align_up(arena_layout.total_bytes, align)
             .ok_or_else(|| LayoutError::ArenaOverflow { arena: buf_spec.arena.clone() })?;

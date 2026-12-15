@@ -9,9 +9,9 @@
 //!   `kern-edge-pool`, `kern-edge-cli`, and `kern-edge-serve` never hardcode buffer, program,
 //!   state, calib, or variable names.
 
-use crate::expr::{Dim, EvalEnv};
+use crate::expr::{ConstValue, Dim, EvalEnv};
 use crate::layout::build_eval_maps;
-use crate::machine::MachineConfig;
+use crate::machine::{validate_calib_value, MachineConfig};
 use crate::types::*;
 use crate::VerifyReport;
 use std::collections::{BTreeMap, BTreeSet};
@@ -109,6 +109,64 @@ impl VarBound {
         }
         self.buckets.iter().copied().filter(|&b| b >= clamped).min().map_or(max, |b| b.min(max))
     }
+
+    /// Snaps `value` according to `graph_mode` and whether the target program runs in graph mode:
+    /// - `GraphMode::UpdateNode` with non-empty `buckets`: always snaps via [`Self::snap`].
+    /// - `GraphMode::Bucket` with non-empty `buckets`: snaps when `for_graph` is `true`.
+    /// - Otherwise clamps to `[1, max]`.
+    pub fn snap_for_mode(&self, value: u64, for_graph: bool) -> u64 {
+        let should_snap = !self.buckets.is_empty()
+            && (self.graph_mode == GraphMode::UpdateNode || (for_graph && self.graph_mode == GraphMode::Bucket));
+        if should_snap {
+            self.snap(value)
+        } else {
+            value.clamp(1, self.max.max(1))
+        }
+    }
+}
+
+/// Full static + calibration-resolved geometry of a persistent state projected into [`Protocol`].
+///
+/// Allows `kern-edge-pool`, `kern-edge-serve`, and `kern-edge-cli` to read arena tiers, VMM chunk
+/// sizes, token/sequence byte footprints, resolved `initial_pages`/`backing_pages`/`max_bytes`,
+/// and spill/anchor configuration strictly from [`Protocol`] without re-scanning `manifest.states`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StateInfo {
+    pub name: String,
+    pub kind: StateKind,
+    pub arena: String,
+    pub arena_tier: ArenaTier,
+    /// Chunk granularity in MiB when `arena_tier == ArenaTier::VramVmm`.
+    pub vmm_chunk_mib: Option<u64>,
+    pub bytes_per_token: Option<u64>,
+    pub page_tokens: Option<u64>,
+    pub initial_pages_resolved: Option<u64>,
+    pub backing_pages_resolved: Option<u64>,
+    pub bytes_per_seq: Option<u64>,
+    pub min_bytes: Option<u64>,
+    pub max_bytes_resolved: Option<u64>,
+    pub shrink_tail_first: bool,
+    pub backing_arena: Option<String>,
+    pub spill_arena: Option<String>,
+    pub spill_policy: Option<SpillPolicy>,
+    pub anchor_tokens: Vec<String>,
+}
+
+impl StateInfo {
+    /// Returns `true` if this state resides in an elastic `vram_vmm` arena.
+    pub const fn is_elastic(&self) -> bool {
+        matches!(self.arena_tier, ArenaTier::VramVmm)
+    }
+
+    /// Returns `bytes_per_token * page_tokens` for `PagedTokens` states (checked).
+    pub fn page_bytes(&self) -> Option<u64> {
+        self.bytes_per_token.zip(self.page_tokens).and_then(|(b, p)| b.checked_mul(p))
+    }
+
+    /// Returns `vmm_chunk_mib * 1 MiB` for `vram_vmm` states (checked).
+    pub fn vmm_chunk_bytes(&self) -> Option<u64> {
+        self.vmm_chunk_mib.and_then(|m| m.checked_mul(1024 * 1024))
+    }
 }
 
 /// Buffer carrying a serving-protocol [`Fill`] role.
@@ -184,6 +242,8 @@ pub struct Protocol {
     pub line_tables: Vec<IndexTable>,
     /// All declared cross-step persistent states mapped to their [`StateKind`].
     pub states: BTreeMap<String, StateKind>,
+    /// Full static + calibration-resolved geometry for every declared persistent state.
+    pub state_infos: BTreeMap<String, StateInfo>,
     /// Primary `paged_tokens` (KV) state name (prefers elastic `vram_vmm` or host-backed state).
     pub kv_state: Option<String>,
     /// Primary `per_seq` (recurrent) state name (prefers elastic `vram_vmm` or host-backed state).
@@ -207,26 +267,44 @@ impl Protocol {
     /// `machine.toml` calibration overrides. Pure CPU.
     pub fn check_with_machine(verified: &Verified, machine: Option<&MachineConfig>) -> Result<Self, ProtocolError> {
         let m = verified.manifest();
+        let (_, calib_map) = match build_eval_maps(m, machine, false) {
+            Ok(maps) => maps,
+            Err(e) => {
+                return Err(ProtocolError {
+                    errors: vec![format!("failed to resolve machine calibration values: {e}")],
+                });
+            }
+        };
+        Self::check_with_calib(verified, &calib_map)
+    }
+
+    /// Checks and projects the serving protocol from a [`Verified`] manifest using an explicit
+    /// resolved calibration map (e.g. `machine.resolve_calib(...)` with CLI overrides applied
+    /// prior to protocol projection). Missing entries default to `manifest.calib[..].default`.
+    pub fn check_with_calib(
+        verified: &Verified,
+        resolved_calib: &BTreeMap<String, ConstValue>,
+    ) -> Result<Self, ProtocolError> {
+        let m = verified.manifest();
         let mut errors = Vec::new();
 
         let (total_tokens, num_seqs, max_context) = project_var_roles(m, &mut errors);
         let calibs_by_role = project_calib_roles(m, &mut errors);
 
-        // Helper for static dim resolution (vars at max; calibs from machine.toml or spec.default).
-        let env_maps = match build_eval_maps(m, machine, false) {
-            Ok(maps) => Some(maps),
-            Err(e) => {
-                errors.push(format!("failed to resolve machine calibration values: {e}"));
-                None
+        let vars_max: BTreeMap<String, u64> = m.vars.iter().map(|(k, v)| (k.clone(), v.max)).collect();
+        let mut effective_calib: BTreeMap<String, ConstValue> = BTreeMap::new();
+        for (cname, cspec) in &m.calib {
+            let val = resolved_calib.get(cname).copied().unwrap_or(cspec.default);
+            if let Err(err) = validate_calib_value(cname, val, cspec) {
+                errors.push(format!("invalid calibration value for `{cname}`: {err}"));
             }
-        };
-        let eval_dim = |d: &Dim| -> Option<u64> {
-            let (vmap, cmap) = env_maps.as_ref()?;
-            let env = EvalEnv { constants: &m.constants, vars: vmap, calib: cmap };
-            d.eval(&env).ok()
-        };
+            effective_calib.insert(cname.clone(), val);
+        }
 
-        let projected_states = project_states(m);
+        let eval_env = EvalEnv { constants: &m.constants, vars: &vars_max, calib: &effective_calib };
+        let eval_dim = |d: &Dim| -> Option<u64> { d.eval(&eval_env).ok() };
+
+        let projected_states = project_states(m, &eval_env);
         let projected_fills = project_fills_and_tables(m, &eval_dim, &mut errors);
         let projected_progs =
             project_programs(m, &projected_fills.fills, total_tokens.as_ref(), num_seqs.as_ref(), &mut errors);
@@ -258,6 +336,7 @@ impl Protocol {
             page_tables: projected_fills.page_tables,
             line_tables: projected_fills.line_tables,
             states: projected_states.states,
+            state_infos: projected_states.state_infos,
             kv_state: projected_states.kv_state,
             per_seq_state: projected_states.per_seq_state,
             byte_pool_state: projected_states.byte_pool_state,
@@ -266,6 +345,31 @@ impl Protocol {
             byte_pool_states: projected_states.byte_pool_states,
             has_device_sampling: projected_fills.has_device_sampling,
         })
+    }
+
+    /// Returns the projected [`StateInfo`] for `name`, if declared.
+    pub fn state_info(&self, name: &str) -> Option<&StateInfo> {
+        self.state_infos.get(name)
+    }
+
+    /// Returns the projected [`StateInfo`] for the primary KV (`paged_tokens`) state, if any.
+    pub fn kv_state_info(&self) -> Option<&StateInfo> {
+        self.kv_state.as_deref().and_then(|n| self.state_infos.get(n))
+    }
+
+    /// Returns the projected [`StateInfo`] for the primary recurrent (`per_seq`) state, if any.
+    pub fn per_seq_state_info(&self) -> Option<&StateInfo> {
+        self.per_seq_state.as_deref().and_then(|n| self.state_infos.get(n))
+    }
+
+    /// Returns the projected [`StateInfo`] for the primary `byte_pool` state, if any.
+    pub fn byte_pool_state_info(&self) -> Option<&StateInfo> {
+        self.byte_pool_state.as_deref().and_then(|n| self.state_infos.get(n))
+    }
+
+    /// Looks up a serving forward program (`prefill`, `decode`, or `spec_decode`) by name.
+    pub fn forward_program(&self, name: &str) -> Option<&ForwardProgram> {
+        self.prefill.iter().chain(self.decode.iter()).chain(self.spec_decode.iter()).find(|p| p.name == name)
     }
 
     /// Returns the declared `calib` name for `role`, if any.
@@ -292,24 +396,47 @@ impl Protocol {
     }
 
     /// Builds a var map for a step call without hardcoding variable names.
-    /// Automatically snaps `max_context` to its configured bucket when `graph_mode == UpdateNode`.
+    /// Snaps BOTH `GraphMode::Bucket` and `GraphMode::UpdateNode` vars with configured `buckets`
+    /// (unified graph-safe snapping; use [`Self::build_vars_for_program`] or
+    /// [`Self::build_vars_with_mode`] for eager `graph: false` programs).
     pub fn build_vars(&self, total_tokens: u64, num_seqs: u64, max_context: u64) -> BTreeMap<String, u64> {
+        self.build_vars_with_mode(total_tokens, num_seqs, max_context, true)
+    }
+
+    /// Builds a var map for a step call, controlling whether `GraphMode::Bucket` vars snap to
+    /// declared buckets (`for_graph == true`) or stay at exact clamped values (`for_graph == false`).
+    /// `GraphMode::UpdateNode` vars with configured `buckets` always snap in both modes.
+    pub fn build_vars_with_mode(
+        &self,
+        total_tokens: u64,
+        num_seqs: u64,
+        max_context: u64,
+        for_graph: bool,
+    ) -> BTreeMap<String, u64> {
         let mut vars = BTreeMap::new();
         if let Some(tt) = &self.total_tokens {
-            vars.insert(tt.name.clone(), total_tokens.clamp(1, tt.max.max(1)));
+            vars.insert(tt.name.clone(), tt.snap_for_mode(total_tokens, for_graph));
         }
         if let Some(ns) = &self.num_seqs {
-            vars.insert(ns.name.clone(), num_seqs.clamp(1, ns.max.max(1)));
+            vars.insert(ns.name.clone(), ns.snap_for_mode(num_seqs, for_graph));
         }
         if let Some(mc) = &self.max_context {
-            let val = if mc.graph_mode == GraphMode::UpdateNode && !mc.buckets.is_empty() {
-                mc.snap(max_context)
-            } else {
-                max_context.clamp(1, mc.max.max(1))
-            };
-            vars.insert(mc.name.clone(), val);
+            vars.insert(mc.name.clone(), mc.snap_for_mode(max_context, for_graph));
         }
         vars
+    }
+
+    /// Builds a var map tailored to serving forward program `prog_name` (snapping `Bucket` vars
+    /// iff `prog_name` executes with `graph: true`).
+    pub fn build_vars_for_program(
+        &self,
+        prog_name: &str,
+        total_tokens: u64,
+        num_seqs: u64,
+        max_context: u64,
+    ) -> BTreeMap<String, u64> {
+        let for_graph = self.forward_program(prog_name).is_some_and(|p| p.graph);
+        self.build_vars_with_mode(total_tokens, num_seqs, max_context, for_graph)
     }
 
     /// Returns the filled buffer for `fill`, if declared.
@@ -436,6 +563,7 @@ fn project_calib_roles(m: &Manifest, errors: &mut Vec<String>) -> BTreeMap<Calib
 
 struct ProjectedStates {
     states: BTreeMap<String, StateKind>,
+    state_infos: BTreeMap<String, StateInfo>,
     kv_state: Option<String>,
     per_seq_state: Option<String>,
     byte_pool_state: Option<String>,
@@ -444,8 +572,9 @@ struct ProjectedStates {
     byte_pool_states: Vec<String>,
 }
 
-fn project_states(m: &Manifest) -> ProjectedStates {
+fn project_states(m: &Manifest, eval_env: &EvalEnv<'_>) -> ProjectedStates {
     let mut states: BTreeMap<String, StateKind> = BTreeMap::new();
+    let mut state_infos: BTreeMap<String, StateInfo> = BTreeMap::new();
     let mut paged_states = Vec::new();
     let mut per_seq_states = Vec::new();
     let mut byte_pool_states = Vec::new();
@@ -457,6 +586,91 @@ fn project_states(m: &Manifest) -> ProjectedStates {
             StateKind::PerSeq => per_seq_states.push(sname.clone()),
             StateKind::BytePool => byte_pool_states.push(sname.clone()),
         }
+        let arena_spec = m.arenas.get(st.arena());
+        let arena_tier = arena_spec.map_or(ArenaTier::VramStatic, Arena::tier);
+        let vmm_chunk_mib = match arena_spec {
+            Some(Arena::VramVmm { chunk_mib, .. }) => Some(*chunk_mib),
+            _ => None,
+        };
+        let info = match st {
+            StateSpec::PagedTokens {
+                arena,
+                bytes_per_token,
+                page_tokens,
+                initial_pages,
+                backing_pages,
+                backing_arena,
+                spill_arena,
+                spill_policy,
+            } => StateInfo {
+                name: sname.clone(),
+                kind,
+                arena: arena.clone(),
+                arena_tier,
+                vmm_chunk_mib,
+                bytes_per_token: Some(*bytes_per_token),
+                page_tokens: Some(*page_tokens),
+                initial_pages_resolved: initial_pages.as_ref().and_then(|e| e.eval(eval_env).ok()),
+                backing_pages_resolved: backing_pages.as_ref().and_then(|e| e.eval(eval_env).ok()),
+                bytes_per_seq: None,
+                min_bytes: None,
+                max_bytes_resolved: None,
+                shrink_tail_first: false,
+                backing_arena: backing_arena.clone(),
+                spill_arena: spill_arena.clone(),
+                spill_policy: *spill_policy,
+                anchor_tokens: Vec::new(),
+            },
+            StateSpec::PerSeq { arena, bytes_per_seq, backing_arena, spill_arena, spill_policy, anchor_tokens } => {
+                StateInfo {
+                    name: sname.clone(),
+                    kind,
+                    arena: arena.clone(),
+                    arena_tier,
+                    vmm_chunk_mib,
+                    bytes_per_token: None,
+                    page_tokens: None,
+                    initial_pages_resolved: None,
+                    backing_pages_resolved: None,
+                    bytes_per_seq: Some(*bytes_per_seq),
+                    min_bytes: None,
+                    max_bytes_resolved: None,
+                    shrink_tail_first: false,
+                    backing_arena: backing_arena.clone(),
+                    spill_arena: spill_arena.clone(),
+                    spill_policy: *spill_policy,
+                    anchor_tokens: anchor_tokens.clone(),
+                }
+            }
+            StateSpec::BytePool {
+                arena,
+                min_bytes,
+                max_bytes,
+                shrink_tail_first,
+                backing_arena,
+                spill_arena,
+                spill_policy,
+            } => StateInfo {
+                name: sname.clone(),
+                kind,
+                arena: arena.clone(),
+                arena_tier,
+                vmm_chunk_mib,
+                bytes_per_token: None,
+                page_tokens: None,
+                initial_pages_resolved: None,
+                backing_pages_resolved: None,
+                bytes_per_seq: None,
+                min_bytes: Some(*min_bytes),
+                max_bytes_resolved: max_bytes.as_ref().and_then(|e| e.eval(eval_env).ok()),
+                shrink_tail_first: *shrink_tail_first,
+                backing_arena: backing_arena.clone(),
+                spill_arena: spill_arena.clone(),
+                spill_policy: *spill_policy,
+                anchor_tokens: Vec::new(),
+            },
+        };
+        state_infos.insert(sname.clone(), info);
     }
     let is_elastic = |st: &StateSpec| matches!(m.arenas.get(st.arena()), Some(Arena::VramVmm { .. }));
     let pick_primary = |names: &[String]| -> Option<String> {
@@ -485,7 +699,16 @@ fn project_states(m: &Manifest) -> ProjectedStates {
         .cloned();
     let per_seq_state = pick_primary(&per_seq_states);
     let byte_pool_state = pick_primary(&byte_pool_states);
-    ProjectedStates { states, kv_state, per_seq_state, byte_pool_state, paged_states, per_seq_states, byte_pool_states }
+    ProjectedStates {
+        states,
+        state_infos,
+        kv_state,
+        per_seq_state,
+        byte_pool_state,
+        paged_states,
+        per_seq_states,
+        byte_pool_states,
+    }
 }
 
 struct ProjectedFills {
@@ -665,7 +888,7 @@ fn project_programs(
             continue;
         };
 
-        let written = written_buffers_of_program(m, pspec);
+        let written = program_written_buffers(m, pname, true);
         let fp = ForwardProgram {
             name: pname.clone(),
             max_seqs: step.max_seqs,
@@ -738,29 +961,120 @@ fn project_programs(
     }
 }
 
-fn launch_is_unconditional(launch: &crate::Launch) -> bool {
-    match launch {
-        crate::Launch::Module(m) => m.when.is_none(),
-        crate::Launch::Builtin(b) => b.when.is_none(),
+/// Returns `true` if `launch` has no `when` guard.
+pub(crate) fn launch_is_unconditional(launch: &Launch) -> bool {
+    launch.when().is_none()
+}
+
+/// Returns `true` if `launch` references `op.params[pidx]` (via omitted `args`, a direct
+/// `LaunchArg::Param { param: pidx }`, or a `PackFieldSrc::Param(pidx)`).
+pub(crate) fn launch_references_param(launch: &Launch, pidx: usize) -> bool {
+    match launch.args() {
+        None => true,
+        Some(largs) => largs.iter().any(|la| match la {
+            LaunchArg::Param { param } => *param == pidx,
+            LaunchArg::Pack { pack } => {
+                pack.fields.iter().any(|f| matches!(f.src, PackFieldSrc::Param(p) if p == pidx))
+            }
+            _ => false,
+        }),
     }
 }
 
-fn written_buffers_of_program(m: &Manifest, pspec: &ProgramSpec) -> BTreeSet<String> {
+fn op_touches_param(op: &OpSpec, pidx: usize, unconditional_only: bool) -> bool {
+    op.implementation
+        .launches
+        .iter()
+        .any(|l| launch_references_param(l, pidx) && (!unconditional_only || launch_is_unconditional(l)))
+}
+
+fn call_triggers_worker_applicable(m: &Manifest, call: &Call, w: &WorkerSpec, unconditional_only: bool) -> bool {
+    if !unconditional_only {
+        return true;
+    }
+    let Some(op) = m.ops.get(&call.op) else {
+        return false;
+    };
+    // A trigger fires unconditionally iff at least one unguarded launch writes `w.watch.buf`
+    // (or, for legacy partial manifests during static analysis, an unguarded launch exists on
+    // the trigger op when watch_buf is bound as out/inout).
+    op.params.iter().zip(call.args.iter()).enumerate().any(|(pidx, (param, arg))| {
+        matches!(param.dir(), Some(Dir::Out | Dir::InOut))
+            && matches!(arg, CallArg::Buf { buf, offset: 0 } if buf == &w.watch.buf)
+            && op_touches_param(op, pidx, true)
+    })
+}
+
+/// Normalizes runtime `vars` against `manifest.vars` for a program (`for_graph`).
+///
+/// - For `GraphMode::UpdateNode` with non-empty `buckets`: always snaps via [`VarSpec::snap_bucket`].
+/// - For `GraphMode::Bucket` with non-empty `buckets` when `for_graph == true`: snaps via [`VarSpec::snap_bucket`].
+/// - Otherwise clamps present values to `[1, vspec.max]`.
+pub fn normalize_vars(manifest: &Manifest, vars: &BTreeMap<String, u64>, for_graph: bool) -> BTreeMap<String, u64> {
+    let mut out = vars.clone();
+    for (vname, vspec) in &manifest.vars {
+        let should_snap = !vspec.buckets.is_empty()
+            && (vspec.graph_mode == GraphMode::UpdateNode || (for_graph && vspec.graph_mode == GraphMode::Bucket));
+        if should_snap {
+            let raw = out.get(vname).copied().unwrap_or(1);
+            out.insert(vname.clone(), vspec.snap_bucket(raw));
+        } else if let Some(val) = out.get_mut(vname) {
+            *val = (*val).clamp(1, vspec.max.max(1));
+        }
+    }
+    out
+}
+
+/// Validates that every `GraphMode::Bucket` variable present in `vars` for a `graph: true`
+/// program matches one of its declared `vspec.buckets`, failing closed on unsnapped values to
+/// prevent unbounded CUDA Graph cache growth.
+pub fn validate_graph_bucket_vars(manifest: &Manifest, vars: &BTreeMap<String, u64>) -> Result<(), String> {
+    for (vname, vspec) in &manifest.vars {
+        if vspec.graph_mode == GraphMode::Bucket && !vspec.buckets.is_empty() {
+            if let Some(&val) = vars.get(vname) {
+                if !vspec.buckets.contains(&val) {
+                    return Err(format!(
+                        "graph var `{vname}` value {val} is not in declared buckets {:?} (snap via VarSpec::snap_bucket / Protocol::build_vars)",
+                        vspec.buckets
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Returns the deterministic set of buffer names written by program `prog_name`.
+///
+/// Inspects per-parameter launch bindings (accounting for `launch.args` / `PackFieldSrc::Param`)
+/// rather than op-level launch presence. When `unconditional_only` is `true`, only writes backed
+/// by an unguarded (`when: None`) launch (or an unconditionally triggered worker's `writes`) are
+/// included.
+pub fn program_written_buffers(m: &Manifest, prog_name: &str, unconditional_only: bool) -> BTreeSet<String> {
     let mut written = BTreeSet::new();
+    let Some(pspec) = m.programs.get(prog_name) else {
+        return written;
+    };
     for call in &pspec.calls {
         if let Some(op) = m.ops.get(&call.op) {
-            for (param, arg) in op.params.iter().zip(call.args.iter()) {
+            for (pidx, (param, arg)) in op.params.iter().zip(call.args.iter()).enumerate() {
                 if matches!(param.dir(), Some(Dir::Out | Dir::InOut)) {
                     if let CallArg::Buf { buf, .. } = arg {
-                        written.insert(buf.clone());
+                        if op_touches_param(op, pidx, unconditional_only) {
+                            written.insert(buf.clone());
+                        }
                     }
                 }
             }
         }
         if let Some(ref wname) = call.triggers_worker {
             if let Some(w) = m.workers.get(wname) {
-                for b in &w.writes {
-                    written.insert(b.clone());
+                if call_triggers_worker_applicable(m, call, w, unconditional_only) {
+                    for b in &w.writes {
+                        if m.buffers.contains_key(b) {
+                            written.insert(b.clone());
+                        }
+                    }
                 }
             }
         }
@@ -768,53 +1082,47 @@ fn written_buffers_of_program(m: &Manifest, pspec: &ProgramSpec) -> BTreeSet<Str
     written
 }
 
-/// Returns `true` if program `prog_name` unconditionally writes buffer `buf_name`
-/// (either via an `out`/`inout` op argument with at least one unguarded launch, or via a
-/// `triggers_worker` whose `writes` list contains `buf_name` on an unguarded trigger launch).
-pub fn program_writes_buffer_unconditional(m: &Manifest, prog_name: &str, buf_name: &str) -> bool {
-    let Some(prog) = m.programs.get(prog_name) else {
-        return false;
-    };
-    for call in &prog.calls {
-        let has_unconditional_launch =
-            m.ops.get(&call.op).is_some_and(|op| op.implementation.launches.iter().any(launch_is_unconditional));
-        if !has_unconditional_launch {
-            continue;
-        }
-        if let Some(op) = m.ops.get(&call.op) {
-            for (param, arg) in op.params.iter().zip(call.args.iter()) {
-                if matches!(param.dir(), Some(Dir::Out | Dir::InOut)) {
-                    if let CallArg::Buf { buf, .. } = arg {
-                        if buf == buf_name {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(ref wname) = call.triggers_worker {
-            if let Some(w) = m.workers.get(wname) {
-                if w.writes.iter().any(|b| b == buf_name) {
-                    return true;
-                }
-            }
+/// Collects every buffer written (directly via `out`/`inout` op args or via `triggers_worker.writes`)
+/// by any `derive: true` program in `manifest`.
+pub fn derive_written_buffers(m: &Manifest) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for (pname, prog) in &m.programs {
+        if prog.derive {
+            out.extend(program_written_buffers(m, pname, false));
         }
     }
-    false
+    out
+}
+
+/// Returns `true` if program `prog_name` unconditionally writes buffer `buf_name`
+/// (per-parameter launch binding check requiring an unguarded launch or unconditional trigger).
+pub fn program_writes_buffer_unconditional(m: &Manifest, prog_name: &str, buf_name: &str) -> bool {
+    program_written_buffers(m, prog_name, true).contains(buf_name)
 }
 
 /// Returns `true` if program `prog_name` reads buffer `buf_name` (via an `in`/`inout` op
-/// argument or via a triggered worker's `reads` list).
+/// argument referenced by any launch, or via a triggered worker's `reads` list).
 pub fn program_reads_buffer(m: &Manifest, prog_name: &str, buf_name: &str) -> bool {
+    program_reads_buffer_impl(m, prog_name, buf_name, false)
+}
+
+/// Returns `true` if program `prog_name` unconditionally reads buffer `buf_name` (via an
+/// `in`/`inout` op argument bound to an unguarded `when: None` launch, or via an unconditionally
+/// triggered worker's `reads` list).
+pub fn program_reads_buffer_unconditional(m: &Manifest, prog_name: &str, buf_name: &str) -> bool {
+    program_reads_buffer_impl(m, prog_name, buf_name, true)
+}
+
+fn program_reads_buffer_impl(m: &Manifest, prog_name: &str, buf_name: &str, unconditional_only: bool) -> bool {
     let Some(prog) = m.programs.get(prog_name) else {
         return false;
     };
     for call in &prog.calls {
         if let Some(op) = m.ops.get(&call.op) {
-            for (param, arg) in op.params.iter().zip(call.args.iter()) {
+            for (pidx, (param, arg)) in op.params.iter().zip(call.args.iter()).enumerate() {
                 if matches!(param.dir(), Some(Dir::In | Dir::InOut)) {
                     if let CallArg::Buf { buf, .. } = arg {
-                        if buf == buf_name {
+                        if buf == buf_name && op_touches_param(op, pidx, unconditional_only) {
                             return true;
                         }
                     }
@@ -823,7 +1131,9 @@ pub fn program_reads_buffer(m: &Manifest, prog_name: &str, buf_name: &str) -> bo
         }
         if let Some(ref wname) = call.triggers_worker {
             if let Some(w) = m.workers.get(wname) {
-                if w.reads.iter().any(|b| b == buf_name) {
+                if call_triggers_worker_applicable(m, call, w, unconditional_only)
+                    && w.reads.iter().any(|b| b == buf_name)
+                {
                     return true;
                 }
             }

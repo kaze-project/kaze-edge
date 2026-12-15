@@ -39,6 +39,12 @@ typedef struct KernCpuCtx {
     void* (*thread_scratch)(void* pool_handle, uint32_t worker_idx, size_t* out_bytes);
 } KernCpuCtx;
 
+#if defined(__cplusplus)
+static_assert(sizeof(KernCpuCtx) == 96, "KernCpuCtx ABI v1 size must be 96 bytes");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(KernCpuCtx) == 96, "KernCpuCtx ABI v1 size must be 96 bytes");
+#endif
+
 // Standard CPU kernel entry signature:
 // - args_pack: read-only byte slice packed by the manifest `pack` layout (pointers, scalars, calib values).
 //              Guaranteed to be at least 8-byte aligned by the runtime.
