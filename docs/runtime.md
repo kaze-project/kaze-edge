@@ -12,8 +12,8 @@
 | :--- | :--- | :--- | :--- |
 | `vram_static` | `cuMemAlloc_v2` | GPU | Fixed lifetime; dense weights and scratch |
 | `vram_vmm` | `cuMemAddressReserve` + `cuMemCreate`/`cuMemMap`/`cuMemSetAccess` | GPU | Invariant virtual base address; power-of-two `chunk_mib` aligned to device VMM granularity (e.g., 2–256 MiB) tail-shrink/grow without breaking CUDA Graphs |
-| `host_pinned` | Anonymous `mmap` + `mbind` (NUMA) → `pread`/`O_DIRECT` → `cuMemHostRegister_v2` (or alignment-checked lazy read-only file `mmap` for `pin_strategy: "none"` contiguous non-`derive`-written weights / lazy `MADV_DONTNEED`-reset unpinned state backing) | GPU (UVA/DMA) + CPU | `Pin-After-Fill` avoids `cuMemHostAlloc` zero-fill latency; file-backed `mmap` avoids startup disk read and upfront RSS for cold tables (excluded from pinned DRAM budget); pinned allocations bounded by `--ram-budget` |
-| `host_mapped` | Anonymous `mmap` + `mbind` (NUMA) + `cuMemHostRegister_v2(..., DEVICEMAP \| PORTABLE)` + `cuMemHostGetDevicePointer_v2` (fallback: `cuMemHostAlloc`) | GPU (`CUdeviceptr`) + CPU (`host_ptr`) | 64B cache-line isolated NUMA-local doorbells and activation bridges |
+| `host_pinned` | Anonymous `mmap` + `mbind` (NUMA) → `pread`/`O_DIRECT` → `cuMemHostRegister_v2` (or alignment-checked lazy read-only file `mmap` for `pin_strategy: "none"` contiguous non-`derive`-written weights / lazy `MADV_DONTNEED`-reset anonymous unpinned state backing) | GPU (UVA/DMA) + CPU | `Pin-After-Fill` avoids `cuMemHostAlloc` zero-fill latency; file-backed `mmap` avoids startup disk read and upfront RSS for cold tables (excluded from pinned RAM budget); pinned and anonymous unpinned allocations are tracked separately in `TierBytesBreakdown` and bounded by `--ram-budget` |
+| `host_mapped` | Anonymous `mmap` + `mbind` (NUMA) + `cuMemHostRegister_v2(..., DEVICEMAP \| PORTABLE)` + `cuMemHostGetDevicePointer_v2` (fallback: `cuMemHostAlloc`) | GPU (`CUdeviceptr`) + CPU (`host_ptr`) | 64B cache-line isolated NUMA-local doorbells and activation bridges, charged against `--ram-budget` |
 | `nvme_direct` | `O_DIRECT` file + `io_uring` (AIO / `pread` fallback) | `nvme` worker | LBA-sorted sector deduplication, fixed buffers, cooperative cancellation |
 
 ### Unified CUDA Driver & OS Isolation Seam
@@ -31,7 +31,7 @@
   - `kern-edge pack --only-tier nvme_direct` materializes **only** `nvme_direct` (and `overflow_arena` targeting `nvme_direct`) buffers into `.kew`, avoiding duplicating an entire checkpoint on SSD.
   - `kern-edge pack --all` packs every bound weight buffer for maximum `O_DIRECT` cold-start speed.
   - At load time, `MemoryManager` resolves each buffer from `.kew` if present (zero-copy `O_DIRECT`) and transparently falls back to `.safetensors` for unpacked buffers.
-- **Post-`derive` Caching & Integrity**: With `--run-derive`, `pack` executes `derive: true` programs once offline (respecting `--ram-budget`) and persists the finalized `weight` buffers into `.kew` (omitting transient `source` buffers). `index.manifest_sha256` records a deterministic weight/layout fingerprint (plus `derive` programs and `derive` module SHA-256s when `derive_completed: true`) so compute-kernel optimizations can share `.kew` caches across `test span` and `bench --compare` without repacking, while any change to materialized weight bindings, shapes, dtypes, or `derive` kernels fails closed alongside `index.model`, `entry.logical_bytes`, and `entry.dtype`.
+- **Post-`derive` Caching & Integrity**: With `--run-derive` (mutually exclusive with `--only-tier`), `pack` executes `derive: true` programs once offline (respecting `--ram-budget`) and persists finalized `weight` buffers into `.kew` via atomic temp-file + `fsync` + `rename` writes (omitting transient `source` buffers and eliminating `SIGBUS` truncation hazards). `index.manifest_sha256` binds a deterministic weight/layout fingerprint together with resolved calibration constants, source `.safetensors` digests, and (when `derive_completed: true`) `derive` programs and module `.cubin`/`.so` hashes so compute-kernel optimizations can share `.kew` caches across `test span` and `bench --compare` without repacking. At load time, `KewReader` verifies `index.manifest_sha256`, `index.model`, `entry.logical_bytes`, `entry.dtype`, 4096B alignment, `fstat` shard length, and entry bounds fail-closed.
 
 ---
 
@@ -51,8 +51,8 @@ Every invocation of a `graph: true` program with `active_workers` follows a stri
 
 Because edge decode overlaps **GPU SM ∥ PCIe DMA/UVA ∥ CPU SIMD ∥ NVMe I/O**, GPU-only kernel timing hides the real bottleneck. `Engine` records per-step `StepTelemetry` across all four engines:
 
-- `step_wall_ms` (end-to-end host wall-clock duration) and `gpu_compute_ms` (GPU stream elapsed execution time across the graph via CUDA timing events, including in-graph stream waits)
-- `pcie_transfer_ms`, `pcie_bytes`, and `pcie_gbps` (measured via hardware CUDA timing events on `dma_stream` and harvested during `quiesce()`, avoiding hot-path synchronization and CPU enqueue distortion)
-- `cpu_worker_ms` and `cpu_dispatches`
-- `nvme_io_ms`, `nvme_unique_sectors`, `nvme_bytes`, and `nvme_gbps`
+- `step_wall_ms` (full `run_program` wall-clock duration), `gpu_stream_wall_ms` (GPU stream elapsed time across the graph via CUDA timing events, including in-graph waits), `gpu_wait_ms` (host-sync wait spans), and `gpu_active_ms` (`gpu_compute_ms`, estimated active GPU compute time excluding wait spans)
+- `pcie_transfer_ms` (max span across parallel DMA workers), `pcie_transfer_sum_ms`, `pcie_bytes` (excluding `DtoD`), and `pcie_gbps` (measured via hardware CUDA timing events on `dma_stream` harvested during `quiesce()`, computed from unrounded floats before display rounding)
+- `cpu_worker_ms`, `cpu_worker_sum_ms`, and `cpu_dispatches`
+- `nvme_io_ms`, `nvme_io_sum_ms`, `nvme_unique_sectors`, `nvme_bytes`, and `nvme_gbps`
 - `vram_vmm_mib` and `rss_hwm_mib`

@@ -37,7 +37,7 @@ Hardware, OS, CUDA driver, and concurrency pitfalls discovered during `kern-edge
 - **Invariant**: `kern-edge calibrate` reads `/sys/bus/pci/devices/<bdf>/numa_node` and records `gpu_local_cores`; `host_pinned`, `host_mapped`, and CPU workers bind to the GPU-local NUMA node by default (`numa: "gpu_local"`).
 
 ## 9. `std::process::{exit, abort}` Skips Destructors
-- **Invariant**: `clippy.toml` forbids `std::process::{exit, abort}` workspace-wide, and `kern-edge serve` handles `SIGINT`/`SIGTERM` gracefully so `Drop` always releases CUDA VMM mappings, joins resident worker threads, and cleans up temporary `O_DIRECT` spill files.
+- **Invariant**: `clippy.toml` forbids `std::process::{exit, abort}` workspace-wide. In `kern-edge serve`, `AppState` holds only pure-CPU `PromptFrontend` while `SchedulerActor` retains sole ownership of `Arc<dyn ServeBackend>` and is joined on `SIGINT`/`SIGTERM` before `ServeHandle::shutdown()` returns, guaranteeing deterministic `Drop` teardown of CUDA VMM mappings, resident worker threads, and temporary `O_DIRECT` spill files.
 
 ## 10. VMM State Floors & Single-Slot Recurrent Prefix Residency
 - **Failure Mode**: Unmapping chunks from a fixed-layout state lacking `fill: "state_capacity"` or starting `ElasticVmmLedger` out of sync with live GPU Pass A allocations can cause illegal addresses or invert shrink-before-grow ordering; likewise, reusing a truncated or cross-session Radix prefix on a single-slot recurrent/GDN backend corrupts non-rewindable state.

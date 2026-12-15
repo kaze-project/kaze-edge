@@ -14,9 +14,9 @@
 - Each state retains a fixed virtual base address (`cuMemAddressReserve`).
 - When a session needs more KV/recurrent VRAM (or an external desktop app calls `POST /v1/vram`), physical chunks unmap from the high-address tail of `expert_cache` (`shrink_tail_first: true`) while **low-address hot experts** stay intact with zero copies.
 - When sessions demote to DRAM or external reservations release, chunks immediately return to `expert_cache`.
-- **Dynamic `offload_policy` (`frac_q16`, `promote_min_k`) Recommendation**: Whenever VMM resizes `expert_cache`, `recommended_offload_policy` recomputes the live residency ratio $r$ and updates the `offload_policy` scalar passed into the CUDA Graph without recapturing:
-  - `total_experts_bytes == 0` or `r < 0.55`: keeps calibrated `base_frac_q16` with `promote_min_k = 0`, balancing PCIe vs CPU bandwidth according to calibrated $p_{\text{ov}} / (p_{\text{ov}} + c_{\text{ov}})$.
-  - `0.55 <= r < 0.95`: raises `frac_q16` to $\max(\text{base\_frac\_q16}, \lfloor r \cdot 65536 \rfloor)$ with `promote_min_k = 1` (`0.55 <= r < 0.75`) or `promote_min_k = 2` (`r >= 0.75`) to avoid high-residency hybrid crossover and small-miss CPU starvation.
+- **Dynamic `offload_policy` (`frac_q16`, `promote_min_k`) Recommendation**: Whenever VMM resizes `expert_cache`, `recommended_offload_policy` inspects `expert_residency_ratio() -> Option<f64>` (returning `None` when `BytePool::max_bytes` is omitted / unbounded, so unbounded pools keep calibrated `base_frac_q16` instead of falsely assuming `r = 1.0`) and updates the `offload_policy` scalar passed into the CUDA Graph without recapturing:
+  - `None` or `r < 0.55`: keeps calibrated `base_frac_q16` with `promote_min_k = 0`, balancing PCIe vs CPU bandwidth according to calibrated $p_{\text{ov}} / (p_{\text{ov}} + c_{\text{ov}})$.
+  - `0.55 <= r < 0.95`: inspects calibrated overlap share `ov_share` (from `calibrated_overlap_frac_q16`, falling back to `base_frac_q16 / 65536`). If `ov_share <= 0.25` (CPU-dominant host), preserves calibrated `base_frac_q16` with `promote_min_k = 0`; otherwise blends `frac_q16` upward toward $\max(\text{base\_frac\_q16}, \lfloor r \cdot 65536 \rfloor)$ by $\text{clamp}((\text{ov\_share} - 0.25) / 0.50, 0, 1)$ with `promote_min_k = 1` (`0.55 <= r < 0.75`) or `promote_min_k = 2` (`r >= 0.75`) to avoid high-residency hybrid crossover and small-miss CPU starvation.
   - `r >= 0.95`: shifts fully to GPU promotion (`frac_q16 = 65536`, `promote_min_k = 2`).
 
 ---
@@ -25,9 +25,9 @@
 
 - Keys are opaque `PrefixKey` values (`u64`):
   - **Text token**: `PrefixKey::text(token_id: u32)` (MSB `0`).
-  - **Multimodal placeholder**: `PrefixKey::media_patch(mm_hash: u64, patch_idx: u32)` (MSB `1`), computed via deterministic 64-bit SplitMix64 mixing of `(mm_hash, patch_idx)` where `mm_hash` fingerprints `(raw_media_bytes || preprocess_params)` and `patch_idx` is the 0-based visual token offset. This prevents identical placeholder token IDs across different images from falsely hitting another image's KV cache without introducing VLM logic into `kern-edge-pool`.
+  - **Multimodal placeholder (v1 pure-CPU seam; v2 runtime wiring)**: `PrefixKey::media_patch(mm_hash: u64, patch_idx: u32)` (MSB `1`), computed via deterministic 64-bit SplitMix64 mixing of `(mm_hash, patch_idx)` where `mm_hash` fingerprints `(raw_media_bytes || preprocess_params)` and `patch_idx` is the 0-based visual token offset. This establishes the collision-free prefix-tree key space without introducing VLM logic into `kern-edge-pool`; end-to-end multimodal `encode_vision` and media-placeholder wiring is scheduled for `edge-2`.
 - **Prefill Radix Integrity**: Prefill activates sessions via `activate_session_for_prefill` without inserting uncomputed tokens into the tree; tokens are committed incrementally per completed prefill chunk (`commit_session_tokens`), and `abort_prefill_session` rolls back uncommitted suffixes cleanly on client cancellation or backend error.
-- **Semantic Anchor Checkpoints**: For recurrent models (GDN/KDA/Mamba), `kern-edge-pool` exposes `record_anchor` / `AnchorCheckpoint` primitives to anchor checkpoints at semantic boundaries (such as `history_end` measured by the Jinja chat renderer or tool/reasoning delimiters) and survive Radix edge splits intact; automatic delimiter anchor population in `kern-edge-serve` is not yet wired in v1.
+- **Semantic Anchor Checkpoints**: For recurrent models (GDN/KDA/Mamba), `kern-edge-pool` exposes `record_anchor` / `AnchorCheckpoint` primitives to anchor checkpoints at semantic boundaries and survive Radix edge splits intact. In `kern-edge-cli` (`serve_backend.rs`), prefill automatically checkpoints both declarative `StateSpec::PerSeq::anchor_tokens` boundaries and pre-`<think>` open-reasoning suffixes (including BPE-merged and chunk-straddling variants) so stateless multi-turn clients achieve exact recurrent prefix reuse.
 - **Union-Find Connected-Component Eviction**: Eviction groups sessions by shared ancestor prefixes and computes exact `reclaimable_bytes > 0` per unpinned maximal component, preventing zero-byte evictions.
 
 ---
@@ -52,7 +52,7 @@
 ## 4. Session Lifecycle & `SpillCost`
 
 - `tool_calls` completion → pin in VRAM for a configurable TTL (default 20 s), demoting a DRAM snapshot once the TTL expires or VRAM pressure requires reclaim.
-- `stop` completion or `/v1/kv/blur` → immediate demotion to Host DRAM and VMM reclaim to `expert_cache` (executed synchronously on the scheduler actor thread in v1).
-- `/v1/kv/warm` → pre-stage a cold session back into VRAM before the user submits the next message (executed synchronously on the scheduler actor thread in v1).
-- `SpillCost` admission to NVMe (`O_DIRECT` 16 MiB chunks, zero double-buffering on restore):
+- `stop` completion or `/v1/kv/blur` → immediate demotion to Host DRAM (or transition to reclaimable `VramIdle` when the backend reports `supports_device_state_demote == false`) and VMM reclaim to `expert_cache`.
+- `/v1/kv/warm` → pre-stage a cold session back into VRAM before the user submits the next message, protected by a configurable warming TTL and preemptible by active requests.
+- `SpillCost` admission to NVMe (`O_DIRECT` 16 MiB chunks, zero double-buffering on restore, respecting `SpillPolicy` thresholds and bounded NVMe/session LRU budgets):
   $$T_{\text{recompute}}(\text{tokens}) > 1.25 \times (T_{\text{disk\_write}} + T_{\text{disk\_read}})$$
