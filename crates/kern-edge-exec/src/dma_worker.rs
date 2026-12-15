@@ -11,6 +11,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use kern_edge_manifest::{SignalMode, SignalValue, WatchMode};
 use kern_edge_mem::cuda_driver::{
@@ -20,7 +21,7 @@ use kern_edge_mem::cuda_driver::{
 
 use crate::cpu_worker::{
     check_ptr_align, pin_current_thread_to_cpu, poll_doorbell, required_signal_align, required_watch_align,
-    resolve_signal_payload, write_signal,
+    resolve_signal_payload, validate_watch_clear_on_ack, write_signal, WORKER_IDLE_PARK_MS,
 };
 use crate::memory::{ExecMemory, SharedExecMemory};
 use crate::ExecError;
@@ -48,19 +49,29 @@ pub struct DmaEndpoint {
     pub dev_ptr: CUdeviceptr,
     pub offset: u64,
     pub base_bytes: u64,
+    /// Lock-free snapshot of a primary VRAM state's live `active_bytes` updated on
+    /// `set_state_active_bytes` / `arm()` so hot DMA dispatches acquire zero `RwLock`s.
+    pub live_state_bytes: Option<Arc<AtomicU64>>,
 }
 
 impl DmaEndpoint {
-    fn live_bytes(&self, mem: &SharedExecMemory) -> u64 {
-        if self.is_state {
-            mem.state(&self.name).map_or(self.base_bytes, |s| {
-                let cap = if self.is_host { s.backing_bytes } else { s.active_bytes };
-                cap.saturating_sub(self.offset)
-            })
-        } else {
-            self.base_bytes
+    /// Returns current valid byte capacity from `self.offset` without taking any lock.
+    fn live_bytes(&self) -> u64 {
+        if self.is_state && !self.is_host {
+            if let Some(ref atom) = self.live_state_bytes {
+                return atom.load(Ordering::Acquire).saturating_sub(self.offset);
+            }
         }
+        self.base_bytes
     }
+}
+
+#[derive(Clone, Copy, Default)]
+struct DmaTransferStats {
+    /// Bytes moved over PCIe (`HtoD` / `DtoH`); strictly 0 for VRAM-to-VRAM `DtoD` copies.
+    pcie_bytes: u64,
+    /// Total bytes transferred across all directions.
+    _total_bytes: u64,
 }
 
 /// Checked bounds validation for 2D strided DMA copies.
@@ -121,7 +132,10 @@ struct DmaControl {
     armed: AtomicBool,
     in_dispatch: AtomicBool,
     sync_req: AtomicBool,
+    parked: AtomicBool,
+    quiesce_waiters: AtomicBool,
     shutdown: AtomicBool,
+    has_error: AtomicBool,
     last_monotonic: AtomicU64,
     dispatches: AtomicU64,
     bytes_transferred: AtomicU64,
@@ -136,16 +150,30 @@ struct DmaControl {
 pub struct DmaWorkerReactor {
     pub name: String,
     ctrl: Arc<DmaControl>,
+    /// Standalone state-capacity sync entries `(state_name, atomic_bytes)` populated only when
+    /// `DmaWorkerConfig.{src,dst}.live_state_bytes` was not supplied by `Engine`.
+    standalone_state_sync: Vec<(String, Arc<AtomicU64>)>,
+    standalone_memory: Option<SharedExecMemory>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl DmaWorkerReactor {
-    pub fn spawn(cfg: DmaWorkerConfig) -> Result<Self, ExecError> {
+    pub fn spawn(mut cfg: DmaWorkerConfig) -> Result<Self, ExecError> {
+        validate_watch_clear_on_ack(&cfg.name, cfg.watch_mode, cfg.clear_on_ack)?;
         if cfg.watch_host_ptr == 0 || cfg.plan_host_ptr == 0 {
             return Err(ExecError::Worker(format!(
                 "dma worker `{}`: watch and plan host pointers must be non-null mapped addresses",
                 cfg.name
             )));
+        }
+        // Fail closed when a host DMA endpoint is unpinned/unmapped (`dev_ptr == 0`).
+        for (role, ep) in [("src", &cfg.src), ("dst", &cfg.dst)] {
+            if ep.is_host && ep.dev_ptr == 0 {
+                return Err(ExecError::Worker(format!(
+                    "dma worker `{}`: {role} host endpoint `{}` is unpinned/unmapped (dev_ptr == 0); DMA requires CUDA-pinned memory",
+                    cfg.name, ep.name
+                )));
+            }
         }
         check_ptr_align(&cfg.name, "plan_host_ptr", cfg.plan_host_ptr as u64, std::mem::align_of::<u64>())?;
         check_ptr_align(&cfg.name, "watch_host_ptr", cfg.watch_host_ptr as u64, required_watch_align(cfg.watch_mode))?;
@@ -174,11 +202,27 @@ impl DmaWorkerReactor {
             }
         }
 
+        // Ensure every primary VRAM state endpoint has a lock-free `AtomicU64` capacity snapshot.
+        let mut standalone_state_sync = Vec::new();
+        for ep in [&mut cfg.src, &mut cfg.dst] {
+            if ep.is_state && !ep.is_host && ep.live_state_bytes.is_none() {
+                let init_active =
+                    cfg.memory.state(&ep.name).map_or(ep.base_bytes.saturating_add(ep.offset), |s| s.active_bytes);
+                let atom = Arc::new(AtomicU64::new(init_active));
+                standalone_state_sync.push((ep.name.clone(), Arc::clone(&atom)));
+                ep.live_state_bytes = Some(atom);
+            }
+        }
+        let standalone_memory = (!standalone_state_sync.is_empty()).then(|| cfg.memory.clone());
+
         let ctrl = Arc::new(DmaControl {
             armed: AtomicBool::new(false),
             in_dispatch: AtomicBool::new(false),
             sync_req: AtomicBool::new(false),
+            parked: AtomicBool::new(false),
+            quiesce_waiters: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
+            has_error: AtomicBool::new(false),
             last_monotonic: AtomicU64::new(0),
             dispatches: AtomicU64::new(0),
             bytes_transferred: AtomicU64::new(0),
@@ -204,7 +248,9 @@ impl DmaWorkerReactor {
             .map_err(|e| ExecError::Worker(format!("failed to spawn dma reactor: {e}")))?;
 
         match init_rx.recv() {
-            Ok(Ok(())) => Ok(Self { name: name_clone, ctrl, thread: Some(thread) }),
+            Ok(Ok(())) => {
+                Ok(Self { name: name_clone, ctrl, standalone_state_sync, standalone_memory, thread: Some(thread) })
+            }
             Ok(Err(msg)) => {
                 let _ = thread.join();
                 Err(ExecError::Worker(msg))
@@ -218,32 +264,62 @@ impl DmaWorkerReactor {
 
     pub fn reset_for_step(&self) {
         self.ctrl.last_monotonic.store(0, Ordering::SeqCst);
-        let mut err = self.ctrl.last_error.lock().unwrap_or_else(|e| e.into_inner());
-        *err = None;
+        if self.ctrl.has_error.swap(false, Ordering::AcqRel) {
+            let mut err = self.ctrl.last_error.lock().unwrap_or_else(|e| e.into_inner());
+            *err = None;
+        }
     }
 
     pub fn arm(&self, _step_id: u64) {
-        let _g = self.ctrl.state_mu.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref mem) = self.standalone_memory {
+            for (sname, atom) in &self.standalone_state_sync {
+                if let Some(st) = mem.state(sname) {
+                    atom.store(st.active_bytes, Ordering::Release);
+                }
+            }
+        }
         self.ctrl.sync_req.store(false, Ordering::Release);
-        self.ctrl.armed.store(true, Ordering::Release);
-        self.ctrl.state_cv.notify_all();
+        self.ctrl.armed.store(true, Ordering::SeqCst);
+        if self.ctrl.parked.load(Ordering::SeqCst) {
+            let _g = self.ctrl.state_mu.lock().unwrap_or_else(|e| e.into_inner());
+            self.ctrl.state_cv.notify_all();
+        }
     }
 
     /// Disarms the DMA reactor and waits until any in-flight Copy Engine commands and stream
     /// work have fully synchronized so Step 1 mailbox resets never race.
     pub fn quiesce(&self) {
-        let mut g = self.ctrl.state_mu.lock().unwrap_or_else(|e| e.into_inner());
-        self.ctrl.sync_req.store(true, Ordering::Release);
-        self.ctrl.armed.store(false, Ordering::Release);
-        self.ctrl.state_cv.notify_all();
+        self.ctrl.sync_req.store(true, Ordering::SeqCst);
+        self.ctrl.armed.store(false, Ordering::SeqCst);
+        if self.ctrl.parked.load(Ordering::SeqCst) {
+            let _g = self.ctrl.state_mu.lock().unwrap_or_else(|e| e.into_inner());
+            self.ctrl.state_cv.notify_all();
+        }
+        let mut spins = 0u32;
         while (self.ctrl.in_dispatch.load(Ordering::Acquire) || self.ctrl.sync_req.load(Ordering::Acquire))
             && !self.ctrl.shutdown.load(Ordering::Acquire)
         {
-            g = self.ctrl.idle_cv.wait(g).unwrap_or_else(|e| e.into_inner());
+            if spins < 2048 {
+                spins += 1;
+                std::hint::spin_loop();
+            } else {
+                let mut g = self.ctrl.state_mu.lock().unwrap_or_else(|e| e.into_inner());
+                self.ctrl.quiesce_waiters.store(true, Ordering::SeqCst);
+                while (self.ctrl.in_dispatch.load(Ordering::SeqCst) || self.ctrl.sync_req.load(Ordering::SeqCst))
+                    && !self.ctrl.shutdown.load(Ordering::Acquire)
+                {
+                    g = self.ctrl.idle_cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                }
+                self.ctrl.quiesce_waiters.store(false, Ordering::SeqCst);
+                break;
+            }
         }
     }
 
     pub fn take_error(&self) -> Option<String> {
+        if !self.ctrl.has_error.swap(false, Ordering::AcqRel) {
+            return None;
+        }
         self.ctrl.last_error.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
@@ -402,8 +478,10 @@ fn dma_reactor_loop(cfg: DmaWorkerConfig, ctrl: Arc<DmaControl>, init_tx: std::s
         }
 
         if !ctrl.armed.load(Ordering::Acquire) {
+            idle_spins = 0;
+            seq = 0;
             // Drain any pending async Copy Engine operations requested by quiesce() and harvest
-            // true hardware transfer timing via CUDA events (zero hot-path sync!).
+            // true hardware PCIe transfer timing via CUDA events (zero hot-path sync!).
             if ctrl.sync_req.load(Ordering::Acquire) {
                 // SAFETY: `dma_stream` is owned exclusively by this reactor thread.
                 let _ = unsafe { (drv.cuStreamSynchronize)(dma_stream) };
@@ -411,19 +489,43 @@ fn dma_reactor_loop(cfg: DmaWorkerConfig, ctrl: Arc<DmaControl>, init_tx: std::s
                 if hw_ns > 0 {
                     ctrl.busy_ns.fetch_add(hw_ns, Ordering::Relaxed);
                 }
-                let _g = ctrl.state_mu.lock().unwrap_or_else(|e| e.into_inner());
-                ctrl.sync_req.store(false, Ordering::Release);
-                ctrl.idle_cv.notify_all();
+                ctrl.sync_req.store(false, Ordering::SeqCst);
+                if ctrl.quiesce_waiters.load(Ordering::SeqCst) {
+                    let _g = ctrl.state_mu.lock().unwrap_or_else(|e| e.into_inner());
+                    ctrl.idle_cv.notify_all();
+                }
             }
-            idle_spins = 0;
-            seq = 0;
-            let mut guard = ctrl.state_mu.lock().unwrap_or_else(|e| e.into_inner());
+            let idle_start = Instant::now();
+            let mut grace_spins = 0u32;
             while !ctrl.shutdown.load(Ordering::Acquire)
                 && !ctrl.armed.load(Ordering::Acquire)
                 && !ctrl.sync_req.load(Ordering::Acquire)
             {
+                grace_spins += 1;
+                if grace_spins <= 512 {
+                    std::hint::spin_loop();
+                } else {
+                    if grace_spins & 63 == 0 && idle_start.elapsed() >= Duration::from_millis(WORKER_IDLE_PARK_MS) {
+                        break;
+                    }
+                    thread::yield_now();
+                }
+            }
+            if ctrl.shutdown.load(Ordering::Acquire)
+                || ctrl.armed.load(Ordering::Acquire)
+                || ctrl.sync_req.load(Ordering::Acquire)
+            {
+                continue;
+            }
+            let mut guard = ctrl.state_mu.lock().unwrap_or_else(|e| e.into_inner());
+            ctrl.parked.store(true, Ordering::SeqCst);
+            while !ctrl.shutdown.load(Ordering::Acquire)
+                && !ctrl.armed.load(Ordering::SeqCst)
+                && !ctrl.sync_req.load(Ordering::SeqCst)
+            {
                 guard = ctrl.state_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
             }
+            ctrl.parked.store(false, Ordering::SeqCst);
             continue;
         }
 
@@ -445,8 +547,10 @@ fn dma_reactor_loop(cfg: DmaWorkerConfig, ctrl: Arc<DmaControl>, init_tx: std::s
                 DmaWorkerOp::GatherBatch => execute_dma_gather_batch(&cfg, dma_stream),
                 DmaWorkerOp::Gather2d => execute_dma_gather_2d(&cfg, dma_stream),
             };
-            if let (Some((_, end)), Ok(bytes)) = (ev_pair, &res) {
-                if *bytes > 0 {
+            // Only credit PCIe HtoD/DtoH transfers into `pcie_transfer_ms` & `pcie_bytes`,
+            // excluding VRAM-to-VRAM `DtoD` copies.
+            if let (Some((_, end)), Ok(stats)) = (ev_pair, &res) {
+                if stats.pcie_bytes > 0 {
                     // SAFETY: `end` and `dma_stream` are owned by this reactor thread.
                     if unsafe { (drv.cuEventRecord)(end, dma_stream) == CUDA_SUCCESS } {
                         timing_pool.commit_recorded();
@@ -456,14 +560,17 @@ fn dma_reactor_loop(cfg: DmaWorkerConfig, ctrl: Arc<DmaControl>, init_tx: std::s
             ctrl.dispatches.fetch_add(1, Ordering::Relaxed);
 
             match res {
-                Ok(bytes) => {
-                    ctrl.bytes_transferred.fetch_add(bytes, Ordering::Relaxed);
+                Ok(stats) => {
+                    if stats.pcie_bytes > 0 {
+                        ctrl.bytes_transferred.fetch_add(stats.pcie_bytes, Ordering::Relaxed);
+                    }
                 }
                 Err(e) => {
                     let mut err = ctrl.last_error.lock().unwrap_or_else(|x| x.into_inner());
                     if err.is_none() {
                         *err = Some(format!("dma worker `{}`: {e}", cfg.name));
                     }
+                    ctrl.has_error.store(true, Ordering::Release);
                 }
             }
 
@@ -475,6 +582,7 @@ fn dma_reactor_loop(cfg: DmaWorkerConfig, ctrl: Arc<DmaControl>, init_tx: std::s
                 if err.is_none() {
                     *err = Some(format!("dma worker `{}` signal failed: {sig_err}", cfg.name));
                 }
+                ctrl.has_error.store(true, Ordering::Release);
                 // Synchronize `dma_stream` before host fallback store so prior DMA copies complete first.
                 // SAFETY: `dma_stream` is owned exclusively by this reactor thread.
                 let _ = unsafe { (drv.cuStreamSynchronize)(dma_stream) };
@@ -491,9 +599,9 @@ fn dma_reactor_loop(cfg: DmaWorkerConfig, ctrl: Arc<DmaControl>, init_tx: std::s
                 }
             }
 
-            {
+            ctrl.in_dispatch.store(false, Ordering::SeqCst);
+            if ctrl.quiesce_waiters.load(Ordering::SeqCst) {
                 let _g = ctrl.state_mu.lock().unwrap_or_else(|e| e.into_inner());
-                ctrl.in_dispatch.store(false, Ordering::Release);
                 ctrl.idle_cv.notify_all();
             }
             continue;
@@ -555,7 +663,7 @@ fn checked_host_addr(ep: &DmaEndpoint, off: u64, ctx: &str) -> Result<usize, Exe
         .ok_or_else(|| ExecError::InvalidArg(format!("{ctx}: host pointer overflow on `{}`", ep.name)))
 }
 
-fn execute_dma_gather_batch(cfg: &DmaWorkerConfig, stream: CUstream) -> Result<u64, ExecError> {
+fn execute_dma_gather_batch(cfg: &DmaWorkerConfig, stream: CUstream) -> Result<DmaTransferStats, ExecError> {
     if cfg.plan_bytes < 8 {
         return Err(ExecError::InvalidArg(format!("dma_plan buffer too small ({} B < 8 B header)", cfg.plan_bytes)));
     }
@@ -565,7 +673,7 @@ fn execute_dma_gather_batch(cfg: &DmaWorkerConfig, stream: CUstream) -> Result<u
     // SAFETY: Offset 4 is 4-byte aligned inside the 8-byte aligned plan header.
     let flags = unsafe { std::ptr::read_volatile(plan.add(4) as *const u32) };
     if count == 0 {
-        return Ok(0);
+        return Ok(DmaTransferStats::default());
     }
 
     let req_plan_bytes = (count as u64)
@@ -580,8 +688,8 @@ fn execute_dma_gather_batch(cfg: &DmaWorkerConfig, stream: CUstream) -> Result<u
     }
 
     let dir = resolve_copy_dir(flags, &cfg.src, &cfg.dst)?;
-    let src_cap = cfg.src.live_bytes(&cfg.memory);
-    let dst_cap = cfg.dst.live_bytes(&cfg.memory);
+    let src_cap = cfg.src.live_bytes();
+    let dst_cap = cfg.dst.live_bytes();
     let drv = cfg.drv;
     let mut total_bytes = 0u64;
 
@@ -644,10 +752,11 @@ fn execute_dma_gather_batch(cfg: &DmaWorkerConfig, stream: CUstream) -> Result<u
         total_bytes = total_bytes.saturating_add(num_bytes);
     }
 
-    Ok(total_bytes)
+    let pcie_bytes = if matches!(dir, CopyDir::DtoD) { 0 } else { total_bytes };
+    Ok(DmaTransferStats { pcie_bytes, _total_bytes: total_bytes })
 }
 
-fn execute_dma_gather_2d(cfg: &DmaWorkerConfig, stream: CUstream) -> Result<u64, ExecError> {
+fn execute_dma_gather_2d(cfg: &DmaWorkerConfig, stream: CUstream) -> Result<DmaTransferStats, ExecError> {
     if cfg.plan_bytes < 8 {
         return Err(ExecError::InvalidArg(format!("dma_plan2d buffer too small ({} B < 8 B header)", cfg.plan_bytes)));
     }
@@ -657,7 +766,7 @@ fn execute_dma_gather_2d(cfg: &DmaWorkerConfig, stream: CUstream) -> Result<u64,
     // SAFETY: Offset 4 is 4-byte aligned inside the 8-byte aligned header.
     let flags = unsafe { std::ptr::read_volatile(plan.add(4) as *const u32) };
     if count == 0 {
-        return Ok(0);
+        return Ok(DmaTransferStats::default());
     }
 
     let req_plan_bytes = (count as u64)
@@ -672,8 +781,8 @@ fn execute_dma_gather_2d(cfg: &DmaWorkerConfig, stream: CUstream) -> Result<u64,
     }
 
     let dir = resolve_copy_dir(flags, &cfg.src, &cfg.dst)?;
-    let src_cap = cfg.src.live_bytes(&cfg.memory);
-    let dst_cap = cfg.dst.live_bytes(&cfg.memory);
+    let src_cap = cfg.src.live_bytes();
+    let dst_cap = cfg.dst.live_bytes();
     let drv = cfg.drv;
     let mut total_bytes = 0u64;
 
@@ -696,22 +805,11 @@ fn execute_dma_gather_2d(cfg: &DmaWorkerConfig, stream: CUstream) -> Result<u64,
             continue;
         }
 
-        validate_dma_2d_bounds(
-            src_off,
-            src_pitch,
-            width_bytes,
-            height,
-            src_cap,
-            &format!("dma_gather_2d entry[{i}] src `{}`", cfg.src.name),
-        )?;
-        validate_dma_2d_bounds(
-            dst_off,
-            dst_pitch,
-            width_bytes,
-            height,
-            dst_cap,
-            &format!("dma_gather_2d entry[{i}] dst `{}`", cfg.dst.name),
-        )?;
+        // Zero heap allocations on the hot success path (format entry context only on error).
+        validate_dma_2d_bounds(src_off, src_pitch, width_bytes, height, src_cap, "dma_gather_2d src")
+            .map_err(|e| ExecError::InvalidArg(format!("dma_gather_2d entry[{i}] src `{}`: {e}", cfg.src.name)))?;
+        validate_dma_2d_bounds(dst_off, dst_pitch, width_bytes, height, dst_cap, "dma_gather_2d dst")
+            .map_err(|e| ExecError::InvalidArg(format!("dma_gather_2d entry[{i}] dst `{}`: {e}", cfg.dst.name)))?;
 
         let src_pitch_usize = usize::try_from(src_pitch)
             .map_err(|_| ExecError::InvalidArg(format!("dma_gather_2d entry[{i}] src_pitch overflows usize")))?;
@@ -732,24 +830,30 @@ fn execute_dma_gather_2d(cfg: &DmaWorkerConfig, stream: CUstream) -> Result<u64,
 
         match dir {
             CopyDir::HtoD => {
-                let src_addr = checked_host_addr(&cfg.src, src_off, &format!("dma_gather_2d entry[{i}] HtoD src"))?;
-                let dst_addr = checked_dev_addr(&cfg.dst, dst_off, &format!("dma_gather_2d entry[{i}] HtoD dst"))?;
+                let src_addr = checked_host_addr(&cfg.src, src_off, "dma_gather_2d HtoD src")
+                    .map_err(|e| ExecError::InvalidArg(format!("entry[{i}]: {e}")))?;
+                let dst_addr = checked_dev_addr(&cfg.dst, dst_off, "dma_gather_2d HtoD dst")
+                    .map_err(|e| ExecError::InvalidArg(format!("entry[{i}]: {e}")))?;
                 cp.srcMemoryType = CU_MEMORYTYPE_HOST;
                 cp.srcHost = src_addr as *const c_void;
                 cp.dstMemoryType = CU_MEMORYTYPE_DEVICE;
                 cp.dstDevice = dst_addr;
             }
             CopyDir::DtoD => {
-                let src_addr = checked_dev_addr(&cfg.src, src_off, &format!("dma_gather_2d entry[{i}] DtoD src"))?;
-                let dst_addr = checked_dev_addr(&cfg.dst, dst_off, &format!("dma_gather_2d entry[{i}] DtoD dst"))?;
+                let src_addr = checked_dev_addr(&cfg.src, src_off, "dma_gather_2d DtoD src")
+                    .map_err(|e| ExecError::InvalidArg(format!("entry[{i}]: {e}")))?;
+                let dst_addr = checked_dev_addr(&cfg.dst, dst_off, "dma_gather_2d DtoD dst")
+                    .map_err(|e| ExecError::InvalidArg(format!("entry[{i}]: {e}")))?;
                 cp.srcMemoryType = CU_MEMORYTYPE_DEVICE;
                 cp.srcDevice = src_addr;
                 cp.dstMemoryType = CU_MEMORYTYPE_DEVICE;
                 cp.dstDevice = dst_addr;
             }
             CopyDir::DtoH => {
-                let src_addr = checked_dev_addr(&cfg.src, src_off, &format!("dma_gather_2d entry[{i}] DtoH src"))?;
-                let dst_addr = checked_host_addr(&cfg.dst, dst_off, &format!("dma_gather_2d entry[{i}] DtoH dst"))?;
+                let src_addr = checked_dev_addr(&cfg.src, src_off, "dma_gather_2d DtoH src")
+                    .map_err(|e| ExecError::InvalidArg(format!("entry[{i}]: {e}")))?;
+                let dst_addr = checked_host_addr(&cfg.dst, dst_off, "dma_gather_2d DtoH dst")
+                    .map_err(|e| ExecError::InvalidArg(format!("entry[{i}]: {e}")))?;
                 cp.srcMemoryType = CU_MEMORYTYPE_DEVICE;
                 cp.srcDevice = src_addr;
                 cp.dstMemoryType = CU_MEMORYTYPE_HOST;
@@ -765,7 +869,8 @@ fn execute_dma_gather_2d(cfg: &DmaWorkerConfig, stream: CUstream) -> Result<u64,
         total_bytes = total_bytes.saturating_add(width_bytes.saturating_mul(height));
     }
 
-    Ok(total_bytes)
+    let pcie_bytes = if matches!(dir, CopyDir::DtoD) { 0 } else { total_bytes };
+    Ok(DmaTransferStats { pcie_bytes, _total_bytes: total_bytes })
 }
 
 fn emit_dma_signal(cfg: &DmaWorkerConfig, stream: CUstream, payload: u64) -> Result<(), ExecError> {
@@ -846,7 +951,7 @@ mod tests {
             "mailbox":  { "tier": "host_mapped", "numa": "gpu_local", "coherent": true }
           },
           "buffers": {
-            "src_host":     { "arena": "ram_pool", "dtype": "u8",  "shape": [65536], "kind": "weight" },
+            "src_host":     { "arena": "ram_pool", "dtype": "u8",  "shape": [65536], "kind": "weight", "bind": ["src_host.weight"] },
             "dst_vram":     { "arena": "vram",     "dtype": "u8",  "shape": [65536], "kind": "workspace" },
             "mb.dma_plan":  { "arena": "mailbox",  "dtype": "u64", "shape": [64],    "kind": "workspace", "align": 64 },
             "mb.dma_ready": { "arena": "mailbox",  "dtype": "u32", "shape": [1],     "kind": "workspace", "align": 64, "reset_before_exec": 0 },
@@ -893,6 +998,7 @@ mod tests {
             dev_ptr: 0,
             offset: 0,
             base_bytes: 1024,
+            live_state_bytes: None,
         };
         assert!(checked_dev_addr(&zero_dev, 0, "test").is_err());
 
@@ -955,6 +1061,7 @@ mod tests {
                     dev_ptr: src_addr.dev_ptr,
                     offset: 0,
                     base_bytes: src_addr.bytes,
+                    live_state_bytes: None,
                 },
                 dst: DmaEndpoint {
                     name: "dst_vram".to_string(),
@@ -964,6 +1071,7 @@ mod tests {
                     dev_ptr: dst_addr.dev_ptr,
                     offset: 0,
                     base_bytes: dst_addr.bytes,
+                    live_state_bytes: None,
                 },
                 plan_host_ptr: plan_addr.host_ptr.unwrap() as usize,
                 plan_bytes: plan_addr.bytes,
@@ -1055,6 +1163,7 @@ mod tests {
                     dev_ptr: src_addr.dev_ptr,
                     offset: 0,
                     base_bytes: src_addr.bytes,
+                    live_state_bytes: None,
                 },
                 dst: DmaEndpoint {
                     name: "dst_vram".to_string(),
@@ -1064,6 +1173,7 @@ mod tests {
                     dev_ptr: dst_addr.dev_ptr,
                     offset: 0,
                     base_bytes: dst_addr.bytes,
+                    live_state_bytes: None,
                 },
                 plan_host_ptr: plan_addr.host_ptr.unwrap() as usize,
                 plan_bytes: plan_addr.bytes,
@@ -1127,6 +1237,7 @@ mod tests {
             dev_ptr: src_addr.dev_ptr,
             offset: 0,
             base_bytes: src_addr.bytes,
+            live_state_bytes: None,
         };
         let dst_ep = DmaEndpoint {
             name: "dst_vram".to_string(),
@@ -1136,6 +1247,7 @@ mod tests {
             dev_ptr: dst_addr.dev_ptr,
             offset: 0,
             base_bytes: dst_addr.bytes,
+            live_state_bytes: None,
         };
         let misaligned_plan = DmaWorkerReactor::spawn(DmaWorkerConfig {
             name: "bad_plan_align".to_string(),
@@ -1167,8 +1279,8 @@ mod tests {
             cuda_ctx: ctx.raw_ctx() as usize,
             memory: shared.clone(),
             op: DmaWorkerOp::GatherBatch,
-            src: base_ep,
-            dst: dst_ep,
+            src: base_ep.clone(),
+            dst: dst_ep.clone(),
             plan_host_ptr: plan_addr.host_ptr.unwrap() as usize,
             plan_bytes: plan_addr.bytes,
             watch_host_ptr: ready_addr.host_ptr.unwrap() as usize,
@@ -1184,5 +1296,115 @@ mod tests {
         .err()
         .expect("must reject 4B-aligned signal_dev_ptr for StreamWriteU64");
         assert!(misaligned_sig.to_string().contains("8-byte aligned"), "unexpected error: {misaligned_sig}");
+
+        // 4. Reject invalid `clear_on_ack` and unpinned host endpoint (`dev_ptr == 0`).
+        let bad_clear = DmaWorkerReactor::spawn(DmaWorkerConfig {
+            name: "bad_dma_clear".to_string(),
+            drv: ctx.driver(),
+            cuda_ctx: ctx.raw_ctx() as usize,
+            memory: shared.clone(),
+            op: DmaWorkerOp::GatherBatch,
+            src: base_ep.clone(),
+            dst: dst_ep.clone(),
+            plan_host_ptr: plan_addr.host_ptr.unwrap() as usize,
+            plan_bytes: plan_addr.bytes,
+            watch_host_ptr: ready_addr.host_ptr.unwrap() as usize,
+            watch_mode: WatchMode::MonotonicU32,
+            clear_on_ack: true,
+            signal_host_ptr: done_addr.host_ptr.unwrap() as usize,
+            signal_dev_ptr: done_addr.dev_ptr,
+            signal_mode: SignalMode::StreamWriteU32,
+            signal_value: SignalValue::Const(1),
+            pin_core: None,
+            spin_budget: 1024,
+        })
+        .err()
+        .expect("MonotonicU32 with clear_on_ack=true must fail closed");
+        assert!(bad_clear.to_string().contains("clear_on_ack"), "unexpected error: {bad_clear}");
+
+        let mut unpinned_ep = base_ep;
+        unpinned_ep.dev_ptr = 0;
+        let bad_unpinned = DmaWorkerReactor::spawn(DmaWorkerConfig {
+            name: "bad_unpinned_host".to_string(),
+            drv: ctx.driver(),
+            cuda_ctx: ctx.raw_ctx() as usize,
+            memory: shared.clone(),
+            op: DmaWorkerOp::GatherBatch,
+            src: unpinned_ep,
+            dst: dst_ep.clone(),
+            plan_host_ptr: plan_addr.host_ptr.unwrap() as usize,
+            plan_bytes: plan_addr.bytes,
+            watch_host_ptr: ready_addr.host_ptr.unwrap() as usize,
+            watch_mode: WatchMode::MonotonicU32,
+            clear_on_ack: false,
+            signal_host_ptr: done_addr.host_ptr.unwrap() as usize,
+            signal_dev_ptr: done_addr.dev_ptr,
+            signal_mode: SignalMode::StreamWriteU32,
+            signal_value: SignalValue::Const(1),
+            pin_core: None,
+            spin_budget: 1024,
+        })
+        .err()
+        .expect("unpinned host endpoint (dev_ptr == 0) must fail closed");
+        assert!(bad_unpinned.to_string().contains("dev_ptr == 0"), "unexpected error: {bad_unpinned}");
+
+        // 5. VRAM DtoD gather_batch must transfer exact bytes while reporting pcie_bytes == 0 and
+        // pcie_transfer_ms (busy_ns) == 0, and `live_bytes()` reads AtomicU64 lock-free.
+        let live_cap = Arc::new(AtomicU64::new(65536));
+        let mut dtod_src = dst_ep.clone();
+        dtod_src.is_state = true;
+        dtod_src.live_state_bytes = Some(Arc::clone(&live_cap));
+        assert_eq!(dtod_src.live_bytes(), 65536);
+        live_cap.store(32768, Ordering::Release);
+        assert_eq!(dtod_src.live_bytes(), 32768);
+        live_cap.store(65536, Ordering::Release);
+
+        let dtod_reactor = DmaWorkerReactor::spawn(DmaWorkerConfig {
+            name: "test_dtod_vram".to_string(),
+            drv: ctx.driver(),
+            cuda_ctx: ctx.raw_ctx() as usize,
+            memory: shared.clone(),
+            op: DmaWorkerOp::GatherBatch,
+            src: dtod_src,
+            dst: dst_ep,
+            plan_host_ptr: plan_addr.host_ptr.unwrap() as usize,
+            plan_bytes: plan_addr.bytes,
+            watch_host_ptr: ready_addr.host_ptr.unwrap() as usize,
+            watch_mode: WatchMode::MonotonicU32,
+            clear_on_ack: false,
+            signal_host_ptr: done_addr.host_ptr.unwrap() as usize,
+            signal_dev_ptr: done_addr.dev_ptr,
+            signal_mode: SignalMode::StreamWriteU32,
+            signal_value: SignalValue::Const(1),
+            pin_core: None,
+            spin_budget: 1024,
+        })
+        .expect("spawn DtoD DMA reactor");
+        // Write 1024 B copy within dst_vram: [0..1024) -> [4096..5120)
+        // SAFETY: `plan_addr`, `ready_addr`, `done_addr` are aligned `host_mapped` buffers.
+        unsafe {
+            let p = plan_addr.host_ptr.unwrap() as *mut u64;
+            *p.add(0) = 1;
+            *p.add(1) = 0;
+            *p.add(2) = 4096;
+            *p.add(3) = 1024;
+            (*(ready_addr.host_ptr.unwrap() as *const AtomicU32)).store(0, Ordering::SeqCst);
+            (*(done_addr.host_ptr.unwrap() as *const AtomicU32)).store(0, Ordering::SeqCst);
+        }
+        dtod_reactor.reset_for_step();
+        dtod_reactor.arm(1);
+        // SAFETY: `ready_addr` and `done_addr` are coherent aligned u32 mailboxes.
+        unsafe {
+            (*(ready_addr.host_ptr.unwrap() as *const AtomicU32)).store(1, Ordering::Release);
+            let done_atom = &*(done_addr.host_ptr.unwrap() as *const AtomicU32);
+            while done_atom.load(Ordering::Acquire) < 1 {
+                std::hint::spin_loop();
+            }
+        }
+        dtod_reactor.quiesce();
+        assert!(dtod_reactor.take_error().is_none());
+        assert_eq!(dtod_reactor.dispatch_count(), 1);
+        assert_eq!(dtod_reactor.bytes_transferred(), 0, "VRAM DtoD must NOT be counted as pcie_bytes");
+        assert_eq!(dtod_reactor.busy_ns(), 0, "VRAM DtoD must NOT be counted as pcie_transfer_ms");
     }
 }

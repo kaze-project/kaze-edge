@@ -11,14 +11,15 @@
 //! - Optional NVMe `O_DIRECT` 4096B-aligned sequential write & read bandwidth (`--nvme-dir`).
 
 use std::collections::BTreeMap;
-use std::ffi::{c_void, CString};
-use std::path::Path;
+use std::ffi::c_void;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Barrier;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use kern_edge_manifest::{
-    BandwidthInfo, CalibRole, ConstValue, GpuInfo, HostInfo, MachineConfig, MACHINE_SCHEMA_VERSION,
+    BandwidthInfo, CalibRole, ConstValue, GpuInfo, HostInfo, IoEngine, MachineConfig, MACHINE_SCHEMA_VERSION,
 };
 use kern_edge_mem::cuda_driver::{
     CUdeviceptr, CUevent, CUgraph, CUgraphExec, CUstream, CudaContext, CudaDriver,
@@ -28,10 +29,12 @@ use kern_edge_mem::cuda_driver::{
     CU_MEMHOSTREGISTER_PORTABLE, CU_STREAM_CAPTURE_MODE_GLOBAL, CU_STREAM_NON_BLOCKING, CU_STREAM_WAIT_VALUE_GEQ,
     CU_STREAM_WRITE_VALUE_DEFAULT,
 };
-use kern_edge_mem::os;
+use kern_edge_mem::{os, AlignedBuf, DirectFile, NvmeDirectEngine};
 
 use crate::cpu_worker::{numa_node_physical_cores, numa_nodes_by_distance, pin_current_thread_to_cpu};
-use crate::memory::{alloc_numa_anon_pages, detect_gpu_numa_node, free_numa_anon_pages};
+use crate::memory::{
+    alloc_numa_anon_pages, alloc_numa_anon_pages_untouched, detect_gpu_numa_node, free_numa_anon_pages,
+};
 use crate::ExecError;
 
 // ---------------------------------------------------------------------------
@@ -47,6 +50,11 @@ struct NumaHostGuard {
 impl NumaHostGuard {
     fn alloc(bytes: usize, numa_node: Option<u32>) -> Result<Self, ExecError> {
         let ptr = alloc_numa_anon_pages(bytes, numa_node)?;
+        Ok(Self { ptr, bytes, reg_drv: None })
+    }
+
+    fn alloc_untouched(bytes: usize, numa_node: Option<u32>) -> Result<Self, ExecError> {
+        let ptr = alloc_numa_anon_pages_untouched(bytes, numa_node)?;
         Ok(Self { ptr, bytes, reg_drv: None })
     }
 
@@ -199,19 +207,58 @@ impl Drop for StopOnDrop<'_> {
     }
 }
 
-struct TempProbeFileGuard {
-    fd: i32,
-    cpath: CString,
+struct UnlinkProbeGuard(PathBuf);
+
+impl Drop for UnlinkProbeGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
-impl Drop for TempProbeFileGuard {
-    fn drop(&mut self) {
-        // SAFETY: `self.fd` is an owned open fd and `self.cpath` is a valid NUL-terminated path.
-        unsafe {
-            let _ = os::close_fd(self.fd);
-            let _ = os::unlink_path(self.cpath.as_ptr());
+/// Deterministic incompressible byte generator (SplitMix64) defeating GPU/NVMe zero-compression.
+fn fill_incompressible_bytes(dst: &mut [u8], seed: u64) {
+    let mut state = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut chunks = dst.chunks_exact_mut(8);
+    for chunk in &mut chunks {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        chunk.copy_from_slice(&z.to_le_bytes());
+    }
+    let rem = chunks.into_remainder();
+    if !rem.is_empty() {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let bytes = state.to_le_bytes();
+        rem.copy_from_slice(&bytes[..rem.len()]);
+    }
+}
+
+/// Number of GPU-local physical cores reserved for DMA/NVMe reactors and Engine control.
+pub(crate) fn reserved_aux_cores(same_socket_core_count: usize) -> usize {
+    if same_socket_core_count >= 8 {
+        2
+    } else if same_socket_core_count >= 3 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Resolves the owning NUMA node for physical core `core` from `topo`.
+fn core_numa_node(topo: &os::NumaTopology, core: u32) -> Option<u32> {
+    for (&nid, cores) in &topo.node_physical_cores {
+        if cores.contains(&core) {
+            return Some(nid);
         }
     }
+    for (&nid, cpus) in &topo.node_cpus {
+        if cpus.contains(&core) {
+            return Some(nid);
+        }
+    }
+    None
 }
 
 /// Runs full hardware calibration on `gpu_index` and optional `nvme_dir`, returning `MachineConfig`.
@@ -241,8 +288,6 @@ pub fn calibrate_machine(gpu_index: u32, nvme_dir: Option<&Path>) -> Result<Mach
         .map(|v| v as u64);
 
     let bdf = drv.device_pci_bus_id(dev).unwrap_or_default();
-    let pcie = os::probe_pcie_link(&bdf);
-    let (pcie_gen, pcie_lanes) = (pcie.gen, pcie.width);
     let gpu_numa_opt = detect_gpu_numa_node(drv, dev);
     let numa_node = gpu_numa_opt.map_or(-1, |n| n as i32);
 
@@ -260,7 +305,7 @@ pub fn calibrate_machine(gpu_index: u32, nvme_dir: Option<&Path>) -> Result<Mach
     let total_ram_mib = os::probe_host_ram().map_or(0, |r| r.total_bytes / (1024 * 1024));
     // NVIDIA driver pinning bypasses RLIMIT_MEMLOCK; budget ~75% of total RAM as safe pinned cap.
     let pinned_limit_mib = (total_ram_mib * 3) / 4;
-    let topo = os::detect_numa_topology();
+    let topo = os::cached_numa_topology();
     let numa_nodes = topo.num_nodes;
     let base_node = gpu_numa_opt.unwrap_or(0);
     let gpu_local_cores = {
@@ -274,18 +319,24 @@ pub fn calibrate_machine(gpu_index: u32, nvme_dir: Option<&Path>) -> Result<Mach
         }
     };
     let same_socket_cores = collect_same_socket_physical_cores(base_node, &gpu_local_cores);
-    let all_phys_cores = collect_all_physical_cores(&topo, &gpu_local_cores);
+    let all_phys_cores = collect_all_physical_cores(topo, &gpu_local_cores);
     let isa = os::probe_cpu_isa();
 
-    // 3. GPU VRAM & PCIe / CPU overlap bandwidth benchmarks
-    let vram_gbps = bench_vram_d2d_gbps(drv)?;
-    let dram_gpu_local_gbps = bench_dram_bandwidth_gbps(&same_socket_cores, Some(base_node));
-    let dram_all_numa_gbps = bench_dram_bandwidth_gbps(&all_phys_cores, None);
-    let pcie_h2d_solo_gbps = bench_pcie_h2d_solo_gbps(drv, gpu_numa_opt)?;
-    let (pcie_h2d_overlap_gbps, cpu_moe_overlap_gbps) =
-        bench_pcie_cpu_overlap_gbps(drv, gpu_numa_opt, &same_socket_cores)?;
+    // Reserve 1-2 GPU-local physical cores so DMA/NVMe/Engine control keep local cores.
+    let reserve = reserved_aux_cores(same_socket_cores.len());
+    let cpu_workers = same_socket_cores.len().saturating_sub(reserve).clamp(1, 128) as u64;
+    let overlap_cores = &same_socket_cores[..(cpu_workers as usize).min(same_socket_cores.len())];
 
-    // 4. Optional NVMe O_DIRECT benchmark
+    // 3. GPU VRAM & PCIe / CPU overlap bandwidth benchmarks
+    // Probe PCIe link under active load during/right after solo H2D so ASPM Gen1 idle is avoided.
+    let vram_gbps = bench_vram_d2d_gbps(drv)?;
+    let dram_gpu_local_gbps = bench_dram_bandwidth_gbps(&same_socket_cores, None, topo);
+    let dram_all_numa_gbps = bench_dram_bandwidth_gbps(&all_phys_cores, None, topo);
+    let (pcie_h2d_solo_gbps, pcie_active) = bench_pcie_h2d_solo_gbps(drv, gpu_numa_opt, &bdf)?;
+    let (pcie_gen, pcie_lanes) = (pcie_active.gen, pcie_active.width);
+    let (pcie_h2d_overlap_gbps, cpu_moe_overlap_gbps) = bench_pcie_cpu_overlap_gbps(drv, gpu_numa_opt, overlap_cores)?;
+
+    // 4. Optional NVMe O_DIRECT benchmark (QD >= 32 via NvmeDirectEngine on incompressible data).
     let (nvme_odirect_read_gbps, nvme_odirect_write_gbps) = match nvme_dir {
         Some(dir) => bench_nvme_odirect_gbps(dir)?,
         None => (0.0, 0.0),
@@ -298,15 +349,21 @@ pub fn calibrate_machine(gpu_index: u32, nvme_dir: Option<&Path>) -> Result<Mach
     } else {
         16384
     };
-    let cpu_workers = same_socket_cores.len().clamp(1, 128) as u64;
+    let prefill_cpu_threshold = if pcie_h2d_overlap_gbps > 0.0 && cpu_moe_overlap_gbps > 0.0 {
+        ((64.0 * (cpu_moe_overlap_gbps / pcie_h2d_overlap_gbps)).round() as u64).clamp(16, 512)
+    } else {
+        64
+    };
 
     let mut calib = BTreeMap::new();
     calib.insert(CalibRole::OffloadFracQ16.machine_key().to_string(), ConstValue::Uint(frac_q16));
     calib.insert(CalibRole::CpuWorkers.machine_key().to_string(), ConstValue::Uint(cpu_workers));
+    calib.insert(CalibRole::PrefillCpuThreshold.machine_key().to_string(), ConstValue::Uint(prefill_cpu_threshold));
 
     let mut calib_roles = BTreeMap::new();
     calib_roles.insert(CalibRole::OffloadFracQ16, ConstValue::Uint(frac_q16));
     calib_roles.insert(CalibRole::CpuWorkers, ConstValue::Uint(cpu_workers));
+    calib_roles.insert(CalibRole::PrefillCpuThreshold, ConstValue::Uint(prefill_cpu_threshold));
 
     Ok(MachineConfig {
         schema_version: MACHINE_SCHEMA_VERSION,
@@ -445,15 +502,33 @@ fn self_check_memop_v2_graph(drv: &'static CudaDriver, gpu_numa: Option<u32>) ->
 
 fn bench_vram_d2d_gbps(drv: &'static CudaDriver) -> Result<f64, ExecError> {
     let bytes: usize = 256 * 1024 * 1024;
+    let seed_chunk: usize = 16 * 1024 * 1024;
     let src = CudaVramGuard::alloc(drv, bytes, "vram bench alloc src")?;
     let dst = CudaVramGuard::alloc(drv, bytes, "vram bench alloc dst")?;
+    let mut seed_host = vec![0u8; seed_chunk];
+    fill_incompressible_bytes(&mut seed_host, 0x5652_414D_4432_4401);
     let stream = CudaStreamGuard::new(drv, "vram bench stream")?;
     let ev0 = CudaEventGuard::new(drv, "vram bench ev0")?;
     let ev1 = CudaEventGuard::new(drv, "vram bench ev1")?;
 
     let iters = 10usize;
+    // Populate `src` with incompressible non-zero bytes to defeat lossless VRAM compression.
     // SAFETY: `src` and `dst` each own `bytes` device bytes; `stream`, `ev0`, `ev1` are live.
     let ms = unsafe {
+        let mut off = 0usize;
+        while off < bytes {
+            let take = (bytes - off).min(seed_chunk);
+            drv.check(
+                (drv.cuMemcpyHtoDAsync_v2)(
+                    src.ptr + (off as u64),
+                    seed_host.as_ptr() as *const c_void,
+                    take,
+                    stream.stream,
+                ),
+                "vram bench fill incompressible",
+            )?;
+            off += take;
+        }
         drv.check((drv.cuMemcpyDtoDAsync_v2)(dst.ptr, src.ptr, bytes, stream.stream), "d2d warmup")?;
         drv.check((drv.cuStreamSynchronize)(stream.stream), "d2d sync")?;
 
@@ -474,39 +549,59 @@ fn bench_vram_d2d_gbps(drv: &'static CudaDriver) -> Result<f64, ExecError> {
     Ok(if secs > 0.0 { total_gb / secs } else { 0.0 })
 }
 
-fn bench_dram_bandwidth_gbps(cores: &[u32], mbind_node: Option<u32>) -> f64 {
-    let n_threads = cores.len().max(1);
+fn bench_dram_bandwidth_gbps(cores: &[u32], mbind_node: Option<u32>, topo: &os::NumaTopology) -> f64 {
+    if cores.is_empty() {
+        return 0.0;
+    }
+    let n_threads = cores.len();
     let per_thread_bytes: usize = 64 * 1024 * 1024;
     let total_bytes = per_thread_bytes * n_threads;
-    let Ok(buf) = NumaHostGuard::alloc(total_bytes, mbind_node) else {
+    // Allocate UNTOUCHED anonymous pages so parallel worker threads perform true local NUMA first-touch.
+    let Ok(buf) = NumaHostGuard::alloc_untouched(total_bytes, mbind_node) else {
         return 0.0;
     };
     let base_addr = buf.ptr as usize;
+    let passes = 6usize;
+    let start_barrier = Barrier::new(n_threads + 1);
+    let end_barrier = Barrier::new(n_threads + 1);
 
-    // Parallel first-touch (important when mbind_node is None for all-NUMA bandwidth!).
-    thread::scope(|s| {
+    let elapsed = thread::scope(|s| {
         for (ti, &core) in cores.iter().enumerate() {
             let ptr = base_addr + ti * per_thread_bytes;
+            let local_node = mbind_node.or_else(|| core_numa_node(topo, core));
+            let sb = &start_barrier;
+            let eb = &end_barrier;
             s.spawn(move || {
                 pin_current_thread_to_cpu(core);
-                // SAFETY: Each thread writes its disjoint `[ti * per_thread_bytes, +per_thread_bytes)` slice
-                // and `thread::scope` joins all threads before `buf` is read or unmapped.
+                // Bind each worker's page-aligned slice to its own core's NUMA node when `mbind_node` is `None`
+                // so SNC / multi-socket threads never cross-contend on a single node.
+                if mbind_node.is_none() {
+                    if let Some(node) = local_node {
+                        if node < 64 {
+                            // SAFETY: `[ptr, +per_thread_bytes)` is a disjoint 64 MiB page-aligned sub-region of `buf`.
+                            let _ = unsafe {
+                                os::mbind_pages(ptr as *mut u8, per_thread_bytes, os::NumaBindTarget::SingleNode(node))
+                            };
+                        }
+                    }
+                }
+                // Parallel first-touch faulting physical pages onto this worker's local NUMA node.
+                // SAFETY: Each thread owns its disjoint `[ptr, +per_thread_bytes)` slice until join.
                 unsafe {
                     std::ptr::write_bytes(ptr as *mut u8, (ti as u8).wrapping_add(1), per_thread_bytes);
                 }
-            });
-        }
-    });
-
-    let passes = 6usize;
-    let t0 = Instant::now();
-    thread::scope(|s| {
-        for (ti, &core) in cores.iter().enumerate() {
-            let ptr = base_addr + ti * per_thread_bytes;
-            s.spawn(move || {
-                pin_current_thread_to_cpu(core);
-                // SAFETY: `[ptr, +per_thread_bytes)` is page-aligned, initialized above, and read-only until join.
+                // SAFETY: `[ptr, +per_thread_bytes)` is 64 MiB aligned and initialized above.
                 let slice = unsafe { std::slice::from_raw_parts(ptr as *const u64, per_thread_bytes / 8) };
+                // Warmup read pass (warms TLB, prefetcher, and core turbo clocks before `t0`).
+                let mut warm = 0u64;
+                let mut wi = 0;
+                while wi + 4 <= slice.len() {
+                    warm = warm.wrapping_add(slice[wi] ^ slice[wi + 1] ^ slice[wi + 2] ^ slice[wi + 3]);
+                    wi += 4;
+                }
+                std::hint::black_box(warm);
+
+                sb.wait();
                 let mut acc0 = 0u64;
                 let mut acc1 = 0u64;
                 let mut acc2 = 0u64;
@@ -522,10 +617,16 @@ fn bench_dram_bandwidth_gbps(cores: &[u32], mbind_node: Option<u32>) -> f64 {
                     }
                 }
                 std::hint::black_box(acc0 ^ acc1 ^ acc2 ^ acc3);
+                eb.wait();
             });
         }
+
+        // Exclude thread spawn, pinning, first-touch, warmup, and join from `t0`.
+        start_barrier.wait();
+        let t0 = Instant::now();
+        end_barrier.wait();
+        t0.elapsed().as_secs_f64()
     });
-    let elapsed = t0.elapsed().as_secs_f64();
 
     let total_gb = ((total_bytes as f64) * (passes as f64)) / 1e9;
     if elapsed > 0.0 {
@@ -535,9 +636,15 @@ fn bench_dram_bandwidth_gbps(cores: &[u32], mbind_node: Option<u32>) -> f64 {
     }
 }
 
-fn bench_pcie_h2d_solo_gbps(drv: &'static CudaDriver, gpu_numa: Option<u32>) -> Result<f64, ExecError> {
+fn bench_pcie_h2d_solo_gbps(
+    drv: &'static CudaDriver,
+    gpu_numa: Option<u32>,
+    bdf: &str,
+) -> Result<(f64, os::PcieLinkInfo), ExecError> {
     let bytes: usize = 128 * 1024 * 1024;
     let mut host_buf = NumaHostGuard::alloc(bytes, gpu_numa)?;
+    // SAFETY: `host_buf.ptr` owns `bytes` writable bytes before CUDA registration.
+    fill_incompressible_bytes(unsafe { std::slice::from_raw_parts_mut(host_buf.ptr, bytes) }, 0x5043_4945_534F_4C4F);
     host_buf.register_cuda(drv, "pcie solo cuMemHostRegister_v2")?;
     let dev_buf = CudaVramGuard::alloc(drv, bytes, "pcie solo alloc")?;
     // Declared after `host_buf` and `dev_buf` so `stream` synchronizes and destroys before they free.
@@ -546,6 +653,7 @@ fn bench_pcie_h2d_solo_gbps(drv: &'static CudaDriver, gpu_numa: Option<u32>) -> 
     let ev1 = CudaEventGuard::new(drv, "pcie solo ev1")?;
 
     let iters = 8usize;
+    let mut active_link = os::PcieLinkInfo::default();
     // SAFETY: `dev_buf`, `host_buf`, `stream`, `ev0`, `ev1` are live for all transfers.
     let ms = unsafe {
         for _ in 0..3 {
@@ -564,7 +672,14 @@ fn bench_pcie_h2d_solo_gbps(drv: &'static CudaDriver, gpu_numa: Option<u32>) -> 
             )?;
         }
         drv.check((drv.cuEventRecord)(ev1.ev, stream.stream), "ev1 rec")?;
+        // Probe active negotiated PCIe link speed/width WHILE DMA is saturating the link.
+        if !bdf.is_empty() {
+            active_link = os::probe_pcie_link(bdf);
+        }
         drv.check((drv.cuEventSynchronize)(ev1.ev), "ev1 sync")?;
+        if active_link.gen == 0 && !bdf.is_empty() {
+            active_link = os::probe_pcie_link(bdf);
+        }
 
         let mut ms = 0.0f32;
         drv.check((drv.cuEventElapsedTime_v2)(&mut ms, ev0.ev, ev1.ev), "elapsed")?;
@@ -573,24 +688,40 @@ fn bench_pcie_h2d_solo_gbps(drv: &'static CudaDriver, gpu_numa: Option<u32>) -> 
 
     let total_gb = ((bytes as f64) * (iters as f64)) / 1e9;
     let secs = (ms as f64) / 1e3;
-    Ok(if secs > 0.0 { total_gb / secs } else { 0.0 })
+    Ok((if secs > 0.0 { total_gb / secs } else { 0.0 }, active_link))
 }
 
-/// Measures simultaneous PCIe H2D (`p_ov`) and CPU streaming GEMV (`c_ov`)
-/// bandwidths on GPU-local pinned host DRAM to compute exact `offload_frac_q16`.
+/// Measures simultaneous PCIe H2D (`p_ov`) and CPU streaming FMADD (`c_ov`)
+/// bandwidths on GPU-local host DRAM to compute exact `offload_frac_q16`.
 fn bench_pcie_cpu_overlap_gbps(
     drv: &'static CudaDriver,
     gpu_numa: Option<u32>,
     cores: &[u32],
 ) -> Result<(f64, f64), ExecError> {
+    bench_pcie_cpu_overlap_gbps_iters(drv, gpu_numa, cores, 16)
+}
+
+fn bench_pcie_cpu_overlap_gbps_iters(
+    drv: &'static CudaDriver,
+    gpu_numa: Option<u32>,
+    cores: &[u32],
+    iters: usize,
+) -> Result<(f64, f64), ExecError> {
     let pcie_bytes: usize = 128 * 1024 * 1024;
     let mut pcie_host = NumaHostGuard::alloc(pcie_bytes, gpu_numa)?;
+    // SAFETY: `pcie_host.ptr` owns `pcie_bytes` writable bytes.
+    fill_incompressible_bytes(
+        unsafe { std::slice::from_raw_parts_mut(pcie_host.ptr, pcie_bytes) },
+        0x5043_4945_4F56_4C50,
+    );
     pcie_host.register_cuda(drv, "overlap cuMemHostRegister_v2")?;
 
     let n_threads = cores.len().max(1);
     let cpu_chunk: usize = 32 * 1024 * 1024;
+    const SUB_CHUNK_BYTES: usize = 256 * 1024; // 256 KiB (~15-50 us per core) stop-flag granularity
+    const SUB_CHUNK_F32S: usize = SUB_CHUNK_BYTES / 4;
     let cpu_total = cpu_chunk * n_threads;
-    let cpu_host = NumaHostGuard::alloc(cpu_total, gpu_numa)?;
+    let cpu_host = NumaHostGuard::alloc_untouched(cpu_total, gpu_numa)?;
 
     let dev_buf = CudaVramGuard::alloc(drv, pcie_bytes, "overlap vram alloc")?;
     // Declared after host/device buffers so `stream` drains and drops before any memory is freed.
@@ -610,47 +741,77 @@ fn bench_pcie_cpu_overlap_gbps(
     let stop = AtomicBool::new(false);
     let cpu_bytes_done = AtomicU64::new(0);
     let cpu_base = cpu_host.ptr as usize;
-    let iters = 10usize;
+    let start_barrier = Barrier::new(n_threads + 1);
 
     // `thread::scope` + `StopOnDrop` guarantee all CPU workers stop and join BEFORE `cpu_host`,
     // `pcie_host`, `dev_buf`, or `stream` drop — even if any CUDA call fails early.
     let stop_ref = &stop;
     let done_ref = &cpu_bytes_done;
+    let sb_ref = &start_barrier;
     let wall_s = thread::scope(|s| -> Result<f64, ExecError> {
         let _stop_guard = StopOnDrop(stop_ref);
-        for (ti, &core) in cores.iter().enumerate() {
+        let worker_cores: Vec<u32> = if cores.is_empty() { vec![0] } else { cores.to_vec() };
+        for (ti, core) in worker_cores.into_iter().enumerate() {
             let ptr = cpu_base + ti * cpu_chunk;
             s.spawn(move || {
                 pin_current_thread_to_cpu(core);
-                // SAFETY: `[ptr, +cpu_chunk)` is initialized and live until `thread::scope` joins all threads.
-                let data = unsafe { std::slice::from_raw_parts(ptr as *const u8, cpu_chunk) };
-                let mut lut = [0.0f32; 256];
-                for (i, v) in lut.iter_mut().enumerate() {
-                    *v = (i as f32) * 0.00390625;
+                // Initialize disjoint `cpu_chunk` with deterministic non-zero f32 values.
+                // SAFETY: `[ptr, +cpu_chunk)` is 4B+ aligned, disjoint per worker, and live until scope join.
+                let data_mut = unsafe { std::slice::from_raw_parts_mut(ptr as *mut f32, cpu_chunk / 4) };
+                for (k, slot) in data_mut.iter_mut().enumerate() {
+                    let byte = ((ti.wrapping_mul(131) ^ k.wrapping_mul(17)).wrapping_add(1) & 0xFF) as u8;
+                    *slot = (f32::from(byte) - 127.5) * 0.0078125;
                 }
-                let mut x = [1.0f32; 16];
-                for (i, v) in x.iter_mut().enumerate() {
-                    *v = 0.1 + (i as f32) * 0.05;
-                }
+                let data: &[f32] = data_mut;
+
+                // Streaming vectorizable 8-lane FMADD kernel (auto-vectorizes to AVX2/AVX-512/NEON).
+                let x = [0.125f32, -0.25, 0.375, -0.5, 0.625, -0.75, 0.875, -0.1875];
                 let mut sum = 0.0f32;
                 let mut local_bytes = 0u64;
-                while !stop_ref.load(Ordering::Relaxed) {
-                    let mut i = 0usize;
-                    while i + 16 <= data.len() {
-                        let mut acc = 0.0f32;
-                        for j in 0..16 {
-                            acc += lut[data[i + j] as usize] * x[j];
-                        }
-                        sum += acc;
-                        i += 16;
+
+                // Wait until all pinned workers are initialized before `cuEventRecord(ev0)`.
+                sb_ref.wait();
+
+                let mut off = 0usize;
+                while !stop_ref.load(Ordering::Acquire) {
+                    let end = off + SUB_CHUNK_F32S;
+                    let sub = &data[off..end];
+                    let mut a0 = 0.0f32;
+                    let mut a1 = 0.0f32;
+                    let mut a2 = 0.0f32;
+                    let mut a3 = 0.0f32;
+                    let mut a4 = 0.0f32;
+                    let mut a5 = 0.0f32;
+                    let mut a6 = 0.0f32;
+                    let mut a7 = 0.0f32;
+                    let mut j = 0usize;
+                    while j + 8 <= sub.len() {
+                        a0 += sub[j] * x[0];
+                        a1 += sub[j + 1] * x[1];
+                        a2 += sub[j + 2] * x[2];
+                        a3 += sub[j + 3] * x[3];
+                        a4 += sub[j + 4] * x[4];
+                        a5 += sub[j + 5] * x[5];
+                        a6 += sub[j + 6] * x[6];
+                        a7 += sub[j + 7] * x[7];
+                        j += 8;
                     }
-                    local_bytes += data.len() as u64;
+                    sum += (a0 + a1) + (a2 + a3) + (a4 + a5) + (a6 + a7);
+                    // Credit ONLY sub-chunks completed strictly before `stop` fires.
+                    if !stop_ref.load(Ordering::Acquire) {
+                        local_bytes += SUB_CHUNK_BYTES as u64;
+                    } else {
+                        break;
+                    }
+                    off = if end >= data.len() { 0 } else { end };
                 }
                 std::hint::black_box(sum);
                 done_ref.fetch_add(local_bytes, Ordering::Relaxed);
             });
         }
 
+        // Release all pinned streaming workers synchronously BEFORE `cuEventRecord(ev0)`.
+        sb_ref.wait();
         let t0 = Instant::now();
         // SAFETY: `dev_buf`, `pcie_host`, `stream`, `ev0`, `ev1` are live for the timed transfers.
         unsafe {
@@ -664,6 +825,8 @@ fn bench_pcie_cpu_overlap_gbps(
             drv.check((drv.cuEventRecord)(ev1.ev, stream.stream), "ev1")?;
             drv.check((drv.cuEventSynchronize)(ev1.ev), "ev1 sync")?;
         }
+        // Stop CPU workers immediately at the exact end of the PCIe window so post-PCIe work is never credited.
+        stop_ref.store(true, Ordering::Release);
         Ok(t0.elapsed().as_secs_f64())
     })?;
 
@@ -677,88 +840,60 @@ fn bench_pcie_cpu_overlap_gbps(
 }
 
 fn bench_nvme_odirect_gbps(dir: &Path) -> Result<(f64, f64), ExecError> {
+    bench_nvme_odirect_gbps_sized(dir, 1024 * 1024 * 1024)
+}
+
+fn bench_nvme_odirect_gbps_sized(dir: &Path, total_bytes: usize) -> Result<(f64, f64), ExecError> {
     std::fs::create_dir_all(dir)
         .map_err(|e| ExecError::Io(format!("failed to create nvme calibration dir `{}`: {e}", dir.display())))?;
     let probe_path = dir.join(format!(".kern_edge_calib_odirect_{}.tmp", std::process::id()));
-    let cpath = CString::new(probe_path.to_string_lossy().as_bytes())
-        .map_err(|e| ExecError::Io(format!("invalid nvme path: {e}")))?;
+    let _unlink_guard = UnlinkProbeGuard(probe_path.clone());
 
-    let chunk_bytes: usize = 8 * 1024 * 1024; // 8 MiB, OS-page & 4096B aligned
-    let num_chunks: usize = 32; // 256 MiB total
-    let total_bytes = chunk_bytes * num_chunks;
+    const QD: usize = 64;
+    const SUB_BLOCK_BYTES: usize = 1024 * 1024; // 1 MiB per SQE -> 64 MiB per QD=64 batch
+    let slab_bytes = QD * SUB_BLOCK_BYTES;
+    let total_aligned = total_bytes.max(slab_bytes).div_ceil(slab_bytes) * slab_bytes;
+    let num_slabs = total_aligned / slab_bytes;
 
-    let buf = NumaHostGuard::alloc(chunk_bytes, None)?;
-    // SAFETY: `buf.ptr` owns `chunk_bytes` writable page-aligned bytes.
-    unsafe {
-        std::ptr::write_bytes(buf.ptr, 0xA5, chunk_bytes);
-    }
+    let engine = NvmeDirectEngine::new(IoEngine::Auto, QD as u32, 4096)?;
+    let mut buf = AlignedBuf::new(slab_bytes, 4096)?;
+    fill_incompressible_bytes(buf.as_mut_slice(), 0x4E56_4D45_4341_4C49);
 
-    // SAFETY: `cpath` is a NUL-terminated path and mode `0o644` is supplied for `O_CREAT`.
-    let fd = unsafe { os::open_file(cpath.as_ptr(), os::O_CREAT | os::O_RDWR | os::O_TRUNC | os::O_DIRECT, 0o644) };
-    if fd < 0 {
-        return Err(ExecError::Io(format!(
-            "O_DIRECT open({}) failed: {}",
-            probe_path.display(),
-            std::io::Error::last_os_error()
-        )));
-    }
-    let probe_guard = TempProbeFileGuard { fd, cpath };
-
-    // Sequential O_DIRECT write
+    let write_file = DirectFile::create_readwrite(&probe_path)?;
     let tw0 = Instant::now();
-    for i in 0..num_chunks {
-        let mut written = 0usize;
-        while written < chunk_bytes {
-            let off = (i * chunk_bytes + written) as i64;
-            // SAFETY: `buf.ptr.add(written)` is valid readable memory of `chunk_bytes - written` bytes.
-            let n = unsafe {
-                os::pwrite_fd(probe_guard.fd, buf.ptr.add(written) as *const c_void, chunk_bytes - written, off)
-            };
-            if n < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(ExecError::Io(format!("O_DIRECT pwrite failed: {err}")));
-            }
-            if n == 0 {
-                return Err(ExecError::Io("O_DIRECT pwrite returned 0 bytes".into()));
-            }
-            written += n as usize;
+    for s in 0..num_slabs {
+        let foff = (s * slab_bytes) as u64;
+        // SAFETY: `buf` is a 4096B-aligned `AlignedBuf` of `slab_bytes` bytes.
+        unsafe {
+            engine.write_raw_aligned(&write_file, foff, buf.as_ptr(), slab_bytes)?;
         }
     }
-    // SAFETY: `probe_guard.fd` is a valid open file descriptor.
-    unsafe {
-        let _ = os::fsync_fd(probe_guard.fd);
-    }
+    write_file.sync_all()?;
     let tw = tw0.elapsed().as_secs_f64();
+    drop(write_file);
 
-    // Sequential O_DIRECT read
+    // QD=64 incompressible O_DIRECT read via NvmeDirectEngine (`io_uring` / Linux AIO).
+    let read_file = DirectFile::open_readonly(&probe_path)?;
+    let mut reqs: Vec<(u64, *mut u8, usize)> = Vec::with_capacity(QD);
     let tr0 = Instant::now();
-    for i in 0..num_chunks {
-        let mut read_done = 0usize;
-        while read_done < chunk_bytes {
-            let off = (i * chunk_bytes + read_done) as i64;
-            // SAFETY: `buf.ptr.add(read_done)` is valid writable memory of `chunk_bytes - read_done` bytes.
-            let n = unsafe {
-                os::pread_fd(probe_guard.fd, buf.ptr.add(read_done) as *mut c_void, chunk_bytes - read_done, off)
-            };
-            if n < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(ExecError::Io(format!("O_DIRECT pread failed: {err}")));
-            }
-            if n == 0 {
-                return Err(ExecError::Io("O_DIRECT pread hit unexpected EOF".into()));
-            }
-            read_done += n as usize;
+    for s in 0..num_slabs {
+        reqs.clear();
+        let slab_off = (s * slab_bytes) as u64;
+        for q in 0..QD {
+            let foff = slab_off + (q * SUB_BLOCK_BYTES) as u64;
+            // SAFETY: `q * SUB_BLOCK_BYTES < slab_bytes` stays within disjoint 1 MiB slots of `buf`.
+            let dst = unsafe { buf.as_mut_ptr().add(q * SUB_BLOCK_BYTES) };
+            reqs.push((foff, dst, SUB_BLOCK_BYTES));
+        }
+        // SAFETY: All `reqs` point to disjoint 4096B-aligned 1 MiB regions inside `buf`.
+        unsafe {
+            engine.read_batch(&read_file, &reqs)?;
         }
     }
     let tr = tr0.elapsed().as_secs_f64();
+    drop(read_file);
 
-    let gb = (total_bytes as f64) / 1e9;
+    let gb = (total_aligned as f64) / 1e9;
     let read_gbps = if tr > 0.0 { gb / tr } else { 0.0 };
     let write_gbps = if tw > 0.0 { gb / tw } else { 0.0 };
     Ok((read_gbps, write_gbps))
@@ -827,5 +962,112 @@ mod tests {
             assert_eq!(os::probe_cpu_isa_from_cpuinfo("Features : fp asimd\n"), "neon");
             assert_eq!(os::probe_cpu_isa_from_cpuinfo("Features : fp\n"), "scalar");
         }
+    }
+
+    #[test]
+    fn reserved_aux_cores_reserves_local_cores_for_aux_reactors() {
+        assert_eq!(reserved_aux_cores(1), 0);
+        assert_eq!(reserved_aux_cores(2), 0);
+        assert_eq!(reserved_aux_cores(3), 1);
+        assert_eq!(reserved_aux_cores(7), 1);
+        assert_eq!(reserved_aux_cores(8), 2);
+        assert_eq!(reserved_aux_cores(24), 2);
+    }
+
+    #[test]
+    fn alloc_numa_anon_pages_untouched_places_pages_on_worker_local_numa_nodes() {
+        let topo = os::cached_numa_topology();
+        let nodes: Vec<(u32, u32)> =
+            topo.node_physical_cores.iter().filter_map(|(&nid, cores)| cores.first().map(|&c| (nid, c))).collect();
+        if nodes.len() < 2 {
+            return;
+        }
+        let slice_bytes = 2 * 1024 * 1024usize;
+        let total = slice_bytes * nodes.len();
+        let buf = NumaHostGuard::alloc_untouched(total, None).expect("alloc untouched");
+        let base = buf.ptr as usize;
+        thread::scope(|s| {
+            for (idx, &(nid, core)) in nodes.iter().enumerate() {
+                let ptr = base + idx * slice_bytes;
+                s.spawn(move || {
+                    pin_current_thread_to_cpu(core);
+                    if nid < 64 {
+                        // SAFETY: `[ptr, +slice_bytes)` is a disjoint 2 MiB page-aligned sub-region of `buf`.
+                        let _ = unsafe {
+                            os::mbind_pages(ptr as *mut u8, slice_bytes, os::NumaBindTarget::SingleNode(nid))
+                        };
+                    }
+                    // SAFETY: Disjoint slice owned by this worker until scope join.
+                    unsafe {
+                        std::ptr::write_bytes(ptr as *mut u8, (idx as u8) + 1, slice_bytes);
+                    }
+                    // SAFETY: `ptr` points to a live mapped anonymous page owned by `buf`.
+                    let actual_res = unsafe { os::query_page_numa_node(ptr as *const u8) };
+                    if let Ok(actual) = actual_res {
+                        if actual >= 0 {
+                            assert_eq!(
+                                actual as u32, nid,
+                                "page first-touched on core {core} must reside on NUMA node {nid}"
+                            );
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn calibrate_benchmarks_overlap_stability_nvme_qd64_and_active_pcie_link() {
+        let gpu: u32 = std::env::var("KERN_EDGE_TEST_GPU").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let ctx = CudaContext::retain(gpu).expect("retain CUDA context");
+        let drv = ctx.driver();
+        let dev = ctx.device();
+        let bdf = drv.device_pci_bus_id(dev).unwrap_or_default();
+        let gpu_numa = detect_gpu_numa_node(drv, dev);
+        let topo = os::cached_numa_topology();
+        let base_node = gpu_numa.unwrap_or(0);
+        let local_cores =
+            topo.node_physical_cores.get(&base_node).cloned().filter(|c| !c.is_empty()).unwrap_or_else(|| vec![0]);
+        let same_socket = collect_same_socket_physical_cores(base_node, &local_cores);
+        let overlap_n = same_socket.len().saturating_sub(reserved_aux_cores(same_socket.len())).clamp(1, 8);
+        let overlap_cores = &same_socket[..overlap_n];
+
+        // 1. Solo H2D + active-load PCIe link probe.
+        let (solo_gbps, active_link) = bench_pcie_h2d_solo_gbps(drv, gpu_numa, &bdf).expect("solo h2d");
+        assert!(solo_gbps > 1.0, "solo PCIe H2D must be > 1 GB/s, got {solo_gbps:.2}");
+        if !bdf.is_empty() && active_link.width > 0 {
+            assert!(
+                active_link.gen >= 2,
+                "active-load PCIe link gen on `{bdf}` must exceed Gen1 ASPM idle, got Gen{} x{}",
+                active_link.gen,
+                active_link.width
+            );
+        }
+
+        // 2. Overlap PCIe+CPU stability across iteration counts & bounded by solo.
+        let (p8, c8) = bench_pcie_cpu_overlap_gbps_iters(drv, gpu_numa, overlap_cores, 8).expect("overlap 8");
+        let (p16, c16) = bench_pcie_cpu_overlap_gbps_iters(drv, gpu_numa, overlap_cores, 16).expect("overlap 16");
+        assert!(p8 > 1.0 && p16 > 1.0, "overlap PCIe must be positive: p8={p8:.2}, p16={p16:.2}");
+        assert!(c8 > 1.0 && c16 > 1.0, "overlap CPU must be positive: c8={c8:.2}, c16={c16:.2}");
+        assert!(
+            p16 <= solo_gbps * 1.15,
+            "overlap PCIe ({p16:.2} GB/s) must not artificially exceed solo ({solo_gbps:.2} GB/s)"
+        );
+        let rel_diff_c = ((c16 - c8).abs()) / c16.max(c8);
+        assert!(
+            rel_diff_c < 0.35,
+            "overlap CPU bandwidth must be stable across iter counts (no overshoot bug): c8={c8:.2}, c16={c16:.2}"
+        );
+
+        // 3. NVMe O_DIRECT QD=64 incompressible probe cleans up probe file.
+        let nvme_dir = std::env::var_os("KERN_EDGE_SPILL_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("kern-edge-spill"))
+            .join(format!("calib_qd64_test_{}", std::process::id()));
+        let (rd, wr) = bench_nvme_odirect_gbps_sized(&nvme_dir, 128 * 1024 * 1024).expect("nvme qd64 bench");
+        assert!(rd > 0.05 && wr > 0.05, "NVMe QD=64 O_DIRECT must report positive bandwidth: rd={rd:.2}, wr={wr:.2}");
+        let leftover = std::fs::read_dir(&nvme_dir).map(|it| it.count()).unwrap_or(0);
+        let _ = std::fs::remove_dir_all(&nvme_dir);
+        assert_eq!(leftover, 0, "NVMe calibration probe file must be unlinked on exit");
     }
 }

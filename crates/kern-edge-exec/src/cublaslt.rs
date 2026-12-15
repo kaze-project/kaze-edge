@@ -1,10 +1,12 @@
 //! Pure-Rust dynamic (`DynLib`) bindings to `libcublasLt.so.13` (fallback `libcublasLt.so`)
 //! implementing `extern:cublaslt_bf16_tn*` and `extern:cublaslt_fp8_tn*` GEMMs.
 
-#![allow(non_camel_case_types, non_snake_case, dead_code)]
+#![allow(non_camel_case_types, non_snake_case)]
 
+use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{c_int, c_void};
+use std::hash::{Hash, Hasher};
 use std::sync::{Mutex, OnceLock};
 
 use kern_edge_manifest::GemmAlgo;
@@ -37,11 +39,15 @@ pub const CUBLASLT_MATMUL_DESC_TRANSA: c_int = 3;
 pub const CUBLASLT_MATMUL_DESC_TRANSB: c_int = 4;
 pub const CUBLASLT_MATMUL_DESC_A_SCALE_POINTER: c_int = 17;
 pub const CUBLASLT_MATMUL_DESC_B_SCALE_POINTER: c_int = 18;
+#[allow(dead_code)]
 pub const CUBLASLT_MATMUL_DESC_A_SCALE_MODE: c_int = 31;
+#[allow(dead_code)]
 pub const CUBLASLT_MATMUL_DESC_B_SCALE_MODE: c_int = 32;
 
 // cublasLtMatmulMatrixScale_t
+#[allow(dead_code)]
 pub const CUBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F: c_int = 0;
+#[allow(dead_code)]
 pub const CUBLASLT_MATMUL_MATRIX_SCALE_BLK128X128_32F: c_int = 5;
 
 // cublasLtMatmulPreferenceAttributes_t
@@ -190,37 +196,11 @@ impl CublasLtLib {
     }
 
     fn load() -> Result<Self, String> {
-        #[cfg(target_arch = "x86_64")]
-        let candidates = [
-            "libcublasLt.so.13",
-            "/usr/local/cuda/lib64/libcublasLt.so.13",
-            "/usr/local/cuda/targets/x86_64-linux/lib/libcublasLt.so.13",
-            "libcublasLt.so.12",
-            "/usr/local/cuda/lib64/libcublasLt.so.12",
-            "/usr/local/cuda/targets/x86_64-linux/lib/libcublasLt.so.12",
-            "libcublasLt.so",
-        ];
-        #[cfg(target_arch = "aarch64")]
-        let candidates = [
-            "libcublasLt.so.13",
-            "/usr/local/cuda/lib64/libcublasLt.so.13",
-            "/usr/local/cuda/targets/sbsa-linux/lib/libcublasLt.so.13",
-            "/usr/local/cuda/targets/aarch64-linux/lib/libcublasLt.so.13",
-            "libcublasLt.so.12",
-            "/usr/local/cuda/lib64/libcublasLt.so.12",
-            "/usr/local/cuda/targets/sbsa-linux/lib/libcublasLt.so.12",
-            "/usr/local/cuda/targets/aarch64-linux/lib/libcublasLt.so.12",
-            "libcublasLt.so",
-        ];
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-        let candidates = [
-            "libcublasLt.so.13",
-            "/usr/local/cuda/lib64/libcublasLt.so.13",
-            "libcublasLt.so.12",
-            "/usr/local/cuda/lib64/libcublasLt.so.12",
-            "libcublasLt.so",
-        ];
-        let lib = DynLib::open_first(&candidates)?;
+        let cuda_home = std::env::var("CUDA_HOME").ok();
+        let cuda_path = std::env::var("CUDA_PATH").ok();
+        let candidates = cublaslt_candidate_paths(cuda_home.as_deref(), cuda_path.as_deref());
+        let candidate_refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
+        let lib = DynLib::open_first(&candidate_refs)?;
 
         Ok(CublasLtLib {
             cublasLtCreate: load_lt!(lib, "cublasLtCreate"),
@@ -243,6 +223,49 @@ impl CublasLtLib {
     }
 }
 
+/// Builds ordered `libcublasLt` search candidates, prepending `$CUDA_HOME` and `$CUDA_PATH`
+/// before standard dynamic-linker sonames and `/usr/local/cuda` fallbacks.
+pub(crate) fn cublaslt_candidate_paths(cuda_home: Option<&str>, cuda_path: Option<&str>) -> Vec<String> {
+    let mut out = Vec::new();
+    let push_unique = |list: &mut Vec<String>, s: String| {
+        if !list.contains(&s) {
+            list.push(s);
+        }
+    };
+
+    #[cfg(target_arch = "x86_64")]
+    const TARGET_DIRS: &[&str] = &["targets/x86_64-linux/lib"];
+    #[cfg(target_arch = "aarch64")]
+    const TARGET_DIRS: &[&str] = &["targets/sbsa-linux/lib", "targets/aarch64-linux/lib"];
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    const TARGET_DIRS: &[&str] = &[];
+
+    const SONAMES: &[&str] = &["libcublasLt.so.13", "libcublasLt.so.12", "libcublasLt.so"];
+
+    for raw in [cuda_home, cuda_path].into_iter().flatten() {
+        let root = raw.trim().trim_end_matches('/');
+        if root.is_empty() {
+            continue;
+        }
+        for soname in SONAMES {
+            push_unique(&mut out, format!("{root}/lib64/{soname}"));
+            for tdir in TARGET_DIRS {
+                push_unique(&mut out, format!("{root}/{tdir}/{soname}"));
+            }
+        }
+    }
+
+    for soname in ["libcublasLt.so.13", "libcublasLt.so.12"] {
+        push_unique(&mut out, soname.to_string());
+        push_unique(&mut out, format!("/usr/local/cuda/lib64/{soname}"));
+        for tdir in TARGET_DIRS {
+            push_unique(&mut out, format!("/usr/local/cuda/{tdir}/{soname}"));
+        }
+    }
+    push_unique(&mut out, "libcublasLt.so".to_string());
+    out
+}
+
 fn check_lt(status: cublasStatus_t, ctx: &str) -> Result<(), ExecError> {
     if status == CUBLAS_STATUS_SUCCESS {
         Ok(())
@@ -251,8 +274,8 @@ fn check_lt(status: cublasStatus_t, ctx: &str) -> Result<(), ExecError> {
     }
 }
 
-/// Cache key for cuBLASLt heuristic selection and lazy kernel pre-warming.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// Cache key for cuBLASLt heuristic selection, pinned-algo validation caching, and lazy pre-warming.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CublasAlgoKey {
     pub is_fp8: bool,
     pub m: u64,
@@ -261,7 +284,50 @@ pub struct CublasAlgoKey {
     pub ldc: u64,
     pub a_stride: u64,
     pub f32_out: bool,
-    pub pinned_id: Option<i32>,
+    pub beta_nonzero: bool,
+    pub pinned: Option<GemmAlgo>,
+}
+
+type GemmAlgoTuple = (i32, u32, u32, i32, u32, u32, u32, u16, u16);
+
+impl CublasAlgoKey {
+    fn pinned_tuple(pinned: Option<GemmAlgo>) -> Option<GemmAlgoTuple> {
+        pinned.map(|p| {
+            (p.id, p.tile, p.stages, p.split_k, p.reduction, p.swizzle, p.custom, p.inner_shape, p.cluster_shape)
+        })
+    }
+
+    fn sort_tuple(&self) -> (bool, u64, u64, u64, u64, u64, bool, bool, Option<GemmAlgoTuple>) {
+        (
+            self.is_fp8,
+            self.m,
+            self.n,
+            self.k,
+            self.ldc,
+            self.a_stride,
+            self.f32_out,
+            self.beta_nonzero,
+            Self::pinned_tuple(self.pinned),
+        )
+    }
+}
+
+impl Ord for CublasAlgoKey {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        self.sort_tuple().cmp(&other.sort_tuple())
+    }
+}
+
+impl PartialOrd for CublasAlgoKey {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Hash for CublasAlgoKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.sort_tuple().hash(state);
+    }
 }
 
 /// Per-stream cuBLASLt handle plus dedicated pre-allocated 32 MiB device workspace and algo cache.
@@ -510,14 +576,19 @@ impl CublasLtStreamCtx {
                 ldc: spec.ldc,
                 a_stride: spec.a_stride,
                 f32_out: spec.f32_out,
-                pinned_id: spec.pinned.map(|p| p.id),
+                beta_nonzero: spec.beta != 0.0,
+                pinned: spec.pinned.copied(),
             };
-            let cached_algo = if spec.pinned.is_none() {
-                self.algo_cache.lock().unwrap_or_else(|e| e.into_inner()).get(&cache_key).copied()
-            } else {
-                None
-            };
-            let chosen_algo = if let Some(pa) = spec.pinned {
+            let cached_algo = self.algo_cache.lock().unwrap_or_else(|e| e.into_inner()).get(&cache_key).copied();
+            let chosen_algo = if let Some(cached) = cached_algo {
+                if spec.require_algo && cached.is_none() {
+                    return Err(ExecError::CublasLt(format!(
+                        "cublasLt found no {tag} algorithm for m={} n={} k={}",
+                        spec.m, spec.n, spec.k
+                    )));
+                }
+                cached
+            } else if let Some(pa) = spec.pinned {
                 let algo = self.build_pinned_algo(spec.in_ty, spec.in_ty, out_ty, pa)?;
                 let mut res = cublasLtMatmulHeuristicResult_t::default();
                 check_lt(
@@ -545,15 +616,8 @@ impl CublasLtStreamCtx {
                         res.workspaceSize, self.workspace_bytes
                     )));
                 }
+                self.algo_cache.lock().unwrap_or_else(|e| e.into_inner()).insert(cache_key, Some(algo));
                 Some(algo)
-            } else if let Some(cached) = cached_algo {
-                if spec.require_algo && cached.is_none() {
-                    return Err(ExecError::CublasLt(format!(
-                        "cublasLt found no {tag} algorithm for m={} n={} k={}",
-                        spec.m, spec.n, spec.k
-                    )));
-                }
-                cached
             } else {
                 check_lt(
                     (self.lib.cublasLtMatmulPreferenceCreate)(&mut g.pref),
@@ -1014,5 +1078,69 @@ mod tests {
             let _ = (drv.cuMemFree_v2)(d_sw);
             let _ = (drv.cuStreamDestroy_v2)(stream);
         }
+    }
+
+    #[test]
+    fn cublaslt_candidate_paths_prepends_cuda_home_and_cuda_path() {
+        let paths = cublaslt_candidate_paths(Some("/opt/cuda-12.8/"), Some("/srv/cuda-alt"));
+        assert!(paths[0].starts_with("/opt/cuda-12.8/lib64/libcublasLt.so"), "got {:?}", &paths[..4]);
+        let pos_home = paths.iter().position(|p| p.starts_with("/opt/cuda-12.8/")).unwrap();
+        let pos_path = paths.iter().position(|p| p.starts_with("/srv/cuda-alt/")).unwrap();
+        let pos_bare = paths.iter().position(|p| p == "libcublasLt.so.13").unwrap();
+        let pos_default = paths.iter().position(|p| p.starts_with("/usr/local/cuda/")).unwrap();
+        assert!(pos_home < pos_path && pos_path < pos_bare && pos_bare < pos_default);
+    }
+
+    #[test]
+    fn cublas_algo_key_distinguishes_beta_nonzero_and_full_gemm_algo() {
+        let base = CublasAlgoKey {
+            is_fp8: false,
+            m: 1,
+            n: 4096,
+            k: 4096,
+            ldc: 4096,
+            a_stride: 4096,
+            f32_out: false,
+            beta_nonzero: false,
+            pinned: None,
+        };
+        let mut with_beta = base;
+        with_beta.beta_nonzero = true;
+        assert_ne!(base, with_beta);
+
+        let a1 = GemmAlgo {
+            id: 7,
+            tile: 12,
+            stages: 3,
+            split_k: 1,
+            reduction: 0,
+            swizzle: 0,
+            custom: 0,
+            inner_shape: 0,
+            cluster_shape: 0,
+        };
+        let a2 = GemmAlgo {
+            id: 7,
+            tile: 12,
+            stages: 4,
+            split_k: 1,
+            reduction: 0,
+            swizzle: 0,
+            custom: 0,
+            inner_shape: 0,
+            cluster_shape: 0,
+        };
+        let mut k1 = base;
+        k1.pinned = Some(a1);
+        let mut k2 = base;
+        k2.pinned = Some(a2);
+        assert_ne!(k1, k2, "distinct GemmAlgo sub-fields with same algo id must not collide");
+
+        let mut map = BTreeMap::new();
+        map.insert(base, 0usize);
+        map.insert(with_beta, 1usize);
+        map.insert(k1, 2usize);
+        map.insert(k2, 3usize);
+        assert_eq!(map.len(), 4);
     }
 }

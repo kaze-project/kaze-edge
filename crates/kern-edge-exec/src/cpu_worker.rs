@@ -10,15 +10,15 @@
 //!   (`clear_on_ack`), `monotonic_u32`/`monotonic_u64`, and `store_release_u64`/`store_release_u32`.
 //! - Hybrid `spin_budget` spin -> `Condvar` park so idle workers consume 0% CPU.
 
-use std::alloc::{alloc_zeroed, dealloc, Layout};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use kern_edge_manifest::{NumaPolicy, SignalMode, SignalSpecialValue, SignalValue, WatchMode};
+use kern_edge_mem::os;
 pub use kern_edge_mem::os::{
     numa_node_physical_cores, numa_nodes_by_distance, parse_cpulist, physical_cores_from_cpus,
     pin_current_thread_to_cpu,
@@ -31,9 +31,13 @@ use crate::ExecError;
 /// Exact frozen ABI version from `include/kern_edge_cpu_abi.h`.
 pub const KERN_EDGE_CPU_ABI_VERSION: u32 = 1;
 
-/// Per-worker 64-byte aligned thread scratch size (256 KiB).
+/// Default per-worker 64-byte aligned thread scratch size (256 KiB).
 pub const THREAD_SCRATCH_BYTES: usize = 256 * 1024;
 pub const THREAD_SCRATCH_ALIGN: usize = 64;
+
+/// Idle spin/yield grace window (in ms) before disarmed reactors and pool helpers auto-park on
+/// `Condvar` (`0%` idle CPU) so steady-state back-to-back decode steps incur zero futex churn.
+pub(crate) const WORKER_IDLE_PARK_MS: u64 = 3;
 
 /// `typedef void (*kern_cpu_task_fn_t)(uint32_t worker_idx, uint32_t chunk_id, void* user_ctx);`
 pub type KernCpuTaskFn = unsafe extern "C" fn(worker_idx: u32, chunk_id: u32, user_ctx: *mut c_void);
@@ -164,48 +168,151 @@ impl AlignedPackBuf {
 // NUMA physical core selection (delegating OS affinity/sysfs to kern-edge-mem::os)
 // ---------------------------------------------------------------------------
 
+/// Pure-CPU topology core selector (testable across arbitrary sparse NUMA topologies).
+///
+/// Returns `(core_ids, core_numa_nodes, primary_numa_node, num_numa_nodes)` where
+/// `num_numa_nodes` is computed strictly AFTER truncating to `num_workers`.
+pub(crate) fn select_worker_cores_from_topology(
+    policy: NumaPolicy,
+    base_node: u32,
+    by_dist: &[(u32, u32)],
+    node_physical_cores: &BTreeMap<u32, Vec<u32>>,
+    num_workers: usize,
+    excluded_cores: &BTreeSet<u32>,
+) -> (Vec<u32>, Vec<u32>, u32, u32) {
+    let want = num_workers.max(1);
+    let mut seen_avail = BTreeSet::new();
+    let mut avail_by_node: Vec<(u32, Vec<u32>)> = Vec::new();
+    let mut fallback_by_node: Vec<(u32, Vec<u32>)> = Vec::new();
+
+    for &(_dist, node_id) in by_dist {
+        let Some(node_cores) = node_physical_cores.get(&node_id) else {
+            continue;
+        };
+        let mut unclaimed = Vec::new();
+        let mut claimed = Vec::new();
+        for &c in node_cores {
+            if !seen_avail.insert(c) {
+                continue;
+            }
+            if excluded_cores.contains(&c) {
+                claimed.push(c);
+            } else {
+                unclaimed.push(c);
+            }
+        }
+        if !unclaimed.is_empty() {
+            avail_by_node.push((node_id, unclaimed));
+        }
+        if !claimed.is_empty() {
+            fallback_by_node.push((node_id, claimed));
+        }
+    }
+
+    let collect_from = |buckets: &[(u32, Vec<u32>)], need: usize, out: &mut Vec<(u32, u32)>| {
+        if need == 0 || buckets.is_empty() {
+            return;
+        }
+        match policy {
+            NumaPolicy::GpuLocal | NumaPolicy::Any => {
+                for (node_id, cores) in buckets {
+                    for &c in cores {
+                        if out.len() >= need {
+                            return;
+                        }
+                        out.push((c, *node_id));
+                    }
+                }
+            }
+            NumaPolicy::NumaTp => {
+                // Balance worker count across all online nodes with available cores, keeping each
+                // node's assigned workers contiguous in worker_idx for StaticFor cache/NUMA locality.
+                let mut take = vec![0usize; buckets.len()];
+                let mut assigned = out.len();
+                while assigned < need {
+                    let mut progressed = false;
+                    for (i, (_, cores)) in buckets.iter().enumerate() {
+                        if assigned >= need {
+                            break;
+                        }
+                        if take[i] < cores.len() {
+                            take[i] += 1;
+                            assigned += 1;
+                            progressed = true;
+                        }
+                    }
+                    if !progressed {
+                        break;
+                    }
+                }
+                for (i, (node_id, cores)) in buckets.iter().enumerate() {
+                    for &c in cores.iter().take(take[i]) {
+                        out.push((c, *node_id));
+                    }
+                }
+            }
+        }
+    };
+
+    let mut selected: Vec<(u32, u32)> = Vec::with_capacity(want);
+    collect_from(&avail_by_node, want, &mut selected);
+    if selected.len() < want {
+        collect_from(&fallback_by_node, want, &mut selected);
+    }
+    if selected.is_empty() {
+        let n = thread::available_parallelism().map(|x| x.get()).unwrap_or(1);
+        for c in 0..(n as u32) {
+            selected.push((c, base_node));
+        }
+    }
+    selected.truncate(want);
+
+    let mut used_nodes = BTreeSet::new();
+    let mut core_ids = Vec::with_capacity(selected.len());
+    let mut core_nodes = Vec::with_capacity(selected.len());
+    for (c, node) in selected {
+        used_nodes.insert(node);
+        core_ids.push(c);
+        core_nodes.push(node);
+    }
+    let primary_node = core_nodes.first().copied().unwrap_or(base_node);
+    let num_nodes = used_nodes.len().max(1) as u32;
+    (core_ids, core_nodes, primary_node, num_nodes)
+}
+
+/// Selects physical CPU cores to pin `num_workers` threads according to `policy` and GPU NUMA node,
+/// strictly avoiding `excluded_cores` whenever unclaimed physical cores exist.
+///
+/// Returns `(core_ids, core_numa_nodes, primary_numa_node, num_numa_nodes)`.
+pub fn select_worker_cores_excluding(
+    policy: NumaPolicy,
+    gpu_numa_node: i32,
+    num_workers: usize,
+    excluded_cores: &BTreeSet<u32>,
+) -> (Vec<u32>, Vec<u32>, u32, u32) {
+    let base_node = if gpu_numa_node >= 0 { gpu_numa_node as u32 } else { 0 };
+    let topo = os::cached_numa_topology();
+    let by_dist = numa_nodes_by_distance(base_node);
+    select_worker_cores_from_topology(
+        policy,
+        base_node,
+        &by_dist,
+        &topo.node_physical_cores,
+        num_workers,
+        excluded_cores,
+    )
+}
+
 /// Selects physical CPU cores to pin `num_workers` threads according to `policy` and GPU NUMA node.
 ///
 /// Orders NUMA nodes by ACPI/SLIT distance from `gpu_numa_node`:
 /// - `GpuLocal`: fills from the GPU-local node first and spills to nearest neighbor nodes only if needed.
-/// - `NumaTp` / `Any`: spans physical cores across all NUMA nodes in distance order.
+/// - `NumaTp`: balances workers evenly across actual online NUMA nodes.
+/// - `Any`: fills physical cores across online NUMA nodes in distance order.
 pub fn select_worker_cores(policy: NumaPolicy, gpu_numa_node: i32, num_workers: usize) -> (Vec<u32>, u32, u32) {
-    let base_node = if gpu_numa_node >= 0 { gpu_numa_node as u32 } else { 0 };
-    let by_dist = numa_nodes_by_distance(base_node);
-    let mut cores = Vec::new();
-    let mut used_nodes = BTreeSet::new();
-
-    match policy {
-        NumaPolicy::GpuLocal => {
-            for &(_dist, node_id) in &by_dist {
-                let node_cores = numa_node_physical_cores(node_id);
-                if !node_cores.is_empty() {
-                    used_nodes.insert(node_id);
-                    cores.extend(node_cores);
-                }
-                if cores.len() >= num_workers {
-                    break;
-                }
-            }
-        }
-        NumaPolicy::NumaTp | NumaPolicy::Any => {
-            for &(_dist, node_id) in &by_dist {
-                let node_cores = numa_node_physical_cores(node_id);
-                if !node_cores.is_empty() {
-                    used_nodes.insert(node_id);
-                    cores.extend(node_cores);
-                }
-            }
-        }
-    }
-
-    if cores.is_empty() {
-        let n = thread::available_parallelism().map(|x| x.get()).unwrap_or(1);
-        cores = (0..n as u32).collect();
-    }
-    cores.truncate(num_workers.max(1));
-    let num_nodes = used_nodes.len().max(1) as u32;
-    (cores, base_node, num_nodes)
+    let (cores, _nodes, primary_node, num_nodes) =
+        select_worker_cores_excluding(policy, gpu_numa_node, num_workers, &BTreeSet::new());
+    (cores, primary_node, num_nodes)
 }
 
 /// Selects a dedicated physical CPU core for a lightweight auxiliary I/O reactor (`dma` or `nvme`)
@@ -215,10 +322,13 @@ pub fn select_worker_cores(policy: NumaPolicy, gpu_numa_node: i32, num_workers: 
 /// DMA/NVMe polling never contends with SIMD compute workers.
 pub fn select_aux_reactor_core(gpu_numa_node: i32, excluded_cores: &BTreeSet<u32>, slot_idx: usize) -> Option<u32> {
     let base_node = if gpu_numa_node >= 0 { gpu_numa_node as u32 } else { 0 };
+    let topo = os::cached_numa_topology();
     let by_dist = numa_nodes_by_distance(base_node);
     let mut free = Vec::new();
     for &(_dist, node_id) in &by_dist {
-        for core in numa_node_physical_cores(node_id) {
+        let cores =
+            topo.node_physical_cores.get(&node_id).cloned().unwrap_or_else(|| numa_node_physical_cores(node_id));
+        for core in cores {
             if !excluded_cores.contains(&core) && !free.contains(&core) {
                 free.push(core);
             }
@@ -231,38 +341,48 @@ pub fn select_aux_reactor_core(gpu_numa_node: i32, excluded_cores: &BTreeSet<u32
 }
 
 // ---------------------------------------------------------------------------
-// 64B-aligned per-thread scratch memory
+// 64B-aligned NUMA-local per-thread scratch memory
 // ---------------------------------------------------------------------------
 
 struct AlignedScratch {
     ptr: *mut u8,
-    bytes: usize,
+    logical_bytes: usize,
+    mapped_len: usize,
 }
 
-// SAFETY: `AlignedScratch` exclusively owns its 64B-aligned heap slab, indexed uniquely per worker.
+// SAFETY: `AlignedScratch` exclusively owns its page-aligned anonymous mapping, indexed uniquely per worker.
 unsafe impl Send for AlignedScratch {}
 // SAFETY: Each worker thread accesses only its own `scratches[worker_idx]` slot.
 unsafe impl Sync for AlignedScratch {}
 
 impl AlignedScratch {
-    fn new(bytes: usize) -> Self {
-        let layout = Layout::from_size_align(bytes.max(THREAD_SCRATCH_ALIGN), THREAD_SCRATCH_ALIGN)
-            .expect("valid scratch layout");
-        // SAFETY: `layout` has non-zero size (`>= 64`) and power-of-two alignment 64.
-        let ptr = unsafe { alloc_zeroed(layout) };
-        if ptr.is_null() {
-            std::alloc::handle_alloc_error(layout);
+    fn new(bytes: usize, numa_node: Option<u32>) -> Result<Self, ExecError> {
+        let logical_bytes = bytes.max(THREAD_SCRATCH_ALIGN);
+        let (ptr, mapped_len) = os::mmap_anonymous(logical_bytes)?;
+        if let Some(node) = numa_node {
+            if node < 64 {
+                // Bind physical pages strictly to the worker's pinned NUMA node before faulting.
+                // SAFETY: `[ptr, +mapped_len)` is a fresh OS-page-aligned anonymous mapping.
+                let _ = unsafe { os::mbind_pages(ptr, mapped_len, os::NumaBindTarget::SingleNode(node)) };
+            }
         }
-        Self { ptr, bytes }
+        // Fault and zero-initialize the mapping so `mbind` placement is materialized immediately.
+        // SAFETY: `[ptr, +mapped_len)` is writable memory freshly mapped above.
+        unsafe {
+            std::ptr::write_bytes(ptr, 0, mapped_len);
+        }
+        Ok(Self { ptr, logical_bytes, mapped_len })
     }
 }
 
 impl Drop for AlignedScratch {
     fn drop(&mut self) {
-        let layout = Layout::from_size_align(self.bytes.max(THREAD_SCRATCH_ALIGN), THREAD_SCRATCH_ALIGN)
-            .expect("valid scratch layout");
-        // SAFETY: `self.ptr` was allocated with the exact same `layout` in `AlignedScratch::new`.
-        unsafe { dealloc(self.ptr, layout) };
+        if !self.ptr.is_null() && self.mapped_len > 0 {
+            // SAFETY: `(self.ptr, self.mapped_len)` was created by `os::mmap_anonymous` in `AlignedScratch::new`.
+            unsafe {
+                os::munmap_region(self.ptr, self.mapped_len);
+            }
+        }
     }
 }
 
@@ -283,7 +403,7 @@ struct ActiveJob {
     user_ctx: usize, // *mut c_void stored as usize for Send/Sync
 }
 
-struct PoolShared {
+pub(crate) struct PoolShared {
     num_workers: u32,
     spin_budget: u64,
     scratches: Vec<AlignedScratch>,
@@ -295,12 +415,12 @@ struct PoolShared {
     // Protected only when publishing the job before epoch increment
     job: std::cell::UnsafeCell<ActiveJob>,
 
-    // Park / wake synchronization (used only when quiesced or shutting down)
-    armed: AtomicBool,
+    // Park / wake synchronization (used only after WORKER_IDLE_PARK_MS idle grace or shutdown)
+    pub(crate) armed: AtomicBool,
     shutdown: AtomicBool,
-    parked_helpers: AtomicU32,
-    park_mu: Mutex<()>,
-    park_cv: Condvar,
+    pub(crate) parked_helpers: AtomicU32,
+    pub(crate) park_mu: Mutex<()>,
+    pub(crate) park_cv: Condvar,
 }
 
 // SAFETY: `PoolShared` coordinates worker access to `job` via `job_epoch` release/acquire
@@ -310,11 +430,13 @@ unsafe impl Send for PoolShared {}
 unsafe impl Sync for PoolShared {}
 
 pub struct CpuThreadPool {
-    shared: Arc<PoolShared>,
+    pub(crate) shared: Arc<PoolShared>,
     helpers: Vec<JoinHandle<()>>,
+    cancel_flag: Arc<AtomicU32>,
     pub numa_node: u32,
     pub num_numa_nodes: u32,
     pub core_ids: Vec<u32>,
+    pub core_numa_nodes: Vec<u32>,
 }
 
 impl CpuThreadPool {
@@ -324,10 +446,35 @@ impl CpuThreadPool {
         gpu_numa_node: i32,
         spin_budget: u64,
     ) -> Result<Self, ExecError> {
-        let n = num_workers.max(1);
-        let (core_ids, numa_node, num_numa_nodes) = select_worker_cores(policy, gpu_numa_node, n);
+        Self::new_with_options(
+            num_workers,
+            policy,
+            gpu_numa_node,
+            spin_budget,
+            THREAD_SCRATCH_BYTES,
+            &BTreeSet::new(),
+            None,
+        )
+    }
 
-        let scratches: Vec<AlignedScratch> = (0..n).map(|_| AlignedScratch::new(THREAD_SCRATCH_BYTES)).collect();
+    pub fn new_with_options(
+        num_workers: usize,
+        policy: NumaPolicy,
+        gpu_numa_node: i32,
+        spin_budget: u64,
+        scratch_bytes: usize,
+        excluded_cores: &BTreeSet<u32>,
+        cancel_flag: Option<Arc<AtomicU32>>,
+    ) -> Result<Self, ExecError> {
+        let n = num_workers.max(1);
+        let (core_ids, core_numa_nodes, numa_node, num_numa_nodes) =
+            select_worker_cores_excluding(policy, gpu_numa_node, n, excluded_cores);
+
+        let mut scratches = Vec::with_capacity(n);
+        for widx in 0..n {
+            let node_opt = core_numa_nodes.get(widx).copied().or(Some(numa_node));
+            scratches.push(AlignedScratch::new(scratch_bytes, node_opt)?);
+        }
 
         let shared = Arc::new(PoolShared {
             num_workers: n as u32,
@@ -377,7 +524,8 @@ impl CpuThreadPool {
             }
         }
 
-        Ok(Self { shared, helpers, numa_node, num_numa_nodes, core_ids })
+        let cancel_flag = cancel_flag.unwrap_or_else(|| Arc::new(AtomicU32::new(0)));
+        Ok(Self { shared, helpers, cancel_flag, numa_node, num_numa_nodes, core_ids, core_numa_nodes })
     }
 
     pub fn num_workers(&self) -> u32 {
@@ -388,16 +536,29 @@ impl CpuThreadPool {
         self.core_ids.first().copied()
     }
 
-    pub fn arm_helpers(&self) {
-        let _g = self.shared.park_mu.lock().unwrap_or_else(|e| e.into_inner());
-        self.shared.armed.store(true, Ordering::Release);
-        self.shared.park_cv.notify_all();
+    pub fn cancel_flag(&self) -> &Arc<AtomicU32> {
+        &self.cancel_flag
     }
 
+    /// Returns `(ptr, logical_bytes)` of worker `worker_idx`'s NUMA-bound scratch slab.
+    pub fn scratch_info(&self, worker_idx: usize) -> Option<(*const u8, usize)> {
+        self.shared.scratches.get(worker_idx).map(|s| (s.ptr as *const u8, s.logical_bytes))
+    }
+
+    /// Wakes helpers into hot spin using a lock-free `SeqCst` Dekker fast path (0 mutex/futex
+    /// when helpers are already within their `WORKER_IDLE_PARK_MS` grace window).
+    pub fn arm_helpers(&self) {
+        self.shared.armed.store(true, Ordering::SeqCst);
+        if self.shared.parked_helpers.load(Ordering::SeqCst) > 0 {
+            let _g = self.shared.park_mu.lock().unwrap_or_else(|e| e.into_inner());
+            self.shared.park_cv.notify_all();
+        }
+    }
+
+    /// Releases helpers from armed state into their `WORKER_IDLE_PARK_MS` auto-park grace window
+    /// (zero mutex/futex churn between consecutive decode steps).
     pub fn quiesce_helpers(&self) {
-        let _g = self.shared.park_mu.lock().unwrap_or_else(|e| e.into_inner());
         self.shared.armed.store(false, Ordering::Release);
-        self.shared.park_cv.notify_all();
     }
 
     /// Builds a `KernCpuCtx` valid for the duration of a single CPU op invocation on worker 0.
@@ -412,7 +573,7 @@ impl CpuThreadPool {
             step_id,
             watch_value,
             pool_handle: Arc::as_ptr(&self.shared) as *mut c_void,
-            cancel_flag: std::ptr::null(),
+            cancel_flag: self.cancel_flag.as_ptr() as *const u32,
             reserved: [0u64; 2],
             parallel_for: Some(c_parallel_for),
             parallel_steal: Some(c_parallel_steal),
@@ -421,6 +582,7 @@ impl CpuThreadPool {
     }
 
     pub fn shutdown(&mut self) {
+        self.cancel_flag.store(1, Ordering::Release);
         {
             let _g = self.shared.park_mu.lock().unwrap_or_else(|e| e.into_inner());
             self.shared.shutdown.store(true, Ordering::Release);
@@ -471,13 +633,39 @@ fn helper_thread_loop(shared: Arc<PoolShared>, worker_idx: u32) {
             continue;
         }
 
-        // Park on Condvar ONLY when disarmed (between steps: 0% idle CPU).
+        // Disarmed grace period (`WORKER_IDLE_PARK_MS`): stay warm across rapid back-to-back steps
+        // without futex churn, then auto-park on Condvar at 0% idle CPU.
+        let idle_start = Instant::now();
+        let mut grace_spins = 0u32;
+        while !shared.shutdown.load(Ordering::Acquire)
+            && shared.job_epoch.load(Ordering::Acquire) == last_epoch
+            && !shared.armed.load(Ordering::Acquire)
+        {
+            grace_spins += 1;
+            if grace_spins <= 512 {
+                std::hint::spin_loop();
+            } else {
+                if grace_spins & 63 == 0 && idle_start.elapsed() >= Duration::from_millis(WORKER_IDLE_PARK_MS) {
+                    break;
+                }
+                thread::yield_now();
+            }
+        }
+        if shared.shutdown.load(Ordering::Acquire)
+            || shared.job_epoch.load(Ordering::Acquire) != last_epoch
+            || shared.armed.load(Ordering::Acquire)
+        {
+            idle_spins = 0;
+            continue;
+        }
+
+        // Park on Condvar after grace timeout (between requests: 0% idle CPU).
         // `parked_helpers` + `park_mu` + `SeqCst` Dekker pair guarantees zero lost wakeups on x86_64 and ARM64.
         let mut guard = shared.park_mu.lock().unwrap_or_else(|e| e.into_inner());
         shared.parked_helpers.fetch_add(1, Ordering::SeqCst);
         while !shared.shutdown.load(Ordering::Acquire)
             && shared.job_epoch.load(Ordering::SeqCst) == last_epoch
-            && !shared.armed.load(Ordering::Acquire)
+            && !shared.armed.load(Ordering::SeqCst)
         {
             guard = shared.park_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
         }
@@ -561,10 +749,17 @@ unsafe fn dispatch_job(
     // SAFETY: `shared.job` was published above and remains valid until all helpers finish.
     unsafe { execute_worker_slice(shared, 0) };
 
-    // Wait for all helpers (num_workers - 1) to complete.
+    // Wait for all helpers (num_workers - 1) to complete with bounded yield backoff.
     let expected_helpers = shared.num_workers - 1;
+    let mut wait_spins = 0u64;
     while shared.done_workers.load(Ordering::Acquire) < expected_helpers {
-        std::hint::spin_loop();
+        wait_spins += 1;
+        if wait_spins < 4096 {
+            std::hint::spin_loop();
+        } else {
+            thread::yield_now();
+            wait_spins = 2048;
+        }
     }
 }
 
@@ -607,7 +802,7 @@ unsafe extern "C" fn c_thread_scratch(pool_handle: *mut c_void, worker_idx: u32,
     };
     if !out_bytes.is_null() {
         // SAFETY: Caller passes either null or a valid writable `*mut usize`.
-        unsafe { *out_bytes = buf.bytes };
+        unsafe { *out_bytes = buf.logical_bytes };
     }
     buf.ptr as *mut c_void
 }
@@ -662,13 +857,22 @@ pub struct CpuWorkerConfig {
     pub numa_policy: NumaPolicy,
     pub gpu_numa_node: i32,
     pub spin_budget: u64,
+    /// Per-worker NUMA-bound scratch size in bytes (defaults to `THREAD_SCRATCH_BYTES` when 0).
+    pub scratch_bytes: usize,
+    /// Physical CPU core IDs already claimed by other workers (avoided during core selection).
+    pub excluded_cores: BTreeSet<u32>,
+    /// Optional shared cooperative cancellation flag wired to `KernCpuCtx::cancel_flag`.
+    pub cancel_flag: Option<Arc<AtomicU32>>,
 }
 
 struct ReactorControl {
     armed: AtomicBool,
     in_dispatch: AtomicBool,
     quiesce_req: AtomicBool,
+    parked: AtomicBool,
+    quiesce_waiters: AtomicBool,
     shutdown: AtomicBool,
+    has_error: AtomicBool,
     step_id: AtomicU64,
     last_monotonic: AtomicU64,
     dispatches: AtomicU64,
@@ -792,7 +996,27 @@ pub struct CpuWorkerReactor {
     core_ids: Vec<u32>,
     ctrl: Arc<ReactorControl>,
     pool_armed: Arc<PoolShared>,
+    cancel_flag: Arc<AtomicU32>,
     thread: Option<JoinHandle<()>>,
+}
+
+/// Validates `WorkerWatch::clear_on_ack` invariants fail-closed:
+/// - `NonzeroU32` / `NonzeroU64` MUST set `clear_on_ack == true` (else infinite dispatch storm).
+/// - `MonotonicU32` / `MonotonicU64` MUST set `clear_on_ack == false`.
+pub(crate) fn validate_watch_clear_on_ack(
+    worker_name: &str,
+    mode: WatchMode,
+    clear_on_ack: bool,
+) -> Result<(), ExecError> {
+    match mode {
+        WatchMode::NonzeroU32 | WatchMode::NonzeroU64 if !clear_on_ack => Err(ExecError::Worker(format!(
+            "worker `{worker_name}`: watch mode `{mode:?}` requires `clear_on_ack: true` to prevent infinite re-dispatch"
+        ))),
+        WatchMode::MonotonicU32 | WatchMode::MonotonicU64 if clear_on_ack => Err(ExecError::Worker(format!(
+            "worker `{worker_name}`: watch mode `{mode:?}` forbids `clear_on_ack: true`"
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// Required byte alignment for a doorbell watched with `mode`.
@@ -823,6 +1047,7 @@ pub(crate) fn check_ptr_align(worker_name: &str, role: &str, addr: u64, align: u
 
 impl CpuWorkerReactor {
     pub fn spawn(cfg: CpuWorkerConfig) -> Result<Self, ExecError> {
+        validate_watch_clear_on_ack(&cfg.name, cfg.watch_mode, cfg.clear_on_ack)?;
         if cfg.watch_host_ptr == 0 || cfg.signal_host_ptr == 0 {
             return Err(ExecError::Worker(format!(
                 "worker `{}`: watch/signal host pointers must be non-null mapped addresses",
@@ -837,14 +1062,27 @@ impl CpuWorkerReactor {
             required_signal_align(cfg.signal_mode),
         )?;
 
-        let pool = CpuThreadPool::new(cfg.num_workers, cfg.numa_policy, cfg.gpu_numa_node, cfg.spin_budget)?;
+        let scratch_bytes = if cfg.scratch_bytes == 0 { THREAD_SCRATCH_BYTES } else { cfg.scratch_bytes };
+        let pool = CpuThreadPool::new_with_options(
+            cfg.num_workers,
+            cfg.numa_policy,
+            cfg.gpu_numa_node,
+            cfg.spin_budget,
+            scratch_bytes,
+            &cfg.excluded_cores,
+            cfg.cancel_flag.clone(),
+        )?;
         let core_ids = pool.core_ids.clone();
         let pool_armed = Arc::clone(&pool.shared);
+        let cancel_flag = Arc::clone(pool.cancel_flag());
         let ctrl = Arc::new(ReactorControl {
             armed: AtomicBool::new(false),
             in_dispatch: AtomicBool::new(false),
             quiesce_req: AtomicBool::new(false),
+            parked: AtomicBool::new(false),
+            quiesce_waiters: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
+            has_error: AtomicBool::new(false),
             step_id: AtomicU64::new(0),
             last_monotonic: AtomicU64::new(0),
             dispatches: AtomicU64::new(0),
@@ -869,7 +1107,7 @@ impl CpuWorkerReactor {
             })
             .map_err(|e| ExecError::Worker(format!("failed to spawn reactor thread: {e}")))?;
 
-        Ok(Self { name: name_clone, core_ids, ctrl, pool_armed, thread: Some(thread) })
+        Ok(Self { name: name_clone, core_ids, ctrl, pool_armed, cancel_flag, thread: Some(thread) })
     }
 
     /// Physical CPU core IDs claimed by this CPU worker pool.
@@ -877,51 +1115,73 @@ impl CpuWorkerReactor {
         &self.core_ids
     }
 
+    /// Cooperative cancellation flag wired into `KernCpuCtx::cancel_flag`.
+    pub fn cancel_flag(&self) -> &Arc<AtomicU32> {
+        &self.cancel_flag
+    }
+
     /// Resets monotonic watch state before a new step (called while disarmed in Step 1).
     pub fn reset_for_step(&self) {
         self.ctrl.last_monotonic.store(0, Ordering::SeqCst);
-        let mut err = self.ctrl.last_error.lock().unwrap_or_else(|e| e.into_inner());
-        *err = None;
+        if self.ctrl.has_error.swap(false, Ordering::AcqRel) {
+            let mut err = self.ctrl.last_error.lock().unwrap_or_else(|e| e.into_inner());
+            *err = None;
+        }
     }
 
-    /// Step 2 of the execution lifecycle: wake reactor & thread pool helpers into hot spin.
+    /// Step 2 of the execution lifecycle: wake reactor & thread pool helpers into hot spin
+    /// using lock-free Dekker fast paths (0 mutex/futex during steady-state decode).
     pub fn arm(&self, step_id: u64) {
         self.ctrl.step_id.store(step_id, Ordering::Release);
-        {
+        self.pool_armed.armed.store(true, Ordering::SeqCst);
+        if self.pool_armed.parked_helpers.load(Ordering::SeqCst) > 0 {
             let _g = self.pool_armed.park_mu.lock().unwrap_or_else(|e| e.into_inner());
-            self.pool_armed.armed.store(true, Ordering::Release);
             self.pool_armed.park_cv.notify_all();
         }
-        {
+        self.ctrl.quiesce_req.store(false, Ordering::Release);
+        self.ctrl.armed.store(true, Ordering::SeqCst);
+        if self.ctrl.parked.load(Ordering::SeqCst) {
             let _g = self.ctrl.state_mu.lock().unwrap_or_else(|e| e.into_inner());
-            self.ctrl.quiesce_req.store(false, Ordering::Release);
-            self.ctrl.armed.store(true, Ordering::Release);
             self.ctrl.state_cv.notify_all();
         }
     }
 
-    /// Step 5 of the execution lifecycle: disarm reactor, wait until any active `op_fn` completes
-    /// and `reactor_loop` enters the disarmed path (resetting `seq = 0`), then park helpers at 0% CPU.
+    /// Step 5 of the execution lifecycle: disarm reactor, wait via fast atomic handshake until any
+    /// active `op_fn` completes and `reactor_loop` resets `seq = 0`, then release helpers into
+    /// their idle auto-park grace window.
     pub fn quiesce(&self) {
-        {
-            let mut g = self.ctrl.state_mu.lock().unwrap_or_else(|e| e.into_inner());
-            self.ctrl.quiesce_req.store(true, Ordering::Release);
-            self.ctrl.armed.store(false, Ordering::Release);
+        self.ctrl.quiesce_req.store(true, Ordering::SeqCst);
+        self.ctrl.armed.store(false, Ordering::SeqCst);
+        if self.ctrl.parked.load(Ordering::SeqCst) {
+            let _g = self.ctrl.state_mu.lock().unwrap_or_else(|e| e.into_inner());
             self.ctrl.state_cv.notify_all();
-            while (self.ctrl.in_dispatch.load(Ordering::Acquire) || self.ctrl.quiesce_req.load(Ordering::Acquire))
-                && !self.ctrl.shutdown.load(Ordering::Acquire)
-            {
-                g = self.ctrl.idle_cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        let mut spins = 0u32;
+        while (self.ctrl.in_dispatch.load(Ordering::Acquire) || self.ctrl.quiesce_req.load(Ordering::Acquire))
+            && !self.ctrl.shutdown.load(Ordering::Acquire)
+        {
+            if spins < 2048 {
+                spins += 1;
+                std::hint::spin_loop();
+            } else {
+                let mut g = self.ctrl.state_mu.lock().unwrap_or_else(|e| e.into_inner());
+                self.ctrl.quiesce_waiters.store(true, Ordering::SeqCst);
+                while (self.ctrl.in_dispatch.load(Ordering::SeqCst) || self.ctrl.quiesce_req.load(Ordering::SeqCst))
+                    && !self.ctrl.shutdown.load(Ordering::Acquire)
+                {
+                    g = self.ctrl.idle_cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                }
+                self.ctrl.quiesce_waiters.store(false, Ordering::SeqCst);
+                break;
             }
         }
-        {
-            let _g = self.pool_armed.park_mu.lock().unwrap_or_else(|e| e.into_inner());
-            self.pool_armed.armed.store(false, Ordering::Release);
-            self.pool_armed.park_cv.notify_all();
-        }
+        self.pool_armed.armed.store(false, Ordering::Release);
     }
 
     pub fn take_error(&self) -> Option<String> {
+        if !self.ctrl.has_error.swap(false, Ordering::AcqRel) {
+            return None;
+        }
         self.ctrl.last_error.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
@@ -936,6 +1196,7 @@ impl CpuWorkerReactor {
 
 impl Drop for CpuWorkerReactor {
     fn drop(&mut self) {
+        self.cancel_flag.store(1, Ordering::Release);
         {
             let _g = self.ctrl.state_mu.lock().unwrap_or_else(|e| e.into_inner());
             self.ctrl.shutdown.store(true, Ordering::Release);
@@ -1073,17 +1334,43 @@ fn reactor_loop(cfg: CpuWorkerConfig, mut pool: CpuThreadPool, ctrl: Arc<Reactor
             idle_spins = 0;
             seq = 0;
             if ctrl.quiesce_req.load(Ordering::Acquire) {
-                let _g = ctrl.state_mu.lock().unwrap_or_else(|e| e.into_inner());
-                ctrl.quiesce_req.store(false, Ordering::Release);
-                ctrl.idle_cv.notify_all();
+                ctrl.quiesce_req.store(false, Ordering::SeqCst);
+                if ctrl.quiesce_waiters.load(Ordering::SeqCst) {
+                    let _g = ctrl.state_mu.lock().unwrap_or_else(|e| e.into_inner());
+                    ctrl.idle_cv.notify_all();
+                }
             }
-            let mut guard = ctrl.state_mu.lock().unwrap_or_else(|e| e.into_inner());
+            let idle_start = Instant::now();
+            let mut grace_spins = 0u32;
             while !ctrl.shutdown.load(Ordering::Acquire)
                 && !ctrl.armed.load(Ordering::Acquire)
                 && !ctrl.quiesce_req.load(Ordering::Acquire)
             {
+                grace_spins += 1;
+                if grace_spins <= 512 {
+                    std::hint::spin_loop();
+                } else {
+                    if grace_spins & 63 == 0 && idle_start.elapsed() >= Duration::from_millis(WORKER_IDLE_PARK_MS) {
+                        break;
+                    }
+                    thread::yield_now();
+                }
+            }
+            if ctrl.shutdown.load(Ordering::Acquire)
+                || ctrl.armed.load(Ordering::Acquire)
+                || ctrl.quiesce_req.load(Ordering::Acquire)
+            {
+                continue;
+            }
+            let mut guard = ctrl.state_mu.lock().unwrap_or_else(|e| e.into_inner());
+            ctrl.parked.store(true, Ordering::SeqCst);
+            while !ctrl.shutdown.load(Ordering::Acquire)
+                && !ctrl.armed.load(Ordering::SeqCst)
+                && !ctrl.quiesce_req.load(Ordering::SeqCst)
+            {
                 guard = ctrl.state_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
             }
+            ctrl.parked.store(false, Ordering::SeqCst);
             continue;
         }
 
@@ -1109,13 +1396,14 @@ fn reactor_loop(cfg: CpuWorkerConfig, mut pool: CpuThreadPool, ctrl: Arc<Reactor
                     "worker `{}` op returned non-zero error code {rc} (step={step_id}, watch_value={watch_val:#x})",
                     cfg.name
                 ));
+                ctrl.has_error.store(true, Ordering::Release);
             }
             // Always release GPU completion signal (even on error) to prevent GPU deadlock;
             // Engine checks `take_error()` immediately after `cuStreamSynchronize`.
             write_signal(cfg.signal_host_ptr, cfg.signal_mode, cfg.signal_value, cfg.watch_mode, watch_val, seq);
-            {
+            ctrl.in_dispatch.store(false, Ordering::SeqCst);
+            if ctrl.quiesce_waiters.load(Ordering::SeqCst) {
                 let _g = ctrl.state_mu.lock().unwrap_or_else(|e| e.into_inner());
-                ctrl.in_dispatch.store(false, Ordering::Release);
                 ctrl.idle_cv.notify_all();
             }
             continue;
@@ -1247,6 +1535,9 @@ mod tests {
             numa_policy: NumaPolicy::Any,
             gpu_numa_node: -1,
             spin_budget: 8192,
+            scratch_bytes: THREAD_SCRATCH_BYTES,
+            excluded_cores: BTreeSet::new(),
+            cancel_flag: None,
         })
         .expect("spawn reactor");
 
@@ -1301,6 +1592,9 @@ mod tests {
             numa_policy: NumaPolicy::Any,
             gpu_numa_node: -1,
             spin_budget: 1024,
+            scratch_bytes: THREAD_SCRATCH_BYTES,
+            excluded_cores: BTreeSet::new(),
+            cancel_flag: None,
         })
         .expect("spawn stress reactor");
 
@@ -1359,6 +1653,9 @@ mod tests {
             numa_policy: NumaPolicy::Any,
             gpu_numa_node: -1,
             spin_budget: 2048,
+            scratch_bytes: THREAD_SCRATCH_BYTES,
+            excluded_cores: BTreeSet::new(),
+            cancel_flag: None,
         })
         .expect("spawn seq_reset_cpu reactor");
 
@@ -1399,6 +1696,9 @@ mod tests {
             numa_policy: NumaPolicy::Any,
             gpu_numa_node: -1,
             spin_budget: 1024,
+            scratch_bytes: THREAD_SCRATCH_BYTES,
+            excluded_cores: BTreeSet::new(),
+            cancel_flag: None,
         })
         .err()
         .expect("must reject 4B-aligned watch ptr for u64 watch mode");
@@ -1419,6 +1719,9 @@ mod tests {
             numa_policy: NumaPolicy::Any,
             gpu_numa_node: -1,
             spin_budget: 1024,
+            scratch_bytes: THREAD_SCRATCH_BYTES,
+            excluded_cores: BTreeSet::new(),
+            cancel_flag: None,
         })
         .err()
         .expect("must reject 2B-aligned watch ptr for u32 watch mode");
@@ -1439,9 +1742,212 @@ mod tests {
             numa_policy: NumaPolicy::Any,
             gpu_numa_node: -1,
             spin_budget: 1024,
+            scratch_bytes: THREAD_SCRATCH_BYTES,
+            excluded_cores: BTreeSet::new(),
+            cancel_flag: None,
         })
         .err()
         .expect("must reject 4B-aligned signal ptr for u64 signal mode");
         assert!(err.to_string().contains("8-byte aligned"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn validate_watch_clear_on_ack_enforces_mode_invariants() {
+        assert!(validate_watch_clear_on_ack("w", WatchMode::NonzeroU32, true).is_ok());
+        assert!(validate_watch_clear_on_ack("w", WatchMode::NonzeroU64, true).is_ok());
+        assert!(validate_watch_clear_on_ack("w", WatchMode::MonotonicU32, false).is_ok());
+        assert!(validate_watch_clear_on_ack("w", WatchMode::MonotonicU64, false).is_ok());
+
+        assert!(validate_watch_clear_on_ack("w", WatchMode::NonzeroU32, false).is_err());
+        assert!(validate_watch_clear_on_ack("w", WatchMode::NonzeroU64, false).is_err());
+        assert!(validate_watch_clear_on_ack("w", WatchMode::MonotonicU32, true).is_err());
+        assert!(validate_watch_clear_on_ack("w", WatchMode::MonotonicU64, true).is_err());
+
+        // End-to-end spawn must also reject invalid `clear_on_ack` combinations.
+        let mut buf = [0u64; 4];
+        let base = buf.as_mut_ptr() as usize;
+        let err = CpuWorkerReactor::spawn(CpuWorkerConfig {
+            name: "bad_clear_on_ack".to_string(),
+            op_fn: test_steal_op,
+            pack_template: CpuPackTemplate { bytes: AlignedPackBuf::zeroed(16), watch_value_patches: vec![] },
+            watch_host_ptr: base,
+            watch_mode: WatchMode::NonzeroU64,
+            clear_on_ack: false,
+            signal_host_ptr: base + 16,
+            signal_mode: SignalMode::StoreReleaseU64,
+            signal_value: SignalValue::Const(1),
+            num_workers: 1,
+            numa_policy: NumaPolicy::Any,
+            gpu_numa_node: -1,
+            spin_budget: 1024,
+            scratch_bytes: THREAD_SCRATCH_BYTES,
+            excluded_cores: BTreeSet::new(),
+            cancel_flag: None,
+        })
+        .err()
+        .expect("NonzeroU64 with clear_on_ack=false must fail closed");
+        assert!(err.to_string().contains("clear_on_ack"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn select_worker_cores_disjoint_sparse_numa_and_exact_num_numa_nodes() {
+        let mut node_physical_cores = BTreeMap::new();
+        node_physical_cores.insert(0, vec![0, 1, 2, 3]);
+        node_physical_cores.insert(4, vec![16, 17, 18, 19]);
+        node_physical_cores.insert(9, vec![32, 33, 34, 35]);
+        let topo = kern_edge_mem::os::NumaTopology {
+            num_nodes: 3,
+            node_cpus: node_physical_cores.clone(),
+            node_physical_cores,
+        };
+        let dist_order = vec![(10, 0), (20, 4), (30, 9)];
+
+        // 1. GpuLocal truncated to 2 workers sits purely on node 0 -> `num_numa_nodes` must be 1 (NOT 3!).
+        let mut excluded = BTreeSet::new();
+        let (cores_a, nodes_a, primary_a, num_nodes_a) = select_worker_cores_from_topology(
+            NumaPolicy::GpuLocal,
+            0,
+            &dist_order,
+            &topo.node_physical_cores,
+            2,
+            &excluded,
+        );
+        assert_eq!(cores_a, vec![0, 1]);
+        assert_eq!(nodes_a, vec![0, 0]);
+        assert_eq!(primary_a, 0);
+        assert_eq!(num_nodes_a, 1);
+
+        // 2. Second CPU worker excludes cores_a -> claims disjoint cores [2, 3] on node 0.
+        excluded.extend(cores_a.iter().copied());
+        let (cores_b, nodes_b, primary_b, num_nodes_b) = select_worker_cores_from_topology(
+            NumaPolicy::GpuLocal,
+            0,
+            &dist_order,
+            &topo.node_physical_cores,
+            2,
+            &excluded,
+        );
+        assert_eq!(cores_b, vec![2, 3]);
+        assert_eq!(nodes_b, vec![0, 0]);
+        assert_eq!(primary_b, 0);
+        assert_eq!(num_nodes_b, 1);
+        assert!(cores_a.iter().all(|c| !cores_b.contains(c)));
+
+        // 3. NumaTp across sparse [0, 4, 9] with 6 workers balances 2/node contiguously -> num_numa_nodes == 3.
+        let (tp_cores, tp_nodes, _, tp_num_nodes) = select_worker_cores_from_topology(
+            NumaPolicy::NumaTp,
+            0,
+            &dist_order,
+            &topo.node_physical_cores,
+            6,
+            &BTreeSet::new(),
+        );
+        assert_eq!(tp_cores, vec![0, 1, 16, 17, 32, 33]);
+        assert_eq!(tp_nodes, vec![0, 0, 4, 4, 9, 9]);
+        assert_eq!(tp_num_nodes, 3);
+    }
+
+    #[test]
+    fn cpu_pool_numa_scratch_custom_size_and_cancel_flag_wiring() {
+        let cancel = Arc::new(AtomicU32::new(0));
+        let custom_scratch = 128 * 1024;
+        let pool = CpuThreadPool::new_with_options(
+            2,
+            NumaPolicy::NumaTp,
+            0,
+            1024,
+            custom_scratch,
+            &BTreeSet::new(),
+            Some(Arc::clone(&cancel)),
+        )
+        .expect("create CpuThreadPool with custom scratch & cancel_flag");
+        let ctx = pool.make_ctx(7, 42);
+        assert!(!ctx.cancel_flag.is_null(), "cancel_flag must be non-null");
+        // SAFETY: `ctx.cancel_flag` points to live `Arc<AtomicU32>` inside `pool`.
+        assert_eq!(unsafe { std::ptr::read_volatile(ctx.cancel_flag) }, 0);
+        cancel.store(1, Ordering::Release);
+        // SAFETY: `ctx.cancel_flag` points to live `Arc<AtomicU32>` inside `pool`.
+        assert_eq!(unsafe { std::ptr::read_volatile(ctx.cancel_flag) }, 1);
+
+        for widx in 0..pool.num_workers() {
+            let mut reported = 0usize;
+            // SAFETY: `ctx.pool_handle` and `&mut reported` are valid while `pool` is alive.
+            let ptr = unsafe { (ctx.thread_scratch.unwrap())(ctx.pool_handle, widx, &mut reported) };
+            assert!(!ptr.is_null());
+            assert_eq!(reported, custom_scratch);
+            assert_eq!((ptr as usize) % 64, 0, "scratch must be >= 64B aligned");
+            if let Some(&expected_node) = pool.core_numa_nodes.get(widx as usize) {
+                // SAFETY: `ptr` points to a live mapped anonymous scratch page owned by `pool`.
+                let actual_res = unsafe { kern_edge_mem::os::query_page_numa_node(ptr as *const u8) };
+                if let Ok(actual_node) = actual_res {
+                    if actual_node >= 0 {
+                        assert_eq!(
+                            actual_node as u32, expected_node,
+                            "worker {widx} scratch must reside on its pinned NUMA node {expected_node}"
+                        );
+                    }
+                }
+            }
+        }
+        cancel.store(0, Ordering::Release);
+        drop(pool);
+        assert_eq!(cancel.load(Ordering::Acquire), 1, "CpuThreadPool::drop must set cancel_flag=1");
+    }
+
+    #[test]
+    fn cpu_reactor_idle_auto_parks_and_wakes_cleanly() {
+        #[repr(C, align(64))]
+        struct Mailbox {
+            ready: AtomicU64,
+            _p0: [u8; 56],
+            done: AtomicU64,
+        }
+        let mb = Mailbox { ready: AtomicU64::new(0), _p0: [0; 56], done: AtomicU64::new(0) };
+        let mut out_val = [0u32; 64];
+        let mut template_bytes = AlignedPackBuf::zeroed(16);
+        template_bytes.as_bytes_mut()[0..8].copy_from_slice(&(out_val.as_mut_ptr() as u64).to_ne_bytes());
+
+        let reactor = CpuWorkerReactor::spawn(CpuWorkerConfig {
+            name: "auto_park_cpu".to_string(),
+            op_fn: test_steal_op,
+            pack_template: CpuPackTemplate { bytes: template_bytes, watch_value_patches: vec![(8, 8)] },
+            watch_host_ptr: (&mb.ready as *const AtomicU64) as usize,
+            watch_mode: WatchMode::NonzeroU64,
+            clear_on_ack: true,
+            signal_host_ptr: (&mb.done as *const AtomicU64) as usize,
+            signal_mode: SignalMode::StoreReleaseU64,
+            signal_value: SignalValue::Special(SignalSpecialValue::WatchSeq),
+            num_workers: 2,
+            numa_policy: NumaPolicy::Any,
+            gpu_numa_node: -1,
+            spin_budget: 1024,
+            scratch_bytes: THREAD_SCRATCH_BYTES,
+            excluded_cores: BTreeSet::new(),
+            cancel_flag: None,
+        })
+        .expect("spawn auto_park_cpu");
+
+        // Wait past `WORKER_IDLE_PARK_MS` so reactor & helper park cleanly on Condvar, then run 2 steps
+        // separated by another idle park window!
+        thread::sleep(Duration::from_millis(WORKER_IDLE_PARK_MS + 10));
+        assert!(reactor.ctrl.parked.load(Ordering::Acquire), "reactor must auto-park when idle");
+
+        for step in 1..=2u64 {
+            mb.ready.store(0, Ordering::SeqCst);
+            mb.done.store(0, Ordering::SeqCst);
+            reactor.reset_for_step();
+            reactor.arm(step);
+            mb.ready.store((step << 32) | step, Ordering::Release);
+            while mb.done.load(Ordering::Acquire) == 0 {
+                std::hint::spin_loop();
+            }
+            reactor.quiesce();
+            assert!(reactor.take_error().is_none());
+            if step == 1 {
+                thread::sleep(Duration::from_millis(WORKER_IDLE_PARK_MS + 10));
+                assert!(reactor.ctrl.parked.load(Ordering::Acquire), "reactor must re-park after idle window");
+            }
+        }
+        assert_eq!(reactor.dispatch_count(), 2);
     }
 }

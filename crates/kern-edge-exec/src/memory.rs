@@ -5,13 +5,15 @@
 //! into `Engine` and resident DMA/NVMe workers, plus thin NUMA anonymous-page helpers
 //! delegating all OS syscalls to `kern-edge-mem::os`.
 
+use std::collections::BTreeMap;
+use std::ffi::c_void;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
 
-use kern_edge_mem::cuda_driver::{CUdevice, CudaDriver};
+use kern_edge_mem::cuda_driver::{CUdevice, CUstream, CudaDriver};
 use kern_edge_mem::{os, MemError, MemoryManager};
-pub use kern_edge_mem::{BufferAddr, NvmeGatherStats, StateRegion};
+pub use kern_edge_mem::{BufferAddr, NvmeGatherStats, StateRegion, TierBytesBreakdown};
 
 use crate::ExecError;
 
@@ -25,6 +27,49 @@ pub trait ExecMemory: Send + Sync {
     fn copy_d2h(&self, buf_name: &str, out: &mut [u8]) -> Result<(), ExecError>;
     fn buffer_names(&self) -> Vec<String>;
 
+    /// Enqueues an asynchronous H2D copy onto `stream` for device buffers (avoiding legacy stream 0
+    /// sync barriers on hot-path fills) or performs a direct host write for host-resident buffers.
+    ///
+    /// # Safety
+    /// `stream` must be a valid CUDA stream on the bound context, and for device-resident buffers
+    /// the backing storage of `data` must remain alive and unmodified until `stream` completes.
+    unsafe fn copy_h2d_async(&mut self, buf_name: &str, data: &[u8], _stream: CUstream) -> Result<(), ExecError> {
+        self.copy_h2d(buf_name, data)
+    }
+
+    /// Bounds-checked offset read of `[byte_offset, byte_offset + out.len())` from buffer `buf_name`.
+    fn copy_d2h_offset(&self, buf_name: &str, byte_offset: usize, out: &mut [u8]) -> Result<(), ExecError> {
+        if byte_offset == 0 {
+            self.copy_d2h(buf_name, out)
+        } else {
+            Err(ExecError::Unsupported(format!("copy_d2h_offset unsupported for `{buf_name}`")))
+        }
+    }
+
+    /// Zeroes buffer `buf_name` without eagerly faulting unpinned (`pin_strategy: "none"`) host pages
+    /// into physical RSS (`madvise(MADV_DONTNEED)` when backed by `MemoryManager`).
+    fn zero_buffer(&mut self, buf_name: &str) -> Result<(), ExecError> {
+        let Some(addr) = self.buffer(buf_name) else {
+            return Err(ExecError::InvalidArg(format!("unknown buffer `{buf_name}`")));
+        };
+        if addr.bytes == 0 {
+            return Ok(());
+        }
+        if let Some(hptr) = addr.host_ptr {
+            if !hptr.is_null() {
+                let len = usize::try_from(addr.bytes).map_err(|_| {
+                    ExecError::InvalidArg(format!("buffer `{buf_name}` zero length {} exceeds usize", addr.bytes))
+                })?;
+                // SAFETY: `hptr` owns `len` writable host bytes and `&mut self` grants exclusive access.
+                unsafe {
+                    std::ptr::write_bytes(hptr, 0, len);
+                }
+                return Ok(());
+            }
+        }
+        Err(ExecError::Unsupported(format!("zero_buffer unsupported for device-only buffer `{buf_name}`")))
+    }
+
     /// Copies `out.len()` bytes from persistent state `state_name`'s mapped device region into `out`.
     fn copy_state_d2h(&self, state_name: &str, _out: &mut [u8]) -> Result<(), ExecError> {
         Err(ExecError::Unsupported(format!("copy_state_d2h unsupported for `{state_name}`")))
@@ -33,6 +78,24 @@ pub trait ExecMemory: Send + Sync {
     /// Copies `data` into persistent state `state_name`'s mapped device region.
     fn copy_state_h2d(&mut self, state_name: &str, _data: &[u8]) -> Result<(), ExecError> {
         Err(ExecError::Unsupported(format!("copy_state_h2d unsupported for `{state_name}`")))
+    }
+
+    /// Copies `out.len()` bytes starting at `byte_offset` from persistent state `state_name` into `out`.
+    fn copy_state_slice_d2h(&self, state_name: &str, byte_offset: u64, out: &mut [u8]) -> Result<(), ExecError> {
+        if byte_offset == 0 {
+            self.copy_state_d2h(state_name, out)
+        } else {
+            Err(ExecError::Unsupported(format!("copy_state_slice_d2h unsupported for `{state_name}`")))
+        }
+    }
+
+    /// Copies `data` starting at `byte_offset` into persistent state `state_name`.
+    fn copy_state_slice_h2d(&mut self, state_name: &str, byte_offset: u64, data: &[u8]) -> Result<(), ExecError> {
+        if byte_offset == 0 {
+            self.copy_state_h2d(state_name, data)
+        } else {
+            Err(ExecError::Unsupported(format!("copy_state_slice_h2d unsupported for `{state_name}`")))
+        }
     }
 
     /// Resets persistent state `state_name`'s optional host `backing_arena` to zeros without
@@ -75,9 +138,30 @@ pub trait ExecMemory: Send + Sync {
         None
     }
 
+    /// Returns `true` if `state_name` is backed by elastic CUDA VMM (`vram_vmm`).
+    fn is_state_vmm(&self, state_name: &str) -> bool {
+        let _ = state_name;
+        false
+    }
+
+    /// Returns a map of live physically mapped bytes for every `vram_vmm`-backed state.
+    fn query_vmm_active_bytes(&self) -> BTreeMap<String, u64> {
+        BTreeMap::new()
+    }
+
+    /// Returns a detailed per-tier physical memory breakdown across VRAM and host arenas.
+    fn tier_bytes_breakdown(&self) -> TierBytesBreakdown {
+        TierBytesBreakdown::default()
+    }
+
     /// Frees all `BufferKind::Source` allocations once `derive` programs complete,
     /// returning the total freed bytes.
     fn release_source_buffers(&mut self) -> Result<u64, MemError> {
+        Ok(0)
+    }
+
+    /// Grows auto-sized `vram_vmm` `BytePool` states into GPU VRAM freed after `release_source_buffers`.
+    fn reclaim_free_vram_for_byte_pools(&mut self) -> Result<u64, MemError> {
         Ok(0)
     }
 
@@ -153,8 +237,21 @@ impl<T: ExecMemory + ?Sized> ExecMemory for Box<T> {
         (**self).copy_h2d(buf_name, data)
     }
 
+    unsafe fn copy_h2d_async(&mut self, buf_name: &str, data: &[u8], stream: CUstream) -> Result<(), ExecError> {
+        // SAFETY: Caller upholds `ExecMemory::copy_h2d_async` safety invariants.
+        unsafe { (**self).copy_h2d_async(buf_name, data, stream) }
+    }
+
     fn copy_d2h(&self, buf_name: &str, out: &mut [u8]) -> Result<(), ExecError> {
         (**self).copy_d2h(buf_name, out)
+    }
+
+    fn copy_d2h_offset(&self, buf_name: &str, byte_offset: usize, out: &mut [u8]) -> Result<(), ExecError> {
+        (**self).copy_d2h_offset(buf_name, byte_offset, out)
+    }
+
+    fn zero_buffer(&mut self, buf_name: &str) -> Result<(), ExecError> {
+        (**self).zero_buffer(buf_name)
     }
 
     fn copy_state_d2h(&self, state_name: &str, out: &mut [u8]) -> Result<(), ExecError> {
@@ -163,6 +260,14 @@ impl<T: ExecMemory + ?Sized> ExecMemory for Box<T> {
 
     fn copy_state_h2d(&mut self, state_name: &str, data: &[u8]) -> Result<(), ExecError> {
         (**self).copy_state_h2d(state_name, data)
+    }
+
+    fn copy_state_slice_d2h(&self, state_name: &str, byte_offset: u64, out: &mut [u8]) -> Result<(), ExecError> {
+        (**self).copy_state_slice_d2h(state_name, byte_offset, out)
+    }
+
+    fn copy_state_slice_h2d(&mut self, state_name: &str, byte_offset: u64, data: &[u8]) -> Result<(), ExecError> {
+        (**self).copy_state_slice_h2d(state_name, byte_offset, data)
     }
 
     fn zero_state_backing(&mut self, state_name: &str) -> Result<(), ExecError> {
@@ -185,8 +290,24 @@ impl<T: ExecMemory + ?Sized> ExecMemory for Box<T> {
         (**self).state_vmm_chunk_bytes(state_name)
     }
 
+    fn is_state_vmm(&self, state_name: &str) -> bool {
+        (**self).is_state_vmm(state_name)
+    }
+
+    fn query_vmm_active_bytes(&self) -> BTreeMap<String, u64> {
+        (**self).query_vmm_active_bytes()
+    }
+
+    fn tier_bytes_breakdown(&self) -> TierBytesBreakdown {
+        (**self).tier_bytes_breakdown()
+    }
+
     fn release_source_buffers(&mut self) -> Result<u64, MemError> {
         (**self).release_source_buffers()
+    }
+
+    fn reclaim_free_vram_for_byte_pools(&mut self) -> Result<u64, MemError> {
+        (**self).reclaim_free_vram_for_byte_pools()
     }
 
     unsafe fn nvme_gather_fixed(
@@ -274,8 +395,21 @@ impl<T: ExecMemory + ?Sized> ExecMemory for SharedExec<T> {
         self.0.write().expect("SharedExec lock poisoned").copy_h2d(buf_name, data)
     }
 
+    unsafe fn copy_h2d_async(&mut self, buf_name: &str, data: &[u8], stream: CUstream) -> Result<(), ExecError> {
+        // SAFETY: Caller upholds `ExecMemory::copy_h2d_async` safety invariants.
+        unsafe { self.0.write().expect("SharedExec lock poisoned").copy_h2d_async(buf_name, data, stream) }
+    }
+
     fn copy_d2h(&self, buf_name: &str, out: &mut [u8]) -> Result<(), ExecError> {
         self.0.read().expect("SharedExec lock poisoned").copy_d2h(buf_name, out)
+    }
+
+    fn copy_d2h_offset(&self, buf_name: &str, byte_offset: usize, out: &mut [u8]) -> Result<(), ExecError> {
+        self.0.read().expect("SharedExec lock poisoned").copy_d2h_offset(buf_name, byte_offset, out)
+    }
+
+    fn zero_buffer(&mut self, buf_name: &str) -> Result<(), ExecError> {
+        self.0.write().expect("SharedExec lock poisoned").zero_buffer(buf_name)
     }
 
     fn copy_state_d2h(&self, state_name: &str, out: &mut [u8]) -> Result<(), ExecError> {
@@ -284,6 +418,14 @@ impl<T: ExecMemory + ?Sized> ExecMemory for SharedExec<T> {
 
     fn copy_state_h2d(&mut self, state_name: &str, data: &[u8]) -> Result<(), ExecError> {
         self.0.write().expect("SharedExec lock poisoned").copy_state_h2d(state_name, data)
+    }
+
+    fn copy_state_slice_d2h(&self, state_name: &str, byte_offset: u64, out: &mut [u8]) -> Result<(), ExecError> {
+        self.0.read().expect("SharedExec lock poisoned").copy_state_slice_d2h(state_name, byte_offset, out)
+    }
+
+    fn copy_state_slice_h2d(&mut self, state_name: &str, byte_offset: u64, data: &[u8]) -> Result<(), ExecError> {
+        self.0.write().expect("SharedExec lock poisoned").copy_state_slice_h2d(state_name, byte_offset, data)
     }
 
     fn zero_state_backing(&mut self, state_name: &str) -> Result<(), ExecError> {
@@ -306,8 +448,24 @@ impl<T: ExecMemory + ?Sized> ExecMemory for SharedExec<T> {
         self.0.read().expect("SharedExec lock poisoned").state_vmm_chunk_bytes(state_name)
     }
 
+    fn is_state_vmm(&self, state_name: &str) -> bool {
+        self.0.read().expect("SharedExec lock poisoned").is_state_vmm(state_name)
+    }
+
+    fn query_vmm_active_bytes(&self) -> BTreeMap<String, u64> {
+        self.0.read().expect("SharedExec lock poisoned").query_vmm_active_bytes()
+    }
+
+    fn tier_bytes_breakdown(&self) -> TierBytesBreakdown {
+        self.0.read().expect("SharedExec lock poisoned").tier_bytes_breakdown()
+    }
+
     fn release_source_buffers(&mut self) -> Result<u64, MemError> {
         self.0.write().expect("SharedExec lock poisoned").release_source_buffers()
+    }
+
+    fn reclaim_free_vram_for_byte_pools(&mut self) -> Result<u64, MemError> {
+        self.0.write().expect("SharedExec lock poisoned").reclaim_free_vram_for_byte_pools()
     }
 
     unsafe fn nvme_gather_fixed(
@@ -383,8 +541,47 @@ impl ExecMemory for MemoryManager {
         Ok(MemoryManager::copy_to_buffer(self, buf_name, data)?)
     }
 
+    unsafe fn copy_h2d_async(&mut self, buf_name: &str, data: &[u8], stream: CUstream) -> Result<(), ExecError> {
+        let addr = *MemoryManager::buffer(self, buf_name)
+            .ok_or_else(|| ExecError::InvalidArg(format!("unknown buffer `{buf_name}`")))?;
+        if (data.len() as u64) > addr.bytes {
+            return Err(ExecError::InvalidArg(format!(
+                "async write of {} B exceeds buffer `{buf_name}` size {} B",
+                data.len(),
+                addr.bytes
+            )));
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+        if addr.host_ptr.is_some() || stream.is_null() {
+            return Ok(MemoryManager::copy_to_buffer(self, buf_name, data)?);
+        }
+        if addr.dev_ptr == 0 {
+            return Err(ExecError::InvalidArg(format!(
+                "buffer `{buf_name}` on `{}` has no device pointer for async H2D copy",
+                addr.tier
+            )));
+        }
+        let drv = CudaDriver::global()?;
+        // SAFETY: Bounds check above verifies `data.len() <= addr.bytes` for live VRAM allocation
+        // `addr.dev_ptr`, and caller provides a valid CUDA `stream` on the bound context.
+        let rc =
+            unsafe { (drv.cuMemcpyHtoDAsync_v2)(addr.dev_ptr, data.as_ptr() as *const c_void, data.len(), stream) };
+        drv.check(rc, "cuMemcpyHtoDAsync_v2(ExecMemory::copy_h2d_async)")?;
+        Ok(())
+    }
+
     fn copy_d2h(&self, buf_name: &str, out: &mut [u8]) -> Result<(), ExecError> {
         Ok(MemoryManager::copy_from_buffer(self, buf_name, out)?)
+    }
+
+    fn copy_d2h_offset(&self, buf_name: &str, byte_offset: usize, out: &mut [u8]) -> Result<(), ExecError> {
+        Ok(MemoryManager::copy_d2h_offset(self, buf_name, byte_offset, out)?)
+    }
+
+    fn zero_buffer(&mut self, buf_name: &str) -> Result<(), ExecError> {
+        Ok(MemoryManager::zero_buffer(self, buf_name)?)
     }
 
     fn copy_state_d2h(&self, state_name: &str, out: &mut [u8]) -> Result<(), ExecError> {
@@ -393,6 +590,14 @@ impl ExecMemory for MemoryManager {
 
     fn copy_state_h2d(&mut self, state_name: &str, data: &[u8]) -> Result<(), ExecError> {
         Ok(MemoryManager::copy_to_state(self, state_name, data)?)
+    }
+
+    fn copy_state_slice_d2h(&self, state_name: &str, byte_offset: u64, out: &mut [u8]) -> Result<(), ExecError> {
+        Ok(MemoryManager::copy_state_slice_d2h(self, state_name, byte_offset, out)?)
+    }
+
+    fn copy_state_slice_h2d(&mut self, state_name: &str, byte_offset: u64, data: &[u8]) -> Result<(), ExecError> {
+        Ok(MemoryManager::copy_state_slice_h2d(self, state_name, byte_offset, data)?)
     }
 
     fn zero_state_backing(&mut self, state_name: &str) -> Result<(), ExecError> {
@@ -415,8 +620,24 @@ impl ExecMemory for MemoryManager {
         MemoryManager::state_vmm_chunk_bytes(self, state_name)
     }
 
+    fn is_state_vmm(&self, state_name: &str) -> bool {
+        MemoryManager::is_state_vmm(self, state_name)
+    }
+
+    fn query_vmm_active_bytes(&self) -> BTreeMap<String, u64> {
+        MemoryManager::query_vmm_active_bytes(self)
+    }
+
+    fn tier_bytes_breakdown(&self) -> TierBytesBreakdown {
+        MemoryManager::tier_bytes_breakdown(self)
+    }
+
     fn release_source_buffers(&mut self) -> Result<u64, MemError> {
         MemoryManager::release_source_buffers(self)
+    }
+
+    fn reclaim_free_vram_for_byte_pools(&mut self) -> Result<u64, MemError> {
+        MemoryManager::reclaim_free_vram_for_byte_pools(self)
     }
 
     unsafe fn nvme_gather_fixed(
@@ -460,9 +681,10 @@ impl ExecMemory for MemoryManager {
     }
 }
 
-/// Allocates anonymous OS-page-aligned pages optionally `mbind`-ed to `numa_node` (never calls `mlock`).
-/// Delegates all OS syscalls to `kern_edge_mem::os`.
-pub fn alloc_numa_anon_pages(bytes: usize, numa_node: Option<u32>) -> Result<*mut u8, ExecError> {
+/// Allocates anonymous OS-page-aligned pages optionally `mbind`-ed to `numa_node` WITHOUT
+/// touching pages on the calling thread, so multi-NUMA worker threads can perform
+/// true parallel first-touch placement onto their local NUMA nodes.
+pub fn alloc_numa_anon_pages_untouched(bytes: usize, numa_node: Option<u32>) -> Result<*mut u8, ExecError> {
     let (ptr, mapped_len) = os::mmap_anonymous(bytes)?;
     if let Some(node) = numa_node {
         if node < 64 {
@@ -470,6 +692,16 @@ pub fn alloc_numa_anon_pages(bytes: usize, numa_node: Option<u32>) -> Result<*mu
             let _ = unsafe { os::mbind_pages(ptr, mapped_len, os::NumaBindTarget::SingleNode(node)) };
         }
     }
+    Ok(ptr)
+}
+
+/// Allocates anonymous OS-page-aligned pages optionally `mbind`-ed to `numa_node` (never calls `mlock`)
+/// and zero-faults them so NUMA placement is materialized before `cuMemHostRegister_v2`.
+/// Delegates all OS syscalls to `kern_edge_mem::os`.
+pub fn alloc_numa_anon_pages(bytes: usize, numa_node: Option<u32>) -> Result<*mut u8, ExecError> {
+    let ptr = alloc_numa_anon_pages_untouched(bytes, numa_node)?;
+    let mapped_len = os::page_align_up(bytes)
+        .ok_or_else(|| ExecError::InvalidArg(format!("alloc_numa_anon_pages size {bytes} overflows page alignment")))?;
     // Touch pages so NUMA mbind placement is materialized before cuMemHostRegister_v2.
     // SAFETY: `[ptr, +mapped_len)` is writable memory freshly mapped above.
     unsafe {

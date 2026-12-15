@@ -29,6 +29,7 @@ pub use kern_edge_mem::{
 };
 pub use memory::{
     BufferAddr, ExecMemory, NvmeGatherStats, SharedExec, SharedExecMemory, SharedMemoryManager, StateRegion,
+    TierBytesBreakdown,
 };
 pub use module::ModuleRegistry;
 pub use nvme_worker::{NvmeWorkerConfig, NvmeWorkerReactor};

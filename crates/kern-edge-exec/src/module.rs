@@ -5,7 +5,10 @@ use std::collections::BTreeMap;
 use std::ffi::{c_int, c_void, CString};
 use std::path::{Path, PathBuf};
 
-use kern_edge_manifest::{abi_param_sizes, sha256_hex, Launch, Manifest, ModuleSpec, ModuleTarget, Verified};
+use kern_edge_manifest::{
+    abi_param_sizes, sha256_hex, validate_relative_artifact_path, Launch, LaunchArg, Manifest, ModuleLaunch,
+    ModuleSpec, ModuleTarget, OpSpec, PackPlan, Verified,
+};
 use kern_edge_mem::cuda_driver::{
     CUfunction, CUmodule, CudaDriver, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, CU_FUNC_ATTRIBUTE_NUM_REGS,
 };
@@ -37,7 +40,7 @@ impl LoadedCubin {
         spec: &ModuleSpec,
         kernels_dir: &Path,
     ) -> Result<Self, ExecError> {
-        let path = resolve_module_path(kernels_dir, &spec.source);
+        let path = resolve_module_path(name, kernels_dir, &spec.source)?;
         let bytes = std::fs::read(&path).map_err(|e| {
             ExecError::Module(format!("module `{name}`: failed to read cubin `{}`: {e}", path.display()))
         })?;
@@ -145,7 +148,7 @@ pub struct LoadedCpuSo {
 
 impl LoadedCpuSo {
     pub fn load(name: &str, spec: &ModuleSpec, kernels_dir: &Path) -> Result<Self, ExecError> {
-        let path = resolve_module_path(kernels_dir, &spec.source);
+        let path = resolve_module_path(name, kernels_dir, &spec.source)?;
         let bytes = std::fs::read(&path).map_err(|e| {
             ExecError::Module(format!("module `{name}`: failed to read cpu_cabi .so `{}`: {e}", path.display()))
         })?;
@@ -197,6 +200,16 @@ impl LoadedCpuSo {
         })?;
         self.ops.insert(entry.to_string(), func);
         Ok(func)
+    }
+
+    /// Probes the optional `<entry>__abi_args_size` C-ABI symbol (`uint32_t (void)`),
+    /// returning `None` if the `.so` does not export the optional pack-size query.
+    pub fn get_op_abi_args_size(&self, entry: &str) -> Option<u32> {
+        let sym = format!("{entry}__abi_args_size");
+        // SAFETY: Optional `<entry>__abi_args_size` conforms to the `uint32_t (void)` C-ABI query contract.
+        let size_fn: unsafe extern "C" fn() -> u32 = unsafe { self.lib.symbol_opt(&sym) }?;
+        // SAFETY: Invokes the pack-size query exported by the SHA-256 verified `.so`.
+        Some(unsafe { size_fn() })
     }
 }
 
@@ -281,6 +294,18 @@ impl ModuleRegistry {
                             .get_mut(&ml.module)
                             .ok_or_else(|| ExecError::Module(format!("cpu_cabi module `{}` not loaded", ml.module)))?;
                         let _ = lib.get_op(&ml.entry)?;
+                        if let Some(actual_size) = lib.get_op_abi_args_size(&ml.entry) {
+                            let expected_size = expected_cpu_args_pack_size(manifest, op_name, op, ml)?;
+                            if actual_size != expected_size {
+                                return Err(ExecError::AbiMismatch {
+                                    op: op_name.clone(),
+                                    module: ml.module.clone(),
+                                    entry: ml.entry.clone(),
+                                    expected: vec![expected_size as usize],
+                                    actual: vec![actual_size as usize],
+                                });
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -324,13 +349,48 @@ impl ModuleRegistry {
     }
 }
 
-fn resolve_module_path(kernels_dir: &Path, source: &str) -> PathBuf {
-    let p = Path::new(source);
-    if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        kernels_dir.join(p)
+fn expected_cpu_args_pack_size(
+    manifest: &Manifest,
+    op_name: &str,
+    op: &OpSpec,
+    ml: &ModuleLaunch,
+) -> Result<u32, ExecError> {
+    match ml.args.as_deref() {
+        Some([LaunchArg::Pack { pack }]) => {
+            let plan = PackPlan::from_pack_with_manifest(pack, &op.params, manifest)
+                .map_err(|e| ExecError::InvalidArg(format!("cpu_cabi op `{op_name}` pack plan error: {e}")))?;
+            Ok(plan.size)
+        }
+        Some(_) => Err(ExecError::InvalidArg(format!(
+            "cpu_cabi op `{op_name}` launch args must be omitted or a single `pack` object"
+        ))),
+        None => {
+            let mut size: usize = 0;
+            let mut max_align: usize = 1;
+            for pt in &op.params {
+                let sz = pt.size_bytes() as usize;
+                let align = sz.clamp(1, 8);
+                max_align = max_align.max(align);
+                let pad = (align - (size % align)) % align;
+                size = size
+                    .checked_add(pad)
+                    .and_then(|v| v.checked_add(sz))
+                    .ok_or_else(|| ExecError::InvalidArg(format!("cpu_cabi op `{op_name}` C-struct size overflow")))?;
+            }
+            let tail_pad = (max_align - (size % max_align)) % max_align;
+            size = size
+                .checked_add(tail_pad)
+                .ok_or_else(|| ExecError::InvalidArg(format!("cpu_cabi op `{op_name}` C-struct size overflow")))?;
+            u32::try_from(size)
+                .map_err(|_| ExecError::InvalidArg(format!("cpu_cabi op `{op_name}` C-struct size {size} exceeds u32")))
+        }
     }
+}
+
+fn resolve_module_path(name: &str, kernels_dir: &Path, source: &str) -> Result<PathBuf, ExecError> {
+    validate_relative_artifact_path(source)
+        .map_err(|msg| ExecError::Module(format!("module `{name}`: invalid module source path `{source}`: {msg}")))?;
+    Ok(kernels_dir.join(source))
 }
 
 #[cfg(test)]
@@ -367,6 +427,86 @@ mod tests {
             let err = LoadedCpuSo::load("test_mod", &spec, &dir).err().expect("must fail closed");
             assert!(err.to_string().contains(expected_substr), "unexpected error for {so_name}: {err}");
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loaded_cpu_so_verifies_optional_abi_args_size_hook_and_rejects_traversal() {
+        let dir = std::env::temp_dir().join(format!("kern_edge_cpu_abi_args_size_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir temp dir");
+
+        let c_path = dir.join("sized_op.c");
+        let so_path = dir.join("sized_op.so");
+        let src = r#"
+#include <stdint.h>
+uint32_t kern_edge_cpu_abi_version(void) { return 1u; }
+uint32_t my_op__abi_args_size(void) { return 24u; }
+int32_t my_op(const uint8_t* args, uint32_t sz, const void* ctx) {
+    (void)args; (void)sz; (void)ctx;
+    return 0;
+}
+"#;
+        std::fs::write(&c_path, src).expect("write sized_op.c");
+        let status = Command::new("gcc")
+            .args(["-O2", "-shared", "-fPIC", c_path.to_str().unwrap(), "-o", so_path.to_str().unwrap()])
+            .status()
+            .expect("invoke gcc");
+        assert!(status.success(), "gcc failed compiling sized_op.c");
+        let sha = sha256_hex(&std::fs::read(&so_path).expect("read sized_op.so"));
+
+        // Path traversal must fail closed before opening any file.
+        let bad_path_spec =
+            ModuleSpec { target: ModuleTarget::CpuCabi, source: "../sized_op.so".to_string(), sha256: sha.clone() };
+        assert!(LoadedCpuSo::load("bad_path", &bad_path_spec, &dir).is_err());
+
+        // Matching args_size (24B pack) passes; mismatched (16B pack) fails closed with AbiMismatch.
+        let mk_manifest = |pack_size: u32| -> kern_edge_manifest::Verified {
+            let json = format!(
+                r#"{{
+                  "schema_version": "edge-1",
+                  "model": "abi-args-size-unit",
+                  "arenas": {{ "mb": {{ "tier": "host_mapped", "coherent": true }} }},
+                  "buffers": {{ "b": {{ "arena": "mb", "dtype": "u64", "shape": [2], "kind": "workspace" }} }},
+                  "modules": {{ "c": {{ "target": "cpu_cabi", "source": "sized_op.so", "sha256": "{sha}" }} }},
+                  "ops": {{
+                    "op0": {{
+                      "params": ["inout buffer<u64>@mb"],
+                      "impl": {{
+                        "launches": [{{
+                          "module": "c",
+                          "entry": "my_op",
+                          "params": ["bytes<{pack_size}>"],
+                          "args": [{{
+                            "pack": {{
+                              "size": {pack_size},
+                              "fields": [{{ "at": 0, "param": 0 }}]
+                            }}
+                          }}]
+                        }}]
+                      }}
+                    }}
+                  }},
+                  "programs": {{
+                    "p": {{ "calls": [{{ "op": "op0", "args": [{{ "buf": "b" }}] }}] }}
+                  }}
+                }}"#
+            );
+            let m = Manifest::from_json_str(&json).expect("parse manifest");
+            kern_edge_manifest::verify(&m, None).expect("verify manifest")
+        };
+
+        let drv = CudaDriver::global().expect("load cuda driver");
+        let ok_verified = mk_manifest(24);
+        ModuleRegistry::load_and_verify(drv, &ok_verified, &dir).expect("matching __abi_args_size must pass");
+
+        let bad_verified = mk_manifest(16);
+        let err = ModuleRegistry::load_and_verify(drv, &bad_verified, &dir)
+            .err()
+            .expect("mismatched __abi_args_size must fail closed");
+        assert!(matches!(err, ExecError::AbiMismatch { .. }), "expected AbiMismatch, got {err:?}");
+        assert!(err.to_string().contains("[24]"), "unexpected error: {err}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

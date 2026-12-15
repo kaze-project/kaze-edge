@@ -41,6 +41,7 @@ extern "C" __global__ void mw_publish_cpu(
 extern "C" __global__ void mw_publish_dma(
     const uint32_t* __restrict__ step_in,
     uint64_t* __restrict__ mb_dma_plan,
+    uint32_t* __restrict__ mb_dma_done,
     uint32_t* __restrict__ mb_dma_ready)
 {
     if (threadIdx.x == 0 && blockIdx.x == 0) {
@@ -53,6 +54,7 @@ extern "C" __global__ void mw_publish_dma(
         mb_dma_plan[4] = (uint64_t)((s + 1u) & 3u) * 4096ULL;
         mb_dma_plan[5] = 4096ULL;
         mb_dma_plan[6] = 4096ULL;
+        mb_dma_done[0] = 0u;
         __threadfence_system();
         mb_dma_ready[0] = 1u;
     }
@@ -61,6 +63,7 @@ extern "C" __global__ void mw_publish_dma(
 extern "C" __global__ void mw_publish_nvme(
     const uint32_t* __restrict__ step_in,
     uint64_t* __restrict__ mb_ngram_ids,
+    uint32_t* __restrict__ mb_ngram_done,
     uint32_t* __restrict__ mb_ngram_req)
 {
     if (threadIdx.x == 0 && blockIdx.x == 0) {
@@ -71,6 +74,7 @@ extern "C" __global__ void mw_publish_nvme(
         mb_ngram_ids[2] = (uint64_t)((s * 31u + 5u) % 2048u) * 128ULL;
         mb_ngram_ids[3] = (uint64_t)((s * 53u + 11u) % 2048u) * 128ULL;
         mb_ngram_ids[4] = (uint64_t)((s * 71u + 29u) % 2048u) * 128ULL;
+        mb_ngram_done[0] = 0u;
         __threadfence_system();
         mb_ngram_req[0] = 1u;
     }
@@ -347,6 +351,7 @@ fn three_workers_single_graph_and_update_node_replay() {
                 "params": [
                     "in buffer<u32>@vram",
                     "out buffer<u64>@mailbox",
+                    "out buffer<u32>@mailbox",
                     "out buffer<u32>@mailbox"
                 ],
                 "impl": {{
@@ -362,6 +367,7 @@ fn three_workers_single_graph_and_update_node_replay() {
                 "params": [
                     "in buffer<u32>@vram",
                     "out buffer<u64>@mailbox",
+                    "out buffer<u32>@mailbox",
                     "out buffer<u32>@mailbox"
                 ],
                 "impl": {{
@@ -468,6 +474,7 @@ fn three_workers_single_graph_and_update_node_replay() {
                         "args": [
                             {{ "buf": "step_in" }},
                             {{ "buf": "mb.dma_plan" }},
+                            {{ "buf": "mb.dma_done" }},
                             {{ "buf": "mb.dma_ready" }}
                         ]
                     }},
@@ -479,6 +486,7 @@ fn three_workers_single_graph_and_update_node_replay() {
                         "args": [
                             {{ "buf": "step_in" }},
                             {{ "buf": "mb.ngram_ids" }},
+                            {{ "buf": "mb.ngram_done" }},
                             {{ "buf": "mb.ngram_req" }}
                         ]
                     }},
@@ -655,7 +663,7 @@ fn derive_releases_source_buffers_and_reset_zeros_full_host_backing() {
             }
         },
         "buffers": {
-            "src.raw":  { "arena": "vram",     "dtype": "u8", "shape": [4096], "kind": "source" },
+            "src.raw":  { "arena": "vram",     "dtype": "u8", "shape": [4096], "kind": "source", "bind": ["src.raw"] },
             "wt.out":   { "arena": "vram",     "dtype": "u8", "shape": [4096], "kind": "weight" },
             "host.src": { "arena": "ram_pool", "dtype": "u8", "shape": [4096], "kind": "input" }
         },
