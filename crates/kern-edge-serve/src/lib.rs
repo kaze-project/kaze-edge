@@ -5625,4 +5625,135 @@ mod tests {
         assert_eq!(st_final_err["pending_prefill_jobs"].as_u64().unwrap(), 0);
         assert_eq!(st_final_err["active_decode_sessions"].as_u64().unwrap(), 0);
     }
+
+    #[test]
+    fn anonymous_openai_clients_adopt_cold_dram_and_nvme_prefix_donors() {
+        // Phase 1: Turn 1 (anonymous OpenAI request, no `X-Session-Id`) finishes with `Stop` ->
+        // demotes to `DramCold`. Turn 2 (brand new anonymous `session_id`) MUST hit `cached_tokens`
+        // via `PromoteFromDram`!
+        let mut cfg_dram = test_cfg();
+        cfg_dram.lifecycle_config.supports_device_state_demote = true;
+        cfg_dram.lifecycle_config.dram_budget_bytes = 256 * MIB;
+        cfg_dram.lifecycle_config.spill_policy = SpillPolicy::Never;
+        cfg_dram.lifecycle_config.max_resident_slots = 4;
+
+        let backend_dram = Arc::new(SimBackend::new("anon-dram").with_default_reply_tokens(2).with_capabilities(
+            BackendCapabilities {
+                max_resident_slots: 4,
+                supports_batched_decode: true,
+                supports_device_state_demote: true,
+                supports_vision: false,
+            },
+        ));
+        let server_dram =
+            ServeHandle::start(cfg_dram, Arc::clone(&backend_dram) as Arc<dyn ServeBackend>).expect("start server");
+        let addr_dram = server_dram.local_addr();
+
+        let (st1, resp1) = http_json(
+            addr_dram,
+            "POST",
+            "/v1/chat/completions",
+            &[],
+            Some(serde_json::json!({
+                "model": "anon-dram",
+                "messages": [{"role": "user", "content": "[prefix:256] [tokens:4] turn_one"}],
+                "max_tokens": 2,
+                "stream": false
+            })),
+        );
+        assert_eq!(st1, 200, "anonymous turn 1 failed: {resp1}");
+        let trace1 = backend_dram.trace_snapshot();
+        assert_eq!(trace1.demotes.len(), 1, "turn 1 Stop must demote to DramCold");
+
+        // Turn 2: no `X-Session-Id` header -> brand new anonymous session_id sharing `[prefix:256]`.
+        let (st2, resp2) = http_json(
+            addr_dram,
+            "POST",
+            "/v1/chat/completions",
+            &[],
+            Some(serde_json::json!({
+                "model": "anon-dram",
+                "messages": [{"role": "user", "content": "[prefix:256] [tokens:4] turn_two"}],
+                "max_tokens": 2,
+                "stream": false
+            })),
+        );
+        assert_eq!(st2, 200, "anonymous turn 2 failed: {resp2}");
+        let cached2 = resp2["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap() as usize;
+        assert!(cached2 >= 256, "anonymous DRAM Turn 2 must hit cached_tokens >= 256 (got {cached2})");
+        let trace2 = backend_dram.trace_snapshot();
+        assert!(!trace2.promotes.is_empty(), "anonymous DRAM Turn 2 must invoke promote_session_to_vram");
+        assert_ne!(trace2.promotes[0].0, trace1.demotes[0].0, "turn 2 must be a distinct anonymous session_id");
+        server_dram.shutdown();
+
+        // Phase 2: Turn 1 spills straight to NVMe (`dram_budget_bytes = 1024`, `SpillPolicy::Always`).
+        // Anonymous Turn 2 (no `X-Session-Id`) MUST restore from donor's NVMe `.spill` + promote!
+        let mut cfg_nvme = test_cfg();
+        cfg_nvme.lifecycle_config.supports_device_state_demote = true;
+        cfg_nvme.lifecycle_config.dram_budget_bytes = 1024;
+        cfg_nvme.lifecycle_config.spill_policy = SpillPolicy::Always;
+        cfg_nvme.lifecycle_config.max_resident_slots = 4;
+
+        let backend_nvme = Arc::new(SimBackend::new("anon-nvme").with_default_reply_tokens(2).with_capabilities(
+            BackendCapabilities {
+                max_resident_slots: 4,
+                supports_batched_decode: true,
+                supports_device_state_demote: true,
+                supports_vision: false,
+            },
+        ));
+        let server_nvme =
+            ServeHandle::start(cfg_nvme, Arc::clone(&backend_nvme) as Arc<dyn ServeBackend>).expect("start server");
+        let addr_nvme = server_nvme.local_addr();
+
+        let (nst1, nresp1) = http_json(
+            addr_nvme,
+            "POST",
+            "/v1/chat/completions",
+            &[],
+            Some(serde_json::json!({
+                "model": "anon-nvme",
+                "messages": [{"role": "user", "content": "[prefix:256] [tokens:4] nvme_turn_one"}],
+                "max_tokens": 2,
+                "stream": false
+            })),
+        );
+        assert_eq!(nst1, 200, "anonymous NVMe turn 1 failed: {nresp1}");
+        // Wait for async spill of Turn 1 to finish before sending Turn 2.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while backend_nvme.trace_snapshot().nvme_spills.is_empty() {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for Turn 1 NVMe spill");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let donor_spill = backend_nvme.trace_snapshot().nvme_spills[0].clone();
+
+        let (nst2, nresp2) = http_json(
+            addr_nvme,
+            "POST",
+            "/v1/chat/completions",
+            &[],
+            Some(serde_json::json!({
+                "model": "anon-nvme",
+                "messages": [{"role": "user", "content": "[prefix:256] [tokens:4] nvme_turn_two"}],
+                "max_tokens": 2,
+                "stream": false
+            })),
+        );
+        assert_eq!(nst2, 200, "anonymous NVMe turn 2 failed: {nresp2}");
+        let ncached2 = nresp2["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap() as usize;
+        assert!(ncached2 >= 256, "anonymous NVMe Turn 2 must hit cached_tokens >= 256 (got {ncached2})");
+        let ntrace2 = backend_nvme.trace_snapshot();
+        assert!(
+            ntrace2.nvme_restores.iter().any(|(sid, path, _)| sid != &donor_spill.0 && path == &donor_spill.1),
+            "anonymous NVMe Turn 2 must restore from donor's spill path `{}`: {:?}",
+            donor_spill.1,
+            ntrace2.nvme_restores
+        );
+        assert!(
+            ntrace2.promotes.iter().any(|(sid, _, _)| sid != &donor_spill.0),
+            "anonymous NVMe Turn 2 must promote restored snapshot to VRAM: {:?}",
+            ntrace2.promotes
+        );
+        server_nvme.shutdown();
+    }
 }

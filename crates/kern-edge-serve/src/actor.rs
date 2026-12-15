@@ -759,9 +759,11 @@ impl SchedulerActor {
             return;
         }
         if is_cancelled {
+            self.backend.clear_pending_prefix_hint(session_id);
             self.cancel_prefill_session(session_id, now);
             return;
         }
+        self.backend.clear_pending_prefix_hint(session_id);
 
         // Re-verify physical residency NOW that async `PromoteFromNvme` (+ `PromoteFromDram`) completed.
         if cached_tokens > 0 {
@@ -1020,6 +1022,7 @@ impl SchedulerActor {
         if let Some(req) = self.prefill_reqs.remove(sid) {
             self.clear_pinned_if_matches(sid);
             self.sessions_awaiting_promote.remove(sid);
+            self.backend.clear_pending_prefix_hint(sid);
             self.slicer.cancel_prefill(sid);
             self.backend.abort_prefill(sid);
             self.stats.requests_cancelled += 1;
@@ -1043,6 +1046,7 @@ impl SchedulerActor {
         if let Some(mut req) = self.prefill_reqs.remove(sid) {
             self.clear_pinned_if_matches(sid);
             self.sessions_awaiting_promote.remove(sid);
+            self.backend.clear_pending_prefix_hint(sid);
             self.slicer.cancel_prefill(sid);
             self.backend.abort_prefill(sid);
             let _ = enqueue_stream_event(
@@ -1062,6 +1066,7 @@ impl SchedulerActor {
         if let Some(req) = self.prefill_reqs.remove(sid) {
             self.clear_pinned_if_matches(sid);
             self.sessions_awaiting_promote.remove(sid);
+            self.backend.clear_pending_prefix_hint(sid);
             self.slicer.cancel_prefill(sid);
             self.backend.abort_prefill(sid);
             self.stats.requests_cancelled += 1;
@@ -1491,7 +1496,12 @@ impl SchedulerActor {
             now,
         )?;
 
+        let hint_len = act.prefix_match.matched_tokens.min(max_prefix_cap);
+        if hint_len > 0 {
+            self.backend.set_pending_prefix_hint(&req.session_id, &req.tokens[..hint_len]);
+        }
         if let Err(e) = self.execute_pool_actions_with_resync(&act.actions) {
+            self.backend.clear_pending_prefix_hint(&req.session_id);
             self.sessions_awaiting_promote.remove(&req.session_id);
             if let Ok(rollback_acts) = self.pool.abort_prefill_session(&req.session_id, now) {
                 self.run_pool_actions_checked(&rollback_acts);
@@ -1500,6 +1510,9 @@ impl SchedulerActor {
         }
 
         let awaiting_promote = self.sessions_awaiting_promote.contains(&req.session_id);
+        if !awaiting_promote {
+            self.backend.clear_pending_prefix_hint(&req.session_id);
+        }
 
         // Re-verify physical residency AFTER pool actions in case a VMM shrink invalidated slot 1.
         // When async `PromoteFromNvme` is in flight, defer this check until `IoCompletion::Promote`
@@ -1516,6 +1529,7 @@ impl SchedulerActor {
 
         let final_binding = self.pool.session_binding(&req.session_id).unwrap_or(act.binding);
         if let Err(e) = self.backend.bind_session_physical(&req.session_id, &final_binding, &act.cow_copies) {
+            self.backend.clear_pending_prefix_hint(&req.session_id);
             self.sessions_awaiting_promote.remove(&req.session_id);
             if awaiting_promote {
                 let _ = self.pool.downgrade_session_prefix(&req.session_id, &[], now);

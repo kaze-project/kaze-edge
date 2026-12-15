@@ -47,7 +47,7 @@ use crate::sampler::{
 const UNBOUNDED_CHECKPOINT_FALLBACK_CAP: usize = 32;
 
 /// Magic header for per-session `.spill` snapshot files on NVMe.
-const SPILL_SNAPSHOT_MAGIC: [u8; 8] = *b"KESPL001";
+const SPILL_SNAPSHOT_MAGIC: [u8; 8] = *b"KESPL002";
 
 /// Compares `&[i64]` against `&[u32]` without allocating a temporary `Vec<i64>`.
 #[inline]
@@ -128,20 +128,46 @@ impl Drop for SpillFileRegistry {
     }
 }
 
+/// Slot-independent recurrent checkpoint (`PerSeq` + non-preserved `Carry`) persisted inside
+/// [`DramSessionSnapshot`] and `.spill` files so cold demotion and NVMe spilling preserve
+/// intermediate rewind points (e.g. pre-reasoning or anchor boundaries) across slot resets and
+/// anonymous cross-session adoption.
+#[derive(Clone)]
+struct SnapshotRecurrentCheckpoint {
+    token_history: Vec<i64>,
+    per_seq_states: BTreeMap<String, Vec<u8>>,
+    carry_buffers: BTreeMap<String, Vec<u8>>,
+    is_anchor: bool,
+}
+
+impl SnapshotRecurrentCheckpoint {
+    fn payload_bytes(&self) -> u64 {
+        let per_seq: u64 = self.per_seq_states.values().map(|v| v.len() as u64).sum();
+        let carry: u64 = self.carry_buffers.values().map(|v| v.len() as u64).sum();
+        per_seq.saturating_add(carry)
+    }
+}
+
 /// Per-session serialized snapshot stored in budgeted Host DRAM (and optionally persisted to NVMe
 /// via [`serialize_session_snapshot`] / [`deserialize_session_snapshot`]).
 ///
-/// Captures ONLY this session's `PagedTokens` pages, `PerSeq` slot slice, and/or non-preserved
-/// `Carry` buffers so demotion/spill never touches sibling resident sessions or global backing.
+/// Captures ONLY this session's `PagedTokens` pages, `PerSeq` slot slice, non-preserved `Carry`
+/// buffers, and any strict-prefix [`SnapshotRecurrentCheckpoint`]s so demotion/spill never touches
+/// sibling resident sessions or loses pre-reasoning rewind points.
 struct DramSessionSnapshot {
     /// `state_name -> contiguous raw bytes` for this session's `kv_page_count` physical KV pages.
     kv_pages: BTreeMap<String, Vec<u8>>,
     /// Logical page count captured in each entry of `kv_pages`.
     kv_page_count: usize,
+    /// Tokens per KV page (`0` when unpaged / carry-only), used to slice only the needed KV pages
+    /// when restoring a strict prefix or embedded recurrent checkpoint.
+    kv_page_tokens: usize,
     /// `state_name -> single-slot raw bytes (bytes_per_seq)` for this session's `PerSeq` slot.
     per_seq_slots: BTreeMap<String, Vec<u8>>,
     /// Non-preserved `Carry` buffers (populated only for carry-only manifests without device states).
     carry_buffers: BTreeMap<String, Vec<u8>>,
+    /// Strict-prefix recurrent checkpoints sorted ascending by `token_history.len()`.
+    checkpoints: Vec<SnapshotRecurrentCheckpoint>,
     token_history: Vec<i64>,
     prompt_len: usize,
     positions_3d: Option<Vec<[i32; 3]>>,
@@ -162,17 +188,34 @@ impl DramSessionSnapshot {
         self.per_seq_slots.values().map(|v| v.len() as u64).sum()
     }
 
+    fn checkpoint_bytes(&self) -> u64 {
+        self.checkpoints.iter().map(SnapshotRecurrentCheckpoint::payload_bytes).sum()
+    }
+
     fn payload_bytes(&self) -> u64 {
         let carry: u64 = self.carry_buffers.values().map(|v| v.len() as u64).sum();
-        self.kv_bytes().saturating_add(self.gdn_bytes()).saturating_add(carry)
+        self.kv_bytes().saturating_add(self.gdn_bytes()).saturating_add(carry).saturating_add(self.checkpoint_bytes())
+    }
+
+    /// Drops embedded checkpoints (oldest non-anchor first) only when needed to fit a hard DRAM
+    /// budget cap that still fits the terminal KV + recurrent state.
+    fn trim_checkpoints_to_fit(&mut self, max_bytes: u64) {
+        if max_bytes == 0 || self.payload_bytes() <= max_bytes {
+            return;
+        }
+        while self.payload_bytes() > max_bytes && !self.checkpoints.is_empty() {
+            let drop_idx = self.checkpoints.iter().position(|cp| !cp.is_anchor).unwrap_or(0);
+            self.checkpoints.remove(drop_idx);
+        }
     }
 }
 
 /// Compact host-RAM metadata retained for an NVMe-spilled session so
-/// [`SessionStore::reusable_prefix_len`] reports restorable prefixes while the
-/// KV/GDN snapshot payload resides on SSD.
+/// [`SessionStore::reusable_prefix_len`] reports restorable prefixes (including embedded
+/// recurrent checkpoint boundaries) while the KV/GDN snapshot payload resides on SSD.
 struct SpilledSessionMeta {
     token_history: Vec<i64>,
+    checkpoint_prefixes: Vec<Vec<i64>>,
     kv_bytes: u64,
     gdn_bytes: u64,
     spill_path: PathBuf,
@@ -186,6 +229,7 @@ fn serialize_session_snapshot(snap: &DramSessionSnapshot) -> Result<Vec<u8>, Ser
     let mut out = Vec::with_capacity(payload_est.saturating_add(256));
     out.extend_from_slice(&SPILL_SNAPSHOT_MAGIC);
     out.extend_from_slice(&(snap.kv_page_count as u64).to_le_bytes());
+    out.extend_from_slice(&(snap.kv_page_tokens as u64).to_le_bytes());
     out.extend_from_slice(&(snap.prompt_len as u64).to_le_bytes());
     out.extend_from_slice(&snap.mrope_pos_delta.to_le_bytes());
     let mut flags = 0u32;
@@ -229,6 +273,19 @@ fn serialize_session_snapshot(snap: &DramSessionSnapshot) -> Result<Vec<u8>, Ser
     write_map(&snap.per_seq_slots, &mut out)?;
     write_map(&snap.carry_buffers, &mut out)?;
 
+    let cp_count = u32::try_from(snap.checkpoints.len())
+        .map_err(|_| ServeError::Backend("snapshot checkpoint count exceeds u32".into()))?;
+    out.extend_from_slice(&cp_count.to_le_bytes());
+    for cp in &snap.checkpoints {
+        out.push(u8::from(cp.is_anchor));
+        out.extend_from_slice(&(cp.token_history.len() as u64).to_le_bytes());
+        for &t in &cp.token_history {
+            out.extend_from_slice(&t.to_le_bytes());
+        }
+        write_map(&cp.per_seq_states, &mut out)?;
+        write_map(&cp.carry_buffers, &mut out)?;
+    }
+
     let checksum = compute_buffer_chunked_checksum(&out);
     out.extend_from_slice(&checksum.to_le_bytes());
     Ok(out)
@@ -263,6 +320,7 @@ fn deserialize_session_snapshot(raw: &[u8]) -> Result<DramSessionSnapshot, Serve
         *pos = end;
         Ok(s)
     };
+    let read_u8 = |pos: &mut usize| -> Result<u8, ServeError> { Ok(read_exact(pos, 1)?[0]) };
     let read_u32 = |pos: &mut usize| -> Result<u32, ServeError> {
         Ok(u32::from_le_bytes(read_exact(pos, 4)?.try_into().unwrap()))
     };
@@ -278,6 +336,8 @@ fn deserialize_session_snapshot(raw: &[u8]) -> Result<DramSessionSnapshot, Serve
 
     let kv_page_count =
         usize::try_from(read_u64(&mut pos)?).map_err(|_| ServeError::Io("kv_page_count exceeds usize".into()))?;
+    let kv_page_tokens =
+        usize::try_from(read_u64(&mut pos)?).map_err(|_| ServeError::Io("kv_page_tokens exceeds usize".into()))?;
     let prompt_len =
         usize::try_from(read_u64(&mut pos)?).map_err(|_| ServeError::Io("prompt_len exceeds usize".into()))?;
     let mrope_pos_delta = read_i32(&mut pos)?;
@@ -326,6 +386,26 @@ fn deserialize_session_snapshot(raw: &[u8]) -> Result<DramSessionSnapshot, Serve
     let kv_pages = read_map(&mut pos)?;
     let per_seq_slots = read_map(&mut pos)?;
     let carry_buffers = read_map(&mut pos)?;
+
+    let cp_count = read_u32(&mut pos)? as usize;
+    let mut checkpoints = Vec::with_capacity(cp_count.min(body.len() / 16));
+    for _ in 0..cp_count {
+        let is_anchor = read_u8(&mut pos)? != 0;
+        let cp_len = usize::try_from(read_u64(&mut pos)?)
+            .map_err(|_| ServeError::Io("checkpoint token_history length exceeds usize".into()))?;
+        let mut cp_hist = Vec::with_capacity(cp_len.min(body.len() / 8));
+        for _ in 0..cp_len {
+            cp_hist.push(read_i64(&mut pos)?);
+        }
+        let cp_per_seq = read_map(&mut pos)?;
+        let cp_carry = read_map(&mut pos)?;
+        checkpoints.push(SnapshotRecurrentCheckpoint {
+            token_history: cp_hist,
+            per_seq_states: cp_per_seq,
+            carry_buffers: cp_carry,
+            is_anchor,
+        });
+    }
     if pos != body.len() {
         return Err(ServeError::Io(format!("spill snapshot has {} trailing unread bytes", body.len() - pos)));
     }
@@ -333,8 +413,10 @@ fn deserialize_session_snapshot(raw: &[u8]) -> Result<DramSessionSnapshot, Serve
     let mut snap = DramSessionSnapshot {
         kv_pages,
         kv_page_count,
+        kv_page_tokens,
         per_seq_slots,
         carry_buffers,
+        checkpoints,
         token_history,
         prompt_len,
         positions_3d,
@@ -410,6 +492,7 @@ struct SnapshotRestoreData {
     prompt_len: usize,
     positions_3d: Option<Vec<[i32; 3]>>,
     mrope_pos_delta: i32,
+    surviving_checkpoints: Vec<SnapshotRecurrentCheckpoint>,
 }
 
 /// Pure-CPU multi-slot (`B >= 1`) session residency, per-session DRAM snapshot accounting,
@@ -426,6 +509,9 @@ struct SessionStore {
     dram_snapshots: BTreeMap<String, DramSessionSnapshot>,
     dram_snapshot_bytes: u64,
     nvme_spills: BTreeMap<String, SpilledSessionMeta>,
+    /// Optional target prompt prefix tokens supplied ahead of cold DRAM/NVMe promotion so
+    /// promotion selects the exact matching donor snapshot or embedded recurrent checkpoint.
+    pending_prefix_hints: BTreeMap<String, Vec<u32>>,
     checkpoints: Vec<RecurrentCheckpoint>,
     checkpoint_bytes: u64,
     dram_budget_bytes: u64,
@@ -455,6 +541,7 @@ impl SessionStore {
             dram_snapshots: BTreeMap::new(),
             dram_snapshot_bytes: 0,
             nvme_spills: BTreeMap::new(),
+            pending_prefix_hints: BTreeMap::new(),
             checkpoints: Vec::new(),
             checkpoint_bytes: 0,
             dram_budget_bytes,
@@ -465,6 +552,18 @@ impl SessionStore {
             lru_clock: 0,
             spill_files: SpillFileRegistry::default(),
         }
+    }
+
+    fn set_pending_prefix_hint(&mut self, session_id: &str, prefix_tokens: &[u32]) {
+        if prefix_tokens.is_empty() {
+            self.pending_prefix_hints.remove(session_id);
+        } else {
+            self.pending_prefix_hints.insert(session_id.to_string(), prefix_tokens.to_vec());
+        }
+    }
+
+    fn clear_pending_prefix_hint(&mut self, session_id: &str) {
+        self.pending_prefix_hints.remove(session_id);
     }
 
     fn next_lru_seq(&mut self) -> u64 {
@@ -661,13 +760,15 @@ impl SessionStore {
         Some(old)
     }
 
-    /// Records compact NVMe-spilled prefix/size metadata so `reusable_prefix_len` stays accurate
-    /// while the serialized snapshot lives on disk.
+    /// Records compact NVMe-spilled prefix/size metadata (including embedded recurrent checkpoint
+    /// boundaries) so `reusable_prefix_len` stays accurate while the serialized snapshot lives on disk.
     fn record_nvme_spill(&mut self, session_id: &str, snap: &DramSessionSnapshot, spill_path: PathBuf) {
+        let checkpoint_prefixes: Vec<Vec<i64>> = snap.checkpoints.iter().map(|cp| cp.token_history.clone()).collect();
         if let Some(prev) = self.nvme_spills.insert(
             session_id.to_string(),
             SpilledSessionMeta {
                 token_history: snap.token_history.clone(),
+                checkpoint_prefixes,
                 kv_bytes: snap.kv_bytes(),
                 gdn_bytes: snap.gdn_bytes(),
                 spill_path: spill_path.clone(),
@@ -691,16 +792,41 @@ impl SessionStore {
         }
     }
 
-    /// Unregisters `path`, removes and cross-checks tracked NVMe spill metadata (if present),
-    /// and admits the deserialized snapshot back into budgeted Host DRAM.
+    /// Validates tracked NVMe spill metadata and admits the deserialized snapshot back into
+    /// budgeted Host DRAM.
+    ///
+    /// Returns `Ok(true)` when `path` belonged exclusively to `session_id` (or untracked) and
+    /// should be unlinked from NVMe, or `Ok(false)` when `path` belongs to another donor session
+    /// whose `.spill` image must remain intact on disk.
     fn restore_nvme_spill_snapshot(
         &mut self,
         session_id: &str,
         path: &Path,
         snap: DramSessionSnapshot,
-    ) -> Result<(), ServeError> {
-        self.spill_files.unregister(session_id, path);
-        if let Some(meta) = self.nvme_spills.remove(session_id) {
+    ) -> Result<bool, ServeError> {
+        let donor_meta = self
+            .nvme_spills
+            .iter()
+            .find(|(sid, meta)| sid.as_str() != session_id && meta.spill_path == path)
+            .map(|(_, meta)| (meta.kv_bytes, meta.gdn_bytes, meta.token_history.clone()));
+
+        if let Some((expected_kv, expected_gdn, expected_hist)) = donor_meta {
+            if snap.kv_bytes() != expected_kv || snap.gdn_bytes() != expected_gdn || snap.token_history != expected_hist
+            {
+                return Err(ServeError::Io(format!(
+                    "donor spill snapshot metadata mismatch for session `{session_id}` (path `{}`)",
+                    path.display()
+                )));
+            }
+            if !self.insert_dram_snapshot(session_id, snap) {
+                return Err(ServeError::Capacity(format!(
+                    "restored donor spill snapshot for session `{session_id}` exceeds DRAM budget"
+                )));
+            }
+            return Ok(false);
+        }
+
+        if let Some(meta) = self.nvme_spills.get(session_id) {
             if snap.kv_bytes() != meta.kv_bytes
                 || snap.gdn_bytes() != meta.gdn_bytes
                 || snap.token_history != meta.token_history
@@ -711,12 +837,14 @@ impl SessionStore {
                 )));
             }
         }
+        self.spill_files.unregister(session_id, path);
+        let _ = self.nvme_spills.remove(session_id);
         if !self.insert_dram_snapshot(session_id, snap) {
             return Err(ServeError::Capacity(format!(
                 "restored spill snapshot for session `{session_id}` exceeds DRAM budget"
             )));
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Evicts the least-recently-used DRAM snapshot.
@@ -747,6 +875,7 @@ impl SessionStore {
     /// Releases backend cursor, snapshot, slot ownership, and tracked spill files for `session_id`
     /// without disturbing sibling resident sessions.
     fn release_session(&mut self, session_id: &str) {
+        self.pending_prefix_hints.remove(session_id);
         self.remove_snapshot(session_id);
         if let Some(meta) = self.remove_nvme_spill(session_id) {
             let _ = std::fs::remove_file(&meta.spill_path);
@@ -791,6 +920,7 @@ impl SessionStore {
             let Some(vid) = victim else {
                 break;
             };
+            self.pending_prefix_hints.remove(&vid);
             self.remove_snapshot(&vid);
             if let Some(meta) = self.remove_nvme_spill(&vid) {
                 let _ = std::fs::remove_file(&meta.spill_path);
@@ -918,6 +1048,12 @@ impl SessionStore {
             self.spill_files.unregister(session_id, &stale_spill.spill_path);
             let _ = std::fs::remove_file(&stale_spill.spill_path);
         }
+        snap.trim_checkpoints_to_fit(self.dram_budget_bytes);
+        if let Some(ref ledger) = self.ram_budget {
+            if !ledger.is_unrestricted() {
+                snap.trim_checkpoints_to_fit(ledger.limit_bytes());
+            }
+        }
         let needed = snap.payload_bytes();
         let Some(budget_guard) = self.reserve_dram_for_allocation(needed, true) else {
             return false;
@@ -977,8 +1113,10 @@ impl SessionStore {
             DramSessionSnapshot {
                 kv_pages: BTreeMap::new(),
                 kv_page_count: 0,
+                kv_page_tokens: 0,
                 per_seq_slots: BTreeMap::new(),
                 carry_buffers,
+                checkpoints: Vec::new(),
                 token_history,
                 prompt_len,
                 positions_3d,
@@ -1239,64 +1377,167 @@ impl SessionStore {
         }
     }
 
+    /// Evaluates how many prefix tokens `snap` can restore against `target_prefix`, returning
+    /// `(restore_len, chosen_checkpoint_idx)` where `chosen_checkpoint_idx = Some(i)` selects an
+    /// embedded [`SnapshotRecurrentCheckpoint`] instead of `snap`'s terminal recurrent state.
+    fn evaluate_snapshot_restore(
+        snap: &DramSessionSnapshot,
+        target_prefix: Option<&[u32]>,
+        exact_only: bool,
+        is_pure_kv: bool,
+    ) -> Option<(usize, Option<usize>)> {
+        if !snap.covers_full_sequence_state {
+            return None;
+        }
+        let Some(prefix) = target_prefix else {
+            return Some((snap.token_history.len(), None));
+        };
+        if prefix.is_empty() {
+            return None;
+        }
+        if is_pure_kv {
+            let lcp = snap.token_history.iter().zip(prefix.iter()).take_while(|&(&h, &t)| h == i64::from(t)).count();
+            if lcp == 0 || (exact_only && lcp != prefix.len()) {
+                return None;
+            }
+            return Some((lcp, None));
+        }
+
+        let mut best: Option<(usize, Option<usize>)> = None;
+        let full_len = snap.token_history.len();
+        if full_len > 0 && starts_with_u32_i64(prefix, &snap.token_history) && (!exact_only || full_len == prefix.len())
+        {
+            best = Some((full_len, None));
+        }
+        for (idx, cp) in snap.checkpoints.iter().enumerate() {
+            let cp_len = cp.token_history.len();
+            if cp_len > 0
+                && starts_with_u32_i64(prefix, &cp.token_history)
+                && (!exact_only || cp_len == prefix.len())
+                && best.is_none_or(|(blen, _)| cp_len > blen)
+            {
+                best = Some((cp_len, Some(idx)));
+            }
+        }
+        best
+    }
+
+    /// Slices `kv_pages` down to the exact leading pages covering `restore_len` tokens and
+    /// packages either the terminal recurrent state or an embedded checkpoint plus all surviving
+    /// checkpoints (`len <= restore_len`).
+    fn build_snapshot_restore_data(
+        snap: &DramSessionSnapshot,
+        restore_len: usize,
+        chosen_cp_idx: Option<usize>,
+    ) -> SnapshotRestoreData {
+        let restore_kv_pages = if snap.kv_page_count == 0 {
+            0
+        } else if restore_len >= snap.token_history.len() || snap.kv_page_tokens == 0 {
+            snap.kv_page_count
+        } else {
+            restore_len.div_ceil(snap.kv_page_tokens).min(snap.kv_page_count)
+        };
+
+        let kv_pages = snap
+            .kv_pages
+            .iter()
+            .map(|(sname, data)| {
+                if restore_kv_pages < snap.kv_page_count
+                    && snap.kv_page_count > 0
+                    && data.len() % snap.kv_page_count == 0
+                {
+                    let page_bytes = data.len() / snap.kv_page_count;
+                    let keep_bytes = restore_kv_pages.saturating_mul(page_bytes).min(data.len());
+                    (sname.clone(), data[..keep_bytes].to_vec())
+                } else {
+                    (sname.clone(), data.clone())
+                }
+            })
+            .collect();
+
+        let (per_seq_slots, carry_buffers, token_history) = if let Some(cp_idx) = chosen_cp_idx {
+            let cp = &snap.checkpoints[cp_idx];
+            (
+                cp.per_seq_states.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                cp.carry_buffers.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                cp.token_history.clone(),
+            )
+        } else {
+            (
+                snap.per_seq_slots.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                snap.carry_buffers.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                snap.token_history[..restore_len.min(snap.token_history.len())].to_vec(),
+            )
+        };
+
+        let surviving_checkpoints: Vec<SnapshotRecurrentCheckpoint> =
+            snap.checkpoints.iter().filter(|cp| cp.token_history.len() <= restore_len).cloned().collect();
+        let positions_3d = if restore_len >= snap.prompt_len { snap.positions_3d.clone() } else { None };
+        let mrope_pos_delta = if positions_3d.is_some() { snap.mrope_pos_delta } else { 0 };
+
+        SnapshotRestoreData {
+            kv_pages,
+            kv_page_count: restore_kv_pages,
+            per_seq_slots,
+            carry_buffers,
+            token_history,
+            prompt_len: snap.prompt_len.min(restore_len),
+            positions_3d,
+            mrope_pos_delta,
+            surviving_checkpoints,
+        }
+    }
+
     /// Returns restorable DRAM snapshot payload when a complete physical DRAM snapshot
-    /// (`covers_full_sequence_state == true`) matches `session_id` (and anonymously for carry-only
-    /// manifests without device states).
+    /// (`covers_full_sequence_state == true`) matches `session_id` or an anonymous donor snapshot
+    /// (including embedded recurrent checkpoints and pure-KV prefix slicing).
+    ///
+    /// Donor snapshots belonging to another `session_id` are never removed from DRAM on hit so
+    /// the donor remains available for subsequent turns.
     fn prepare_restore_snapshot_u32(
         &mut self,
         session_id: &str,
         expected_prefix: Option<&[u32]>,
         remove_on_hit: bool,
     ) -> Option<SnapshotRestoreData> {
-        let matches_snap = |snap: &DramSessionSnapshot| -> bool {
-            if !snap.covers_full_sequence_state {
-                return false;
-            }
-            match expected_prefix {
-                None => true,
-                Some(exp) => {
-                    eq_i64_u32(&snap.token_history, exp)
-                        || (self.is_pure_kv && starts_with_i64_u32(&snap.token_history, exp))
+        let exact_only = expected_prefix.is_some();
+        let hint_owned =
+            if expected_prefix.is_none() { self.pending_prefix_hints.get(session_id).cloned() } else { None };
+        let effective_prefix: Option<&[u32]> = expected_prefix.or(hint_owned.as_deref());
+
+        let selected: Option<(String, usize, Option<usize>)> = if effective_prefix.is_none() {
+            let snap = self.dram_snapshots.get(session_id)?;
+            let (restore_len, cp_idx) = Self::evaluate_snapshot_restore(snap, None, false, self.is_pure_kv)?;
+            Some((session_id.to_string(), restore_len, cp_idx))
+        } else {
+            let mut best: Option<((usize, bool, u64), String, Option<usize>)> = None;
+            for (k, snap) in &self.dram_snapshots {
+                let Some((restore_len, cp_idx)) =
+                    Self::evaluate_snapshot_restore(snap, effective_prefix, exact_only, self.is_pure_kv)
+                else {
+                    continue;
+                };
+                let is_own = k == session_id;
+                let rank = (restore_len, is_own, snap.last_used_seq);
+                if best.as_ref().is_none_or(|(best_rank, _, _)| rank > *best_rank) {
+                    best = Some((rank, k.clone(), cp_idx));
                 }
             }
+            best.map(|((restore_len, _, _), k, cp_idx)| (k, restore_len, cp_idx))
         };
 
-        let matched_key = if self.dram_snapshots.get(session_id).is_some_and(matches_snap) {
-            Some(session_id.to_string())
-        } else if !self.has_device_sequence_states {
-            let _ = expected_prefix?;
-            self.dram_snapshots.iter().find(|(_, snap)| matches_snap(snap)).map(|(k, _)| k.clone())
-        } else {
-            None
-        }?;
+        let (matched_key, restore_len, chosen_cp_idx) = selected?;
+        let should_remove = remove_on_hit && matched_key == session_id;
 
-        if remove_on_hit {
+        if should_remove {
             let snap = self.remove_snapshot(&matched_key)?;
-            return Some(SnapshotRestoreData {
-                kv_pages: snap.kv_pages.into_iter().collect(),
-                kv_page_count: snap.kv_page_count,
-                per_seq_slots: snap.per_seq_slots.into_iter().collect(),
-                carry_buffers: snap.carry_buffers.into_iter().collect(),
-                token_history: snap.token_history,
-                prompt_len: snap.prompt_len,
-                positions_3d: snap.positions_3d,
-                mrope_pos_delta: snap.mrope_pos_delta,
-            });
+            return Some(Self::build_snapshot_restore_data(&snap, restore_len, chosen_cp_idx));
         }
 
         let lru_seq = self.next_lru_seq();
         let snap = self.dram_snapshots.get_mut(&matched_key)?;
         snap.last_used_seq = lru_seq;
-        Some(SnapshotRestoreData {
-            kv_pages: snap.kv_pages.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-            kv_page_count: snap.kv_page_count,
-            per_seq_slots: snap.per_seq_slots.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-            carry_buffers: snap.carry_buffers.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-            token_history: snap.token_history.clone(),
-            prompt_len: snap.prompt_len,
-            positions_3d: snap.positions_3d.clone(),
-            mrope_pos_delta: snap.mrope_pos_delta,
-        })
+        Some(Self::build_snapshot_restore_data(snap, restore_len, chosen_cp_idx))
     }
 
     /// Records that `session_id`'s snapshot was restored into GPU `slot_id` / `page_table`.
@@ -1333,9 +1574,11 @@ impl SessionStore {
     /// 1. Live GPU residency across all active slots (own slot + pure-KV CoW LCP sharing +
     ///    exact recurrent prefix adoption/cloning),
     /// 2. Live GPU KV-backed [`RecurrentCheckpoint`] rewind on any unbroken slot generation,
-    /// 3. Per-session restorable [`DramSessionSnapshot`] (`supports_device_state_demote` or carry-only),
-    /// 4. Per-session restorable NVMe-spilled session metadata (`nvme_spills`).
-    fn reusable_prefix_len(&self, session_id: &str, prefix_tokens: &[u32]) -> usize {
+    /// 3. Restorable [`DramSessionSnapshot`]s across own session and anonymous cross-session
+    ///    donors (including embedded [`SnapshotRecurrentCheckpoint`] rewind points),
+    /// 4. Restorable NVMe-spilled session metadata (`nvme_spills`) across own session and
+    ///    anonymous cross-session donors (including embedded `checkpoint_prefixes`).
+    fn reusable_prefix_len(&self, _session_id: &str, prefix_tokens: &[u32]) -> usize {
         if prefix_tokens.is_empty() {
             return 0;
         }
@@ -1354,7 +1597,7 @@ impl SessionStore {
             stored.iter().zip(prefix_tokens.iter()).take_while(|&(&h, &t)| h == i64::from(t)).count()
         };
 
-        let mut best = 0usize;
+        let mut best_live = 0usize;
 
         // 1. Live GPU residency across active slots.
         for slot in self.active_slots.values() {
@@ -1367,7 +1610,7 @@ impl SessionStore {
             }
             let resident = &slot.token_history[..r];
             let m = if self.is_pure_kv { matches_lcp(resident) } else { matches_exact(resident) };
-            best = best.max(m);
+            best_live = best_live.max(m);
         }
 
         // 2. Live GPU KV-backed `RecurrentCheckpoint` rewind.
@@ -1375,48 +1618,42 @@ impl SessionStore {
             if self.slot_generation(cp.slot_id) == cp.kv_generation
                 && cp.token_history.len() <= self.slot_valid_tokens(cp.slot_id)
             {
-                best = best.max(matches_exact(&cp.token_history));
+                best_live = best_live.max(matches_exact(&cp.token_history));
             }
         }
-        if best > 0 {
-            return best;
-        }
 
-        // 3. Complete restorable DRAM snapshot.
-        if let Some(snap) = self.dram_snapshots.get(session_id) {
-            if snap.covers_full_sequence_state {
-                let m =
-                    if self.is_pure_kv { matches_lcp(&snap.token_history) } else { matches_exact(&snap.token_history) };
-                if m > 0 {
-                    return m;
+        // 3. Complete restorable DRAM snapshots (own session + anonymous cold donors + checkpoints).
+        let mut best_cold = 0usize;
+        for snap in self.dram_snapshots.values() {
+            if !snap.covers_full_sequence_state {
+                continue;
+            }
+            if self.is_pure_kv {
+                best_cold = best_cold.max(matches_lcp(&snap.token_history));
+            } else {
+                best_cold = best_cold.max(matches_exact(&snap.token_history));
+                for cp in &snap.checkpoints {
+                    best_cold = best_cold.max(matches_exact(&cp.token_history));
                 }
             }
         }
 
-        // 4. Complete restorable NVMe-spilled session metadata.
-        if let Some(spilled) = self.nvme_spills.get(session_id) {
-            if spilled.covers_full_sequence_state {
-                let m = if self.is_pure_kv {
-                    matches_lcp(&spilled.token_history)
-                } else {
-                    matches_exact(&spilled.token_history)
-                };
-                if m > 0 {
-                    return m;
+        // 4. Complete restorable NVMe-spilled sessions (own session + anonymous cold donors + checkpoints).
+        for spilled in self.nvme_spills.values() {
+            if !spilled.covers_full_sequence_state {
+                continue;
+            }
+            if self.is_pure_kv {
+                best_cold = best_cold.max(matches_lcp(&spilled.token_history));
+            } else {
+                best_cold = best_cold.max(matches_exact(&spilled.token_history));
+                for cp_prefix in &spilled.checkpoint_prefixes {
+                    best_cold = best_cold.max(matches_exact(cp_prefix));
                 }
             }
         }
 
-        if !self.has_device_sequence_states {
-            let mut best_snap = 0usize;
-            for snap in self.dram_snapshots.values() {
-                if snap.covers_full_sequence_state {
-                    best_snap = best_snap.max(matches_exact(&snap.token_history));
-                }
-            }
-            return best_snap;
-        }
-        0
+        best_live.max(best_cold)
     }
 }
 
@@ -2179,33 +2416,59 @@ impl CliServeBackend {
             })
             .unwrap_or_else(|| (Vec::new(), 0, None, 0));
 
+        let kv_gen = st.store.slot_generation(slot_id);
+        let mut checkpoints: Vec<SnapshotRecurrentCheckpoint> = st
+            .store
+            .checkpoints
+            .iter()
+            .filter(|cp| {
+                cp.slot_id == slot_id
+                    && cp.kv_generation == kv_gen
+                    && !cp.token_history.is_empty()
+                    && cp.token_history.len() < token_history.len()
+                    && token_history.starts_with(&cp.token_history)
+            })
+            .map(|cp| SnapshotRecurrentCheckpoint {
+                token_history: cp.token_history.clone(),
+                per_seq_states: cp.per_seq_states.clone(),
+                carry_buffers: cp.carry_buffers.clone(),
+                is_anchor: cp.is_anchor,
+            })
+            .collect();
+        checkpoints.sort_by_key(|cp| cp.token_history.len());
+        checkpoints.dedup_by_key(|cp| cp.token_history.len());
+
         if !self.capabilities.supports_device_state_demote {
             if st.store.has_device_sequence_states {
                 return Ok(None);
             }
             let carry_buffers = self.read_carry_buffers(&st.engine)?;
-            let bytes: u64 = carry_buffers.values().map(|v| v.len() as u64).sum();
-            return Ok(Some(DramSessionSnapshot {
+            let mut snap = DramSessionSnapshot {
                 kv_pages: BTreeMap::new(),
                 kv_page_count: 0,
+                kv_page_tokens: 0,
                 per_seq_slots: BTreeMap::new(),
                 carry_buffers,
+                checkpoints,
                 token_history,
                 prompt_len,
                 positions_3d,
                 mrope_pos_delta,
                 covers_full_sequence_state: true,
-                bytes,
+                bytes: 0,
                 last_used_seq: 0,
                 _budget_guard: None,
-            }));
+            };
+            snap.bytes = snap.payload_bytes();
+            return Ok(Some(snap));
         }
 
         let mut kv_pages = BTreeMap::new();
         let mut kv_page_count = 0usize;
+        let mut kv_page_tokens = 0usize;
         for sname in &self.kv_states {
-            let Some(page_bytes) = self.protocol.state_info(sname).and_then(StateInfo::page_bytes).filter(|&b| b > 0)
-            else {
+            let info = self.protocol.state_info(sname);
+            let Some(page_bytes) = info.and_then(StateInfo::page_bytes).filter(|&b| b > 0) else {
                 continue;
             };
             let Some(sr) = st.engine.memory().state(sname) else {
@@ -2225,6 +2488,9 @@ impl CliServeBackend {
             let mut buf = vec![0u8; total_bytes];
             st.engine.copy_state_pages_d2h(sname, &pages, &mut buf).map_err(|e| ServeError::Backend(e.to_string()))?;
             kv_page_count = pages.len();
+            if kv_page_tokens == 0 {
+                kv_page_tokens = info.and_then(|s| s.page_tokens).unwrap_or(0) as usize;
+            }
             kv_pages.insert(sname.clone(), buf);
         }
 
@@ -2260,8 +2526,10 @@ impl CliServeBackend {
         let mut snap = DramSessionSnapshot {
             kv_pages,
             kv_page_count,
+            kv_page_tokens,
             per_seq_slots,
             carry_buffers,
+            checkpoints,
             token_history,
             prompt_len,
             positions_3d,
@@ -2396,6 +2664,7 @@ impl CliServeBackend {
             st.engine.memory_mut().copy_h2d(bname, data).map_err(|e| ServeError::Backend(e.to_string()))?;
         }
 
+        st.store.bump_slot_generation(target_slot);
         st.store.mark_restored(
             session_id,
             target_slot,
@@ -2405,6 +2674,17 @@ impl CliServeBackend {
             restored.positions_3d,
             restored.mrope_pos_delta,
         );
+        for cp in restored.surviving_checkpoints {
+            let cp_bytes = cp.payload_bytes();
+            let _ = st.store.store_checkpoint(
+                target_slot,
+                cp.token_history,
+                cp.per_seq_states,
+                cp.carry_buffers,
+                cp_bytes,
+                cp.is_anchor,
+            );
+        }
         Ok(())
     }
 
@@ -3046,11 +3326,24 @@ impl ServeBackend for CliServeBackend {
 
     fn abort_prefill(&self, session_id: &str) {
         if let Ok(mut st) = self.state.lock() {
+            st.store.clear_pending_prefix_hint(session_id);
             if let Some(cur) = st.store.active_slots.get_mut(session_id) {
                 cur.in_prefill = false;
                 cur.has_pending = false;
                 cur.pending_logprob = None;
             }
+        }
+    }
+
+    fn set_pending_prefix_hint(&self, session_id: &str, prefix_tokens: &[u32]) {
+        if let Ok(mut st) = self.state.lock() {
+            st.store.set_pending_prefix_hint(session_id, prefix_tokens);
+        }
+    }
+
+    fn clear_pending_prefix_hint(&self, session_id: &str) {
+        if let Ok(mut st) = self.state.lock() {
+            st.store.clear_pending_prefix_hint(session_id);
         }
     }
 
@@ -3383,10 +3676,14 @@ impl ServeBackend for CliServeBackend {
             .map_err(|e| ServeError::Io(format!("read spill snapshot `{}`: {e}", path.display())))?;
         let restored_bytes = raw.len() as u64;
         let snap = deserialize_session_snapshot(&raw)?;
-        let _ = std::fs::remove_file(path);
 
-        let mut st = self.lock_state()?;
-        st.store.restore_nvme_spill_snapshot(session_id, path, snap)?;
+        let should_unlink = {
+            let mut st = self.lock_state()?;
+            st.store.restore_nvme_spill_snapshot(session_id, path, snap)?
+        };
+        if should_unlink {
+            let _ = std::fs::remove_file(path);
+        }
         Ok(restored_bytes)
     }
 
@@ -4843,8 +5140,10 @@ mod tests {
         let snap_a = DramSessionSnapshot {
             kv_pages: BTreeMap::from([("kv_cache".into(), vec![0x11u8; 256])]),
             kv_page_count: 2,
+            kv_page_tokens: 2,
             per_seq_slots: BTreeMap::from([("gdn_rec".into(), vec![0x22u8; 128])]),
             carry_buffers: BTreeMap::new(),
+            checkpoints: Vec::new(),
             token_history: vec![1, 2, 3, 4],
             prompt_len: 3,
             positions_3d: Some(vec![[0, 0, 0], [1, 0, 1], [1, 1, 0], [2, 2, 2]]),
@@ -4883,14 +5182,18 @@ mod tests {
         assert_eq!(store.dram_snapshot_bytes, 384);
         assert_eq!(ledger.used_bytes(), 384);
         assert_eq!(store.reusable_prefix_len("A", &[1, 2, 3, 4, 5]), 4);
-        // Device-state snapshot of "A" is scoped to "A", never leaked to unrelated session "Z".
-        assert_eq!(store.reusable_prefix_len("Z", &[1, 2, 3, 4, 5]), 0);
+        // Anonymous session "Z" with matching token prefix adopts cold DRAM donor "A";
+        // an unrelated prompt still gets 0.
+        assert_eq!(store.reusable_prefix_len("Z", &[1, 2, 3, 4, 5]), 4);
+        assert_eq!(store.reusable_prefix_len("Z", &[9, 9, 9, 9]), 0);
 
         let make_snap = |fill: u8, sz: usize| DramSessionSnapshot {
             kv_pages: BTreeMap::from([("kv_cache".into(), vec![fill; sz])]),
             kv_page_count: 1,
+            kv_page_tokens: 2,
             per_seq_slots: BTreeMap::new(),
             carry_buffers: BTreeMap::new(),
+            checkpoints: Vec::new(),
             token_history: vec![10, 20],
             prompt_len: 2,
             positions_3d: None,
@@ -5219,12 +5522,14 @@ mod tests {
         let make_snap = |toks: &[i64], kv_len: usize, gdn_len: usize| DramSessionSnapshot {
             kv_pages: BTreeMap::from([("kv_cache".into(), vec![0x5Au8; kv_len])]),
             kv_page_count: 1,
+            kv_page_tokens: toks.len().max(1),
             per_seq_slots: if gdn_len > 0 {
                 BTreeMap::from([("gdn_rec".into(), vec![0xA5u8; gdn_len])])
             } else {
                 BTreeMap::new()
             },
             carry_buffers: BTreeMap::new(),
+            checkpoints: Vec::new(),
             token_history: toks.to_vec(),
             prompt_len: toks.len(),
             positions_3d: None,
@@ -5265,21 +5570,26 @@ mod tests {
         );
         assert_eq!(
             hybrid.reusable_prefix_len("other_sess", &[10, 20, 30, 40, 50]),
+            4,
+            "anonymous session with matching prefix must discover NVMe-spilled donor"
+        );
+        assert_eq!(
+            hybrid.reusable_prefix_len("other_sess", &[99, 98, 97]),
             0,
-            "NVMe spill metadata must stay scoped to owning session"
+            "unrelated prompt must not match NVMe-spilled donor"
         );
 
         // Restore with corrupted/mismatched metadata fails closed; exact restore moves metadata -> DRAM.
         let bad_snap = make_snap(&[10, 20, 30, 40], 128, 128);
         assert!(hybrid.restore_nvme_spill_snapshot("sess_a", &spill_a, bad_snap).is_err());
+        assert!(hybrid.nvme_spills.contains_key("sess_a"), "failed restore must preserve donor metadata");
 
-        // Re-record and restore cleanly from serialized disk bytes.
-        hybrid.record_nvme_spill("sess_a", &extracted, spill_a.clone());
-        hybrid.spill_files.register("sess_a", spill_a.clone());
+        // Restore cleanly from serialized disk bytes.
         let raw = kern_edge_mem::read_bytes_odirect(&spill_a).expect("read spill_a");
         let decoded = deserialize_session_snapshot(&raw).expect("deserialize spill_a");
+        let should_unlink = hybrid.restore_nvme_spill_snapshot("sess_a", &spill_a, decoded).expect("restore spill_a");
+        assert!(should_unlink, "same-session NVMe restore should signal unlink");
         let _ = std::fs::remove_file(&spill_a);
-        hybrid.restore_nvme_spill_snapshot("sess_a", &spill_a, decoded).expect("restore spill_a");
         assert!(!hybrid.nvme_spills.contains_key("sess_a"), "restore must clear nvme_spills metadata");
         assert!(hybrid.dram_snapshots.contains_key("sess_a"));
         assert_eq!(hybrid.reusable_prefix_len("sess_a", &[10, 20, 30, 40, 50]), 4);
@@ -5305,5 +5615,138 @@ mod tests {
             assert!(spill_drop.exists());
         }
         assert!(!spill_drop.exists(), "Drop of SessionStore must unlink remaining nvme_spills files");
+    }
+
+    #[test]
+    fn cold_snapshot_persists_recurrent_checkpoints_and_supports_anonymous_think_rewind() {
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let spill_path = dir.join(format!("kern-edge-ckpt-rewind-{pid}.spill"));
+
+        // Construct a 3-page KV snapshot (`page_tokens = 4`, `page_bytes = 32` -> 96 B total)
+        // representing 12 tokens `[1..=12]`: tokens `1..=6` precede `<think>`, tokens `7..=12`
+        // are `<think>` + answer. Embedded checkpoint at `[1..=6]` carries pre-`<think>` GDN state `0x55`,
+        // while terminal GDN state at `[1..=12]` carries `0xFF`.
+        let mut kv_bytes = Vec::with_capacity(96);
+        kv_bytes.extend_from_slice(&[0xA0u8; 32]); // logical page 0 (tokens 1..=4)
+        kv_bytes.extend_from_slice(&[0xA1u8; 32]); // logical page 1 (tokens 5..=8)
+        kv_bytes.extend_from_slice(&[0xA2u8; 32]); // logical page 2 (tokens 9..=12)
+
+        let pre_think_cp = SnapshotRecurrentCheckpoint {
+            token_history: vec![1, 2, 3, 4, 5, 6],
+            per_seq_states: BTreeMap::from([("gdn_rec".into(), vec![0x55u8; 64])]),
+            carry_buffers: BTreeMap::new(),
+            is_anchor: true,
+        };
+        let mut snap = DramSessionSnapshot {
+            kv_pages: BTreeMap::from([("kv_cache".into(), kv_bytes.clone())]),
+            kv_page_count: 3,
+            kv_page_tokens: 4,
+            per_seq_slots: BTreeMap::from([("gdn_rec".into(), vec![0xFFu8; 64])]),
+            carry_buffers: BTreeMap::new(),
+            checkpoints: vec![pre_think_cp],
+            token_history: (1..=12).collect(),
+            prompt_len: 6,
+            positions_3d: None,
+            mrope_pos_delta: 0,
+            covers_full_sequence_state: true,
+            bytes: 0,
+            last_used_seq: 0,
+            _budget_guard: None,
+        };
+        snap.bytes = snap.payload_bytes();
+        assert_eq!(snap.bytes, 96 + 64 + 64);
+
+        // 1. O_DIRECT `.spill` serialization roundtrip preserves `kv_page_tokens` & embedded checkpoints.
+        let wire = serialize_session_snapshot(&snap).expect("serialize snapshot with checkpoint");
+        kern_edge_mem::write_bytes_odirect_atomic(&spill_path, &wire).expect("write O_DIRECT spill");
+        let raw = kern_edge_mem::read_bytes_odirect(&spill_path).expect("read O_DIRECT spill");
+        let decoded = deserialize_session_snapshot(&raw).expect("deserialize snapshot with checkpoint");
+        assert_eq!(decoded.kv_page_count, 3);
+        assert_eq!(decoded.kv_page_tokens, 4);
+        assert_eq!(decoded.checkpoints.len(), 1);
+        assert!(decoded.checkpoints[0].is_anchor);
+        assert_eq!(decoded.checkpoints[0].token_history, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(decoded.checkpoints[0].per_seq_states["gdn_rec"], vec![0x55u8; 64]);
+
+        // 2. DRAM-cold anonymous `<think>`-stripped Turn 2 (`sess_2`) adopts `sess_1`'s embedded
+        //    checkpoint, slices ONLY the first 2 KV pages (`ceil(6/4) = 2`), restores `0x55` GDN
+        //    state, and leaves donor `sess_1` untouched in DRAM!
+        let mut store = SessionStore::new(4096, None, true, false);
+        assert!(store.insert_dram_snapshot("sess_1", decoded));
+        assert_eq!(
+            store.reusable_prefix_len("sess_2", &[1, 2, 3, 4, 5, 6, 99, 100]),
+            6,
+            "anonymous sess_2 must discover embedded pre-think checkpoint in DRAM"
+        );
+        store.set_pending_prefix_hint("sess_2", &[1, 2, 3, 4, 5, 6]);
+        let restored_dram =
+            store.prepare_restore_snapshot_u32("sess_2", None, true).expect("restore embedded checkpoint from DRAM");
+        assert_eq!(restored_dram.token_history, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(restored_dram.kv_page_count, 2, "must slice KV to ceil(6/4)=2 pages, dropping page 2");
+        let mut expected_2pages = Vec::with_capacity(64);
+        expected_2pages.extend_from_slice(&[0xA0u8; 32]);
+        expected_2pages.extend_from_slice(&[0xA1u8; 32]);
+        assert_eq!(restored_dram.kv_pages[0].1, expected_2pages);
+        assert_eq!(restored_dram.per_seq_slots[0].1, vec![0x55u8; 64], "must restore pre-think checkpoint GDN state");
+        assert_eq!(restored_dram.surviving_checkpoints.len(), 1);
+        assert!(store.dram_snapshots.contains_key("sess_1"), "donor sess_1 must stay intact after anonymous read");
+
+        // 3. NVMe-spilled anonymous `<think>`-stripped Turn 3 (`sess_3`): discovers checkpoint via
+        //    `SpilledSessionMeta.checkpoint_prefixes`, restores non-destructively (`should_unlink = false`),
+        //    consumes only `sess_3`'s temporary DRAM staging copy, and unlinks only when donor `sess_1` releases!
+        let extracted = store.remove_snapshot("sess_1").expect("extract sess_1");
+        store.record_nvme_spill("sess_1", &extracted, spill_path.clone());
+        store.spill_files.register("sess_1", spill_path.clone());
+        assert_eq!(
+            store.reusable_prefix_len("sess_3", &[1, 2, 3, 4, 5, 6, 88]),
+            6,
+            "anonymous sess_3 must discover embedded pre-think checkpoint while donor is NVMe-spilled"
+        );
+        let raw3 = kern_edge_mem::read_bytes_odirect(&spill_path).expect("read donor spill for sess_3");
+        let dec3 = deserialize_session_snapshot(&raw3).expect("decode donor spill for sess_3");
+        let should_unlink =
+            store.restore_nvme_spill_snapshot("sess_3", &spill_path, dec3).expect("cross-session NVMe restore");
+        assert!(!should_unlink, "cross-session NVMe restore MUST NOT unlink donor's .spill file");
+        assert!(spill_path.exists(), "donor .spill file must remain on disk");
+        assert!(store.nvme_spills.contains_key("sess_1"), "donor nvme_spills entry must stay tracked");
+
+        store.set_pending_prefix_hint("sess_3", &[1, 2, 3, 4, 5, 6]);
+        let restored_nvme =
+            store.prepare_restore_snapshot_u32("sess_3", None, true).expect("restore staged NVMe snapshot");
+        assert_eq!(restored_nvme.kv_page_count, 2);
+        assert_eq!(restored_nvme.kv_pages[0].1, expected_2pages);
+        assert_eq!(restored_nvme.per_seq_slots[0].1, vec![0x55u8; 64]);
+        assert!(!store.dram_snapshots.contains_key("sess_3"), "temporary staging copy for sess_3 must be consumed");
+
+        // Donor release cleans up the NVMe spill file cleanly.
+        store.release_session("sess_1");
+        assert!(!spill_path.exists(), "releasing donor sess_1 must unlink its .spill file");
+
+        // 4. Pure-KV anonymous partial LCP slices only the needed leading page(s).
+        let mut pure_kv = SessionStore::new(4096, None, true, true);
+        let pure_snap = DramSessionSnapshot {
+            kv_pages: BTreeMap::from([("kv_cache".into(), kv_bytes)]),
+            kv_page_count: 3,
+            kv_page_tokens: 4,
+            per_seq_slots: BTreeMap::new(),
+            carry_buffers: BTreeMap::new(),
+            checkpoints: Vec::new(),
+            token_history: (1..=12).collect(),
+            prompt_len: 12,
+            positions_3d: None,
+            mrope_pos_delta: 0,
+            covers_full_sequence_state: true,
+            bytes: 96,
+            last_used_seq: 0,
+            _budget_guard: None,
+        };
+        assert!(pure_kv.insert_dram_snapshot("kv_donor", pure_snap));
+        pure_kv.set_pending_prefix_hint("kv_anon", &[1, 2, 3, 4]);
+        let restored_kv = pure_kv.prepare_restore_snapshot_u32("kv_anon", None, true).expect("pure-KV anonymous LCP");
+        assert_eq!(restored_kv.token_history, vec![1, 2, 3, 4]);
+        assert_eq!(restored_kv.kv_page_count, 1);
+        assert_eq!(restored_kv.kv_pages[0].1, vec![0xA0u8; 32]);
+        assert!(pure_kv.dram_snapshots.contains_key("kv_donor"));
     }
 }

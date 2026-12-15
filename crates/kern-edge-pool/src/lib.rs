@@ -3635,4 +3635,130 @@ prefill_cpu_threshold = 256
         assert!(spool.session("st2").is_none());
         assert_eq!(spool.page_allocator().free_pages(), 2);
     }
+
+    #[test]
+    fn anonymous_cross_session_adopts_dram_cold_and_nvme_spilled_donors() {
+        let vmm_cfg = test_vmm_cfg(8 * GIB, 64 * MIB, 4 * GIB);
+        let lc_cfg = LifecycleConfig {
+            bytes_per_kv_token: 4096,
+            page_tokens: 16,
+            gdn_bytes_per_seq: 16 * MIB,
+            max_resident_slots: 4,
+            dram_budget_bytes: 64 * MIB,
+            spill_policy: SpillPolicy::Always,
+            supports_device_state_demote: true,
+            ..LifecycleConfig::default()
+        };
+        let mut pool = SessionPoolManager::new(vmm_cfg, lc_cfg).unwrap();
+
+        // Turn 1 (`sess_1`): 64 tokens committed -> FinishReason::Stop demotes to DramCold.
+        let t1: Vec<u32> = (1..=64).collect();
+        pool.activate_session("sess_1", &t1, 100).unwrap();
+        let fin1 = pool.on_finish("sess_1", FinishReason::Stop, 200).unwrap();
+        assert!(fin1
+            .iter()
+            .any(|a| matches!(a, PoolAction::DemoteToDram { session_id, .. } if session_id == "sess_1")));
+        assert!(matches!(pool.session("sess_1").unwrap().state, SessionState::DramCold { .. }));
+
+        // Turn 2 (`sess_2`, anonymous new session_id) with partial 32-token match (simulating
+        // `<think>`-stripped prefill): MUST emit `PromoteFromDram` with `gdn_bytes > 0` while
+        // keeping `sess_1` intact in `DramCold`!
+        let mut t2: Vec<u32> = (1..=32).collect();
+        t2.extend(1000..1016);
+        let t2_keys: Vec<PrefixKey> = t2.iter().copied().map(PrefixKey::text).collect();
+        let act2 = pool.activate_session_keys_for_prefill_with_reusable("sess_2", &t2_keys, 0, Some(32), 300).unwrap();
+        assert_eq!(act2.prefix_match.matched_tokens, 32);
+        assert!(
+            act2.actions.iter().any(|a| matches!(
+                a,
+                PoolAction::PromoteFromDram { session_id, kv_bytes, gdn_bytes }
+                    if session_id == "sess_2" && *kv_bytes > 0 && *gdn_bytes > 0
+            )),
+            "anonymous sess_2 must promote from DramCold donor with non-zero KV and GDN bytes: {:?}",
+            act2.actions
+        );
+        assert!(
+            matches!(pool.session("sess_1").unwrap().state, SessionState::DramCold { .. }),
+            "donor sess_1 must remain intact in DramCold"
+        );
+
+        // Turn 3 (`sess_live_child`) shares `[1..=32]` with LIVE VRAM `sess_2`: live VRAM donor
+        // takes precedence so NO `PromoteFromNvme` and NO cold donor `PromoteFromDram` with GDN!
+        let mut t_live: Vec<u32> = (1..=32).collect();
+        t_live.extend(2000..2016);
+        let t_live_keys: Vec<PrefixKey> = t_live.iter().copied().map(PrefixKey::text).collect();
+        let act_live = pool
+            .activate_session_keys_for_prefill_with_reusable("sess_live_child", &t_live_keys, 0, Some(32), 350)
+            .unwrap();
+        assert!(
+            !act_live.actions.iter().any(|a| matches!(a, PoolAction::PromoteFromNvme { .. })),
+            "live VRAM donor must suppress NVMe restore: {:?}",
+            act_live.actions
+        );
+        assert!(
+            !act_live
+                .actions
+                .iter()
+                .any(|a| matches!(a, PoolAction::PromoteFromDram { gdn_bytes, .. } if *gdn_bytes > 0)),
+            "live VRAM donor must suppress cold DRAM donor adoption: {:?}",
+            act_live.actions
+        );
+
+        // Clean out live sessions and force `sess_nvme` to spill to NVMe (`dram_budget_bytes = 0`).
+        let vmm_nvme = test_vmm_cfg(8 * GIB, 64 * MIB, 4 * GIB);
+        let lc_nvme = LifecycleConfig {
+            bytes_per_kv_token: 4096,
+            page_tokens: 16,
+            gdn_bytes_per_seq: 16 * MIB,
+            max_resident_slots: 4,
+            dram_budget_bytes: 1024,
+            spill_policy: SpillPolicy::Always,
+            supports_device_state_demote: true,
+            ..LifecycleConfig::default()
+        };
+        let mut npool = SessionPoolManager::new(vmm_nvme, lc_nvme).unwrap();
+        let n1: Vec<u32> = (10..=73).collect();
+        npool.activate_session("nvme_donor", &n1, 100).unwrap();
+        let nfin = npool.on_finish("nvme_donor", FinishReason::Stop, 200).unwrap();
+        let donor_path = nfin
+            .iter()
+            .find_map(|a| match a {
+                PoolAction::SpillToNvme { session_id, path, .. } if session_id == "nvme_donor" => Some(path.clone()),
+                _ => None,
+            })
+            .expect("nvme_donor must spill to NVMe");
+        assert!(matches!(npool.session("nvme_donor").unwrap().state, SessionState::NvmeSpilled { .. }));
+
+        // Anonymous `nvme_child` with partial checkpoint prefix `[10..=41]` (32 tokens) MUST
+        // emit `PromoteFromNvme` referencing `donor_path` followed by `PromoteFromDram`, while
+        // leaving `nvme_donor` intact in `NvmeSpilled`!
+        let mut n2: Vec<u32> = (10..=41).collect();
+        n2.extend(9000..9010);
+        let n2_keys: Vec<PrefixKey> = n2.iter().copied().map(PrefixKey::text).collect();
+        let act_n2 =
+            npool.activate_session_keys_for_prefill_with_reusable("nvme_child", &n2_keys, 0, Some(32), 300).unwrap();
+        assert_eq!(act_n2.prefix_match.matched_tokens, 32);
+        assert!(
+            act_n2.actions.iter().any(|a| matches!(
+                a,
+                PoolAction::PromoteFromNvme { session_id, path, total_bytes }
+                    if session_id == "nvme_child" && path == &donor_path && *total_bytes > 0
+            )),
+            "anonymous nvme_child must restore from nvme_donor spill path: {:?}",
+            act_n2.actions
+        );
+        assert!(
+            act_n2.actions.iter().any(|a| matches!(
+                a,
+                PoolAction::PromoteFromDram { session_id, kv_bytes, gdn_bytes }
+                    if session_id == "nvme_child" && *kv_bytes > 0 && *gdn_bytes > 0
+            )),
+            "anonymous nvme_child must promote restored snapshot to VRAM: {:?}",
+            act_n2.actions
+        );
+        assert!(
+            matches!(npool.session("nvme_donor").unwrap().state, SessionState::NvmeSpilled { .. }),
+            "nvme_donor must stay in NvmeSpilled after anonymous read"
+        );
+    }
 }

@@ -241,6 +241,14 @@ pub trait ServeBackend: Send + Sync {
     /// cancelled mid-flight so subsequent turns re-initialize RNG / stream decoder cleanly.
     fn abort_prefill(&self, _session_id: &str) {}
 
+    /// Supplies the target prompt prefix tokens for `session_id` ahead of DRAM/NVMe promotion so
+    /// the backend can select the longest matching donor snapshot or embedded recurrent checkpoint
+    /// (e.g. anonymous cross-session reuse or `<think>`-stripped multi-turn rewinds).
+    fn set_pending_prefix_hint(&self, _session_id: &str, _prefix_tokens: &[u32]) {}
+
+    /// Clears any pending prefix hint previously supplied via [`Self::set_pending_prefix_hint`].
+    fn clear_pending_prefix_hint(&self, _session_id: &str) {}
+
     /// Queries the backend's actual live physically mapped VMM bytes
     /// `(kv_active_bytes, gdn_active_bytes, expert_active_bytes)` so the scheduler can resync
     /// [`kern_edge_pool::ElasticVmmLedger`] and re-issue `state_capacity` scalars +
