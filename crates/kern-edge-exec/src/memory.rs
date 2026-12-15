@@ -25,6 +25,39 @@ pub trait ExecMemory: Send + Sync {
     fn copy_d2h(&self, buf_name: &str, out: &mut [u8]) -> Result<(), ExecError>;
     fn buffer_names(&self) -> Vec<String>;
 
+    /// Copies `out.len()` bytes from persistent state `state_name`'s mapped device region into `out`.
+    fn copy_state_d2h(&self, state_name: &str, _out: &mut [u8]) -> Result<(), ExecError> {
+        Err(ExecError::Unsupported(format!("copy_state_d2h unsupported for `{state_name}`")))
+    }
+
+    /// Copies `data` into persistent state `state_name`'s mapped device region.
+    fn copy_state_h2d(&mut self, state_name: &str, _data: &[u8]) -> Result<(), ExecError> {
+        Err(ExecError::Unsupported(format!("copy_state_h2d unsupported for `{state_name}`")))
+    }
+
+    /// Resets persistent state `state_name`'s optional host `backing_arena` to zeros without
+    /// faulting unpinned (`pin_strategy: "none"`) pages into physical RSS.
+    fn zero_state_backing(&mut self, state_name: &str) -> Result<(), ExecError> {
+        if let Some(st) = self.state(state_name) {
+            if let Some(hptr) = st.backing_host_ptr {
+                if !hptr.is_null() && st.backing_bytes > 0 {
+                    let host_len = usize::try_from(st.backing_bytes).map_err(|_| {
+                        ExecError::InvalidArg(format!(
+                            "state `{state_name}` backing zero length {} exceeds usize",
+                            st.backing_bytes
+                        ))
+                    })?;
+                    // SAFETY: `hptr` owns `st.backing_bytes` writable host bytes and `&mut self`
+                    // guarantees exclusive access after GPU synchronization.
+                    unsafe {
+                        std::ptr::write_bytes(hptr, 0, host_len);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Total physically mapped bytes across elastic `vram_vmm` states (for telemetry).
     fn vram_vmm_active_bytes(&self) -> u64 {
         0
@@ -122,6 +155,18 @@ impl<T: ExecMemory + ?Sized> ExecMemory for Box<T> {
 
     fn copy_d2h(&self, buf_name: &str, out: &mut [u8]) -> Result<(), ExecError> {
         (**self).copy_d2h(buf_name, out)
+    }
+
+    fn copy_state_d2h(&self, state_name: &str, out: &mut [u8]) -> Result<(), ExecError> {
+        (**self).copy_state_d2h(state_name, out)
+    }
+
+    fn copy_state_h2d(&mut self, state_name: &str, data: &[u8]) -> Result<(), ExecError> {
+        (**self).copy_state_h2d(state_name, data)
+    }
+
+    fn zero_state_backing(&mut self, state_name: &str) -> Result<(), ExecError> {
+        (**self).zero_state_backing(state_name)
     }
 
     fn buffer_names(&self) -> Vec<String> {
@@ -233,6 +278,18 @@ impl<T: ExecMemory + ?Sized> ExecMemory for SharedExec<T> {
         self.0.read().expect("SharedExec lock poisoned").copy_d2h(buf_name, out)
     }
 
+    fn copy_state_d2h(&self, state_name: &str, out: &mut [u8]) -> Result<(), ExecError> {
+        self.0.read().expect("SharedExec lock poisoned").copy_state_d2h(state_name, out)
+    }
+
+    fn copy_state_h2d(&mut self, state_name: &str, data: &[u8]) -> Result<(), ExecError> {
+        self.0.write().expect("SharedExec lock poisoned").copy_state_h2d(state_name, data)
+    }
+
+    fn zero_state_backing(&mut self, state_name: &str) -> Result<(), ExecError> {
+        self.0.write().expect("SharedExec lock poisoned").zero_state_backing(state_name)
+    }
+
     fn buffer_names(&self) -> Vec<String> {
         self.0.read().expect("SharedExec lock poisoned").buffer_names()
     }
@@ -328,6 +385,18 @@ impl ExecMemory for MemoryManager {
 
     fn copy_d2h(&self, buf_name: &str, out: &mut [u8]) -> Result<(), ExecError> {
         Ok(MemoryManager::copy_from_buffer(self, buf_name, out)?)
+    }
+
+    fn copy_state_d2h(&self, state_name: &str, out: &mut [u8]) -> Result<(), ExecError> {
+        Ok(MemoryManager::copy_from_state(self, state_name, out)?)
+    }
+
+    fn copy_state_h2d(&mut self, state_name: &str, data: &[u8]) -> Result<(), ExecError> {
+        Ok(MemoryManager::copy_to_state(self, state_name, data)?)
+    }
+
+    fn zero_state_backing(&mut self, state_name: &str) -> Result<(), ExecError> {
+        Ok(MemoryManager::zero_state_backing(self, state_name)?)
     }
 
     fn buffer_names(&self) -> Vec<String> {

@@ -127,7 +127,10 @@ impl RVal {
 
     fn as_dev_ptr(self) -> Result<u64, ExecError> {
         match self {
-            RVal::Ptr { dev_ptr, .. } => Ok(dev_ptr),
+            RVal::Ptr { dev_ptr, .. } if dev_ptr != 0 => Ok(dev_ptr),
+            RVal::Ptr { .. } => Err(ExecError::InvalidArg(
+                "GPU pointer argument references unpinned/unmapped host buffer (dev_ptr == 0)".into(),
+            )),
             _ => Err(ExecError::InvalidArg(format!("expected pointer arg, got {self:?}"))),
         }
     }
@@ -146,6 +149,11 @@ impl RVal {
                         ExecError::InvalidArg("CPU pack references VRAM buffer without host_ptr".into())
                     })? as u64
                 } else {
+                    if dev_ptr == 0 {
+                        return Err(ExecError::InvalidArg(
+                            "GPU pack references unpinned/unmapped host buffer (dev_ptr == 0)".into(),
+                        ));
+                    }
                     dev_ptr
                 };
                 dst[..8].copy_from_slice(&p.to_ne_bytes());
@@ -694,19 +702,8 @@ impl Engine {
                     let rc = unsafe { (drv.cuMemsetD8Async)(st.base_dev_ptr, 0, dev_len, stream0) };
                     drv.check(rc, &format!("cuMemsetD8Async(state {sname})"))?;
                 }
-                if let Some(hptr) = st.backing_host_ptr {
-                    let zero_bytes = st.backing_bytes;
-                    if !hptr.is_null() && zero_bytes > 0 {
-                        let host_len = usize::try_from(zero_bytes).map_err(|_| {
-                            ExecError::InvalidArg(format!(
-                                "state `{sname}` backing zero length {zero_bytes} exceeds usize"
-                            ))
-                        })?;
-                        // SAFETY: `hptr` owns `st.backing_bytes` writable host bytes and all GPU work is synced.
-                        unsafe {
-                            std::ptr::write_bytes(hptr, 0, host_len);
-                        }
-                    }
+                if st.backing_host_ptr.is_some() && st.backing_bytes > 0 {
+                    self.memory.zero_state_backing(sname)?;
                 }
             }
         }
@@ -968,12 +965,16 @@ impl Engine {
             }
             // SAFETY: `step_timer.end` and `stream0` are valid handles on the bound CUDA context.
             let rc_end = unsafe { (self.ctx.driver().cuEventRecord)(self.step_timer.end, stream0) };
-            self.ctx.driver().check(rc_end, "cuEventRecord(step_end)")?;
+            let end_err = self.ctx.driver().check(rc_end, "cuEventRecord(step_end)").err();
 
-            // STEP 5 (part A): Stream sync.
+            // STEP 5 (part A): Always synchronize `stream0` once work has been launched so
+            // resident workers are never disarmed while an in-flight graph awaits `memop:wait`.
             // SAFETY: `stream0` is a valid stream on the bound CUDA context.
             let rc_sync = unsafe { (self.ctx.driver().cuStreamSynchronize)(stream0) };
             self.ctx.driver().check(rc_sync, &format!("cuStreamSynchronize({program_name})"))?;
+            if let Some(e) = end_err {
+                return Err(e.into());
+            }
             Ok(())
         })();
 
