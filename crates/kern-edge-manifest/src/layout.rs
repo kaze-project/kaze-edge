@@ -30,21 +30,28 @@ pub fn align_up(value: u64, align: u64) -> Option<u64> {
     value.checked_add(mask).map(|v| v & !mask)
 }
 
-/// Computes the exact byte size of a buffer shape (`dtype.bytes() * prod(dims)`),
-/// failing closed on empty shapes, zero extents, unknown identifiers, or `u64` overflow.
+/// Computes the exact byte size of a buffer shape (including packed sub-byte dtypes),
+/// failing closed on empty shapes, zero extents, odd sub-byte innermost dimensions,
+/// unknown identifiers, or `u64` overflow.
 pub fn resolve_shape_bytes(dtype: DType, shape: &[Dim], env: &EvalEnv<'_>) -> Result<u64, EvalError> {
     if shape.is_empty() {
         return Err(EvalError::NonInteger("empty shape".to_string()));
     }
-    let mut total: u64 = dtype.bytes();
+    let mut dims = Vec::with_capacity(shape.len());
     for dim in shape {
         let extent = dim.eval(env)?;
         if extent == 0 {
             return Err(EvalError::NonInteger("zero-sized dimension".to_string()));
         }
-        total = total.checked_mul(extent).ok_or(EvalError::Overflow)?;
+        dims.push(extent);
     }
-    Ok(total)
+    dtype.checked_bytes_for_shape(&dims).map_err(|msg| {
+        if msg.contains("overflows") {
+            EvalError::Overflow
+        } else {
+            EvalError::NonInteger(msg)
+        }
+    })
 }
 
 /// Computes the exact byte size of a [`BufferSpec`] under `env`.
@@ -83,7 +90,7 @@ pub fn effective_buffer_align(buf: &BufferSpec, arena: &Arena) -> u64 {
     let tier_min = match arena {
         Arena::HostMapped { .. } => MAILBOX_CACHE_LINE_BYTES,
         Arena::NvmeDirect { align_bytes, .. } => (*align_bytes).max(NVME_DIRECT_ALIGN_BYTES),
-        Arena::VramStatic {} | Arena::VramVmm { .. } | Arena::HostPinned { .. } => DEFAULT_BUFFER_ALIGN,
+        Arena::VramStatic { .. } | Arena::VramVmm { .. } | Arena::HostPinned { .. } => DEFAULT_BUFFER_ALIGN,
     };
     buf.align.unwrap_or(tier_min).max(tier_min)
 }
@@ -109,6 +116,8 @@ pub struct BufferLayout {
 pub struct ArenaLayout {
     pub name: String,
     pub tier: ArenaTier,
+    pub device: Option<u32>,
+    pub uma_fold: bool,
     pub total_bytes: u64,
     pub buffers: Vec<BufferLayout>,
 }
@@ -194,7 +203,14 @@ pub(crate) fn compute_layout_raw(
     for (arena_name, arena) in &manifest.arenas {
         arenas.insert(
             arena_name.clone(),
-            ArenaLayout { name: arena_name.clone(), tier: arena.tier(), total_bytes: 0, buffers: Vec::new() },
+            ArenaLayout {
+                name: arena_name.clone(),
+                tier: arena.tier(),
+                device: arena.device(),
+                uma_fold: arena.uma_fold(),
+                total_bytes: 0,
+                buffers: Vec::new(),
+            },
         );
     }
 

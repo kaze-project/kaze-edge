@@ -25,11 +25,12 @@ pub use layout::{
     BufferLayout, LayoutError, MemoryLayout, PackFieldPlan, PackPlan, DEFAULT_BUFFER_ALIGN, MAILBOX_CACHE_LINE_BYTES,
     NVME_DIRECT_ALIGN_BYTES,
 };
-pub use machine::{BandwidthInfo, GpuInfo, HostInfo, MachineConfig, MachineError, MACHINE_SCHEMA_VERSION};
+pub use machine::{BandwidthInfo, GpuInfo, HostInfo, MachineConfig, MachineError, P2pLinkInfo, MACHINE_SCHEMA_VERSION};
 pub use protocol::{
     derive_written_buffers, normalize_vars, program_reads_buffer, program_reads_buffer_unconditional,
     program_writes_buffer_unconditional, program_written_buffers, validate_graph_bucket_vars, FilledBuffer,
-    ForwardProgram, IndexTable, Protocol, ProtocolError, StateInfo, VarBound, Verified, VerifiedLoadError,
+    ForwardProgram, IndexTable, LogitsLayout, Protocol, ProtocolError, StateInfo, VarBound, Verified,
+    VerifiedLoadError,
 };
 pub use sha256::{sha256_file, sha256_hex, Sha256};
 pub use types::*;
@@ -164,7 +165,7 @@ pub fn json_schema_pretty() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -183,7 +184,7 @@ mod tests {
     const VALID_HYBRID_OFFLOAD_MANIFEST: &str = r#"{
       "schema_version": "edge-1",
       "model": "test-moe-block0",
-      "chat": { "tool_parser": "qwen3_coder", "reasoning_parser": "think_tags" },
+      "chat": { "tool_parser": "xml_function", "reasoning_parser": "think_tags" },
       "constants": {
         "EXPERT_BYTES": 3145728,
         "HIDDEN": 2048
@@ -676,7 +677,7 @@ CPU_WORKERS = 6
     fn rule1_rejects_unused_declarations() {
         let mut m = Manifest::from_json_str(VALID_HYBRID_OFFLOAD_MANIFEST).unwrap();
         m.constants.insert("DEAD_CONST".into(), ConstValue::Uint(42));
-        m.arenas.insert("dead_arena".into(), Arena::VramStatic {});
+        m.arenas.insert("dead_arena".into(), Arena::VramStatic { device: 0, uma_fold: false });
         m.vars.insert(
             "dead_var".into(),
             VarSpec { max: 16, role: None, graph_mode: GraphMode::Dynamic, buckets: vec![] },
@@ -1650,6 +1651,7 @@ CPU_WORKERS = 6
                 role: Some(ProgramRole::EncodeVision),
                 graph: false,
                 active_workers: vec![],
+                transient_vmm_states: vec![],
                 calls: vec![Call {
                     label: Some("aux_call".into()),
                     op: "shared_expert".into(),
@@ -1854,11 +1856,13 @@ CPU_WORKERS = 6
     fn chat_parser_enums_fail_closed_on_typos() {
         let valid = Manifest::from_json_str(VALID_HYBRID_OFFLOAD_MANIFEST).expect("valid chat parsers");
         let chat = valid.chat.expect("chat present");
-        assert_eq!(chat.tool_parser, Some(ToolParser::Qwen3Coder));
+        assert_eq!(chat.tool_parser, Some(ToolParser::XmlFunction));
         assert_eq!(chat.reasoning_parser, Some(ReasoningParser::ThinkTags));
 
         // Every enum variant roundtrips via FromStr/Display
-        for tp in [ToolParser::None, ToolParser::Qwen3Coder, ToolParser::Hermes, ToolParser::Auto] {
+        for tp in
+            [ToolParser::None, ToolParser::XmlFunction, ToolParser::JsonTag, ToolParser::JsonArray, ToolParser::Auto]
+        {
             assert_eq!(tp.to_string().parse::<ToolParser>().unwrap(), tp);
         }
         for rp in [ReasoningParser::None, ReasoningParser::ThinkTags, ReasoningParser::Auto] {
@@ -1866,7 +1870,7 @@ CPU_WORKERS = 6
         }
 
         // Typo in tool_parser or reasoning_parser fails closed at parse time
-        let bad_tp = VALID_HYBRID_OFFLOAD_MANIFEST.replace("qwen3_coder", "qwen3_coderr");
+        let bad_tp = VALID_HYBRID_OFFLOAD_MANIFEST.replace("xml_function", "xml_functoin");
         assert!(Manifest::from_json_str(&bad_tp).is_err());
 
         let bad_rp = VALID_HYBRID_OFFLOAD_MANIFEST.replace("think_tags", "thnik_tags");
@@ -1965,6 +1969,7 @@ CPU_WORKERS = 6
                 role: Some(ProgramRole::Draft),
                 graph: false,
                 active_workers: vec![],
+                transient_vmm_states: vec![],
                 calls: vec![Call {
                     label: Some("draft_step".into()),
                     op: "shared_expert".into(),
@@ -2236,10 +2241,12 @@ CPU_WORKERS = 6
 
         // 3. VramVmm chunk_mib must be a power of two >= 1 (e.g. 2 or 16 passes, 96 or 0 fails)
         let mut m_vmm = Manifest::from_json_str(VALID_HYBRID_OFFLOAD_MANIFEST).unwrap();
-        m_vmm.arenas.insert("elastic".into(), Arena::VramVmm { chunk_mib: 2, min_mib: 64 });
+        m_vmm.arenas.insert("elastic".into(), Arena::VramVmm { chunk_mib: 2, min_mib: 64, device: 0, uma_fold: false });
         verify(&m_vmm, None).expect("chunk_mib=2 (power of two) must pass");
 
-        m_vmm.arenas.insert("elastic".into(), Arena::VramVmm { chunk_mib: 96, min_mib: 64 });
+        m_vmm
+            .arenas
+            .insert("elastic".into(), Arena::VramVmm { chunk_mib: 96, min_mib: 64, device: 0, uma_fold: false });
         let err_vmm = verify(&m_vmm, None).expect_err("non-power-of-two chunk_mib=96 must fail");
         assert!(err_vmm.has_code("E01_ARENA_VMM_CHUNK"), "got: {err_vmm}");
 
@@ -3096,6 +3103,7 @@ CPU_WORKERS = 6
                 role: None,
                 graph: false,
                 active_workers: vec![],
+                transient_vmm_states: vec![],
                 calls: vec![
                     Call {
                         label: Some("dma2d_nvme".into()),
@@ -3868,7 +3876,9 @@ CPU_WORKERS = 6
                 arena: "elastic".into(),
                 bytes_per_token: 1024,
                 page_tokens: 16,
+                min_pages: None,
                 initial_pages: Some(Expr::Ident("tokens".into())),
+                max_pages: None,
                 backing_pages: None,
                 backing_arena: Some("mailbox".into()),
                 spill_arena: Some("ram_pool".into()),
@@ -3895,6 +3905,8 @@ CPU_WORKERS = 6
             StateSpec::PerSeq {
                 arena: "vram".into(),
                 bytes_per_seq: u64::MAX / 2,
+                initial_seqs: None,
+                max_seqs: None,
                 backing_arena: None,
                 spill_arena: None,
                 spill_policy: Some(SpillPolicy::Never),
@@ -4449,5 +4461,743 @@ CPU_WORKERS = 6
         let verified = Verified::from_file(&manifest_path, None).expect("minimal_offload manifest must pass verify()");
         let proto = Protocol::check(&verified).expect("minimal_offload manifest must pass Protocol::check()");
         assert_eq!(proto.decode.as_ref().map(|d| d.name.as_str()), Some("decode"));
+    }
+
+    #[test]
+    fn declarative_elastic_state_bounds_and_worker_scratch_bytes() {
+        let json = r#"{
+          "schema_version": "edge-1",
+          "model": "test-elastic-bounds",
+          "calib": {
+            "CPU_WORKERS": { "dtype": "u32", "default": 4, "min": 1, "max": 16, "role": "cpu_workers" },
+            "KV_INIT":     { "dtype": "u32", "default": 256, "min": 64, "max": 1024 }
+          },
+          "arenas": {
+            "vram":    { "tier": "vram_static" },
+            "elastic": { "tier": "vram_vmm", "chunk_mib": 64, "min_mib": 64 },
+            "ram":     { "tier": "host_pinned", "numa": "gpu_local" },
+            "mailbox": { "tier": "host_mapped", "numa": "gpu_local", "coherent": true }
+          },
+          "vars": {
+            "tokens": { "max": 8, "role": "total_tokens", "graph_mode": "bucket", "buckets": [1, 4, 8] },
+            "seqs":   { "max": 4, "role": "num_seqs",     "graph_mode": "bucket", "buckets": [1, 2, 4] }
+          },
+          "states": {
+            "kv_cache": {
+              "arena": "elastic",
+              "kind": "paged_tokens",
+              "bytes_per_token": 4096,
+              "page_tokens": 16,
+              "min_pages": 64,
+              "initial_pages": { "calib": "KV_INIT" },
+              "max_pages": 16384
+            },
+            "rec_state": {
+              "arena": "elastic",
+              "kind": "per_seq",
+              "bytes_per_seq": 1048576,
+              "initial_seqs": 2,
+              "max_seqs": 8
+            },
+            "expert_cache": {
+              "arena": "elastic",
+              "kind": "byte_pool",
+              "min_bytes": 67108864,
+              "max_bytes": 536870912,
+              "shrink_tail_first": true
+            }
+          },
+          "buffers": {
+            "tok":      { "arena": "vram",    "dtype": "i64", "shape": ["tokens"],  "kind": "input", "fill": "input_tokens" },
+            "out_y":    { "arena": "vram",    "dtype": "f32", "shape": ["seqs", 32], "kind": "output", "fill": "logits" },
+            "mb.ready": { "arena": "mailbox", "dtype": "u64", "shape": [1], "align": 64, "reset_before_exec": 0, "kind": "workspace" },
+            "mb.done":  { "arena": "mailbox", "dtype": "u64", "shape": [1], "align": 64, "reset_before_exec": 0, "kind": "workspace" },
+            "ram.io":   { "arena": "ram",     "dtype": "f32", "shape": [32], "kind": "workspace" }
+          },
+          "modules": {
+            "gpu_m": { "target": "cubin",    "source": "g.cubin", "sha256": "0000000000000000000000000000000000000000000000000000000000000000" },
+            "cpu_m": { "target": "cpu_cabi", "source": "c.so",    "sha256": "1111111111111111111111111111111111111111111111111111111111111111" }
+          },
+          "ops": {
+            "step_k": {
+              "params": ["in buffer<i64>@vram", "inout state@elastic", "inout state@elastic", "inout state@elastic", "out buffer<f32>@vram"],
+              "impl": { "launches": [{ "module": "gpu_m", "entry": "step_k", "grid": [1, 1, 1], "block": [32, 1, 1] }] }
+            },
+            "ring": {
+              "params": ["out buffer<u64>@mailbox"],
+              "impl": { "launches": [{ "entry": "memop:write_u64", "args": [{ "param": 0 }, { "u64": 1 }] }] }
+            },
+            "wait": {
+              "params": ["in buffer<u64>@mailbox"],
+              "impl": { "launches": [{ "entry": "memop:wait_u64_ge", "args": [{ "param": 0 }, { "u64": 1 }] }] }
+            },
+            "cpu_op": {
+              "params": ["inout buffer<f32>@ram", "u64"],
+              "impl": { "launches": [{ "module": "cpu_m", "entry": "cpu_k", "params": ["bytes<16>"], "args": [{ "pack": { "size": 16, "fields": [{ "at": 0, "param": 0 }, { "at": 8, "param": 1 }] } }] }] }
+            }
+          },
+          "workers": {
+            "cpu_w": {
+              "device": "cpu",
+              "threads": { "calib": "CPU_WORKERS" },
+              "scratch_bytes": 524288,
+              "watch":  { "buf": "mb.ready", "mode": "nonzero_u64", "clear_on_ack": true },
+              "reads":  ["ram.io"],
+              "writes": ["ram.io"],
+              "op":     "cpu_op",
+              "args":   [{ "buf": "ram.io" }, { "watch_value": true }],
+              "signal": { "buf": "mb.done", "mode": "store_release_u64", "value": 1 }
+            }
+          },
+          "programs": {
+            "decode": {
+              "step": { "max_seqs": 4, "tokens_per_seq": 1 },
+              "graph": true,
+              "active_workers": ["cpu_w"],
+              "calls": [
+                { "op": "ring", "triggers_worker": "cpu_w", "args": [{ "buf": "mb.ready" }] },
+                { "op": "wait", "args": [{ "buf": "mb.done" }] },
+                { "op": "step_k", "args": [
+                  { "buf": "tok" }, { "state": "kv_cache" }, { "state": "rec_state" }, { "state": "expert_cache" }, { "buf": "out_y" }
+                ]}
+              ]
+            }
+          }
+        }"#;
+        let m = Manifest::from_json_str(json).expect("parse elastic bounds manifest");
+        let verified = verify(&m, None).expect("valid elastic bounds manifest must pass");
+        let proto = Protocol::check(&verified).expect("protocol check");
+
+        let kv = proto.kv_state_info().expect("kv StateInfo");
+        let page_bytes = 4096u64 * 16;
+        assert_eq!(kv.min_pages_resolved, Some(64));
+        assert_eq!(kv.initial_pages_resolved, Some(256));
+        assert_eq!(kv.max_pages_resolved, Some(16384));
+        assert_eq!(kv.min_bytes_resolved, 64 * page_bytes);
+        assert_eq!(kv.initial_bytes_resolved, 256 * page_bytes);
+        assert_eq!(kv.max_reserved_bytes_resolved, Some(16384 * page_bytes));
+
+        let rec = proto.per_seq_state_info().expect("per_seq StateInfo");
+        assert_eq!(rec.initial_seqs_resolved, Some(2));
+        assert_eq!(rec.max_seqs_resolved, Some(8));
+        assert_eq!(rec.initial_bytes_resolved, 3 * 1_048_576);
+        assert_eq!(rec.min_bytes_resolved, 3 * 1_048_576);
+        assert_eq!(rec.max_reserved_bytes_resolved, Some(9 * 1_048_576));
+
+        let bp = proto.byte_pool_state_info().expect("byte_pool StateInfo");
+        assert_eq!(bp.min_bytes_resolved, 67_108_864);
+        assert_eq!(bp.initial_bytes_resolved, 67_108_864);
+        assert_eq!(bp.max_reserved_bytes_resolved, Some(536_870_912));
+
+        // Negatives: dynamic var in min_pages/max_pages/initial_seqs/max_seqs
+        let mut m_dyn = m.clone();
+        if let StateSpec::PagedTokens { ref mut min_pages, ref mut max_pages, .. } =
+            m_dyn.states.get_mut("kv_cache").unwrap()
+        {
+            *min_pages = Some(Expr::Ident("tokens".into()));
+            *max_pages = Some(Expr::Var { var: "seqs".into() });
+        }
+        if let StateSpec::PerSeq { ref mut initial_seqs, ref mut max_seqs, .. } =
+            m_dyn.states.get_mut("rec_state").unwrap()
+        {
+            *initial_seqs = Some(Expr::Ident("seqs".into()));
+            *max_seqs = Some(Expr::Ident("tokens".into()));
+        }
+        let err_dyn = verify(&m_dyn, None).expect_err("dynamic vars in state bounds must fail");
+        assert!(err_dyn.errors.iter().filter(|d| d.code == "E01_STATE_DYNAMIC_VAR").count() >= 4, "got: {err_dyn}");
+
+        // Negatives: min_pages > initial_pages and initial_pages > max_pages and initial_seqs > max_seqs
+        let mut m_inv = m.clone();
+        if let StateSpec::PagedTokens { ref mut min_pages, ref mut max_pages, .. } =
+            m_inv.states.get_mut("kv_cache").unwrap()
+        {
+            *min_pages = Some(Expr::Int(512));
+            *max_pages = Some(Expr::Int(128));
+        }
+        if let StateSpec::PerSeq { ref mut initial_seqs, ref mut max_seqs, .. } =
+            m_inv.states.get_mut("rec_state").unwrap()
+        {
+            *initial_seqs = Some(Expr::Int(10));
+            *max_seqs = Some(Expr::Int(4));
+        }
+        let err_inv = verify(&m_inv, None).expect_err("inverted state page/seq bounds must fail");
+        assert!(err_inv.has_code("E01_STATE_SIZE"), "got: {err_inv}");
+
+        // Negative: max_pages byte overflow and per_seq (max_seqs + 1) * bytes_per_seq overflow
+        let mut m_ovf = m.clone();
+        if let StateSpec::PagedTokens { ref mut max_pages, .. } = m_ovf.states.get_mut("kv_cache").unwrap() {
+            *max_pages = Some(Expr::Int(u64::MAX / 8));
+        }
+        if let StateSpec::PerSeq { ref mut max_seqs, .. } = m_ovf.states.get_mut("rec_state").unwrap() {
+            *max_seqs = Some(Expr::Int(u64::MAX / 4));
+        }
+        let err_ovf = verify(&m_ovf, None).expect_err("overflowing max_pages/max_seqs must fail");
+        assert!(err_ovf.errors.iter().filter(|d| d.code == "E01_STATE_OVERFLOW").count() >= 2, "got: {err_ovf}");
+
+        // Negatives: worker scratch_bytes too small, too large, and dynamic var
+        for bad_sb in [Expr::Int(2048), Expr::Int(128 * 1024 * 1024)] {
+            let mut m_sb = m.clone();
+            m_sb.workers.get_mut("cpu_w").unwrap().scratch_bytes = Some(bad_sb);
+            let err_sb = verify(&m_sb, None).expect_err("out-of-range worker scratch_bytes must fail");
+            assert!(err_sb.has_code("E01_WORKER_SCRATCH_BYTES"), "got: {err_sb}");
+        }
+        let mut m_sb_var = m.clone();
+        m_sb_var.workers.get_mut("cpu_w").unwrap().scratch_bytes =
+            Some(Expr::Mul { mul: (Box::new(Expr::Ident("tokens".into())), Box::new(Expr::Int(4096))) });
+        let err_sb_var = verify(&m_sb_var, None).expect_err("dynamic var in worker scratch_bytes must fail");
+        assert!(err_sb_var.has_code("E01_WORKER_VAR"), "got: {err_sb_var}");
+    }
+
+    #[test]
+    fn batched_multi_slot_fills_logits_layout_and_per_seq_sampling() {
+        let json = r#"{
+          "schema_version": "edge-1",
+          "model": "test-batched-b4",
+          "arenas": {
+            "vram": { "tier": "vram_static" }
+          },
+          "vars": {
+            "tokens": { "max": 16, "role": "total_tokens", "graph_mode": "bucket", "buckets": [1, 4, 16] },
+            "seqs":   { "max": 4,  "role": "num_seqs",     "graph_mode": "bucket", "buckets": [1, 2, 4] }
+          },
+          "buffers": {
+            "tok":        { "arena": "vram", "dtype": "i64", "shape": ["tokens"],   "kind": "input",  "fill": "input_tokens" },
+            "page_tbl":   { "arena": "vram", "dtype": "i32", "shape": ["seqs", 64], "kind": "input",  "fill": "page_table" },
+            "line_tbl":   { "arena": "vram", "dtype": "u32", "shape": ["seqs"],     "kind": "input",  "fill": "line_table" },
+            "tok_to_seq": { "arena": "vram", "dtype": "i32", "shape": ["tokens"],   "kind": "input",  "fill": "token_to_seq" },
+            "temp":       { "arena": "vram", "dtype": "f32", "shape": ["seqs"],     "kind": "input",  "fill": "temperature" },
+            "top_k":      { "arena": "vram", "dtype": "i32", "shape": ["seqs"],     "kind": "input",  "fill": "top_k" },
+            "top_p":      { "arena": "vram", "dtype": "f32", "shape": ["seqs"],     "kind": "input",  "fill": "top_p" },
+            "min_p":      { "arena": "vram", "dtype": "f32", "shape": ["seqs"],     "kind": "input",  "fill": "min_p" },
+            "seed":       { "arena": "vram", "dtype": "i64", "shape": ["seqs"],     "kind": "input",  "fill": "seed" },
+            "out_toks":   { "arena": "vram", "dtype": "i32", "shape": ["seqs"],     "kind": "output", "fill": "output_tokens" },
+            "acc_cnt":    { "arena": "vram", "dtype": "i32", "shape": ["seqs"],     "kind": "output", "fill": "accepted_count" },
+            "logits":     { "arena": "vram", "dtype": "f32", "shape": ["seqs", 128], "kind": "output", "fill": "logits" }
+          },
+          "modules": {
+            "g": { "target": "cubin", "source": "g.cubin", "sha256": "0000000000000000000000000000000000000000000000000000000000000000" }
+          },
+          "ops": {
+            "step": {
+              "params": [
+                "in buffer<i64>@vram", "in buffer<i32>@vram", "in buffer<u32>@vram", "in buffer<i32>@vram",
+                "in buffer<f32>@vram", "in buffer<i32>@vram", "in buffer<f32>@vram", "in buffer<f32>@vram",
+                "in buffer<i64>@vram", "out buffer<i32>@vram", "out buffer<i32>@vram", "out buffer<f32>@vram"
+              ],
+              "impl": { "launches": [{ "module": "g", "entry": "step_k", "grid": [1, 1, 1], "block": [32, 1, 1] }] }
+            }
+          },
+          "programs": {
+            "decode": {
+              "step": { "max_seqs": 4, "tokens_per_seq": 1 },
+              "graph": true,
+              "calls": [{
+                "op": "step",
+                "args": [
+                  { "buf": "tok" }, { "buf": "page_tbl" }, { "buf": "line_tbl" }, { "buf": "tok_to_seq" },
+                  { "buf": "temp" }, { "buf": "top_k" }, { "buf": "top_p" }, { "buf": "min_p" },
+                  { "buf": "seed" }, { "buf": "out_toks" }, { "buf": "acc_cnt" }, { "buf": "logits" }
+                ]
+              }]
+            }
+          }
+        }"#;
+        let m = Manifest::from_json_str(json).expect("parse batched manifest");
+        let verified = verify(&m, None).expect("batched manifest must verify");
+        let proto = Protocol::check(&verified).expect("batched protocol check");
+        assert_eq!(proto.logits_layout, Some(LogitsLayout::PerSeqLastToken));
+        assert!(proto.has_device_sampling);
+        assert!(proto.per_seq_sampling);
+        assert_eq!(proto.fill(Fill::PageTable).unwrap().width, 64);
+        assert_eq!(proto.fill(Fill::LineTable).unwrap().name, "line_tbl");
+        assert_eq!(proto.fill(Fill::TokenToSeq).unwrap().name, "tok_to_seq");
+
+        // Scalar `[1]` sampling + output fills also pass when num_seqs.max == 4, setting per_seq_sampling == false!
+        let mut m_scalar = m.clone();
+        for bname in ["temp", "top_k", "top_p", "min_p", "seed", "out_toks", "acc_cnt"] {
+            m_scalar.buffers.get_mut(bname).unwrap().shape = vec![Dim::Const(1)];
+        }
+        m_scalar.buffers.get_mut("logits").unwrap().shape = vec![Dim::Const(1), Dim::Const(128)];
+        let v_scalar = verify(&m_scalar, None).expect("scalar [1] sampling/output fills must pass under B > 1");
+        let p_scalar = Protocol::check(&v_scalar).expect("scalar protocol check");
+        assert!(!p_scalar.per_seq_sampling);
+        assert_eq!(p_scalar.logits_layout, Some(LogitsLayout::SingleRow));
+
+        // PerToken layout even when tokens.max == seqs.max == 4
+        let mut m_tok = m.clone();
+        m_tok.vars.get_mut("tokens").unwrap().max = 4;
+        m_tok.vars.get_mut("tokens").unwrap().buckets = vec![1, 2, 4];
+        m_tok.buffers.get_mut("logits").unwrap().shape = vec![Dim::Ident("tokens".into()), Dim::Const(128)];
+        let p_tok = Protocol::check(&verify(&m_tok, None).unwrap()).unwrap();
+        assert_eq!(p_tok.logits_layout, Some(LogitsLayout::PerToken));
+
+        // Negatives: undersized page_table/line_table/token_to_seq/temperature (neither 1 nor >= max_seqs) + float dtype + NvmeDirect
+        let mut m_bad = m.clone();
+        m_bad.arenas.insert("ssd".into(), Arena::NvmeDirect { io_engine: IoEngine::Auto, align_bytes: 4096 });
+        m_bad.buffers.get_mut("page_tbl").unwrap().shape = vec![Dim::Const(2), Dim::Const(64)];
+        m_bad.buffers.get_mut("line_tbl").unwrap().arena = "ssd".into();
+        m_bad.buffers.get_mut("tok_to_seq").unwrap().shape = vec![Dim::Const(8)];
+        m_bad.buffers.get_mut("temp").unwrap().shape = vec![Dim::Const(2)];
+        let err_bad = verify(&m_bad, None).expect_err("undersized / NVMe batched fills must fail");
+        assert!(err_bad.has_code("E01_FILL_SHAPE"), "got: {err_bad}");
+        assert!(err_bad.has_code("E01_FILL_ARENA"), "got: {err_bad}");
+
+        let mut m_bad_dt = m.clone();
+        m_bad_dt.buffers.get_mut("page_tbl").unwrap().dtype = DType::F32;
+        m_bad_dt.buffers.get_mut("line_tbl").unwrap().dtype = DType::I4;
+        let err_dt = verify(&m_bad_dt, None).expect_err("float/sub-byte page/line tables must fail");
+        assert!(err_dt.errors.iter().filter(|d| d.code == "E01_FILL_DTYPE").count() >= 2, "got: {err_dt}");
+    }
+
+    #[test]
+    fn structural_tool_parsers_chat_delimiters_and_sub_byte_dtypes() {
+        // 1. Structural ToolParser variants & ChatConfig delimiter validation
+        let mut m = Manifest::from_json_str(VALID_HYBRID_OFFLOAD_MANIFEST).unwrap();
+        m.chat = Some(ChatConfig {
+            tool_parser: Some(ToolParser::JsonTag),
+            reasoning_parser: Some(ReasoningParser::ThinkTags),
+            tool_call_end_token: Some("</tool_call>".into()),
+            reasoning_open: Some("<think>".into()),
+            reasoning_close: Some("</think>".into()),
+            tool_open: Some("<tool_call>".into()),
+            tool_close: Some("</tool_call>".into()),
+            media_placeholder_token: Some("<|image_pad|>".into()),
+        });
+        verify(&m, None).expect("valid ChatConfig delimiters must pass");
+
+        let mut m_empty_delim = m.clone();
+        m_empty_delim.chat.as_mut().unwrap().reasoning_open = Some("".into());
+        m_empty_delim.chat.as_mut().unwrap().media_placeholder_token = Some("   ".into());
+        let err_chat = verify(&m_empty_delim, None).expect_err("empty ChatConfig delimiters must fail");
+        assert!(err_chat.errors.iter().filter(|d| d.code == "E01_CHAT_CONFIG").count() == 2, "got: {err_chat}");
+
+        // 2. Sub-byte DType helpers & odd inner dim rejection
+        for dt in [DType::Fp4E2m1, DType::I4, DType::U4] {
+            assert_eq!(dt.bits(), 4);
+            assert_eq!(dt.packing_divisor(), 2);
+            assert!(dt.is_sub_byte());
+            assert_eq!(dt.byte_width_if_whole(), None);
+            assert_eq!(dt.checked_bytes_for_elems(8), Some(4));
+            assert_eq!(dt.checked_bytes_for_elems(7), None);
+            assert_eq!(dt.checked_bytes_for_shape(&[1024, 4096]).unwrap(), 2_097_152);
+            assert!(dt.checked_bytes_for_shape(&[2, 3]).is_err(), "odd inner dim must fail");
+            assert!(dt.checked_bytes_for_shape(&[]).is_err(), "empty shape must fail");
+            assert_eq!(dt.to_string().parse::<DType>().unwrap(), dt);
+        }
+        assert!(!DType::Fp4E2m1.is_integer());
+        assert!(DType::I4.is_integer());
+        assert!(DType::U4.is_integer());
+        assert_eq!(DType::from_safetensors_str("FP4_E2M1"), Some(DType::Fp4E2m1));
+        assert_eq!(DType::from_safetensors_str("F4_E2M1"), Some(DType::Fp4E2m1));
+        assert_eq!(DType::from_safetensors_str("I4"), Some(DType::I4));
+        assert_eq!(DType::from_safetensors_str("INT4"), Some(DType::I4));
+        assert_eq!(DType::from_safetensors_str("U4"), Some(DType::U4));
+        assert_eq!(DType::from_safetensors_str("UINT4"), Some(DType::U4));
+
+        // 3. Manifest Rule 1 + Rule 8 native sub-byte FP4/I4 validation without U8 bypass
+        let fp4_json = r#"{
+          "schema_version": "edge-1",
+          "model": "test-fp4-native",
+          "arenas": { "vram": { "tier": "vram_static" } },
+          "buffers": {
+            "w_fp4": { "arena": "vram", "dtype": "fp4e2m1", "shape": [4, 8], "kind": "weight", "bind": ["w.fp4"] },
+            "w_i4":  { "arena": "vram", "dtype": "i4",      "shape": [4, 4], "kind": "weight",
+                       "bind": [{ "tensor": "w.i4", "rows": [0, 4], "cols": [0, 4] }] },
+            "out":   { "arena": "vram", "dtype": "bf16",    "shape": [4],    "kind": "output" }
+          },
+          "modules": {
+            "g": { "target": "cubin", "source": "g.cubin", "sha256": "0000000000000000000000000000000000000000000000000000000000000000" }
+          },
+          "ops": {
+            "k": {
+              "params": ["in buffer<fp4e2m1>@vram", "in buffer<i4>@vram", "out buffer<bf16>@vram"],
+              "impl": { "launches": [{ "module": "g", "entry": "k", "grid": [1, 1, 1], "block": [32, 1, 1] }] }
+            }
+          },
+          "programs": {
+            "decode": {
+              "step": { "max_seqs": 1, "tokens_per_seq": 1 },
+              "calls": [{ "op": "k", "args": [{ "buf": "w_fp4" }, { "buf": "w_i4" }, { "buf": "out" }] }]
+            }
+          }
+        }"#;
+        let m_fp4 = Manifest::from_json_str(fp4_json).expect("parse fp4 manifest");
+        let v_fp4 = verify(&m_fp4, None).expect("valid fp4/i4 manifest must pass");
+        let lay_fp4 = compute_layout(&v_fp4, None).expect("layout fp4");
+        assert_eq!(lay_fp4.buffers["w_fp4"].bytes, 16);
+        assert_eq!(lay_fp4.buffers["w_i4"].bytes, 8);
+
+        // Odd inner dimension rejected in Rule 1
+        let mut m_odd = m_fp4.clone();
+        m_odd.buffers.get_mut("w_fp4").unwrap().shape = vec![Dim::Const(4), Dim::Const(7)];
+        let err_odd = verify(&m_odd, None).expect_err("odd inner dim on fp4e2m1 must fail Rule 1");
+        assert!(err_odd.has_code("E01_BUFFER_SIZE"), "got: {err_odd}");
+
+        // Rule 8 native sub-byte safetensors header verification
+        let dir = make_temp_dir("sub_byte_st");
+        let st_hdr = br#"{"w.fp4":{"dtype":"FP4_E2M1","shape":[4,8],"data_offsets":[0,16]},"w.i4":{"dtype":"I4","shape":[4,8],"data_offsets":[16,32]}}"#;
+        let mut f = fs::File::create(dir.join("model.safetensors")).unwrap();
+        f.write_all(&(st_hdr.len() as u64).to_le_bytes()).unwrap();
+        f.write_all(st_hdr).unwrap();
+        f.write_all(&[0u8; 32]).unwrap();
+        verify_artifacts(&v_fp4, None, Some(&dir)).expect("native FP4_E2M1 and I4 safetensors must pass Rule 8");
+
+        // Negative: FP4_E2M1 bound into U8 buffer MUST fail closed (no U8 bypass)
+        let mut m_u8 = m_fp4.clone();
+        m_u8.buffers.get_mut("w_fp4").unwrap().dtype = DType::U8;
+        m_u8.buffers.get_mut("w_fp4").unwrap().shape = vec![Dim::Const(4), Dim::Const(4)];
+        m_u8.ops.get_mut("k").unwrap().params[0] = "in buffer<u8>@vram".parse().unwrap();
+        let v_u8 = verify(&m_u8, None).unwrap();
+        let err_u8 = verify_artifacts(&v_u8, None, Some(&dir)).expect_err("FP4_E2M1 bound to u8 must fail Rule 8");
+        assert!(err_u8.has_code("E08_TENSOR_DTYPE"), "got: {err_u8}");
+
+        // Negative: odd column slice on I4 segment fails E08_TENSOR_SLICE
+        let mut m_odd_col = m_fp4.clone();
+        m_odd_col.buffers.get_mut("w_i4").unwrap().bind = vec![BindEntry::Segment(BindSegment {
+            tensor: "w.i4".into(),
+            rows: Some([0, 4]),
+            cols: Some([1, 5]),
+            interleave: None,
+        })];
+        let v_odd_col = verify(&m_odd_col, None).unwrap();
+        let err_col = verify_artifacts(&v_odd_col, None, Some(&dir)).expect_err("odd col slice on I4 must fail");
+        assert!(err_col.has_code("E08_TENSOR_SLICE"), "got: {err_col}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zero_leak_vlm_fills_var_roles_and_transient_vmm_states() {
+        let vlm_json = r#"{
+          "schema_version": "edge-1",
+          "model": "test-vlm-zero-leak",
+          "chat": {
+            "tool_parser": "json_array",
+            "media_placeholder_token": "<|vision_pad|>"
+          },
+          "arenas": {
+            "vram":    { "tier": "vram_static" },
+            "elastic": { "tier": "vram_vmm", "chunk_mib": 64, "min_mib": 0 }
+          },
+          "vars": {
+            "tokens":  { "max": 64, "role": "total_tokens", "graph_mode": "dynamic" },
+            "n_media": { "max": 4,  "role": "num_media",    "graph_mode": "dynamic" },
+            "m_toks":  { "max": 32, "role": "media_tokens", "graph_mode": "dynamic" }
+          },
+          "states": {
+            "vision_ws": {
+              "arena": "elastic",
+              "kind": "byte_pool",
+              "min_bytes": 0,
+              "max_bytes": 134217728
+            },
+            "vision_kv": {
+              "arena": "elastic",
+              "kind": "paged_tokens",
+              "bytes_per_token": 1024,
+              "page_tokens": 16,
+              "min_pages": 0,
+              "max_pages": 64
+            }
+          },
+          "buffers": {
+            "tok":    { "arena": "vram", "dtype": "i64",  "shape": ["tokens"],     "kind": "input",     "fill": "input_tokens" },
+            "pixels": { "arena": "vram", "dtype": "bf16", "shape": ["m_toks", 64], "kind": "input",     "fill": "media_pixels" },
+            "grid":   { "arena": "vram", "dtype": "i32",  "shape": ["n_media", 3], "kind": "input",     "fill": "media_grid" },
+            "embeds": { "arena": "vram", "dtype": "bf16", "shape": ["m_toks", 64], "kind": "workspace", "fill": "media_embeds" },
+            "mask":   { "arena": "vram", "dtype": "u8",   "shape": ["tokens"],     "kind": "input",     "fill": "media_mask" },
+            "logits": { "arena": "vram", "dtype": "f32",  "shape": [1, 128],       "kind": "output",    "fill": "logits" }
+          },
+          "modules": {
+            "g": { "target": "cubin", "source": "vlm.cubin", "sha256": "0000000000000000000000000000000000000000000000000000000000000000" }
+          },
+          "ops": {
+            "vit": {
+              "params": ["in buffer<bf16>@vram", "in buffer<i32>@vram", "inout state@elastic", "inout state@elastic", "out buffer<bf16>@vram"],
+              "impl": { "launches": [{ "module": "g", "entry": "vit_k", "grid": [1, 1, 1], "block": [32, 1, 1] }] }
+            },
+            "lm_prefill": {
+              "params": ["in buffer<i64>@vram", "in buffer<bf16>@vram", "in buffer<u8>@vram", "out buffer<f32>@vram"],
+              "impl": { "launches": [{ "module": "g", "entry": "lm_k", "grid": [1, 1, 1], "block": [32, 1, 1] }] }
+            }
+          },
+          "programs": {
+            "encode_vision": {
+              "role": "encode_vision",
+              "transient_vmm_states": ["vision_ws", "vision_kv"],
+              "calls": [{
+                "op": "vit",
+                "args": [
+                  { "buf": "pixels" }, { "buf": "grid" }, { "state": "vision_ws" }, { "state": "vision_kv" }, { "buf": "embeds" }
+                ]
+              }]
+            },
+            "prefill": {
+              "step": { "max_seqs": 1, "tokens_per_seq": "var" },
+              "calls": [{
+                "op": "lm_prefill",
+                "args": [{ "buf": "tok" }, { "buf": "embeds" }, { "buf": "mask" }, { "buf": "logits" }]
+              }]
+            }
+          }
+        }"#;
+        let m = Manifest::from_json_str(vlm_json).expect("parse VLM manifest");
+        let verified = verify(&m, None).expect("valid VLM manifest must pass");
+        let proto = Protocol::check(&verified).expect("VLM protocol check");
+        assert_eq!(proto.encode_vision_program(), Some("encode_vision"));
+        assert_eq!(proto.num_media.as_ref().map(|v| (v.name.as_str(), v.max)), Some(("n_media", 4)));
+        assert_eq!(proto.media_tokens.as_ref().map(|v| (v.name.as_str(), v.max)), Some(("m_toks", 32)));
+        assert_eq!(proto.transient_vmm_states, vec!["vision_kv".to_string(), "vision_ws".to_string()]);
+        assert_eq!(proto.transient_vmm_states_for("encode_vision"), &["vision_ws", "vision_kv"]);
+        let vkv = proto.state_info("vision_kv").unwrap();
+        assert_eq!(vkv.min_bytes_resolved, 0);
+        assert_eq!(vkv.initial_bytes_resolved, 0);
+        assert_eq!(vkv.max_reserved_bytes_resolved, Some(64 * 16 * 1024));
+
+        // Negative: transient VMM state with min_bytes > 0 or in VramStatic must fail
+        let mut m_bad_min = m.clone();
+        if let StateSpec::BytePool { ref mut min_bytes, .. } = m_bad_min.states.get_mut("vision_ws").unwrap() {
+            *min_bytes = 65536;
+        }
+        let err_min = verify(&m_bad_min, None).expect_err("transient BytePool with min_bytes > 0 must fail");
+        assert!(err_min.has_code("E01_TRANSIENT_VMM_STATE"), "got: {err_min}");
+
+        let mut m_static = m.clone();
+        if let StateSpec::BytePool { ref mut arena, .. } = m_static.states.get_mut("vision_ws").unwrap() {
+            *arena = "vram".into();
+        }
+        let err_st = verify(&m_static, None).expect_err("transient state in vram_static must fail");
+        assert!(err_st.has_code("E01_TRANSIENT_VMM_STATE"), "got: {err_st}");
+
+        // Negative: float dtype on MediaGrid / MediaMask fails E01_FILL_DTYPE
+        let mut m_dt = m.clone();
+        m_dt.buffers.get_mut("grid").unwrap().dtype = DType::F32;
+        m_dt.buffers.get_mut("mask").unwrap().dtype = DType::Bf16;
+        let err_dt = verify(&m_dt, None).expect_err("float MediaGrid/MediaMask must fail");
+        assert!(err_dt.errors.iter().filter(|d| d.code == "E01_FILL_DTYPE").count() >= 2, "got: {err_dt}");
+    }
+
+    #[test]
+    fn multi_gpu_device_isolation_peer_copy_arch_sources_uma_and_machine_config() {
+        let dir = make_temp_dir("multi_gpu_arch");
+        let base_bytes = b"\x7fELFbase_cubin_payload";
+        let sm89_bytes = b"\x7fELFsm89_cubin_payload";
+        let sm120_bytes = b"\x7fELFsm120_cubin_payload";
+        fs::write(dir.join("gpu.cubin"), base_bytes).unwrap();
+        fs::write(dir.join("gpu_sm89.cubin"), sm89_bytes).unwrap();
+        fs::write(dir.join("gpu_sm120.cubin"), sm120_bytes).unwrap();
+        let sha_base = sha256_hex(base_bytes);
+        let sha_89 = sha256_hex(sm89_bytes);
+        let sha_120 = sha256_hex(sm120_bytes);
+
+        let mgpu_json = format!(
+            r#"{{
+          "schema_version": "edge-1",
+          "model": "test-multi-gpu-uma",
+          "arenas": {{
+            "vram0":    {{ "tier": "vram_static", "device": 0, "uma_fold": true }},
+            "vram1":    {{ "tier": "vram_vmm",    "device": 1, "chunk_mib": 64, "min_mib": 64 }},
+            "ram_pool": {{ "tier": "host_pinned", "numa": "gpu_local", "uma_fold": true }},
+            "mailbox":  {{ "tier": "host_mapped", "numa": "gpu_local", "coherent": true, "uma_fold": true }}
+          }},
+          "states": {{
+            "s1": {{ "arena": "vram1", "kind": "byte_pool", "min_bytes": 65536 }}
+          }},
+          "buffers": {{
+            "x0":   {{ "arena": "vram0",    "dtype": "f32", "shape": [64], "kind": "input" }},
+            "h0":   {{ "arena": "vram0",    "dtype": "f32", "shape": [64], "kind": "workspace" }},
+            "h1":   {{ "arena": "vram1",    "dtype": "f32", "shape": [64], "kind": "workspace" }},
+            "y1":   {{ "arena": "vram1",    "dtype": "f32", "shape": [64], "kind": "output" }},
+            "ramw": {{ "arena": "ram_pool", "dtype": "f32", "shape": [64], "kind": "weight", "bind": ["w"] }},
+            "mb":   {{ "arena": "mailbox",  "dtype": "u32", "shape": [1],  "align": 64, "kind": "workspace" }}
+          }},
+          "modules": {{
+            "gpu_m": {{
+              "target": "cubin",
+              "source": "gpu.cubin",
+              "sha256": "{sha_base}",
+              "arch_sources": {{
+                "sm_89":  {{ "source": "gpu_sm89.cubin",  "sha256": "{sha_89}" }},
+                "sm_120": {{ "source": "gpu_sm120.cubin", "sha256": "{sha_120}" }}
+              }}
+            }}
+          }},
+          "ops": {{
+            "run_dev0": {{
+              "params": ["in buffer<f32>@vram0", "in buffer<f32>@ram_pool", "out buffer<f32>@vram0", "out buffer<u32>@mailbox"],
+              "impl": {{ "launches": [{{ "module": "gpu_m", "entry": "dev0_k", "grid": [1, 1, 1], "block": [32, 1, 1] }}] }}
+            }},
+            "peer_xfer": {{
+              "params": ["in buffer<f32>@vram0", "out buffer<f32>@vram1", "u64"],
+              "impl": {{ "launches": [{{ "entry": "extern:peer_copy" }}] }}
+            }},
+            "run_dev1": {{
+              "params": ["in buffer<f32>@vram1", "inout state@vram1", "out buffer<f32>@vram1"],
+              "impl": {{ "launches": [{{ "module": "gpu_m", "entry": "dev1_k", "grid": [1, 1, 1], "block": [32, 1, 1] }}] }}
+            }}
+          }},
+          "programs": {{
+            "decode": {{
+              "step": {{ "max_seqs": 1, "tokens_per_seq": 1 }},
+              "calls": [
+                {{ "label": "d0",   "op": "run_dev0",  "lane": 0, "args": [{{ "buf": "x0" }}, {{ "buf": "ramw" }}, {{ "buf": "h0" }}, {{ "buf": "mb" }}] }},
+                {{ "label": "p2p",  "op": "peer_xfer", "lane": 0, "args": [{{ "buf": "h0" }}, {{ "buf": "h1" }}, {{ "u64": 256 }}] }},
+                {{ "label": "d1",   "op": "run_dev1",  "lane": 1, "after": [1], "args": [{{ "buf": "h1" }}, {{ "state": "s1" }}, {{ "buf": "y1" }}] }}
+              ]
+            }}
+          }}
+        }}"#
+        );
+        let m = Manifest::from_json_str(&mgpu_json).expect("parse multi-GPU manifest");
+        let verified = verify(&m, None).expect("valid multi-GPU manifest must pass");
+        let proto = Protocol::check(&verified).expect("multi-GPU protocol check");
+        assert_eq!(proto.devices, BTreeSet::from([0u32, 1u32]));
+        assert_eq!(m.arenas["vram0"].device(), Some(0));
+        assert_eq!(m.arenas["vram1"].device(), Some(1));
+        assert_eq!(m.arenas["ram_pool"].device(), None);
+        assert!(m.arenas["vram0"].uma_fold());
+        assert!(m.arenas["ram_pool"].uma_fold());
+        assert!(m.arenas["mailbox"].uma_fold());
+        assert!(!m.arenas["vram1"].uma_fold());
+        assert_eq!(m.modules["gpu_m"].resolve_for_arch(Some("sm_120")), ("gpu_sm120.cubin", sha_120.as_str()));
+        assert_eq!(m.modules["gpu_m"].resolve_for_arch(Some("sm_90")), ("gpu.cubin", sha_base.as_str()));
+
+        let lay = compute_layout(&verified, None).expect("multi-GPU layout");
+        assert_eq!(lay.arenas["vram0"].device, Some(0));
+        assert!(lay.arenas["vram0"].uma_fold);
+        assert_eq!(lay.arenas["vram1"].device, Some(1));
+
+        // Rule 8 validates primary + all arch_sources
+        verify_artifacts(&verified, Some(&dir), None).expect("valid arch_sources must pass Rule 8");
+
+        // Negative: tampered arch_sources SHA-256 fails Rule 8
+        let mut m_bad_sha = m.clone();
+        m_bad_sha.modules.get_mut("gpu_m").unwrap().arch_sources.get_mut("sm_120").unwrap().sha256 = "f".repeat(64);
+        let v_bad_sha = verify(&m_bad_sha, None).unwrap();
+        let err_sha = verify_artifacts(&v_bad_sha, Some(&dir), None).expect_err("bad arch sha256 must fail Rule 8");
+        assert!(err_sha.has_code("E08_MODULE_SHA256_MISMATCH"), "got: {err_sha}");
+
+        // Negative: GPU .cubin mixing device 0 and device 1 -> E02_DEVICE_MISMATCH
+        let mut m_cross = m.clone();
+        m_cross.ops.get_mut("run_dev1").unwrap().params[0] = "in buffer<f32>@vram0".parse().unwrap();
+        m_cross.programs.get_mut("decode").unwrap().calls[2].args[0] = CallArg::Buf { buf: "h0".into(), offset: 0 };
+        let err_cross = verify(&m_cross, None).expect_err("single GPU launch across device 0 and 1 must fail");
+        assert!(err_cross.has_code("E02_DEVICE_MISMATCH"), "got: {err_cross}");
+
+        // Negative: extern:dma_gather_2d across device 0 and device 1 -> E02_DEVICE_MISMATCH
+        let mut m_dma = m.clone();
+        m_dma.ops.get_mut("peer_xfer").unwrap().implementation.launches = vec![Launch::Builtin(BuiltinLaunch {
+            entry: "extern:dma_gather_2d".into(),
+            params: None,
+            when: None,
+            algo: None,
+            args: None,
+        })];
+        let err_dma = verify(&m_dma, None).expect_err("dma_gather_2d across devices must fail");
+        assert!(err_dma.has_code("E02_DEVICE_MISMATCH"), "got: {err_dma}");
+
+        // Negative: extern:peer_copy on same device (0 -> 0) -> E02_DEVICE_MISMATCH
+        let mut m_same = m.clone();
+        m_same.ops.get_mut("peer_xfer").unwrap().params[1] = "out buffer<f32>@vram0".parse().unwrap();
+        m_same.programs.get_mut("decode").unwrap().calls[1].args[1] = CallArg::Buf { buf: "h0".into(), offset: 0 };
+        let err_same = verify(&m_same, None).expect_err("peer_copy with src_device == dst_device must fail");
+        assert!(err_same.has_code("E02_DEVICE_MISMATCH"), "got: {err_same}");
+
+        // Negative: extern:peer_copy targeting HostPinned -> E02_ARENA_ISOLATION
+        let mut m_host_p2p = m.clone();
+        m_host_p2p.ops.get_mut("peer_xfer").unwrap().params[0] = "in buffer<f32>@ram_pool".parse().unwrap();
+        m_host_p2p.programs.get_mut("decode").unwrap().calls[1].args[0] =
+            CallArg::Buf { buf: "ramw".into(), offset: 0 };
+        let err_hp = verify(&m_host_p2p, None).expect_err("peer_copy from host_pinned must fail");
+        assert!(err_hp.has_code("E02_ARENA_ISOLATION"), "got: {err_hp}");
+
+        // Negative: Rule 6 catches race when lane 1 reads peer_copy dst without `after`
+        let mut m_race = m.clone();
+        m_race.programs.get_mut("decode").unwrap().calls[2].after.clear();
+        let err_race = verify(&m_race, None).expect_err("unsynchronized peer_copy -> lane 1 read must race");
+        assert!(err_race.has_code("E06_LANE_RACE"), "got: {err_race}");
+
+        // MachineConfig multi-GPU + UMA TOML round-trip
+        let multi_machine_toml = r#"
+schema_version = 1
+
+[gpu]
+index = 0
+name = "Unified SoC GPU 0"
+sm = "sm_121"
+vram_mib = 122880
+pcie_gen = 5
+pcie_lanes = 16
+numa_node = 0
+supports_memop_u64 = true
+supports_vmm = true
+supports_tma = true
+supports_pdl = true
+integrated = true
+
+[host]
+total_ram_mib = 131072
+available_ram_mib = 98304
+pinned_limit_mib = 98304
+numa_nodes = 1
+gpu_local_cores = [0, 1, 2, 3]
+isa = "sve2"
+ram_budget_mib = 0
+
+[bandwidth]
+vram_gbps = 273.0
+dram_gpu_local_gbps = 273.0
+dram_all_numa_gbps = 273.0
+pcie_h2d_solo_gbps = 273.0
+pcie_h2d_overlap_gbps = 273.0
+cpu_moe_overlap_gbps = 180.0
+nvme_odirect_read_gbps = 7.0
+nvme_odirect_write_gbps = 5.5
+
+[[gpus]]
+index = 0
+name = "Unified SoC GPU 0"
+sm = "sm_121"
+vram_mib = 122880
+pcie_gen = 5
+pcie_lanes = 16
+numa_node = 0
+supports_memop_u64 = true
+supports_vmm = true
+supports_tma = true
+supports_pdl = true
+integrated = true
+
+[[gpus]]
+index = 1
+name = "Discrete Peer GPU 1"
+sm = "sm_89"
+vram_mib = 24576
+pcie_gen = 4
+pcie_lanes = 16
+numa_node = 0
+supports_memop_u64 = true
+supports_vmm = true
+supports_tma = false
+supports_pdl = false
+integrated = false
+
+[[p2p_links]]
+src_device = 0
+dst_device = 1
+p2p_accessible = true
+bandwidth_gbps = 28.5
+"#;
+        let mach = MachineConfig::from_toml_str(multi_machine_toml).expect("parse multi-GPU UMA machine.toml");
+        assert!(mach.is_uma());
+        assert_eq!(mach.host.available_ram_mib, 98304);
+        assert_eq!(mach.gpus.len(), 2);
+        assert_eq!(mach.gpu_by_index(1).unwrap().sm, "sm_89");
+        assert_eq!(mach.p2p_links.len(), 1);
+        assert!(mach.p2p_links[0].p2p_accessible);
+        let rt = mach.to_toml_string().expect("serialize multi-GPU machine.toml");
+        assert_eq!(mach, MachineConfig::from_toml_str(&rt).expect("reparse multi-GPU machine.toml"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

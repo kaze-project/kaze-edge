@@ -1,5 +1,22 @@
 {
   "$defs": {
+    "ArchModuleSource": {
+      "additionalProperties": false,
+      "description": "Per-architecture SHA-256 pinned compiled binary override inside [`ModuleSpec::arch_sources`].",
+      "properties": {
+        "sha256": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "source",
+        "sha256"
+      ],
+      "type": "object"
+    },
     "Arena": {
       "description": "Physical memory domain declaration (internally tagged by `\"tier\"`).",
       "oneOf": [
@@ -7,9 +24,17 @@
           "additionalProperties": false,
           "description": "Fixed GPU VRAM allocation.",
           "properties": {
+            "device": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
             "tier": {
               "const": "vram_static",
               "type": "string"
+            },
+            "uma_fold": {
+              "type": "boolean"
             }
           },
           "required": [
@@ -27,6 +52,11 @@
               "minimum": 0,
               "type": "integer"
             },
+            "device": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
             "min_mib": {
               "default": 0,
               "format": "uint64",
@@ -36,6 +66,9 @@
             "tier": {
               "const": "vram_vmm",
               "type": "string"
+            },
+            "uma_fold": {
+              "type": "boolean"
             }
           },
           "required": [
@@ -63,6 +96,9 @@
               "const": "host_pinned",
               "type": "string"
             },
+            "uma_fold": {
+              "type": "boolean"
+            },
             "wddm_fallback": {
               "$ref": "#/$defs/WddmFallback",
               "default": "staging"
@@ -88,6 +124,9 @@
             "tier": {
               "const": "host_mapped",
               "type": "string"
+            },
+            "uma_fold": {
+              "type": "boolean"
             }
           },
           "required": [
@@ -649,8 +688,29 @@
     },
     "ChatConfig": {
       "additionalProperties": false,
-      "description": "Declarative frontend parser selection (opaque to runtime executor).",
+      "description": "Declarative frontend parser selection and wire-grammar delimiters (opaque to runtime executor).",
       "properties": {
+        "media_placeholder_token": {
+          "description": "Optional token string marking multimodal media spans in rendered chat prompts.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reasoning_close": {
+          "description": "Optional closing delimiter for reasoning blocks (e.g. `\"</think>\"`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reasoning_open": {
+          "description": "Optional opening delimiter for reasoning blocks (e.g. `\"<think>\"`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "reasoning_parser": {
           "anyOf": [
             {
@@ -669,6 +729,20 @@
             "null"
           ]
         },
+        "tool_close": {
+          "description": "Optional closing delimiter for tool-call blocks (e.g. `\"</tool_call>\"`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tool_open": {
+          "description": "Optional opening delimiter for tool-call blocks (e.g. `\"<tool_call>\"`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "tool_parser": {
           "anyOf": [
             {
@@ -678,7 +752,7 @@
               "type": "null"
             }
           ],
-          "description": "Tool-call parser identifier (`\"none\"`, `\"qwen3_coder\"`, `\"hermes\"`, `\"auto\"`)."
+          "description": "Structural tool-call wire grammar (`\"none\"`, `\"xml_function\"`, `\"json_tag\"`, `\"json_array\"`, `\"auto\"`)."
         }
       },
       "type": "object"
@@ -709,6 +783,9 @@
         "fp8e4m3",
         "fp8e5m2",
         "fp8e8m0",
+        "fp4e2m1",
+        "i4",
+        "u4",
         "i8",
         "u8",
         "i32",
@@ -1036,6 +1113,41 @@
         {
           "const": "cache_slot_owner",
           "description": "Persistent `carry` cache slot-owner table inspected for cache eviction / preservation tests.",
+          "type": "string"
+        },
+        {
+          "const": "page_table",
+          "description": "Per-sequence physical KV page table (`[num_seqs]` or `[num_seqs, max_pages_per_seq]`).",
+          "type": "string"
+        },
+        {
+          "const": "line_table",
+          "description": "Per-sequence recurrent state line table (`[num_seqs]`).",
+          "type": "string"
+        },
+        {
+          "const": "token_to_seq",
+          "description": "Per-token sequence index map for ragged multi-sequence batches (`[total_tokens]`).",
+          "type": "string"
+        },
+        {
+          "const": "media_pixels",
+          "description": "Raw or preprocessed multimodal pixel tensor input for vision encoding.",
+          "type": "string"
+        },
+        {
+          "const": "media_grid",
+          "description": "Multimodal spatial/temporal grid descriptor per media item (e.g. `[num_media, 3]`).",
+          "type": "string"
+        },
+        {
+          "const": "media_embeds",
+          "description": "Encoded multimodal embedding tensor written by `encode_vision` and consumed by `prefill`.",
+          "type": "string"
+        },
+        {
+          "const": "media_mask",
+          "description": "Per-token multimodal placeholder mask (`[total_tokens]`, `0` = text, non-zero = media).",
           "type": "string"
         }
       ]
@@ -1423,6 +1535,13 @@
       "additionalProperties": false,
       "description": "SHA-256 pinned compiled module declaration.",
       "properties": {
+        "arch_sources": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ArchModuleSource"
+          },
+          "description": "Optional per-architecture binary overrides (e.g. keyed by `\"sm_89\"`, `\"sm_120\"`, `\"avx512_vnni\"`).",
+          "type": "object"
+        },
         "sha256": {
           "type": "string"
         },
@@ -1933,7 +2052,7 @@
     },
     "ParamType": {
       "description": "Typed parameter: scalar (`i32`|`u32`|`i64`|`u64`|`f32`|`u8`|`i8`), `bytes<N>`, or `(in|out|inout) (buffer<dtype>|state)[@arena_or_tier]`",
-      "pattern": "^(i32|u32|i64|u64|f32|u8|i8|bytes<[1-9][0-9]*>|(in|out|inout) (buffer<(bf16|f16|f32|fp8e4m3|fp8e5m2|fp8e8m0|i8|u8|i32|u32|i64|u64)>|state)(@[A-Za-z0-9_-]+)?)$",
+      "pattern": "^(i32|u32|i64|u64|f32|u8|i8|bytes<[1-9][0-9]*>|(in|out|inout) (buffer<(bf16|f16|f32|fp8e4m3|fp8e5m2|fp8e8m0|fp4e2m1|i4|u4|i8|u8|i32|u32|i64|u64)>|state)(@[A-Za-z0-9_-]+)?)$",
       "type": "string"
     },
     "PinStrategy": {
@@ -1997,6 +2116,13 @@
               "type": "null"
             }
           ]
+        },
+        "transient_vmm_states": {
+          "description": "Elastic `vram_vmm` states borrowed transiently for this program and shrunk back to 0 afterwards.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -2132,6 +2258,26 @@
               "const": "paged_tokens",
               "type": "string"
             },
+            "max_pages": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Expr"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "min_pages": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Expr"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "page_tokens": {
               "format": "uint64",
               "minimum": 0,
@@ -2186,9 +2332,29 @@
               "minimum": 0,
               "type": "integer"
             },
+            "initial_seqs": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Expr"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "kind": {
               "const": "per_seq",
               "type": "string"
+            },
+            "max_seqs": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Expr"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "spill_arena": {
               "type": [
@@ -2380,11 +2546,12 @@
       "description": "Per-sequence token count accepted by a serving `step` program."
     },
     "ToolParser": {
-      "description": "Closed set of declarative tool-call output parsers.",
+      "description": "Closed set of declarative structural tool-call wire grammars.",
       "enum": [
         "none",
-        "qwen3_coder",
-        "hermes",
+        "xml_function",
+        "json_tag",
+        "json_array",
         "auto"
       ],
       "type": "string"
@@ -2405,6 +2572,16 @@
         {
           "const": "max_context",
           "description": "Maximum history KV length across sequences in this call.",
+          "type": "string"
+        },
+        {
+          "const": "num_media",
+          "description": "Number of multimodal media items encoded in this call.",
+          "type": "string"
+        },
+        {
+          "const": "media_tokens",
+          "description": "Total multimodal token rows produced or consumed in this call.",
           "type": "string"
         }
       ]
@@ -2593,6 +2770,17 @@
             "type": "string"
           },
           "type": "array"
+        },
+        "scratch_bytes": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional per-worker thread scratch buffer size in bytes (`4096 <= scratch_bytes <= 64 MiB`)."
         },
         "signal": {
           "$ref": "#/$defs/WorkerSignal"

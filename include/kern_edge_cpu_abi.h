@@ -37,12 +37,21 @@ typedef struct KernCpuCtx {
 
     // Returns a 64B-aligned per-worker L1/L2-hot scratch buffer (e.g. for activation quant or partial sums).
     void* (*thread_scratch)(void* pool_handle, uint32_t worker_idx, size_t* out_bytes);
+
+    // Returns the OS NUMA node ID bound to `worker_idx` (useful when `numa_tp` spans multiple sockets).
+    uint32_t (*worker_numa_node)(void* pool_handle, uint32_t worker_idx);
+
+    // Static contiguous work partitioning restricted to worker threads pinned to `numa_node`.
+    void (*parallel_for_numa)(void* pool_handle, uint32_t numa_node, uint32_t total_chunks, kern_cpu_task_fn_t fn,
+                              void* user_ctx);
 } KernCpuCtx;
 
 #if defined(__cplusplus)
-static_assert(sizeof(KernCpuCtx) == 96, "KernCpuCtx ABI v1 size must be 96 bytes");
+static_assert(sizeof(KernCpuCtx) == 112, "KernCpuCtx ABI v1 size must be 112 bytes");
+static_assert(offsetof(KernCpuCtx, worker_numa_node) == 96, "KernCpuCtx::worker_numa_node must sit at offset 96");
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(KernCpuCtx) == 96, "KernCpuCtx ABI v1 size must be 96 bytes");
+_Static_assert(sizeof(KernCpuCtx) == 112, "KernCpuCtx ABI v1 size must be 112 bytes");
+_Static_assert(offsetof(KernCpuCtx, worker_numa_node) == 96, "KernCpuCtx::worker_numa_node must sit at offset 96");
 #endif
 
 // Standard CPU kernel entry signature:

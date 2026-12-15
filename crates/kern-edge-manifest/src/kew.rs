@@ -5,7 +5,9 @@
 
 use crate::expr::{ConstValue, Dim};
 use crate::sha256::{sha256_hex, Sha256};
-use crate::types::{BindEntry, BufferKind, DType, Manifest, ModuleTarget, OpSpec, ProgramSpec, WorkerSpec};
+use crate::types::{
+    ArchModuleSource, BindEntry, BufferKind, DType, Manifest, ModuleTarget, OpSpec, ProgramSpec, WorkerSpec,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -105,6 +107,8 @@ struct KewBufferFingerprint<'a> {
 struct KewDeriveModuleFingerprint<'a> {
     target: ModuleTarget,
     sha256: &'a str,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    arch_sources: &'a BTreeMap<String, ArchModuleSource>,
 }
 
 #[derive(Serialize)]
@@ -223,7 +227,11 @@ fn collect_op_and_modules<'a>(
                 if let Some(mspec) = manifest.modules.get(mname) {
                     derive_modules.insert(
                         mname,
-                        KewDeriveModuleFingerprint { target: mspec.target, sha256: mspec.sha256.as_str() },
+                        KewDeriveModuleFingerprint {
+                            target: mspec.target,
+                            sha256: mspec.sha256.as_str(),
+                            arch_sources: &mspec.arch_sources,
+                        },
                     );
                 }
             }

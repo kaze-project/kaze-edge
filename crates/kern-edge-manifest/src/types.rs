@@ -14,13 +14,14 @@ use std::str::FromStr;
 /// Frozen schema version string for Edge v1 manifests.
 pub const SCHEMA_VERSION: &str = "edge-1";
 
-/// Closed set of declarative tool-call output parsers.
+/// Closed set of declarative structural tool-call wire grammars.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolParser {
     None,
-    Qwen3Coder,
-    Hermes,
+    XmlFunction,
+    JsonTag,
+    JsonArray,
     Auto,
 }
 
@@ -28,8 +29,9 @@ impl ToolParser {
     pub const fn as_str(self) -> &'static str {
         match self {
             ToolParser::None => "none",
-            ToolParser::Qwen3Coder => "qwen3_coder",
-            ToolParser::Hermes => "hermes",
+            ToolParser::XmlFunction => "xml_function",
+            ToolParser::JsonTag => "json_tag",
+            ToolParser::JsonArray => "json_array",
             ToolParser::Auto => "auto",
         }
     }
@@ -47,10 +49,13 @@ impl FromStr for ToolParser {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "none" => Ok(ToolParser::None),
-            "qwen3_coder" => Ok(ToolParser::Qwen3Coder),
-            "hermes" => Ok(ToolParser::Hermes),
+            "xml_function" => Ok(ToolParser::XmlFunction),
+            "json_tag" => Ok(ToolParser::JsonTag),
+            "json_array" => Ok(ToolParser::JsonArray),
             "auto" => Ok(ToolParser::Auto),
-            other => Err(format!("unknown tool_parser `{other}` (expected none|qwen3_coder|hermes|auto)")),
+            other => {
+                Err(format!("unknown tool_parser `{other}` (expected none|xml_function|json_tag|json_array|auto)"))
+            }
         }
     }
 }
@@ -93,11 +98,11 @@ impl FromStr for ReasoningParser {
     }
 }
 
-/// Declarative frontend parser selection (opaque to runtime executor).
+/// Declarative frontend parser selection and wire-grammar delimiters (opaque to runtime executor).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ChatConfig {
-    /// Tool-call parser identifier (`"none"`, `"qwen3_coder"`, `"hermes"`, `"auto"`).
+    /// Structural tool-call wire grammar (`"none"`, `"xml_function"`, `"json_tag"`, `"json_array"`, `"auto"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_parser: Option<ToolParser>,
     /// Reasoning / thinking parser identifier (`"none"`, `"think_tags"`, `"auto"`).
@@ -107,6 +112,21 @@ pub struct ChatConfig {
     /// (e.g. `"</tool_call>"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_end_token: Option<String>,
+    /// Optional opening delimiter for reasoning blocks (e.g. `"<think>"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_open: Option<String>,
+    /// Optional closing delimiter for reasoning blocks (e.g. `"</think>"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_close: Option<String>,
+    /// Optional opening delimiter for tool-call blocks (e.g. `"<tool_call>"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_open: Option<String>,
+    /// Optional closing delimiter for tool-call blocks (e.g. `"</tool_call>"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_close: Option<String>,
+    /// Optional token string marking multimodal media spans in rendered chat prompts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_placeholder_token: Option<String>,
 }
 
 /// Optional Mixture-of-Experts routing geometry used by pool scheduling and concurrency gating.
@@ -327,13 +347,22 @@ fn default_nvme_align_bytes() -> u64 {
 #[serde(tag = "tier", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Arena {
     /// Fixed GPU VRAM allocation.
-    VramStatic {},
+    VramStatic {
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        device: u32,
+        #[serde(default, skip_serializing_if = "is_false")]
+        uma_fold: bool,
+    },
     /// Elastic CUDA VMM arena with invariant virtual base address.
     VramVmm {
         #[serde(default = "default_vmm_chunk_mib")]
         chunk_mib: u64,
         #[serde(default)]
         min_mib: u64,
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        device: u32,
+        #[serde(default, skip_serializing_if = "is_false")]
+        uma_fold: bool,
     },
     /// Pinned host DRAM (`Pin-After-Fill`, NUMA affinity, `--ram-budget`).
     HostPinned {
@@ -345,6 +374,8 @@ pub enum Arena {
         wddm_fallback: WddmFallback,
         #[serde(default = "default_true")]
         respect_ram_budget: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        uma_fold: bool,
     },
     /// Coherent mapped host memory holding both `host_ptr` and `CUdeviceptr` (64B doorbells / bridges).
     HostMapped {
@@ -352,6 +383,8 @@ pub enum Arena {
         numa: NumaPolicy,
         #[serde(default = "default_true")]
         coherent: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        uma_fold: bool,
     },
     /// `O_DIRECT` NVMe storage tier accessible only to `nvme` workers.
     NvmeDirect {
@@ -366,11 +399,30 @@ impl Arena {
     /// Returns the physical tier discriminator of this arena.
     pub fn tier(&self) -> ArenaTier {
         match self {
-            Arena::VramStatic {} => ArenaTier::VramStatic,
+            Arena::VramStatic { .. } => ArenaTier::VramStatic,
             Arena::VramVmm { .. } => ArenaTier::VramVmm,
             Arena::HostPinned { .. } => ArenaTier::HostPinned,
             Arena::HostMapped { .. } => ArenaTier::HostMapped,
             Arena::NvmeDirect { .. } => ArenaTier::NvmeDirect,
+        }
+    }
+
+    /// Returns the GPU device index for VRAM arenas (`None` for host/NVMe arenas).
+    pub const fn device(&self) -> Option<u32> {
+        match self {
+            Arena::VramStatic { device, .. } | Arena::VramVmm { device, .. } => Some(*device),
+            Arena::HostPinned { .. } | Arena::HostMapped { .. } | Arena::NvmeDirect { .. } => None,
+        }
+    }
+
+    /// Returns `true` if this arena opts into zero-copy unified-memory (UMA) folding.
+    pub const fn uma_fold(&self) -> bool {
+        match self {
+            Arena::VramStatic { uma_fold, .. }
+            | Arena::VramVmm { uma_fold, .. }
+            | Arena::HostPinned { uma_fold, .. }
+            | Arena::HostMapped { uma_fold, .. } => *uma_fold,
+            Arena::NvmeDirect { .. } => false,
         }
     }
 }
@@ -389,6 +441,10 @@ pub enum VarRole {
     NumSeqs,
     /// Maximum history KV length across sequences in this call.
     MaxContext,
+    /// Number of multimodal media items encoded in this call.
+    NumMedia,
+    /// Total multimodal token rows produced or consumed in this call.
+    MediaTokens,
 }
 
 impl fmt::Display for VarRole {
@@ -397,6 +453,8 @@ impl fmt::Display for VarRole {
             VarRole::TotalTokens => "total_tokens",
             VarRole::NumSeqs => "num_seqs",
             VarRole::MaxContext => "max_context",
+            VarRole::NumMedia => "num_media",
+            VarRole::MediaTokens => "media_tokens",
         })
     }
 }
@@ -494,7 +552,11 @@ pub enum StateSpec {
         bytes_per_token: u64,
         page_tokens: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_pages: Option<Expr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         initial_pages: Option<Expr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_pages: Option<Expr>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         backing_pages: Option<Expr>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -508,6 +570,10 @@ pub enum StateSpec {
     PerSeq {
         arena: String,
         bytes_per_seq: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initial_seqs: Option<Expr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_seqs: Option<Expr>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         backing_arena: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -580,7 +646,7 @@ impl StateSpec {
 // 5. Buffers
 // ---------------------------------------------------------------------------
 
-/// All 12 supported tensor element dtypes.
+/// All 15 supported tensor element dtypes (including native packed 4-bit formats).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum DType {
     Bf16,
@@ -589,6 +655,9 @@ pub enum DType {
     Fp8E4m3,
     Fp8E5m2,
     Fp8E8m0,
+    Fp4E2m1,
+    I4,
+    U4,
     I8,
     U8,
     I32,
@@ -598,14 +667,76 @@ pub enum DType {
 }
 
 impl DType {
-    /// Element size in bytes.
-    pub const fn bytes(self) -> u64 {
+    /// Element width in bits (`4` for packed 4-bit dtypes, `8 * byte_width` for byte-addressed dtypes).
+    pub const fn bits(self) -> u64 {
         match self {
-            DType::Fp8E4m3 | DType::Fp8E5m2 | DType::Fp8E8m0 | DType::I8 | DType::U8 => 1,
-            DType::Bf16 | DType::F16 => 2,
-            DType::F32 | DType::I32 | DType::U32 => 4,
-            DType::I64 | DType::U64 => 8,
+            DType::Fp4E2m1 | DType::I4 | DType::U4 => 4,
+            DType::Fp8E4m3 | DType::Fp8E5m2 | DType::Fp8E8m0 | DType::I8 | DType::U8 => 8,
+            DType::Bf16 | DType::F16 => 16,
+            DType::F32 | DType::I32 | DType::U32 => 32,
+            DType::I64 | DType::U64 => 64,
         }
+    }
+
+    /// Number of logical elements packed per whole storage byte (`2` for 4-bit, `1` for `>= 8`-bit).
+    pub const fn packing_divisor(self) -> u64 {
+        match self {
+            DType::Fp4E2m1 | DType::I4 | DType::U4 => 2,
+            _ => 1,
+        }
+    }
+
+    /// Returns `true` if this dtype packs multiple elements per byte (`bits() < 8`).
+    pub const fn is_sub_byte(self) -> bool {
+        self.bits() < 8
+    }
+
+    /// Element size in whole bytes, or `None` for sub-byte packed dtypes (`Fp4E2m1`, `I4`, `U4`).
+    pub const fn byte_width_if_whole(self) -> Option<u64> {
+        let bits = self.bits();
+        if bits % 8 == 0 {
+            Some(bits / 8)
+        } else {
+            None
+        }
+    }
+
+    /// Computes exact packed storage bytes for `elems` logical elements, returning `None` if
+    /// `elems` is not divisible by [`Self::packing_divisor`] or byte count overflows `u64`.
+    pub const fn checked_bytes_for_elems(self, elems: u64) -> Option<u64> {
+        let div = self.packing_divisor();
+        if elems % div != 0 {
+            return None;
+        }
+        if let Some(bw) = self.byte_width_if_whole() {
+            elems.checked_mul(bw)
+        } else {
+            (elems / div).checked_mul((self.bits() * div) / 8)
+        }
+    }
+
+    /// Computes exact packed storage bytes for tensor `dims`.
+    ///
+    /// For sub-byte packed dtypes (`packing_divisor() > 1`), requires `!dims.is_empty()` and
+    /// `dims.last() % packing_divisor() == 0` so packed rows never end on half-byte boundaries.
+    pub fn checked_bytes_for_shape(self, dims: &[u64]) -> Result<u64, String> {
+        let div = self.packing_divisor();
+        if div > 1 {
+            let Some(&inner) = dims.last() else {
+                return Err(format!("sub-byte dtype `{self}` requires a non-empty shape"));
+            };
+            if inner % div != 0 {
+                return Err(format!(
+                    "sub-byte dtype `{self}` requires innermost dimension ({inner}) to be a multiple of {div}"
+                ));
+            }
+        }
+        let elems = dims
+            .iter()
+            .try_fold(1u64, |acc, &d| acc.checked_mul(d))
+            .ok_or_else(|| format!("shape {dims:?} element count overflows u64"))?;
+        self.checked_bytes_for_elems(elems)
+            .ok_or_else(|| format!("shape {dims:?} byte size overflows u64 for `{self}`"))
     }
 
     pub const fn as_str(self) -> &'static str {
@@ -616,6 +747,9 @@ impl DType {
             DType::Fp8E4m3 => "fp8e4m3",
             DType::Fp8E5m2 => "fp8e5m2",
             DType::Fp8E8m0 => "fp8e8m0",
+            DType::Fp4E2m1 => "fp4e2m1",
+            DType::I4 => "i4",
+            DType::U4 => "u4",
             DType::I8 => "i8",
             DType::U8 => "u8",
             DType::I32 => "i32",
@@ -627,10 +761,13 @@ impl DType {
 
     /// Returns `true` if this dtype is a signed or unsigned integer element type.
     pub const fn is_integer(self) -> bool {
-        matches!(self, DType::I8 | DType::U8 | DType::I32 | DType::U32 | DType::I64 | DType::U64)
+        matches!(
+            self,
+            DType::I4 | DType::U4 | DType::I8 | DType::U8 | DType::I32 | DType::U32 | DType::I64 | DType::U64
+        )
     }
 
-    /// Parses a Hugging Face `.safetensors` dtype string (e.g. `"BF16"`, `"F8_E4M3"`, `"I64"`).
+    /// Parses a Hugging Face `.safetensors` dtype string (e.g. `"BF16"`, `"F8_E4M3"`, `"FP4_E2M1"`, `"I4"`).
     pub fn from_safetensors_str(name: &str) -> Option<Self> {
         Some(match name {
             "BF16" => DType::Bf16,
@@ -639,6 +776,9 @@ impl DType {
             "F8_E4M3" => DType::Fp8E4m3,
             "F8_E5M2" => DType::Fp8E5m2,
             "F8_E8M0" => DType::Fp8E8m0,
+            "FP4_E2M1" | "F4_E2M1" => DType::Fp4E2m1,
+            "I4" | "INT4" => DType::I4,
+            "U4" | "UINT4" => DType::U4,
             "I8" => DType::I8,
             "U8" => DType::U8,
             "I32" => DType::I32,
@@ -667,6 +807,9 @@ impl FromStr for DType {
             "fp8e4m3" => Ok(DType::Fp8E4m3),
             "fp8e5m2" => Ok(DType::Fp8E5m2),
             "fp8e8m0" => Ok(DType::Fp8E8m0),
+            "fp4e2m1" => Ok(DType::Fp4E2m1),
+            "i4" => Ok(DType::I4),
+            "u4" => Ok(DType::U4),
             "i8" => Ok(DType::I8),
             "u8" => Ok(DType::U8),
             "i32" => Ok(DType::I32),
@@ -702,6 +845,7 @@ impl JsonSchema for DType {
             "enum": [
                 "bf16", "f16", "f32",
                 "fp8e4m3", "fp8e5m2", "fp8e8m0",
+                "fp4e2m1", "i4", "u4",
                 "i8", "u8", "i32", "u32", "i64", "u64"
             ]
         })
@@ -773,6 +917,20 @@ pub enum Fill {
     NgramIds,
     /// Persistent `carry` cache slot-owner table inspected for cache eviction / preservation tests.
     CacheSlotOwner,
+    /// Per-sequence physical KV page table (`[num_seqs]` or `[num_seqs, max_pages_per_seq]`).
+    PageTable,
+    /// Per-sequence recurrent state line table (`[num_seqs]`).
+    LineTable,
+    /// Per-token sequence index map for ragged multi-sequence batches (`[total_tokens]`).
+    TokenToSeq,
+    /// Raw or preprocessed multimodal pixel tensor input for vision encoding.
+    MediaPixels,
+    /// Multimodal spatial/temporal grid descriptor per media item (e.g. `[num_media, 3]`).
+    MediaGrid,
+    /// Encoded multimodal embedding tensor written by `encode_vision` and consumed by `prefill`.
+    MediaEmbeds,
+    /// Per-token multimodal placeholder mask (`[total_tokens]`, `0` = text, non-zero = media).
+    MediaMask,
 }
 
 impl Fill {
@@ -791,7 +949,7 @@ impl Fill {
         !self.is_output() && !self.is_carry()
     }
 
-    /// Required [`BufferKind`] for a buffer declaring this fill role.
+    /// Primary required [`BufferKind`] for a buffer declaring this fill role.
     pub const fn expected_buffer_kind(self) -> BufferKind {
         if self.is_output() {
             BufferKind::Output
@@ -799,6 +957,19 @@ impl Fill {
             BufferKind::Carry
         } else {
             BufferKind::Input
+        }
+    }
+
+    /// Allowed [`BufferKind`] values for a buffer declaring this fill role.
+    ///
+    /// `Fill::MediaEmbeds` bridges `encode_vision` (writer) and `prefill` (reader), so it accepts
+    /// `Output`, `Workspace`, `Carry`, or pre-staged `Input` (rejecting immutable `Weight`/`Source`).
+    pub const fn allowed_buffer_kinds(self) -> &'static [BufferKind] {
+        match self {
+            Fill::MediaEmbeds => &[BufferKind::Output, BufferKind::Workspace, BufferKind::Carry, BufferKind::Input],
+            Fill::OutputTokens | Fill::AcceptedCount | Fill::Logits => &[BufferKind::Output],
+            Fill::CacheSlotOwner => &[BufferKind::Carry],
+            _ => &[BufferKind::Input],
         }
     }
 
@@ -813,6 +984,11 @@ impl Fill {
             Fill::NgramIds => &[DType::I32, DType::I64, DType::U64],
             Fill::Logits => &[DType::F32, DType::Bf16, DType::F16],
             Fill::InputTokens | Fill::OutputTokens | Fill::CacheSlotOwner => &[DType::I32, DType::I64, DType::U32],
+            Fill::PageTable | Fill::LineTable | Fill::TokenToSeq | Fill::MediaGrid | Fill::MediaMask => {
+                &[DType::I8, DType::U8, DType::I32, DType::U32, DType::I64, DType::U64]
+            }
+            Fill::MediaPixels => &[DType::Bf16, DType::F16, DType::F32, DType::U8, DType::Fp8E4m3, DType::Fp8E5m2],
+            Fill::MediaEmbeds => &[DType::Bf16, DType::F16, DType::F32, DType::Fp8E4m3, DType::Fp8E5m2],
             _ => &[DType::I32, DType::I64],
         }
     }
@@ -837,6 +1013,13 @@ impl Fill {
             Fill::OffloadPolicy => "offload_policy",
             Fill::NgramIds => "ngram_ids",
             Fill::CacheSlotOwner => "cache_slot_owner",
+            Fill::PageTable => "page_table",
+            Fill::LineTable => "line_table",
+            Fill::TokenToSeq => "token_to_seq",
+            Fill::MediaPixels => "media_pixels",
+            Fill::MediaGrid => "media_grid",
+            Fill::MediaEmbeds => "media_embeds",
+            Fill::MediaMask => "media_mask",
         }
     }
 }
@@ -1013,6 +1196,14 @@ impl fmt::Display for ModuleTarget {
     }
 }
 
+/// Per-architecture SHA-256 pinned compiled binary override inside [`ModuleSpec::arch_sources`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ArchModuleSource {
+    pub source: String,
+    pub sha256: String,
+}
+
 /// SHA-256 pinned compiled module declaration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1020,6 +1211,22 @@ pub struct ModuleSpec {
     pub target: ModuleTarget,
     pub source: String,
     pub sha256: String,
+    /// Optional per-architecture binary overrides (e.g. keyed by `"sm_89"`, `"sm_120"`, `"avx512_vnni"`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub arch_sources: BTreeMap<String, ArchModuleSource>,
+}
+
+impl ModuleSpec {
+    /// Resolves `(source, sha256)` for `arch` when present in `arch_sources`, falling back to
+    /// the module's primary `(source, sha256)`.
+    pub fn resolve_for_arch(&self, arch: Option<&str>) -> (&str, &str) {
+        if let Some(key) = arch {
+            if let Some(override_src) = self.arch_sources.get(key) {
+                return (override_src.source.as_str(), override_src.sha256.as_str());
+            }
+        }
+        (self.source.as_str(), self.sha256.as_str())
+    }
 }
 
 /// Direction of a pointer parameter.
@@ -1219,7 +1426,7 @@ impl JsonSchema for ParamType {
     fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
         schemars::json_schema!({
             "type": "string",
-            "pattern": "^(i32|u32|i64|u64|f32|u8|i8|bytes<[1-9][0-9]*>|(in|out|inout) (buffer<(bf16|f16|f32|fp8e4m3|fp8e5m2|fp8e8m0|i8|u8|i32|u32|i64|u64)>|state)(@[A-Za-z0-9_-]+)?)$",
+            "pattern": "^(i32|u32|i64|u64|f32|u8|i8|bytes<[1-9][0-9]*>|(in|out|inout) (buffer<(bf16|f16|f32|fp8e4m3|fp8e5m2|fp8e8m0|fp4e2m1|i4|u4|i8|u8|i32|u32|i64|u64)>|state)(@[A-Za-z0-9_-]+)?)$",
             "description": "Typed parameter: scalar (`i32`|`u32`|`i64`|`u64`|`f32`|`u8`|`i8`), `bytes<N>`, or `(in|out|inout) (buffer<dtype>|state)[@arena_or_tier]`"
         })
     }
@@ -1979,6 +2186,9 @@ pub struct WorkerSpec {
     pub numa: Option<NumaPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub threads: Option<Expr>,
+    /// Optional per-worker thread scratch buffer size in bytes (`4096 <= scratch_bytes <= 64 MiB`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratch_bytes: Option<Expr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spin_budget: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2155,6 +2365,9 @@ pub struct ProgramSpec {
     pub graph: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_workers: Vec<String>,
+    /// Elastic `vram_vmm` states borrowed transiently for this program and shrunk back to 0 afterwards.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transient_vmm_states: Vec<String>,
     pub calls: Vec<Call>,
 }
 
@@ -2163,6 +2376,10 @@ fn is_false(b: &bool) -> bool {
 }
 
 fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
+fn is_zero_u32(v: &u32) -> bool {
     *v == 0
 }
 

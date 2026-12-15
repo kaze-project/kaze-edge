@@ -24,12 +24,29 @@ pub struct MachineConfig {
     /// against `manifest.calib.<name>.role` regardless of the manifest's local calib name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub calib_roles: BTreeMap<CalibRole, ConstValue>,
+    /// Optional multi-GPU inventory (`[[gpus]]`); when empty, `[gpu]` is the sole GPU device.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gpus: Vec<GpuInfo>,
+    /// Optional directed GPU-to-GPU P2P connectivity and measured bandwidth table (`[[p2p_links]]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub p2p_links: Vec<P2pLinkInfo>,
+}
+
+/// Directed GPU-to-GPU peer-to-peer link capability and measured bandwidth.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct P2pLinkInfo {
+    pub src_device: u32,
+    pub dst_device: u32,
+    pub p2p_accessible: bool,
+    pub bandwidth_gbps: f64,
 }
 
 /// GPU device properties and hardware feature flags probed during calibration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GpuInfo {
+    #[serde(default)]
     pub index: u32,
     pub name: String,
     pub sm: String,
@@ -43,6 +60,9 @@ pub struct GpuInfo {
     pub supports_vmm: bool,
     pub supports_tma: bool,
     pub supports_pdl: bool,
+    /// True on unified-memory (UMA) integrated GPUs (`CU_DEVICE_ATTRIBUTE_INTEGRATED != 0`).
+    #[serde(default)]
+    pub integrated: bool,
     /// Maximum opt-in dynamic shared memory per block in bytes (`CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_shared_mem_bytes: Option<u64>,
@@ -53,6 +73,9 @@ pub struct GpuInfo {
 #[serde(deny_unknown_fields)]
 pub struct HostInfo {
     pub total_ram_mib: u64,
+    /// Live available host RAM in MiB probed from `/proc/meminfo` (`MemAvailable`); `0` if unprobed.
+    #[serde(default)]
+    pub available_ram_mib: u64,
     pub pinned_limit_mib: u64,
     pub numa_nodes: u32,
     pub gpu_local_cores: Vec<u32>,
@@ -122,6 +145,16 @@ impl MachineConfig {
     /// Serializes this machine configuration to pretty-printed TOML.
     pub fn to_toml_string(&self) -> Result<String, MachineError> {
         Ok(toml::to_string_pretty(self)?)
+    }
+
+    /// Looks up GPU metadata by device index (searching `gpus` first, then primary `gpu`).
+    pub fn gpu_by_index(&self, device: u32) -> Option<&GpuInfo> {
+        self.gpus.iter().find(|g| g.index == device).or_else(|| (self.gpu.index == device).then_some(&self.gpu))
+    }
+
+    /// Returns `true` if any configured GPU is a unified-memory (UMA) integrated device.
+    pub fn is_uma(&self) -> bool {
+        self.gpu.integrated || self.gpus.iter().any(|g| g.integrated)
     }
 
     /// Resolves every entry declared in `manifest.calib` against `machine.toml`:

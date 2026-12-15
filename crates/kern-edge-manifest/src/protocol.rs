@@ -125,26 +125,53 @@ impl VarBound {
     }
 }
 
+/// Logical row layout of the `Fill::Logits` output buffer projected into [`Protocol`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LogitsLayout {
+    /// Single logits row (`[vocab]` or `[1, vocab]`).
+    SingleRow,
+    /// One last-token logits row per active sequence (`[num_seqs, vocab]`).
+    PerSeqLastToken,
+    /// One logits row per query token (`[total_tokens, vocab]`).
+    PerToken,
+}
+
 /// Full static + calibration-resolved geometry of a persistent state projected into [`Protocol`].
 ///
 /// Allows `kern-edge-pool`, `kern-edge-serve`, and `kern-edge-cli` to read arena tiers, VMM chunk
-/// sizes, token/sequence byte footprints, resolved `initial_pages`/`backing_pages`/`max_bytes`,
-/// and spill/anchor configuration strictly from [`Protocol`] without re-scanning `manifest.states`.
+/// sizes, token/sequence byte footprints, resolved page/sequence bounds, pre-resolved byte
+/// bounds (`min_bytes_resolved`, `initial_bytes_resolved`, `max_reserved_bytes_resolved`),
+/// device placement, and spill/anchor configuration strictly from [`Protocol`] without re-scanning
+/// `manifest.states`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateInfo {
     pub name: String,
     pub kind: StateKind,
     pub arena: String,
     pub arena_tier: ArenaTier,
+    /// GPU device index of this state's arena (`0` by default).
+    pub device: u32,
+    /// Whether this state's arena opts into UMA folding.
+    pub uma_fold: bool,
     /// Chunk granularity in MiB when `arena_tier == ArenaTier::VramVmm`.
     pub vmm_chunk_mib: Option<u64>,
     pub bytes_per_token: Option<u64>,
     pub page_tokens: Option<u64>,
+    pub min_pages_resolved: Option<u64>,
     pub initial_pages_resolved: Option<u64>,
+    pub max_pages_resolved: Option<u64>,
     pub backing_pages_resolved: Option<u64>,
     pub bytes_per_seq: Option<u64>,
+    pub initial_seqs_resolved: Option<u64>,
+    pub max_seqs_resolved: Option<u64>,
     pub min_bytes: Option<u64>,
     pub max_bytes_resolved: Option<u64>,
+    /// Pre-resolved minimum physical byte floor across `PagedTokens`, `PerSeq`, and `BytePool`.
+    pub min_bytes_resolved: u64,
+    /// Pre-resolved initial physical byte footprint at startup across all state kinds.
+    pub initial_bytes_resolved: u64,
+    /// Pre-resolved maximum virtual address reservation ceiling in bytes (`None` = unbounded VMM).
+    pub max_reserved_bytes_resolved: Option<u64>,
     pub shrink_tail_first: bool,
     pub backing_arena: Option<String>,
     pub spill_arena: Option<String>,
@@ -216,6 +243,8 @@ pub struct Protocol {
     pub total_tokens: Option<VarBound>,
     pub num_seqs: Option<VarBound>,
     pub max_context: Option<VarBound>,
+    pub num_media: Option<VarBound>,
+    pub media_tokens: Option<VarBound>,
     /// Semantic calibration constant names indexed by [`CalibRole`].
     pub calibs_by_role: BTreeMap<CalibRole, String>,
     pub derive_programs: Vec<String>,
@@ -229,6 +258,12 @@ pub struct Protocol {
     /// Auxiliary program declared with `role: "encode_vision"`, if any.
     pub encode_vision_program: Option<String>,
     pub auxiliary_programs: Vec<String>,
+    /// Deduplicated elastic `vram_vmm` states declared as transient across programs (e.g. `encode_vision`).
+    pub transient_vmm_states: Vec<String>,
+    /// Per-program transient `vram_vmm` state names keyed by program name.
+    pub program_transient_vmm_states: BTreeMap<String, Vec<String>>,
+    /// Distinct GPU device indices referenced by `vram_static` and `vram_vmm` arenas.
+    pub devices: BTreeSet<u32>,
     /// Unique fill role -> buffer descriptor (excludes `StateCapacity`, stored in `state_capacities`).
     pub fills: BTreeMap<Fill, FilledBuffer>,
     /// `state_name -> state_capacity` input buffer descriptor.
@@ -238,6 +273,8 @@ pub struct Protocol {
     pub preserved_carry_buffers: BTreeSet<String>,
     /// N-gram token window width derived from `Fill::NgramIds` buffer shape, if declared.
     pub ngram_width: Option<usize>,
+    /// Inferred logical row layout of `Fill::Logits`, if declared.
+    pub logits_layout: Option<LogitsLayout>,
     pub page_tables: Vec<IndexTable>,
     pub line_tables: Vec<IndexTable>,
     /// All declared cross-step persistent states mapped to their [`StateKind`].
@@ -254,6 +291,8 @@ pub struct Protocol {
     pub per_seq_states: Vec<String>,
     pub byte_pool_states: Vec<String>,
     pub has_device_sampling: bool,
+    /// True when all 5 device sampling fills accept per-sequence (`> 1`) vectors for batched decode.
+    pub per_seq_sampling: bool,
 }
 
 impl Protocol {
@@ -288,7 +327,7 @@ impl Protocol {
         let m = verified.manifest();
         let mut errors = Vec::new();
 
-        let (total_tokens, num_seqs, max_context) = project_var_roles(m, &mut errors);
+        let var_roles = project_var_roles(m, &mut errors);
         let calibs_by_role = project_calib_roles(m, &mut errors);
 
         let vars_max: BTreeMap<String, u64> = m.vars.iter().map(|(k, v)| (k.clone(), v.max)).collect();
@@ -304,10 +343,33 @@ impl Protocol {
         let eval_env = EvalEnv { constants: &m.constants, vars: &vars_max, calib: &effective_calib };
         let eval_dim = |d: &Dim| -> Option<u64> { d.eval(&eval_env).ok() };
 
-        let projected_states = project_states(m, &eval_env);
-        let projected_fills = project_fills_and_tables(m, &eval_dim, &mut errors);
-        let projected_progs =
-            project_programs(m, &projected_fills.fills, total_tokens.as_ref(), num_seqs.as_ref(), &mut errors);
+        let projected_fills = project_fills_and_tables(
+            m,
+            &eval_dim,
+            var_roles.total_tokens.as_ref(),
+            var_roles.num_seqs.as_ref(),
+            &mut errors,
+        );
+        let projected_progs = project_programs(
+            m,
+            &projected_fills.fills,
+            var_roles.total_tokens.as_ref(),
+            var_roles.num_seqs.as_ref(),
+            &mut errors,
+        );
+        let transient_state_set: BTreeSet<&str> =
+            projected_progs.transient_vmm_states.iter().map(String::as_str).collect();
+        let projected_states = project_states(
+            m,
+            &eval_env,
+            &calibs_by_role,
+            &effective_calib,
+            var_roles.total_tokens.as_ref(),
+            var_roles.num_seqs.as_ref(),
+            &projected_fills.state_capacities,
+            &transient_state_set,
+        );
+        let devices: BTreeSet<u32> = m.arenas.values().filter_map(Arena::device).collect();
 
         if !errors.is_empty() {
             return Err(ProtocolError { errors });
@@ -317,9 +379,11 @@ impl Protocol {
             model: m.model.clone(),
             chat: m.chat.clone(),
             moe: m.moe,
-            total_tokens,
-            num_seqs,
-            max_context,
+            total_tokens: var_roles.total_tokens,
+            num_seqs: var_roles.num_seqs,
+            max_context: var_roles.max_context,
+            num_media: var_roles.num_media,
+            media_tokens: var_roles.media_tokens,
             calibs_by_role,
             derive_programs: projected_progs.derive_programs,
             init_programs: projected_progs.init_programs,
@@ -329,10 +393,14 @@ impl Protocol {
             draft_program: projected_progs.draft_program,
             encode_vision_program: projected_progs.encode_vision_program,
             auxiliary_programs: projected_progs.auxiliary_programs,
+            transient_vmm_states: projected_progs.transient_vmm_states,
+            program_transient_vmm_states: projected_progs.program_transient_vmm_states,
+            devices,
             fills: projected_fills.fills,
             state_capacities: projected_fills.state_capacities,
             preserved_carry_buffers: projected_fills.preserved_carry_buffers,
             ngram_width: projected_fills.ngram_width,
+            logits_layout: projected_fills.logits_layout,
             page_tables: projected_fills.page_tables,
             line_tables: projected_fills.line_tables,
             states: projected_states.states,
@@ -344,6 +412,7 @@ impl Protocol {
             per_seq_states: projected_states.per_seq_states,
             byte_pool_states: projected_states.byte_pool_states,
             has_device_sampling: projected_fills.has_device_sampling,
+            per_seq_sampling: projected_fills.per_seq_sampling,
         })
     }
 
@@ -439,6 +508,16 @@ impl Protocol {
         self.build_vars_with_mode(total_tokens, num_seqs, max_context, for_graph)
     }
 
+    /// Returns the name of the auxiliary program declared with `role: "encode_vision"`, if any.
+    pub fn encode_vision_program(&self) -> Option<&str> {
+        self.encode_vision_program.as_deref()
+    }
+
+    /// Returns the transient `vram_vmm` state names declared by `prog_name` (empty if none).
+    pub fn transient_vmm_states_for(&self, prog_name: &str) -> &[String] {
+        self.program_transient_vmm_states.get(prog_name).map(Vec::as_slice).unwrap_or(&[])
+    }
+
     /// Returns the filled buffer for `fill`, if declared.
     pub fn fill(&self, fill: Fill) -> Option<&FilledBuffer> {
         self.fills.get(&fill)
@@ -447,6 +526,9 @@ impl Protocol {
     /// Formats a concise, human-readable protocol summary.
     pub fn summary_lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
+        if self.devices.len() > 1 {
+            lines.push(format!("  devices      {:?}", self.devices));
+        }
         if let Some(moe) = self.moe {
             lines.push(format!("  moe          experts={}, top_k={}", moe.num_experts_per_layer, moe.top_k));
         }
@@ -460,11 +542,23 @@ impl Protocol {
             let binfo = if v.buckets.is_empty() { String::new() } else { format!(", buckets={:?}", v.buckets) };
             lines.push(format!("  max_context  `{}` <= {} ({:?}{binfo})", v.name, v.max, v.graph_mode));
         }
+        if let Some(v) = &self.num_media {
+            lines.push(format!("  num_media    `{}` <= {} ({:?})", v.name, v.max, v.graph_mode));
+        }
+        if let Some(v) = &self.media_tokens {
+            lines.push(format!("  media_tokens `{}` <= {} ({:?})", v.name, v.max, v.graph_mode));
+        }
         for (role, cname) in &self.calibs_by_role {
             lines.push(format!("  calib_role   {:<20} `{cname}`", role.as_str()));
         }
         for (fill, fb) in &self.fills {
             lines.push(format!("  fill         {:<16} `{}` {} {:?}", fill.as_str(), fb.name, fb.dtype, fb.shape));
+        }
+        if let Some(layout) = self.logits_layout {
+            lines.push(format!("  logits       {layout:?}"));
+        }
+        if self.per_seq_sampling {
+            lines.push("  sampling     per_seq".to_string());
         }
         for (st, fb) in &self.state_capacities {
             lines.push(format!("  state_cap    `{st}` -> `{}` {}", fb.name, fb.dtype));
@@ -506,6 +600,9 @@ impl Protocol {
         if let Some(p) = &self.encode_vision_program {
             lines.push(format!("  vision       `{p}`"));
         }
+        if !self.transient_vmm_states.is_empty() {
+            lines.push(format!("  transient    {:?}", self.transient_vmm_states));
+        }
         for p in &self.auxiliary_programs {
             lines.push(format!("  auxiliary    `{p}`"));
         }
@@ -513,10 +610,20 @@ impl Protocol {
     }
 }
 
-fn project_var_roles(m: &Manifest, errors: &mut Vec<String>) -> (Option<VarBound>, Option<VarBound>, Option<VarBound>) {
+struct ProjectedVarRoles {
+    total_tokens: Option<VarBound>,
+    num_seqs: Option<VarBound>,
+    max_context: Option<VarBound>,
+    num_media: Option<VarBound>,
+    media_tokens: Option<VarBound>,
+}
+
+fn project_var_roles(m: &Manifest, errors: &mut Vec<String>) -> ProjectedVarRoles {
     let mut total_tokens = None;
     let mut num_seqs = None;
     let mut max_context = None;
+    let mut num_media = None;
+    let mut media_tokens = None;
     for (vname, vspec) in &m.vars {
         let bound = VarBound {
             name: vname.clone(),
@@ -543,10 +650,22 @@ fn project_var_roles(m: &Manifest, errors: &mut Vec<String>) -> (Option<VarBound
                 }
                 max_context = Some(bound);
             }
+            Some(VarRole::NumMedia) => {
+                if num_media.is_some() {
+                    errors.push("multiple vars declare role `num_media`".into());
+                }
+                num_media = Some(bound);
+            }
+            Some(VarRole::MediaTokens) => {
+                if media_tokens.is_some() {
+                    errors.push("multiple vars declare role `media_tokens`".into());
+                }
+                media_tokens = Some(bound);
+            }
             None => {}
         }
     }
-    (total_tokens, num_seqs, max_context)
+    ProjectedVarRoles { total_tokens, num_seqs, max_context, num_media, media_tokens }
 }
 
 fn project_calib_roles(m: &Manifest, errors: &mut Vec<String>) -> BTreeMap<CalibRole, String> {
@@ -572,12 +691,35 @@ struct ProjectedStates {
     byte_pool_states: Vec<String>,
 }
 
-fn project_states(m: &Manifest, eval_env: &EvalEnv<'_>) -> ProjectedStates {
+#[allow(clippy::too_many_arguments)]
+fn project_states(
+    m: &Manifest,
+    eval_env: &EvalEnv<'_>,
+    calibs_by_role: &BTreeMap<CalibRole, String>,
+    effective_calib: &BTreeMap<String, ConstValue>,
+    total_tokens: Option<&VarBound>,
+    num_seqs: Option<&VarBound>,
+    state_capacities: &BTreeMap<String, FilledBuffer>,
+    transient_vmm_states: &BTreeSet<&str>,
+) -> ProjectedStates {
     let mut states: BTreeMap<String, StateKind> = BTreeMap::new();
     let mut state_infos: BTreeMap<String, StateInfo> = BTreeMap::new();
     let mut paged_states = Vec::new();
     let mut per_seq_states = Vec::new();
     let mut byte_pool_states = Vec::new();
+
+    let max_tokens = total_tokens.map_or(512, |v| v.max);
+    let max_seqs_overall = num_seqs
+        .map(|v| v.max)
+        .into_iter()
+        .chain(m.programs.values().filter_map(|p| p.step.map(|s| s.max_seqs)))
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let role_kv_resident_pages = calibs_by_role
+        .get(&CalibRole::KvResidentPages)
+        .and_then(|cname| effective_calib.get(cname).copied().and_then(ConstValue::as_u64));
+
     for (sname, st) in &m.states {
         let kind = st.kind();
         states.insert(sname.clone(), kind);
@@ -588,53 +730,161 @@ fn project_states(m: &Manifest, eval_env: &EvalEnv<'_>) -> ProjectedStates {
         }
         let arena_spec = m.arenas.get(st.arena());
         let arena_tier = arena_spec.map_or(ArenaTier::VramStatic, Arena::tier);
+        let device = arena_spec.and_then(Arena::device).unwrap_or(0);
+        let uma_fold = arena_spec.is_some_and(Arena::uma_fold);
         let vmm_chunk_mib = match arena_spec {
             Some(Arena::VramVmm { chunk_mib, .. }) => Some(*chunk_mib),
             _ => None,
         };
+        let has_state_cap = state_capacities.contains_key(sname);
+        let is_transient = transient_vmm_states.contains(sname.as_str());
+
         let info = match st {
             StateSpec::PagedTokens {
                 arena,
                 bytes_per_token,
                 page_tokens,
+                min_pages,
                 initial_pages,
+                max_pages,
                 backing_pages,
                 backing_arena,
                 spill_arena,
                 spill_policy,
-            } => StateInfo {
-                name: sname.clone(),
-                kind,
-                arena: arena.clone(),
-                arena_tier,
-                vmm_chunk_mib,
-                bytes_per_token: Some(*bytes_per_token),
-                page_tokens: Some(*page_tokens),
-                initial_pages_resolved: initial_pages.as_ref().and_then(|e| e.eval(eval_env).ok()),
-                backing_pages_resolved: backing_pages.as_ref().and_then(|e| e.eval(eval_env).ok()),
-                bytes_per_seq: None,
-                min_bytes: None,
-                max_bytes_resolved: None,
-                shrink_tail_first: false,
-                backing_arena: backing_arena.clone(),
-                spill_arena: spill_arena.clone(),
-                spill_policy: *spill_policy,
-                anchor_tokens: Vec::new(),
-            },
-            StateSpec::PerSeq { arena, bytes_per_seq, backing_arena, spill_arena, spill_policy, anchor_tokens } => {
+            } => {
+                let page_bytes = bytes_per_token.saturating_mul(*page_tokens);
+                let min_pages_resolved = min_pages.as_ref().and_then(|e| e.eval(eval_env).ok());
+                let initial_pages_resolved = initial_pages.as_ref().and_then(|e| e.eval(eval_env).ok());
+                let max_pages_resolved = max_pages.as_ref().and_then(|e| e.eval(eval_env).ok());
+                let backing_pages_resolved = backing_pages.as_ref().and_then(|e| e.eval(eval_env).ok());
+
+                let effective_initial_pages = if let Some(p) = initial_pages_resolved {
+                    p
+                } else if is_transient || min_pages_resolved == Some(0) {
+                    0
+                } else if let Some(p) = role_kv_resident_pages {
+                    let mut clamped = p.max(1);
+                    if let Some(lo) = min_pages_resolved {
+                        clamped = clamped.max(lo);
+                    }
+                    if let Some(hi) = max_pages_resolved {
+                        clamped = clamped.min(hi);
+                    }
+                    clamped
+                } else if let Some(p) = min_pages_resolved {
+                    p
+                } else {
+                    let target_toks = max_tokens.max(4096).saturating_add(512).saturating_mul(max_seqs_overall.min(4));
+                    let mut fallback = target_toks.div_ceil((*page_tokens).max(1)).max(1024);
+                    if let Some(lo) = min_pages_resolved {
+                        fallback = fallback.max(lo);
+                    }
+                    if let Some(hi) = max_pages_resolved {
+                        fallback = fallback.min(hi);
+                    }
+                    fallback
+                };
+                let initial_bytes_resolved = effective_initial_pages.saturating_mul(page_bytes);
+                let min_bytes_resolved = if let Some(mp) = min_pages_resolved {
+                    mp.saturating_mul(page_bytes)
+                } else if arena_tier == ArenaTier::VramVmm && (has_state_cap || is_transient) {
+                    0
+                } else {
+                    initial_bytes_resolved
+                };
+                let max_reserved_bytes_resolved = if let Some(mp) = max_pages_resolved {
+                    Some(mp.saturating_mul(page_bytes))
+                } else if arena_tier == ArenaTier::VramStatic {
+                    Some(initial_bytes_resolved)
+                } else {
+                    None
+                };
+
                 StateInfo {
                     name: sname.clone(),
                     kind,
                     arena: arena.clone(),
                     arena_tier,
+                    device,
+                    uma_fold,
+                    vmm_chunk_mib,
+                    bytes_per_token: Some(*bytes_per_token),
+                    page_tokens: Some(*page_tokens),
+                    min_pages_resolved,
+                    initial_pages_resolved,
+                    max_pages_resolved,
+                    backing_pages_resolved,
+                    bytes_per_seq: None,
+                    initial_seqs_resolved: None,
+                    max_seqs_resolved: None,
+                    min_bytes: None,
+                    max_bytes_resolved: None,
+                    min_bytes_resolved,
+                    initial_bytes_resolved,
+                    max_reserved_bytes_resolved,
+                    shrink_tail_first: false,
+                    backing_arena: backing_arena.clone(),
+                    spill_arena: spill_arena.clone(),
+                    spill_policy: *spill_policy,
+                    anchor_tokens: Vec::new(),
+                }
+            }
+            StateSpec::PerSeq {
+                arena,
+                bytes_per_seq,
+                initial_seqs,
+                max_seqs,
+                backing_arena,
+                spill_arena,
+                spill_policy,
+                anchor_tokens,
+            } => {
+                let initial_seqs_resolved = initial_seqs.as_ref().and_then(|e| e.eval(eval_env).ok());
+                let max_seqs_resolved = max_seqs.as_ref().and_then(|e| e.eval(eval_env).ok());
+                let effective_initial_seqs = initial_seqs_resolved
+                    .unwrap_or_else(|| max_seqs_resolved.map_or(max_seqs_overall, |ms| max_seqs_overall.min(ms)));
+                let initial_bytes_resolved = if initial_seqs_resolved.is_none() && is_transient {
+                    0
+                } else {
+                    bytes_per_seq.saturating_mul(effective_initial_seqs.saturating_add(1))
+                };
+                let min_bytes_resolved = if arena_tier == ArenaTier::VramVmm && (has_state_cap || is_transient) {
+                    0
+                } else {
+                    initial_bytes_resolved
+                };
+                let max_reserved_bytes_resolved = if let Some(ms) = max_seqs_resolved {
+                    Some(bytes_per_seq.saturating_mul(ms.saturating_add(1)))
+                } else if arena_tier == ArenaTier::VramStatic {
+                    Some(initial_bytes_resolved)
+                } else if arena_tier == ArenaTier::VramVmm && (has_state_cap || is_transient) {
+                    None
+                } else {
+                    Some(initial_bytes_resolved)
+                };
+
+                StateInfo {
+                    name: sname.clone(),
+                    kind,
+                    arena: arena.clone(),
+                    arena_tier,
+                    device,
+                    uma_fold,
                     vmm_chunk_mib,
                     bytes_per_token: None,
                     page_tokens: None,
+                    min_pages_resolved: None,
                     initial_pages_resolved: None,
+                    max_pages_resolved: None,
                     backing_pages_resolved: None,
                     bytes_per_seq: Some(*bytes_per_seq),
+                    initial_seqs_resolved,
+                    max_seqs_resolved,
                     min_bytes: None,
                     max_bytes_resolved: None,
+                    min_bytes_resolved,
+                    initial_bytes_resolved,
+                    max_reserved_bytes_resolved,
                     shrink_tail_first: false,
                     backing_arena: backing_arena.clone(),
                     spill_arena: spill_arena.clone(),
@@ -650,25 +900,37 @@ fn project_states(m: &Manifest, eval_env: &EvalEnv<'_>) -> ProjectedStates {
                 backing_arena,
                 spill_arena,
                 spill_policy,
-            } => StateInfo {
-                name: sname.clone(),
-                kind,
-                arena: arena.clone(),
-                arena_tier,
-                vmm_chunk_mib,
-                bytes_per_token: None,
-                page_tokens: None,
-                initial_pages_resolved: None,
-                backing_pages_resolved: None,
-                bytes_per_seq: None,
-                min_bytes: Some(*min_bytes),
-                max_bytes_resolved: max_bytes.as_ref().and_then(|e| e.eval(eval_env).ok()),
-                shrink_tail_first: *shrink_tail_first,
-                backing_arena: backing_arena.clone(),
-                spill_arena: spill_arena.clone(),
-                spill_policy: *spill_policy,
-                anchor_tokens: Vec::new(),
-            },
+            } => {
+                let max_bytes_resolved = max_bytes.as_ref().and_then(|e| e.eval(eval_env).ok());
+                StateInfo {
+                    name: sname.clone(),
+                    kind,
+                    arena: arena.clone(),
+                    arena_tier,
+                    device,
+                    uma_fold,
+                    vmm_chunk_mib,
+                    bytes_per_token: None,
+                    page_tokens: None,
+                    min_pages_resolved: None,
+                    initial_pages_resolved: None,
+                    max_pages_resolved: None,
+                    backing_pages_resolved: None,
+                    bytes_per_seq: None,
+                    initial_seqs_resolved: None,
+                    max_seqs_resolved: None,
+                    min_bytes: Some(*min_bytes),
+                    max_bytes_resolved,
+                    min_bytes_resolved: *min_bytes,
+                    initial_bytes_resolved: *min_bytes,
+                    max_reserved_bytes_resolved: max_bytes_resolved,
+                    shrink_tail_first: *shrink_tail_first,
+                    backing_arena: backing_arena.clone(),
+                    spill_arena: spill_arena.clone(),
+                    spill_policy: *spill_policy,
+                    anchor_tokens: Vec::new(),
+                }
+            }
         };
         state_infos.insert(sname.clone(), info);
     }
@@ -716,14 +978,47 @@ struct ProjectedFills {
     state_capacities: BTreeMap<String, FilledBuffer>,
     preserved_carry_buffers: BTreeSet<String>,
     ngram_width: Option<usize>,
+    logits_layout: Option<LogitsLayout>,
     page_tables: Vec<IndexTable>,
     line_tables: Vec<IndexTable>,
     has_device_sampling: bool,
+    per_seq_sampling: bool,
+}
+
+fn infer_logits_layout(
+    fb: &FilledBuffer,
+    eval_dim: &impl Fn(&Dim) -> Option<u64>,
+    total_tokens: Option<&VarBound>,
+    num_seqs: Option<&VarBound>,
+) -> LogitsLayout {
+    if fb.shape.len() <= 1 {
+        return LogitsLayout::SingleRow;
+    }
+    let row_dim = &fb.shape[0];
+    let row_val = eval_dim(row_dim).unwrap_or(1);
+    if row_val == 1 {
+        return LogitsLayout::SingleRow;
+    }
+    if let Dim::Ident(id) = row_dim {
+        if num_seqs.is_some_and(|ns| ns.name == *id) {
+            return LogitsLayout::PerSeqLastToken;
+        }
+        if total_tokens.is_some_and(|tt| tt.name == *id) {
+            return LogitsLayout::PerToken;
+        }
+    }
+    if num_seqs.is_some_and(|ns| ns.max > 1 && row_val == ns.max) {
+        LogitsLayout::PerSeqLastToken
+    } else {
+        LogitsLayout::PerToken
+    }
 }
 
 fn project_fills_and_tables(
     m: &Manifest,
     eval_dim: &impl Fn(&Dim) -> Option<u64>,
+    total_tokens: Option<&VarBound>,
+    num_seqs: Option<&VarBound>,
     errors: &mut Vec<String>,
 ) -> ProjectedFills {
     let mut fills: BTreeMap<Fill, FilledBuffer> = BTreeMap::new();
@@ -805,6 +1100,7 @@ fn project_fills_and_tables(
     }
 
     let ngram_width = fills.get(&Fill::NgramIds).and_then(|fb| usize::try_from(fb.width).ok());
+    let logits_layout = fills.get(&Fill::Logits).map(|fb| infer_logits_layout(fb, eval_dim, total_tokens, num_seqs));
 
     // Sampling 5-tuple must be all-or-none
     let sampling_fills = [Fill::Temperature, Fill::TopK, Fill::TopP, Fill::MinP, Fill::Seed];
@@ -815,15 +1111,21 @@ fn project_fills_and_tables(
         ));
     }
     let has_device_sampling = sampling_present == sampling_fills.len();
+    let per_seq_sampling = has_device_sampling
+        && sampling_fills
+            .iter()
+            .all(|f| fills.get(f).and_then(|fb| fb.shape.first()).and_then(eval_dim).is_some_and(|n| n > 1));
 
     ProjectedFills {
         fills,
         state_capacities,
         preserved_carry_buffers,
         ngram_width,
+        logits_layout,
         page_tables,
         line_tables,
         has_device_sampling,
+        per_seq_sampling,
     }
 }
 
@@ -836,6 +1138,8 @@ struct ProjectedPrograms {
     draft_program: Option<String>,
     encode_vision_program: Option<String>,
     auxiliary_programs: Vec<String>,
+    transient_vmm_states: Vec<String>,
+    program_transient_vmm_states: BTreeMap<String, Vec<String>>,
 }
 
 fn project_programs(
@@ -858,8 +1162,16 @@ fn project_programs(
     let mut decode: Option<ForwardProgram> = None;
     let mut spec_decode: Vec<ForwardProgram> = Vec::new();
     let mut seen_fixed_tps: BTreeSet<u64> = BTreeSet::new();
+    let mut all_transient_vmm_states: BTreeSet<String> = BTreeSet::new();
+    let mut program_transient_vmm_states: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     for (pname, pspec) in &m.programs {
+        if !pspec.transient_vmm_states.is_empty() {
+            for s in &pspec.transient_vmm_states {
+                all_transient_vmm_states.insert(s.clone());
+            }
+            program_transient_vmm_states.insert(pname.clone(), pspec.transient_vmm_states.clone());
+        }
         if pspec.derive {
             derive_programs.push(pname.clone());
             continue;
@@ -958,6 +1270,8 @@ fn project_programs(
         draft_program,
         encode_vision_program,
         auxiliary_programs,
+        transient_vmm_states: all_transient_vmm_states.into_iter().collect(),
+        program_transient_vmm_states,
     }
 }
 
