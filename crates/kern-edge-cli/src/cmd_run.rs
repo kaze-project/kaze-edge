@@ -13,11 +13,11 @@ use kern_edge_test::{compute_median, write_dump_index, write_tensor_dump, DumpIn
 use crate::batch::{load_prompts_jsonl, load_resume_state, BatchResultRecord, ResumeState};
 use crate::common::{
     build_engine, build_step_vars, dump_outputs_for_step, encode_prompt_tokens, find_auxiliary_draft_program,
-    find_decode_program, find_fill_buffer, find_logits_buffer, find_prefill_program, find_slot_owner_buffer,
-    find_spec_decode_program, is_eos_token, load_tokenizer_and_chat, max_total_tokens, parse_after_hooks,
-    parse_i64_csv, populate_step_fills, program_tokens_per_seq, read_int_buffer, read_logits_last_row,
-    read_proc_rss_hwm_mib, round2, round3, run_engine_spill_cost_check, run_program_with_after_hooks, CliPinMode,
-    EngineLoadOpts, LoadTelemetry,
+    find_decode_program, find_device_output_tokens_buffer, find_fill_buffer, find_logits_buffer, find_prefill_program,
+    find_slot_owner_buffer, find_spec_decode_program, is_eos_token, load_tokenizer_and_chat, max_total_tokens,
+    parse_after_hooks, parse_i64_csv, populate_step_fills, program_tokens_per_seq, read_int_buffer,
+    read_logits_last_row, read_proc_rss_hwm_mib, round2, round3, run_engine_spill_cost_check,
+    run_program_with_after_hooks, CliPinMode, EngineLoadOpts, LoadTelemetry,
 };
 use crate::sampler::{sample_logits, Rng, SamplingParams};
 
@@ -161,7 +161,16 @@ fn run_chunked_prefill(
     let prefill_ms = tp0.elapsed().as_secs_f64() * 1e3;
 
     let mut sampled_next = None;
-    if let Some(lbuf) = logits_buf {
+    let dev_out_buf = if sample_first_token && dump_ctx.dump_dir.is_none() {
+        find_device_output_tokens_buffer(manifest, protocol, prefill_prog, sampling, logits_buf.is_some())
+    } else {
+        None
+    };
+    if let Some(ref obuf) = dev_out_buf {
+        if let Some(tok) = read_int_buffer(manifest, engine.memory(), obuf)?.first().copied() {
+            sampled_next = Some(tok);
+        }
+    } else if let Some(lbuf) = logits_buf {
         if sample_first_token || dump_ctx.dump_dir.is_some() {
             let last_row = read_logits_last_row(manifest, engine, lbuf, last_chunk_len)?;
             if sample_first_token {
@@ -350,7 +359,7 @@ fn run_standard_decode(
         let seq_len = pos + 1;
 
         let vars = build_step_vars(manifest, 1, 1, seq_len as u64);
-        let step_sampling = SamplingParams { seed: sampling.seed.wrapping_add(step as u64), ..sampling };
+        let step_sampling = SamplingParams { seed: sampling.seed.wrapping_add((step + 1) as u64), ..sampling };
         populate_step_fills(
             manifest,
             protocol,
@@ -376,8 +385,17 @@ fn run_standard_decode(
         )?;
         decode_step_us.push(engine.stats().last_step_us);
 
-        if let Some(lbuf) = logits_buf {
-            let need_next_sample = step + 1 >= forced_decode.len();
+        let need_next_sample = step + 1 >= forced_decode.len();
+        let dev_out_buf = if need_next_sample && dump_ctx.dump_dir.is_none() {
+            find_device_output_tokens_buffer(manifest, protocol, decode_prog, step_sampling, logits_buf.is_some())
+        } else {
+            None
+        };
+        if let Some(ref obuf) = dev_out_buf {
+            if let Some(tok) = read_int_buffer(manifest, engine.memory(), obuf)?.first().copied() {
+                next_token = tok;
+            }
+        } else if let Some(lbuf) = logits_buf {
             if need_next_sample || dump_ctx.dump_dir.is_some() {
                 let row = read_logits_last_row(manifest, engine, lbuf, 1)?;
                 // Sample once teacher-forced prefix is exhausted so generation continues

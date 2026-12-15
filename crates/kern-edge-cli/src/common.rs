@@ -527,16 +527,20 @@ pub fn find_decode_program(manifest: &Manifest, protocol: Option<&Protocol>) -> 
         .map(|(k, _)| k.clone())
 }
 
-/// Resolves a speculative (`tokens_per_seq > 1`) decode program from [`Protocol`].
+/// Resolves the widest speculative (`tokens_per_seq > 1`) decode program from [`Protocol`].
 pub fn find_spec_decode_program(manifest: &Manifest, protocol: Option<&Protocol>) -> Option<String> {
-    if let Some(p) = protocol.and_then(|pr| pr.spec_decode.first()) {
+    if let Some(p) = protocol.and_then(|pr| pr.spec_decode.last()) {
         return Some(p.name.clone());
     }
     manifest
         .programs
         .iter()
-        .find(|(_, p)| p.step.is_some_and(|s| matches!(s.tokens_per_seq, TokensPerSeq::Fixed(k) if k > 1)))
-        .map(|(k, _)| k.clone())
+        .filter_map(|(k, p)| match p.step.map(|s| s.tokens_per_seq) {
+            Some(TokensPerSeq::Fixed(w)) if w > 1 => Some((w, k)),
+            _ => None,
+        })
+        .max_by_key(|(w, _)| *w)
+        .map(|(_, k)| k.clone())
 }
 
 /// Returns `true` when `prog_name` accepts variable-length token counts (`tokens_per_seq.is_var()`).
@@ -573,6 +577,79 @@ pub fn find_logits_buffer(manifest: &Manifest, protocol: Option<&Protocol>) -> O
 /// Finds the first buffer carrying a specific [`Fill`] role.
 pub fn find_fill_buffer(manifest: &Manifest, fill: Fill) -> Option<String> {
     manifest.buffers.iter().find(|(_, b)| b.fill == Some(fill)).map(|(k, _)| k.clone())
+}
+
+/// Returns `true` when `prog_name` unconditionally writes buffer `buf_name` (delegating to
+/// `kern_edge_manifest::program_writes_buffer_unconditional`).
+pub fn program_writes_buffer(manifest: &Manifest, prog_name: &str, buf_name: &str) -> bool {
+    kern_edge_manifest::program_writes_buffer_unconditional(manifest, prog_name, buf_name)
+}
+
+/// Returns `true` when `prog_name` reads the buffer bound to `fill`.
+fn program_reads_fill(manifest: &Manifest, protocol: Option<&Protocol>, prog_name: &str, fill: Fill) -> bool {
+    let Some(bname) = protocol
+        .and_then(|p| p.fills.get(&fill).map(|fb| fb.name.as_str()))
+        .or_else(|| manifest.buffers.iter().find(|(_, b)| b.fill == Some(fill)).map(|(k, _)| k.as_str()))
+    else {
+        return false;
+    };
+    kern_edge_manifest::program_reads_buffer(manifest, prog_name, bname)
+}
+
+/// Returns `true` when `prog_name` supports executing `sampling` directly on device without
+/// silently dropping active sampling parameters (`temperature`, `top_k`, `top_p`, `min_p`).
+pub fn program_supports_device_sampling(
+    manifest: &Manifest,
+    protocol: Option<&Protocol>,
+    prog_name: &str,
+    sampling: SamplingParams,
+) -> bool {
+    let is_greedy = !sampling.temperature.is_finite() || sampling.temperature <= 0.0 || sampling.top_k == 1;
+    if is_greedy {
+        return true;
+    }
+    if !program_reads_fill(manifest, protocol, prog_name, Fill::Temperature) {
+        return false;
+    }
+    if sampling.top_k > 1 && !program_reads_fill(manifest, protocol, prog_name, Fill::TopK) {
+        return false;
+    }
+    if sampling.top_p.is_finite()
+        && sampling.top_p > 0.0
+        && sampling.top_p < 1.0
+        && !program_reads_fill(manifest, protocol, prog_name, Fill::TopP)
+    {
+        return false;
+    }
+    if sampling.min_p.is_finite()
+        && sampling.min_p > 0.0
+        && !program_reads_fill(manifest, protocol, prog_name, Fill::MinP)
+    {
+        return false;
+    }
+    true
+}
+
+/// Resolves the `Fill::OutputTokens` buffer if `prog_name` unconditionally writes it and
+/// supports every active parameter in `sampling` on device (or when no `Fill::Logits` fallback exists).
+pub fn find_device_output_tokens_buffer(
+    manifest: &Manifest,
+    protocol: Option<&Protocol>,
+    prog_name: &str,
+    sampling: SamplingParams,
+    has_logits_fallback: bool,
+) -> Option<String> {
+    let out_buf = protocol
+        .and_then(|p| p.fills.get(&Fill::OutputTokens).map(|fb| fb.name.clone()))
+        .or_else(|| find_fill_buffer(manifest, Fill::OutputTokens))?;
+    if !program_writes_buffer(manifest, prog_name, &out_buf) {
+        return None;
+    }
+    if program_supports_device_sampling(manifest, protocol, prog_name, sampling) || !has_logits_fallback {
+        Some(out_buf)
+    } else {
+        None
+    }
 }
 
 /// Resolves an auxiliary draft program strictly from [`Protocol::draft_program`] or `ProgramRole::Draft`.
@@ -852,7 +929,15 @@ where
                 write_buf(bname, &raw)?;
             }
             Fill::Temperature => {
-                let raw = sampling.temperature.to_le_bytes();
+                // Effective greedy (`top_k == 1` or non-finite/non-positive temperature) always
+                // writes `0.0` so device samplers without `Fill::TopK` stay greedy.
+                let eff_temp =
+                    if !sampling.temperature.is_finite() || sampling.temperature <= 0.0 || sampling.top_k == 1 {
+                        0.0_f32
+                    } else {
+                        sampling.temperature
+                    };
+                let raw = eff_temp.to_le_bytes();
                 write_buf(bname, &raw)?;
             }
             Fill::TopK => {
