@@ -21,15 +21,20 @@ pub use cuda_driver::{
     CUstream, CudaContext, CudaDriver, CUDA_KERNEL_NODE_PARAMS, CUDA_MEMCPY2D, CUDA_SUCCESS,
 };
 pub use kew::{
-    canonical_manifest_sha256, pack_kew, pack_kew_from_memory, pack_kew_selective, KewReader, PackMode,
-    DEFAULT_MAX_SHARD_BYTES,
+    canonical_manifest_sha256, pack_kew, pack_kew_from_memory, pack_kew_from_memory_with_context, pack_kew_selective,
+    pack_kew_selective_with_context, KewReader, KewVramLoadItem, PackMode, DEFAULT_MAX_SHARD_BYTES,
 };
-pub use manager::{BufferAddr, LoadOptions, MemoryManager, StateRegion, WeightLoadStats};
+pub use manager::{
+    peek_kew_derive_completed, AllocateOptions, BufferAddr, LoadOptions, MemoryManager, StateRegion,
+    TierBytesBreakdown, WeightLoadStats,
+};
 pub use numa::{
-    advise_hugepage, detect_gpu_numa_node, detect_numa_topology, fadvise_dontneed, mbind_pages,
-    numa_node_physical_cores, numa_nodes_by_distance, parse_byte_size, parse_cpulist, physical_cores_from_cpus,
-    pin_current_thread_to_cpu, probe_cpu_isa, probe_host_ram, probe_pcie_link, query_page_numa_node, read_exact_at,
-    read_proc_mem_status, DynLib, HostRamInfo, NumaBindTarget, NumaTopology, PcieLinkInfo, ProcMemStatus,
+    advise_hugepage, cached_numa_topology, detect_gpu_numa_node, detect_numa_topology, fadvise_dontneed, mbind_pages,
+    numa_node_physical_cores, numa_nodes_by_distance, parse_byte_size, parse_cpulist,
+    parse_numa_distances_for_online_nodes, parse_pcie_link_speed_gen, physical_cores_from_cpus,
+    pin_current_thread_to_cpu, probe_cpu_isa, probe_host_ram, probe_pcie_link, probe_pcie_link_in_dir,
+    query_page_numa_node, read_exact_at, read_proc_mem_status, DynLib, HostRamInfo, NumaBindTarget, NumaTopology,
+    PcieLinkInfo, ProcMemStatus,
 };
 pub use nvme::{
     restore_aligned_buf, restore_region_odirect, spill_aligned_buf, spill_region_odirect, AlignedBuf, DirectFile,
@@ -673,39 +678,56 @@ mod tests {
           "schema_version": "edge-1",
           "model": "mem-e2e-test",
           "arenas": {
-            "vram":     { "tier": "vram_static" },
-            "elastic":  { "tier": "vram_vmm", "chunk_mib": 64, "min_mib": 64 },
-            "ram_pool": { "tier": "host_pinned", "numa": "gpu_local", "pin_strategy": "pin_after_fill", "respect_ram_budget": true },
-            "mailbox":  { "tier": "host_mapped", "numa": "gpu_local", "coherent": true },
-            "ssd_ro":   { "tier": "nvme_direct", "io_engine": "auto", "align_bytes": 4096 }
+            "vram":      { "tier": "vram_static" },
+            "elastic":   { "tier": "vram_vmm", "chunk_mib": 64, "min_mib": 64 },
+            "ram_pool":  { "tier": "host_pinned", "numa": "gpu_local", "pin_strategy": "pin_after_fill", "respect_ram_budget": true },
+            "ram_stage": { "tier": "host_pinned", "numa": "gpu_local", "pin_strategy": "pin_after_fill", "respect_ram_budget": false },
+            "mailbox":   { "tier": "host_mapped", "numa": "gpu_local", "coherent": true },
+            "ssd_ro":    { "tier": "nvme_direct", "io_engine": "auto", "align_bytes": 4096 }
           },
           "states": {
             "expert_cache": { "arena": "elastic", "kind": "byte_pool", "min_bytes": 2097152, "shrink_tail_first": true }
           },
           "buffers": {
-            "w_dense":     { "arena": "vram",     "dtype": "bf16",    "shape": [16, 16], "kind": "weight", "bind": ["dense.w"] },
-            "ram.experts": { "arena": "ram_pool", "dtype": "fp8e4m3", "shape": [2, 512], "kind": "weight",
+            "w_dense":     { "arena": "vram",      "dtype": "bf16",    "shape": [16, 16], "kind": "weight", "bind": ["dense.w"] },
+            "ram.experts": { "arena": "ram_pool",  "dtype": "fp8e4m3", "shape": [2, 512], "kind": "weight",
                              "bind": ["e0.gate", "e0.up", "e1.gate", "e1.up"], "overflow_arena": "ssd_ro" },
-            "mb.ready":    { "arena": "mailbox",  "dtype": "u64",     "shape": [1], "align": 64, "reset_before_exec": 0, "kind": "workspace" },
-            "mb.done":     { "arena": "mailbox",  "dtype": "u64",     "shape": [1], "align": 64, "reset_before_exec": 0, "kind": "workspace" }
+            "ram.stg":     { "arena": "ram_stage", "dtype": "fp8e4m3", "shape": [2, 512], "align": 4096, "kind": "workspace" },
+            "mb.ready":    { "arena": "mailbox",   "dtype": "u32",     "shape": [1], "align": 64, "reset_before_exec": 0, "kind": "workspace" },
+            "mb.done":     { "arena": "mailbox",   "dtype": "u32",     "shape": [1], "align": 64, "reset_before_exec": 0, "kind": "workspace" },
+            "mb.ids":      { "arena": "mailbox",   "dtype": "i64",     "shape": [1], "align": 64, "kind": "input", "fill": "ngram_ids" }
           },
           "modules": {
             "m": { "target": "cubin", "source": "m.cubin", "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd" }
           },
           "ops": {
+            "ring": { "params": ["out buffer<u32>@mailbox"], "impl": { "launches": [{ "entry": "memop:write_u32", "args": [{ "param": 0 }, { "u32": 1 }] }] } },
+            "wait": { "params": ["in buffer<u32>@mailbox"],  "impl": { "launches": [{ "entry": "memop:wait_u32_ge", "args": [{ "param": 0 }, { "u32": 1 }] }] } },
             "noop": {
-              "params": ["in buffer<bf16>@vram", "in buffer<fp8e4m3>@ram_pool", "inout state@elastic",
-                         "out buffer<u64>@mailbox", "out buffer<u64>@mailbox"],
+              "params": ["in buffer<bf16>@vram", "in buffer<fp8e4m3>@ram_stage", "inout state@elastic"],
               "impl": { "launches": [{ "module": "m", "entry": "k", "grid": [1,1,1], "block": [32,1,1] }] }
             }
           },
+          "workers": {
+            "nv": {
+              "device": "nvme",
+              "watch":  { "buf": "mb.ready", "mode": "monotonic_u32" },
+              "reads":  ["ram.experts", "mb.ids"],
+              "writes": ["ram.stg"],
+              "op":     "extern:nvme_gather_fixed",
+              "args":   [{ "buf": "ram.experts" }, { "buf": "mb.ids" }, { "buf": "ram.stg" }, { "watch_value": true }],
+              "signal": { "buf": "mb.done", "mode": "stream_write_u32", "value": "watch_seq" }
+            }
+          },
           "programs": {
-            "init_p": {
-              "init": true,
-              "calls": [{ "op": "noop", "args": [
-                { "buf": "w_dense" }, { "buf": "ram.experts" }, { "state": "expert_cache" },
-                { "buf": "mb.ready" }, { "buf": "mb.done" }
-              ]}]
+            "step_p": {
+              "step": { "max_seqs": 1, "tokens_per_seq": 1 },
+              "active_workers": ["nv"],
+              "calls": [
+                { "op": "ring", "triggers_worker": "nv", "bypass_signals": ["mb.done"], "args": [{ "buf": "mb.ready" }] },
+                { "op": "wait", "args": [{ "buf": "mb.done" }] },
+                { "op": "noop", "args": [{ "buf": "w_dense" }, { "buf": "ram.stg" }, { "state": "expert_cache" }] }
+              ]
             }
           }
         }"#;
@@ -758,8 +780,8 @@ mod tests {
         mgr_kew.copy_from_buffer("ram.experts", &mut got_exp_kew).unwrap();
         assert_eq!(got_exp_kew, got_exp);
 
-        // 3. Test `--ram-budget` overflow routing (budget = 512B < 1024B ram.experts WITH overflow_arena)
-        let overflow_cfg = MemConfig { ram_budget_bytes: 512, ..MemConfig::default() };
+        // 3. Test `--ram-budget` overflow routing (budget = 4096 mailbox + 512B < 1024B ram.experts WITH overflow_arena)
+        let overflow_cfg = MemConfig { ram_budget_bytes: 4096 + 512, ..MemConfig::default() };
         let mgr_ov = MemoryManager::allocate_on_gpu(gpu, &verified, overflow_cfg, &calib, Some(cap_4mib))
             .expect("overflow_arena routes over-budget buffer to nvme_direct");
         assert!(mgr_ov.is_overflowed("ram.experts"));
@@ -1188,11 +1210,22 @@ mod tests {
         if topo.num_nodes >= 3 {
             for target_node in [2i32, 0i32] {
                 let cfg = MemConfig { ram_budget_bytes: 0, gpu_numa_node: target_node };
-                // Also verify auto-sizing when expert_cache_cap_bytes == None caps at StateSpec::BytePool::max_bytes = 128 MiB!
+                // Also verify auto-sizing when expert_cache_cap_bytes == None caps at StateSpec::BytePool::max_bytes = 128 MiB
+                // (or scales down cleanly to >= min_bytes = 64 MiB when GPU free VRAM is tight on shared hosts).
+                let probe_ctx = CudaContext::new(gpu).unwrap();
+                let (free_vram, _) = probe_ctx.mem_info().unwrap();
+                drop(probe_ctx);
                 let mut mgr =
                     MemoryManager::allocate_with_pin_mode(gpu, &verified, cfg, &calib, None, PinMode::PinAfterFill)
                         .unwrap();
-                assert_eq!(mgr.state("expert_cache").unwrap().active_bytes, 128 * 1024 * 1024);
+                let ec_active = mgr.state("expert_cache").unwrap().active_bytes;
+                assert!(
+                    (64 * 1024 * 1024..=128 * 1024 * 1024).contains(&ec_active),
+                    "expected expert_cache active_bytes in [64 MiB, 128 MiB], got {ec_active}"
+                );
+                if free_vram >= 1024 * 1024 * 1024 + 256 * 1024 * 1024 {
+                    assert_eq!(ec_active, 128 * 1024 * 1024);
+                }
                 let stats = mgr
                     .load_weights_with_options(
                         &verified,
@@ -1320,32 +1353,61 @@ mod tests {
           "schema_version": "edge-1",
           "model": "overflow-test",
           "arenas": {
-            "vram":     { "tier": "vram_static" },
-            "ram_pool": { "tier": "host_pinned", "numa": "gpu_local", "pin_strategy": "pin_after_fill", "respect_ram_budget": true },
-            "mailbox":  { "tier": "host_mapped", "numa": "gpu_local", "coherent": true },
-            "ssd_ro":   { "tier": "nvme_direct", "io_engine": "auto", "align_bytes": 4096 }
+            "vram":      { "tier": "vram_static" },
+            "ram_pool":  { "tier": "host_pinned", "numa": "gpu_local", "pin_strategy": "pin_after_fill", "respect_ram_budget": true },
+            "ram_stage": { "tier": "host_pinned", "numa": "gpu_local", "pin_strategy": "none", "respect_ram_budget": false },
+            "mailbox":   { "tier": "host_mapped", "numa": "gpu_local", "coherent": true },
+            "ssd_ro":    { "tier": "nvme_direct", "io_engine": "auto", "align_bytes": 4096 }
           },
           "buffers": {
-            "ram.aa_lookup":  { "arena": "ram_pool", "dtype": "fp8e4m3", "shape": [512, 128], "kind": "weight",
+            "ram.aa_lookup":  { "arena": "ram_pool",  "dtype": "fp8e4m3", "shape": [512, 128], "kind": "weight",
                                 "bind": ["tbl.w"], "overflow_arena": "ssd_ro" },
-            "ram.zz_experts": { "arena": "ram_pool", "dtype": "fp8e4m3", "shape": [4096], "kind": "weight",
+            "ram.zz_experts": { "arena": "ram_pool",  "dtype": "fp8e4m3", "shape": [4096], "kind": "weight",
                                 "bind": ["exp.w"] },
-            "mb.ready":       { "arena": "mailbox",  "dtype": "u32", "shape": [1], "align": 64, "reset_before_exec": 0, "kind": "workspace" },
-            "vram.out":       { "arena": "vram",     "dtype": "u8",  "shape": [16], "kind": "output" }
+            "ram.stg":        { "arena": "ram_stage", "dtype": "fp8e4m3", "shape": [512, 128], "align": 4096, "kind": "workspace" },
+            "mb.ready":       { "arena": "mailbox",   "dtype": "u32", "shape": [1], "align": 64, "reset_before_exec": 0, "kind": "workspace" },
+            "mb.done":        { "arena": "mailbox",   "dtype": "u32", "shape": [1], "align": 64, "reset_before_exec": 0, "kind": "workspace" },
+            "mb.ids":         { "arena": "mailbox",   "dtype": "i64", "shape": [1], "align": 64, "kind": "input", "fill": "ngram_ids" },
+            "vram.out":       { "arena": "vram",      "dtype": "u8",  "shape": [16], "kind": "output" }
           },
           "modules": {
-            "m": { "target": "cubin", "source": "m.cubin", "sha256": "1111111111111111111111111111111111111111111111111111111111111111" }
+            "m": { "target": "cubin",    "source": "m.cubin", "sha256": "1111111111111111111111111111111111111111111111111111111111111111" },
+            "c": { "target": "cpu_cabi", "source": "c.so",    "sha256": "2222222222222222222222222222222222222222222222222222222222222222" }
           },
           "ops": {
+            "ring": { "params": ["out buffer<u32>@mailbox"], "impl": { "launches": [{ "entry": "memop:write_u32", "args": [{ "param": 0 }, { "u32": 1 }] }] } },
+            "wait": { "params": ["in buffer<u32>@mailbox"],  "impl": { "launches": [{ "entry": "memop:wait_u32_ge", "args": [{ "param": 0 }, { "u32": 1 }] }] } },
+            "cpu_consume": {
+              "params": ["in buffer<fp8e4m3>@ram_stage"],
+              "impl": { "launches": [{ "module": "c", "entry": "consume", "params": ["bytes<8>"], "args": [{ "pack": { "size": 8, "fields": [{ "at": 0, "param": 0 }] } }] }] }
+            },
             "noop": {
-              "params": ["in buffer<fp8e4m3>@ram_pool", "in buffer<fp8e4m3>@ram_pool", "out buffer<u32>@mailbox", "out buffer<u8>@vram"],
+              "params": ["in buffer<fp8e4m3>@ram_pool", "out buffer<u8>@vram"],
               "impl": { "launches": [{ "module": "m", "entry": "k", "grid": [1,1,1], "block": [32,1,1] }] }
             }
           },
+          "workers": {
+            "nv": {
+              "device": "nvme",
+              "watch":  { "buf": "mb.ready", "mode": "monotonic_u32" },
+              "reads":  ["ram.aa_lookup", "mb.ids"],
+              "writes": ["ram.stg"],
+              "op":     "extern:nvme_gather_fixed",
+              "args":   [{ "buf": "ram.aa_lookup" }, { "buf": "mb.ids" }, { "buf": "ram.stg" }, { "watch_value": true }],
+              "signal": { "buf": "mb.done", "mode": "stream_write_u32", "value": "watch_seq" }
+            }
+          },
           "programs": {
-            "p": { "init": true, "calls": [{ "op": "noop", "args": [
-              { "buf": "ram.aa_lookup" }, { "buf": "ram.zz_experts" }, { "buf": "mb.ready" }, { "buf": "vram.out" }
-            ]}] }
+            "p": {
+              "step": { "max_seqs": 1, "tokens_per_seq": 1 },
+              "active_workers": ["nv"],
+              "calls": [
+                { "op": "ring", "triggers_worker": "nv", "bypass_signals": ["mb.done"], "args": [{ "buf": "mb.ready" }] },
+                { "op": "wait", "args": [{ "buf": "mb.done" }] },
+                { "op": "cpu_consume", "args": [{ "buf": "ram.stg" }] },
+                { "op": "noop", "args": [{ "buf": "ram.zz_experts" }, { "buf": "vram.out" }] }
+              ]
+            }
           }
         }"#;
         let m = Manifest::from_json_str(manifest_json).unwrap();
@@ -2010,12 +2072,12 @@ mod tests {
             "ram.ws": { "arena": "ram_unpinned", "dtype": "u8", "shape": [4096], "kind": "workspace" }
           },
           "modules": {
-            "m": { "target": "cubin", "source": "m.cubin", "sha256": "7777777777777777777777777777777777777777777777777777777777777777" }
+            "c": { "target": "cpu_cabi", "source": "c.so", "sha256": "7777777777777777777777777777777777777777777777777777777777777777" }
           },
           "ops": {
             "op0": {
               "params": ["in buffer<u8>@ram_unpinned", "out buffer<u8>@ram_unpinned"],
-              "impl": { "launches": [{ "module": "m", "entry": "k", "grid": [1,1,1], "block": [32,1,1] }] }
+              "impl": { "launches": [{ "module": "c", "entry": "k", "params": ["bytes<16>"], "args": [{ "pack": { "size": 16, "fields": [{ "at": 0, "param": 0 }, { "at": 8, "param": 1 }] } }] }] }
             }
           },
           "programs": {
@@ -2064,6 +2126,7 @@ mod tests {
 
         let src_vram = vec![0x11u8; 4096];
         let src_ram = vec![0x22u8; 8192];
+        let src_mb = vec![0x55u8; 64];
         let src_nvme = vec![0x33u8; 4096];
         let keep_ram = vec![0x44u8; 4096];
         write_safetensors_file(
@@ -2071,6 +2134,7 @@ mod tests {
             &[
                 ("sv", "U8", &[4096], &src_vram),
                 ("sr", "U8", &[8192], &src_ram),
+                ("smb", "U8", &[64], &src_mb),
                 ("sn", "U8", &[4096], &src_nvme),
                 ("kr", "U8", &[4096], &keep_ram),
             ],
@@ -2089,7 +2153,7 @@ mod tests {
           "buffers": {
             "src.vram": { "arena": "vram",     "dtype": "u8",  "shape": [4096], "kind": "source", "bind": ["sv"] },
             "src.ram":  { "arena": "ram_pool", "dtype": "u8",  "shape": [8192], "kind": "source", "bind": ["sr"] },
-            "src.mb":   { "arena": "mb_src",   "dtype": "u8",  "shape": [64],   "align": 64, "kind": "source" },
+            "src.mb":   { "arena": "mb_src",   "dtype": "u8",  "shape": [64],   "align": 64, "kind": "source", "bind": ["smb"] },
             "src.nvme": { "arena": "ssd_ro",   "dtype": "u8",  "shape": [4096], "align": 4096, "kind": "source", "bind": ["sn"] },
             "ram.stg":  { "arena": "ram_pool", "dtype": "u8",  "shape": [4096], "align": 4096, "kind": "workspace" },
             "mb.req":   { "arena": "mailbox",  "dtype": "u32", "shape": [1],    "align": 64, "reset_before_exec": 0, "kind": "workspace" },
@@ -2144,8 +2208,8 @@ mod tests {
         }"#;
         let m = Manifest::from_json_str(manifest_json).unwrap();
         let verified = verify(&m, None).unwrap();
-        // Budget covers `src.ram` (8192) + `ram.stg` (4096) + `w.keep` (4096) = 16384 B
-        let cfg = MemConfig { ram_budget_bytes: 16 * 1024, ..MemConfig::default() };
+        // Budget covers `src.ram` (8192) + `ram.stg` (4096) + `w.keep` (4096) + `mb_src` (4096) + `mailbox` (4096) = 24576 B
+        let cfg = MemConfig { ram_budget_bytes: 24 * 1024, ..MemConfig::default() };
         let mut mgr = MemoryManager::allocate_on_gpu(test_gpu_index(), &verified, cfg, &BTreeMap::new(), None).unwrap();
         mgr.set_nvme_spill_dir(&spill_dir);
         mgr.load_weights(&verified, &st_dir).unwrap();
@@ -2154,7 +2218,7 @@ mod tests {
         assert_eq!(vram_before, 8192);
         assert_eq!(ram_before, 16384);
         assert!(mapped_before >= 8192);
-        assert_eq!(mgr.ram_budget().used_bytes(), 16384);
+        assert_eq!(mgr.ram_budget().used_bytes(), 16384 + mapped_before);
         let nvme_tmp_path = mgr.nvme_backing("src.nvme").unwrap().file_path.clone();
         assert!(nvme_tmp_path.is_file());
 
@@ -2168,7 +2232,11 @@ mod tests {
 
         assert_eq!(vram_after, 4096);
         assert_eq!(ram_after, 8192);
-        assert_eq!(mgr.ram_budget().used_bytes(), 8192, "RAM budget must be refunded on source release");
+        assert_eq!(
+            mgr.ram_budget().used_bytes(),
+            8192 + mapped_after,
+            "RAM budget must be refunded on source release (including source-only host_mapped arena)"
+        );
         assert!(!nvme_tmp_path.exists(), "temp materialized source NVMe file must be deleted");
 
         assert!(mgr.buffer("src.vram").is_none());
@@ -2208,18 +2276,26 @@ mod tests {
             "w.cold": { "arena": "ram_ro", "dtype": "u8", "shape": [16384], "kind": "weight", "bind": [{ "tensor": "cold_tbl" }] }
           },
           "modules": {
-            "m": { "target": "cubin", "source": "m.cubin", "sha256": "0000000000000000000000000000000000000000000000000000000000000000" }
+            "m": { "target": "cubin",    "source": "m.cubin", "sha256": "0000000000000000000000000000000000000000000000000000000000000000" },
+            "c": { "target": "cpu_cabi", "source": "c.so",    "sha256": "1111111111111111111111111111111111111111111111111111111111111111" }
           },
           "ops": {
-            "use_both": {
-              "params": ["in buffer<u8>@ram_ro", "inout state@vmm"],
+            "use_cpu": {
+              "params": ["in buffer<u8>@ram_ro"],
+              "impl": { "launches": [{ "module": "c", "entry": "k_cpu", "params": ["bytes<8>"], "args": [{ "pack": { "size": 8, "fields": [{ "at": 0, "param": 0 }] } }] }] }
+            },
+            "use_gpu": {
+              "params": ["inout state@vmm"],
               "impl": { "launches": [{ "module": "m", "entry": "k", "grid": [1,1,1], "block": [32,1,1] }] }
             }
           },
           "programs": {
             "p": {
               "init": true,
-              "calls": [{ "op": "use_both", "args": [{ "buf": "w.cold" }, { "state": "gdn" }] }]
+              "calls": [
+                { "op": "use_cpu", "args": [{ "buf": "w.cold" }] },
+                { "op": "use_gpu", "args": [{ "state": "gdn" }] }
+              ]
             }
           }
         }"#;
@@ -2349,5 +2425,1229 @@ mod tests {
         assert!(crate::os::mmap_file_readonly(&file, 10_000, 4096).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vmm_stream_sync_nonblocking_and_event_elapsed_time() {
+        let ctx = CudaContext::new(test_gpu_index()).expect("open CUDA device");
+        let drv = ctx.driver();
+        let gran = VramVmmPool::query_granularity(&ctx).unwrap();
+
+        // 1. VramBuffer::zero must sync stream 0 so a CU_STREAM_NON_BLOCKING D2H sees all zeros.
+        let vbuf = VramBuffer::alloc_zeroed(Arc::clone(&ctx), 65536).unwrap();
+        let non_zero = vec![0xA5u8; 65536];
+        vbuf.copy_from_host(0, &non_zero).unwrap();
+        vbuf.zero().unwrap();
+
+        let mut nb_stream: CUstream = std::ptr::null_mut();
+        // SAFETY: Context is active and `&mut nb_stream` is valid writable storage.
+        drv.check(
+            unsafe {
+                (drv.cuStreamCreate)(&mut nb_stream, 1 /* CU_STREAM_NON_BLOCKING */)
+            },
+            "cuStreamCreate",
+        )
+        .unwrap();
+        let mut h_out = vec![0xFFu8; 65536];
+        // SAFETY: `h_out` and `vbuf.dev_ptr()` are valid for 65536 bytes on `nb_stream`.
+        drv.check(
+            unsafe {
+                (drv.cuMemcpyDtoHAsync_v2)(h_out.as_mut_ptr().cast::<c_void>(), vbuf.dev_ptr(), 65536, nb_stream)
+            },
+            "cuMemcpyDtoHAsync_v2(vbuf)",
+        )
+        .unwrap();
+        // SAFETY: `nb_stream` is a live CUDA stream owned by this test.
+        drv.check(unsafe { (drv.cuStreamSynchronize)(nb_stream) }, "cuStreamSynchronize(nb)").unwrap();
+        assert!(h_out.iter().all(|&b| b == 0), "VramBuffer::zero must sync stream 0 before non-blocking access");
+
+        // 2. VramVmmPool::grow_to / shrink_tail_to must sync stream 0 before returning / unmapping.
+        let mut pool = VramVmmPool::new(Arc::clone(&ctx), gran * 4, gran, gran).unwrap();
+        let pat0 = vec![0x3Cu8; 4096];
+        // SAFETY: `[0..4096)` is mapped in `pool`.
+        drv.check(
+            unsafe { (drv.cuMemcpyHtoD_v2)(pool.base_ptr(), pat0.as_ptr().cast::<c_void>(), pat0.len()) },
+            "cuMemcpyHtoD_v2(chunk0)",
+        )
+        .unwrap();
+        pool.grow_to(gran * 2).unwrap();
+        assert_eq!(pool.chunk_count(), 2);
+
+        // Read newly grown chunk immediately on non-blocking stream: must observe clean zeros.
+        let mut chunk1_head = vec![0xEEu8; 4096];
+        // SAFETY: `[gran..gran + 4096)` is mapped in `pool`.
+        drv.check(
+            unsafe {
+                (drv.cuMemcpyDtoHAsync_v2)(
+                    chunk1_head.as_mut_ptr().cast::<c_void>(),
+                    pool.base_ptr() + gran,
+                    chunk1_head.len(),
+                    nb_stream,
+                )
+            },
+            "cuMemcpyDtoHAsync_v2(chunk1)",
+        )
+        .unwrap();
+        // SAFETY: `nb_stream` is a live CUDA stream owned by this test.
+        drv.check(unsafe { (drv.cuStreamSynchronize)(nb_stream) }, "cuStreamSynchronize(nb2)").unwrap();
+        assert!(chunk1_head.iter().all(|&b| b == 0), "grow_to must sync cuMemsetD8_v2");
+
+        // Shrink tail chunk and confirm chunk 0 data + CUDA context remain healthy.
+        pool.shrink_tail_to(gran).unwrap();
+        assert_eq!(pool.chunk_count(), 1);
+        let mut got0 = vec![0u8; pat0.len()];
+        // SAFETY: `[0..4096)` remains mapped in `pool`.
+        drv.check(
+            unsafe { (drv.cuMemcpyDtoH_v2)(got0.as_mut_ptr().cast::<c_void>(), pool.base_ptr(), got0.len()) },
+            "cuMemcpyDtoH_v2(chunk0)",
+        )
+        .unwrap();
+        assert_eq!(got0, pat0);
+
+        // 3. OOM rollback path: request an impossible chunk size (> total VRAM) and verify clean Err.
+        let (_, total_vram) = ctx.mem_info().unwrap();
+        let impossible_chunk = kern_edge_manifest::align_up(total_vram + 64 * 1024 * 1024, gran).unwrap();
+        assert!(
+            VramVmmPool::new(Arc::clone(&ctx), impossible_chunk, impossible_chunk, impossible_chunk).is_err(),
+            "allocating > total VRAM must fail cleanly without poisoning CUDA context"
+        );
+
+        // 4. `cuEventElapsedTime_v2` (or CUDA 12.x `cuEventElapsedTime` fallback) works cleanly.
+        let mut ev0: CUevent = std::ptr::null_mut();
+        let mut ev1: CUevent = std::ptr::null_mut();
+        // SAFETY: Context is active and event pointers are valid writable storage.
+        drv.check(unsafe { (drv.cuEventCreate)(&mut ev0, 0) }, "cuEventCreate(0)").unwrap();
+        // SAFETY: Context is active and event pointers are valid writable storage.
+        drv.check(unsafe { (drv.cuEventCreate)(&mut ev1, 0) }, "cuEventCreate(1)").unwrap();
+        // SAFETY: Events and `nb_stream` are live CUDA handles owned by this test.
+        drv.check(unsafe { (drv.cuEventRecord)(ev0, nb_stream) }, "cuEventRecord(0)").unwrap();
+        // SAFETY: Events and `nb_stream` are live CUDA handles owned by this test.
+        drv.check(unsafe { (drv.cuEventRecord)(ev1, nb_stream) }, "cuEventRecord(1)").unwrap();
+        // SAFETY: `ev1` was recorded on `nb_stream`.
+        drv.check(unsafe { (drv.cuEventSynchronize)(ev1) }, "cuEventSynchronize(1)").unwrap();
+        let mut elapsed_ms: f32 = -1.0;
+        // SAFETY: Both events completed above and `&mut elapsed_ms` is valid writable storage.
+        drv.check(unsafe { (drv.cuEventElapsedTime_v2)(&mut elapsed_ms, ev0, ev1) }, "cuEventElapsedTime").unwrap();
+        assert!(elapsed_ms >= 0.0, "expected non-negative elapsed ms, got {elapsed_ms}");
+
+        // SAFETY: Destroys test CUDA handles after synchronization.
+        unsafe {
+            let _ = (drv.cuEventDestroy_v2)(ev0);
+            let _ = (drv.cuEventDestroy_v2)(ev1);
+            let _ = (drv.cuStreamDestroy_v2)(nb_stream);
+        }
+    }
+
+    #[test]
+    fn nvme_async_batch_over_qd_and_error_recovery() {
+        let dir = spill_test_dir("nvme_async_batch");
+        let path = dir.join("blob.bin");
+        let n_sectors = 96usize; // Exceeds QD=64 to exercise multi-submission & EAGAIN/EBUSY draining.
+        let total = n_sectors * 4096;
+        let mut payload = vec![0u8; total];
+        for s in 0..n_sectors {
+            let base = s * 4096;
+            for b in 0..4096 {
+                payload[base + b] = ((s * 37 + b * 13 + 7) & 0xFF) as u8;
+            }
+        }
+        fs::write(&path, &payload).unwrap();
+
+        for eng_kind in [IoEngine::IoUring, IoEngine::Aio, IoEngine::Pread] {
+            let engine = NvmeDirectEngine::new(eng_kind, 64, 4096).unwrap();
+            assert!(!engine.is_poisoned());
+            let backing = NvmeBacking::open_existing(path.clone(), 0, total as u64, total as u64, 4096, false).unwrap();
+
+            // 1. Batch > QD=64: gather 96 rows (one per sector) in reverse order.
+            let offs: Vec<u64> = (0..n_sectors).rev().map(|s| (s * 4096 + 128) as u64).collect();
+            let mut dst = vec![0u8; n_sectors * 64];
+            // SAFETY: `dst` has room for `n_sectors * 64` writable bytes.
+            let stats = unsafe { engine.gather_fixed(&backing, &offs, 64, dst.as_mut_ptr(), None) }.unwrap();
+            assert_eq!(stats.rows_requested, n_sectors);
+            assert_eq!(stats.unique_sectors_read, n_sectors);
+            for (i, &off) in offs.iter().enumerate() {
+                let src_off = off as usize;
+                assert_eq!(&dst[i * 64..(i + 1) * 64], &payload[src_off..src_off + 64]);
+            }
+
+            // 2. Subsequent valid gather on the SAME engine must stay clean (0 stale CQEs).
+            let mut dst2 = vec![0u8; 4 * 64];
+            let offs2 = [0u64, 4096, 8192, (n_sectors as u64 - 1) * 4096];
+            // SAFETY: `dst2` has room for `4 * 64` writable bytes.
+            unsafe { engine.gather_fixed(&backing, &offs2, 64, dst2.as_mut_ptr(), None) }.unwrap();
+            for (i, &off) in offs2.iter().enumerate() {
+                assert_eq!(&dst2[i * 64..(i + 1) * 64], &payload[off as usize..off as usize + 64]);
+            }
+            assert!(!engine.is_poisoned());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn elastic_vmm_va_reservation_bidirectional_and_static_forbid_resize() {
+        let manifest_json = r#"{
+          "schema_version": "edge-1",
+          "model": "test-elastic-vmm",
+          "vars": {
+            "S": { "max": 2, "role": "num_seqs" },
+            "T": { "max": 32, "role": "total_tokens" }
+          },
+          "arenas": {
+            "vram":    { "tier": "vram_static" },
+            "elastic": { "tier": "vram_vmm", "chunk_mib": 2, "min_mib": 2 },
+            "mailbox": { "tier": "host_mapped", "numa": "gpu_local", "coherent": true }
+          },
+          "states": {
+            "kv_cache": {
+              "arena": "elastic",
+              "kind": "paged_tokens",
+              "bytes_per_token": 131072,
+              "page_tokens": 16,
+              "initial_pages": 1
+            },
+            "gdn_state": {
+              "arena": "elastic",
+              "kind": "per_seq",
+              "bytes_per_seq": 1048576
+            },
+            "static_st": {
+              "arena": "vram",
+              "kind": "per_seq",
+              "bytes_per_seq": 4096
+            },
+            "expert_cache": {
+              "arena": "elastic",
+              "kind": "byte_pool",
+              "min_bytes": 2097152,
+              "max_bytes": 16777216,
+              "shrink_tail_first": true
+            }
+          },
+          "buffers": {
+            "kv.cap":  { "arena": "mailbox", "dtype": "u64", "shape": [1], "align": 64, "kind": "input", "fill": "state_capacity", "domain": { "capacity_of": "kv_cache" } },
+            "gdn.cap": { "arena": "mailbox", "dtype": "u64", "shape": [1], "align": 64, "kind": "input", "fill": "state_capacity", "domain": { "capacity_of": "gdn_state" } }
+          },
+          "modules": {
+            "m": { "target": "cubin", "source": "m.cubin", "sha256": "1111111111111111111111111111111111111111111111111111111111111111" }
+          },
+          "ops": {
+            "use_all": {
+              "params": ["in buffer<u64>@mailbox", "in buffer<u64>@mailbox", "inout state@elastic", "inout state@elastic", "inout state@vram", "inout state@elastic"],
+              "impl": { "launches": [{ "module": "m", "entry": "k", "grid": ["S", "T", 1], "block": [32,1,1] }] }
+            }
+          },
+          "programs": {
+            "p": {
+              "init": true,
+              "calls": [{ "op": "use_all", "args": [
+                { "buf": "kv.cap" }, { "buf": "gdn.cap" },
+                { "state": "kv_cache" }, { "state": "gdn_state" }, { "state": "static_st" }, { "state": "expert_cache" }
+              ]}]
+            }
+          }
+        }"#;
+        let m = Manifest::from_json_str(manifest_json).unwrap();
+        let verified = verify(&m, None).unwrap();
+        let mut mgr = MemoryManager::allocate_on_gpu(
+            test_gpu_index(),
+            &verified,
+            MemConfig::default(),
+            &BTreeMap::new(),
+            Some(6 * 1024 * 1024),
+        )
+        .unwrap();
+
+        let kv0 = *mgr.state("kv_cache").unwrap();
+        let gdn0 = *mgr.state("gdn_state").unwrap();
+        let ec0 = *mgr.state("expert_cache").unwrap();
+        let st0 = *mgr.state("static_st").unwrap();
+
+        // Elastic VMM states carrying `fill: "state_capacity"` must reserve VA > initial_bytes!
+        assert_eq!(kv0.active_bytes, 2 * 1024 * 1024);
+        assert!(kv0.reserved_bytes >= 6 * 1024 * 1024, "kv_cache VA must allow elastic growth: {kv0:?}");
+        assert!(gdn0.reserved_bytes > gdn0.active_bytes, "gdn_state VA must allow elastic growth: {gdn0:?}");
+        assert_eq!(ec0.active_bytes, 6 * 1024 * 1024);
+        assert!(mgr.is_state_vmm("kv_cache"));
+        assert!(!mgr.is_state_vmm("static_st"));
+
+        // Write pattern into kv_cache [0..64 KiB), shrink expert_cache 6 MiB -> 2 MiB, grow kv_cache 2 MiB -> 6 MiB!
+        let pat: Vec<u8> = (0..65536usize).map(|i| ((i * 29 + 3) & 0xFF) as u8).collect();
+        mgr.copy_to_state("kv_cache", &pat).unwrap();
+
+        assert_eq!(mgr.set_state_active_bytes("expert_cache", 2 * 1024 * 1024).unwrap(), 2 * 1024 * 1024);
+        assert_eq!(mgr.set_state_active_bytes("kv_cache", 6 * 1024 * 1024).unwrap(), 6 * 1024 * 1024);
+        let kv1 = mgr.state("kv_cache").unwrap();
+        assert_eq!(kv1.base_dev_ptr, kv0.base_dev_ptr, "kv_cache base_dev_ptr must remain invariant on grow");
+        assert_eq!(kv1.active_bytes, 6 * 1024 * 1024);
+
+        let mut got = vec![0u8; pat.len()];
+        mgr.copy_from_state("kv_cache", &mut got).unwrap();
+        assert_eq!(got, pat, "low kv_cache bytes must remain intact after grow");
+
+        // Verify newly grown upper slice [4 MiB..4 MiB + 4096) is live and writable!
+        let hi_pat = vec![0x9Du8; 4096];
+        mgr.copy_state_slice_h2d("kv_cache", 4 * 1024 * 1024, &hi_pat).unwrap();
+        let mut hi_got = vec![0u8; 4096];
+        mgr.copy_state_slice_d2h("kv_cache", 4 * 1024 * 1024, &mut hi_got).unwrap();
+        assert_eq!(hi_got, hi_pat);
+
+        // Verify `query_vmm_active_bytes` excludes static states and matches live VMM pools.
+        let vmm_map = mgr.query_vmm_active_bytes();
+        assert_eq!(vmm_map.get("kv_cache").copied(), Some(6 * 1024 * 1024));
+        assert_eq!(vmm_map.get("expert_cache").copied(), Some(2 * 1024 * 1024));
+        assert!(!vmm_map.contains_key("static_st"));
+
+        // `set_state_active_bytes` must forbid resizing `StateBacking::Static`.
+        assert_eq!(mgr.set_state_active_bytes("static_st", st0.active_bytes).unwrap(), st0.active_bytes);
+        assert!(
+            mgr.set_state_active_bytes("static_st", 4096).is_err(),
+            "shrinking StateBacking::Static must fail closed"
+        );
+    }
+
+    #[test]
+    fn byte_pool_auto_size_no_cliff_and_chunk_granularity() {
+        // 1. Pure-CPU planner tests: min_bytes = 0 (below old 64 MiB cliff) auto-sizes to free VRAM,
+        //    and 20 GiB pool with chunk_mib = 64 produces <= 320 VMM handles (not 10,240 2 MiB handles).
+        let gran = 2 * 1024 * 1024u64;
+        let chunk_64m = 64 * 1024 * 1024u64;
+        let total_24g = 24 * 1024 * 1024 * 1024u64;
+        let free_21g = 21 * 1024 * 1024 * 1024u64;
+        let max_20g = 20 * 1024 * 1024 * 1024u64;
+
+        let (res, init, chunk) =
+            crate::manager::plan_byte_pool_vmm(0, max_20g, chunk_64m, gran, total_24g, free_21g, 1, 0, 0, None);
+        assert_eq!(chunk, chunk_64m, "must use manifest chunk_mib = 64 MiB");
+        assert_eq!(init, max_20g, "min_bytes = 0 must still auto-size up to max_bytes");
+        assert_eq!(res, max_20g);
+        assert!(init / chunk <= 320, "20 GiB pool must use <= 320 VMM handles, got {}", init / chunk);
+
+        // Small explicit cap (< manifest_chunk) clamps step to gran so fine-grained shrink tests work.
+        let (_, init_small, chunk_small) = crate::manager::plan_byte_pool_vmm(
+            2 * 1024 * 1024,
+            max_20g,
+            chunk_64m,
+            gran,
+            total_24g,
+            free_21g,
+            1,
+            0,
+            0,
+            Some(6 * 1024 * 1024),
+        );
+        assert_eq!(init_small, 6 * 1024 * 1024);
+        assert_eq!(chunk_small, gran);
+
+        // 2. Live GPU test: chunk_mib = 4, min_bytes = 0, explicit 8 MiB -> exactly 2 VMM handles (4 MiB each)!
+        let manifest_json = r#"{
+          "schema_version": "edge-1",
+          "model": "test-byte-pool-chunk",
+          "arenas": { "elastic": { "tier": "vram_vmm", "chunk_mib": 4, "min_mib": 4 } },
+          "states": {
+            "expert_cache": { "arena": "elastic", "kind": "byte_pool", "min_bytes": 0, "max_bytes": 16777216, "shrink_tail_first": true }
+          },
+          "buffers": {},
+          "modules": {
+            "m": { "target": "cubin", "source": "m.cubin", "sha256": "1111111111111111111111111111111111111111111111111111111111111111" }
+          },
+          "ops": {
+            "k": { "params": ["inout state@elastic"], "impl": { "launches": [{ "module": "m", "entry": "k", "grid": [1,1,1], "block": [32,1,1] }] } }
+          },
+          "programs": { "p": { "init": true, "calls": [{ "op": "k", "args": [{ "state": "expert_cache" }] }] } }
+        }"#;
+        let m = Manifest::from_json_str(manifest_json).unwrap();
+        let verified = verify(&m, None).unwrap();
+        let mgr = MemoryManager::allocate_on_gpu(
+            test_gpu_index(),
+            &verified,
+            MemConfig::default(),
+            &BTreeMap::new(),
+            Some(8 * 1024 * 1024),
+        )
+        .unwrap();
+        assert_eq!(mgr.state("expert_cache").unwrap().active_bytes, 8 * 1024 * 1024);
+        assert_eq!(mgr.state_vmm_chunk_bytes("expert_cache"), Some(4 * 1024 * 1024));
+        assert_eq!(mgr.vmm_chunk_count("expert_cache"), Some(2), "8 MiB @ 4 MiB chunks = 2 handles");
+    }
+
+    #[test]
+    fn kew_and_safetensors_vram_pipeline_2d_strided_and_temp_cleanup() {
+        let dir = spill_test_dir("kew_safetensors_vram_pipe");
+        let st_dir = dir.join("st");
+        let kew_dir = dir.join("kew");
+        let spill_dir = dir.join("spill");
+        fs::create_dir_all(&st_dir).unwrap();
+        fs::create_dir_all(&spill_dir).unwrap();
+
+        // Two tensors: 1D contiguous (96 KiB) + 2D matrix [32, 64] sliced into strided [16, 32] columns!
+        let w1d: Vec<u8> = (0..98_304usize).map(|i| ((i * 19 + 5) & 0xFF) as u8).collect();
+        let mut w2d = vec![0u8; 32 * 64];
+        for r in 0..32usize {
+            for c in 0..64usize {
+                w2d[r * 64 + c] = ((r * 7 + c * 3 + 11) & 0xFF) as u8;
+            }
+        }
+        let mut expected_slice = vec![0u8; 16 * 32];
+        for r in 0..16usize {
+            expected_slice[r * 32..(r + 1) * 32].copy_from_slice(&w2d[(r + 4) * 64 + 16..(r + 4) * 64 + 48]);
+        }
+        write_safetensors_file(
+            &st_dir.join("model.safetensors"),
+            &[("t1d", "U8", &[98_304], &w1d), ("t2d", "U8", &[32, 64], &w2d)],
+        );
+
+        let manifest_json = r#"{
+          "schema_version": "edge-1",
+          "model": "test-vram-pipeline",
+          "arenas": { "vram": { "tier": "vram_static" } },
+          "buffers": {
+            "w.1d": { "arena": "vram", "dtype": "u8", "shape": [98304], "kind": "weight", "bind": ["t1d"] },
+            "w.2d": {
+              "arena": "vram", "dtype": "u8", "shape": [16, 32], "kind": "weight",
+              "bind": [{ "tensor": "t2d", "rows": [4, 20], "cols": [16, 48] }]
+            }
+          },
+          "modules": {
+            "m": { "target": "cubin", "source": "m.cubin", "sha256": "1111111111111111111111111111111111111111111111111111111111111111" }
+          },
+          "ops": {
+            "k": { "params": ["in buffer<u8>@vram", "in buffer<u8>@vram"], "impl": { "launches": [{ "module": "m", "entry": "k", "grid": [1,1,1], "block": [32,1,1] }] } }
+          },
+          "programs": { "p": { "init": true, "calls": [{ "op": "k", "args": [{ "buf": "w.1d" }, { "buf": "w.2d" }] }] } }
+        }"#;
+        let m = Manifest::from_json_str(manifest_json).unwrap();
+        let verified = verify(&m, None).unwrap();
+        let gpu = test_gpu_index();
+
+        // 1. Batched pinned async `.safetensors` VRAM load (including 2D strided tensor).
+        let mut mgr_st =
+            MemoryManager::allocate_on_gpu(gpu, &verified, MemConfig::default(), &BTreeMap::new(), None).unwrap();
+        let st_stats = mgr_st.load_weights(&verified, &st_dir).unwrap();
+        assert_eq!(st_stats.format, "safetensors");
+        assert_eq!(st_stats.buffers_loaded, 2);
+        let mut got1d = vec![0u8; w1d.len()];
+        let mut got2d = vec![0u8; expected_slice.len()];
+        mgr_st.copy_from_buffer("w.1d", &mut got1d).unwrap();
+        mgr_st.copy_from_buffer("w.2d", &mut got2d).unwrap();
+        assert_eq!(got1d, w1d);
+        assert_eq!(got2d, expected_slice);
+
+        // 2. Pack multi-shard `.kew` (64 KiB max shard => 2 shards!) and load via batched `KewReader::load_many_into_vram`.
+        let kidx = pack_kew(&verified, None, &st_dir, &kew_dir, 64 * 1024).unwrap();
+        assert!(kidx.shards.len() >= 2, "expected multi-shard .kew, got {} shards", kidx.shards.len());
+        let mut mgr_kew =
+            MemoryManager::allocate_on_gpu(gpu, &verified, MemConfig::default(), &BTreeMap::new(), None).unwrap();
+        let kew_stats = mgr_kew.load_weights(&verified, &kew_dir).unwrap();
+        assert_eq!(kew_stats.format, "kew");
+        assert_eq!(kew_stats.buffers_loaded, 2);
+        let mut kgot1d = vec![0u8; w1d.len()];
+        let mut kgot2d = vec![0u8; expected_slice.len()];
+        mgr_kew.copy_from_buffer("w.1d", &mut kgot1d).unwrap();
+        mgr_kew.copy_from_buffer("w.2d", &mut kgot2d).unwrap();
+        assert_eq!(kgot1d, w1d);
+        assert_eq!(kgot2d, expected_slice);
+
+        // 3. `materialize_nvme_backing` error cleanup: bad shard index leaves 0 leaked temp files.
+        let st_idx = SafetensorsIndex::open(&st_dir).unwrap();
+        let bad_dst = spill_dir.join("should_not_leak.nvme");
+        let bad_op = CopyOp {
+            shard_idx: 99,
+            src_file_offset: 0,
+            dst_offset: 0,
+            rows: 1,
+            row_bytes: 4096,
+            src_pitch: 4096,
+            dst_pitch: 4096,
+        };
+        let nvme_eng = NvmeDirectEngine::new(IoEngine::Auto, 16, 4096).unwrap();
+        assert!(st_idx.materialize_nvme_backing(&[bad_op], 4096, &bad_dst, &nvme_eng, 4096).is_err());
+        assert_eq!(fs::read_dir(&spill_dir).unwrap().count(), 0, "failed materialize must leave 0 temp files");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skip_source_buffers_and_reclaim_vram_for_byte_pools() {
+        let dir = spill_test_dir("skip_source_reclaim");
+        let st_dir = dir.join("st");
+        let kew_post_dir = dir.join("kew_post");
+        let kew_pre_dir = dir.join("kew_pre");
+        fs::create_dir_all(&st_dir).unwrap();
+
+        let src_bytes = vec![0x42u8; 4 * 1024 * 1024]; // 4 MiB source VRAM
+        let derived_bytes: Vec<u8> = (0..4096usize).map(|i| ((i * 11 + 1) & 0xFF) as u8).collect();
+        write_safetensors_file(&st_dir.join("model.safetensors"), &[("src_t", "U8", &[4 * 1024 * 1024], &src_bytes)]);
+
+        let manifest_json = r#"{
+          "schema_version": "edge-1",
+          "model": "test-skip-source-reclaim",
+          "arenas": {
+            "vram":    { "tier": "vram_static" },
+            "elastic": { "tier": "vram_vmm", "chunk_mib": 2, "min_mib": 2 }
+          },
+          "states": {
+            "expert_cache": { "arena": "elastic", "kind": "byte_pool", "min_bytes": 2097152, "max_bytes": 16777216, "shrink_tail_first": true }
+          },
+          "buffers": {
+            "src.vram":  { "arena": "vram", "dtype": "u8", "shape": [4194304], "kind": "source", "bind": ["src_t"] },
+            "w.derived": { "arena": "vram", "dtype": "u8", "shape": [4096],    "kind": "weight" }
+          },
+          "modules": {
+            "m": { "target": "cubin", "source": "m.cubin", "sha256": "1111111111111111111111111111111111111111111111111111111111111111" }
+          },
+          "ops": {
+            "der": { "params": ["in buffer<u8>@vram", "out buffer<u8>@vram"], "impl": { "launches": [{ "module": "m", "entry": "d", "grid": [1,1,1], "block": [32,1,1] }] } },
+            "run": { "params": ["in buffer<u8>@vram", "inout state@elastic"], "impl": { "launches": [{ "module": "m", "entry": "r", "grid": [1,1,1], "block": [32,1,1] }] } }
+          },
+          "programs": {
+            "d": { "derive": true, "calls": [{ "op": "der", "args": [{ "buf": "src.vram" }, { "buf": "w.derived" }] }] },
+            "p": { "init": true,   "calls": [{ "op": "run", "args": [{ "buf": "w.derived" }, { "state": "expert_cache" }] }] }
+          }
+        }"#;
+        let m = Manifest::from_json_str(manifest_json).unwrap();
+        let verified = verify(&m, None).unwrap();
+        let gpu = test_gpu_index();
+
+        // 1. Pre-derive `.kew` pack -> peek returns false.
+        let empty_ctx = kern_edge_manifest::KewFingerprintContext::default();
+        pack_kew(&verified, None, &st_dir, &kew_pre_dir, DEFAULT_MAX_SHARD_BYTES).unwrap();
+        assert!(!peek_kew_derive_completed(&verified, Some(&st_dir), None, None, &empty_ctx).unwrap());
+        assert!(!peek_kew_derive_completed(&verified, Some(&kew_pre_dir), None, None, &empty_ctx).unwrap());
+
+        // 2. Cold load -> simulate derive -> pack post-derive `.kew` -> release_source -> reclaim BytePool!
+        let mut mgr = MemoryManager::allocate_on_gpu(
+            gpu,
+            &verified,
+            MemConfig::default(),
+            &BTreeMap::new(),
+            Some(2 * 1024 * 1024),
+        )
+        .unwrap();
+        mgr.load_weights(&verified, &st_dir).unwrap();
+        mgr.copy_to_buffer("w.derived", &derived_bytes).unwrap();
+        pack_kew_from_memory(&verified, &mgr, &kew_post_dir, DEFAULT_MAX_SHARD_BYTES, PackMode::All, true, None)
+            .unwrap();
+        assert!(peek_kew_derive_completed(&verified, Some(&kew_post_dir), None, None, &empty_ctx).unwrap());
+
+        let ec_base_before = mgr.state("expert_cache").unwrap().base_dev_ptr;
+        let ec_reserved = mgr.state("expert_cache").unwrap().reserved_bytes;
+        assert!(ec_reserved >= 6 * 1024 * 1024, "Pass B must reserve headroom for source VRAM reclaim");
+        let freed = mgr.release_source_buffers().unwrap();
+        assert_eq!(freed, 4 * 1024 * 1024);
+        let _reclaimed = mgr.reclaim_free_vram_for_byte_pools().unwrap();
+        assert_eq!(
+            mgr.state("expert_cache").unwrap().base_dev_ptr,
+            ec_base_before,
+            "reclaim_free_vram_for_byte_pools must preserve base_dev_ptr"
+        );
+
+        // 3. Warm start with `skip_source_buffers: true` allocates 0 bytes for `src.vram`!
+        let mut mgr_skip = MemoryManager::allocate_with_options(
+            gpu,
+            &verified,
+            MemConfig::default(),
+            &BTreeMap::new(),
+            Some(2 * 1024 * 1024),
+            AllocateOptions { pin_mode: PinMode::PinAfterFill, skip_source_buffers: true },
+        )
+        .unwrap();
+        assert!(mgr_skip.source_buffers_skipped());
+        assert!(mgr_skip.buffer("src.vram").is_none());
+        assert_eq!(mgr_skip.tier_bytes_breakdown().vram_static, 4096);
+
+        // Must fail closed if fed `.safetensors` or pre-derive `.kew`!
+        assert!(mgr_skip.load_weights(&verified, &st_dir).is_err());
+        assert!(mgr_skip.load_weights(&verified, &kew_pre_dir).is_err());
+
+        // Succeeds with post-derive `.kew` and restores bit-exact derived weights!
+        let stats = mgr_skip.load_weights(&verified, &kew_post_dir).unwrap();
+        assert!(stats.derive_already_completed);
+        let mut got = vec![0u8; derived_bytes.len()];
+        mgr_skip.copy_from_buffer("w.derived", &mut got).unwrap();
+        assert_eq!(got, derived_bytes);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kew_integrity_atomic_repack_and_reload() {
+        let dir = spill_test_dir("kew_integrity_repack");
+        let st_v1 = dir.join("st_v1");
+        let st_v2 = dir.join("st_v2");
+        let st_misaligned = dir.join("st_misaligned");
+        let kew_dir = dir.join("kew");
+        let empty_kew = dir.join("empty_kew");
+        fs::create_dir_all(&st_v1).unwrap();
+        fs::create_dir_all(&st_v2).unwrap();
+        fs::create_dir_all(&st_misaligned).unwrap();
+        fs::create_dir_all(&empty_kew).unwrap();
+
+        let w_vram_v1 = vec![0x11u8; 4096];
+        let w_ro_v1: Vec<u8> = (0..8192usize).map(|i| ((i * 5 + 1) & 0xFF) as u8).collect();
+        let w_ro_v2: Vec<u8> = (0..8192usize).map(|i| ((i * 7 + 99) & 0xFF) as u8).collect();
+        let w_ro_v3: Vec<u8> = (0..8192usize).map(|i| ((i * 13 + 41) & 0xFF) as u8).collect();
+        write_safetensors_file(
+            &st_v1.join("model.safetensors"),
+            &[("tv", "U8", &[4096], &w_vram_v1), ("tr", "U8", &[8192], &w_ro_v1)],
+        );
+        write_safetensors_file(
+            &st_v2.join("model-v2.safetensors"),
+            &[("tv", "U8", &[4096], &w_vram_v1), ("tr", "U8", &[8192], &w_ro_v2)],
+        );
+        // Misaligned tensor (`tr` offset +3) forces fallback from FileMmapReadOnly -> writable anon!
+        write_safetensors_file(
+            &st_misaligned.join("model.safetensors"),
+            &[("tv", "U8", &[4096], &w_vram_v1), ("pad", "U8", &[3], &[1, 2, 3]), ("tr", "U8", &[8192], &w_ro_v3)],
+        );
+
+        let manifest_json = r#"{
+          "schema_version": "edge-1",
+          "model": "test-kew-integrity",
+          "calib": { "SCALE_C": { "dtype": "u64", "default": 4, "min": 1, "max": 64 } },
+          "arenas": {
+            "vram":   { "tier": "vram_static" },
+            "ram_ro": { "tier": "host_pinned", "numa": "any", "pin_strategy": "none", "respect_ram_budget": false }
+          },
+          "buffers": {
+            "w.vram": { "arena": "vram",   "dtype": "u8", "shape": [4096], "kind": "weight", "bind": ["tv"] },
+            "w.ro":   { "arena": "ram_ro", "dtype": "u8", "shape": [8192], "align": 64, "kind": "weight", "bind": ["tr"] }
+          },
+          "modules": {
+            "m": { "target": "cubin",    "source": "m.cubin", "sha256": "1111111111111111111111111111111111111111111111111111111111111111" },
+            "c": { "target": "cpu_cabi", "source": "c.so",    "sha256": "2222222222222222222222222222222222222222222222222222222222222222" }
+          },
+          "ops": {
+            "der_v":  { "params": ["inout buffer<u8>@vram"], "impl": { "launches": [{ "module": "m", "entry": "d", "grid": [1,1,1], "block": [32,1,1] }] } },
+            "use_v":  { "params": ["in buffer<u8>@vram"],    "impl": { "launches": [{ "module": "m", "entry": "k", "grid": [{ "calib": "SCALE_C" },1,1], "block": [32,1,1] }] } },
+            "use_ro": { "params": ["in buffer<u8>@ram_ro"],  "impl": { "launches": [{ "module": "c", "entry": "c", "params": ["bytes<8>"], "args": [{ "pack": { "size": 8, "fields": [{ "at": 0, "param": 0 }] } }] }] } }
+          },
+          "programs": {
+            "d": { "derive": true, "calls": [{ "op": "der_v", "args": [{ "buf": "w.vram" }] }] },
+            "p": { "init": true,   "calls": [{ "op": "use_v", "args": [{ "buf": "w.vram" }] }, { "op": "use_ro", "args": [{ "buf": "w.ro" }] }] }
+          }
+        }"#;
+        let m = Manifest::from_json_str(manifest_json).unwrap();
+        let verified = verify(&m, None).unwrap();
+        let gpu = test_gpu_index();
+
+        // 1. Pack with explicit `resolved_calib` + `safetensors_sources_digest`; verify invalidation on mismatch!
+        let mut calib_a = BTreeMap::new();
+        calib_a.insert("SCALE_C".to_string(), ConstValue::Uint(8));
+        let mut calib_b = BTreeMap::new();
+        calib_b.insert("SCALE_C".to_string(), ConstValue::Uint(16));
+        let digest_v1 = kern_edge_manifest::safetensors_sources_digest(Some(&st_v1), None).unwrap();
+        let digest_v2 = kern_edge_manifest::safetensors_sources_digest(Some(&st_v2), None).unwrap();
+        assert_ne!(digest_v1, digest_v2);
+
+        let ctx_a_v1 = kern_edge_manifest::KewFingerprintContext {
+            resolved_calib: Some(&calib_a),
+            source_digest: digest_v1.as_deref(),
+        };
+        let ctx_b_v1 = kern_edge_manifest::KewFingerprintContext {
+            resolved_calib: Some(&calib_b),
+            source_digest: digest_v1.as_deref(),
+        };
+        let ctx_a_v2 = kern_edge_manifest::KewFingerprintContext {
+            resolved_calib: Some(&calib_a),
+            source_digest: digest_v2.as_deref(),
+        };
+
+        pack_kew_selective_with_context(
+            &verified,
+            None,
+            &st_v1,
+            &[],
+            &kew_dir,
+            DEFAULT_MAX_SHARD_BYTES,
+            PackMode::All,
+            None,
+            &ctx_a_v1,
+        )
+        .unwrap();
+
+        let reader = KewReader::open(&kew_dir, IoEngine::Auto).unwrap();
+        reader.validate_against_manifest_with_context(&m, None, &ctx_a_v1).unwrap();
+        assert!(
+            reader.validate_against_manifest_with_context(&m, None, &ctx_a_v2).is_err(),
+            "changed safetensors source digest must invalidate .kew"
+        );
+
+        // Post-derive `.kew` must additionally bind `resolved_calib` so calib changes invalidate it!
+        let post_kew_dir = dir.join("post_kew_calib");
+        let mut mgr_post =
+            MemoryManager::allocate_on_gpu(gpu, &verified, MemConfig::default(), &calib_a, None).unwrap();
+        mgr_post.load_weights(&verified, &st_v1).unwrap();
+        pack_kew_from_memory_with_context(
+            &verified,
+            &mgr_post,
+            &post_kew_dir,
+            DEFAULT_MAX_SHARD_BYTES,
+            PackMode::All,
+            true,
+            None,
+            &ctx_a_v1,
+        )
+        .unwrap();
+        let post_reader = KewReader::open(&post_kew_dir, IoEngine::Auto).unwrap();
+        post_reader.validate_against_manifest_with_context(&m, None, &ctx_a_v1).unwrap();
+        assert!(
+            post_reader.validate_against_manifest_with_context(&m, None, &ctx_b_v1).is_err(),
+            "changed resolved_calib must invalidate post-derive .kew"
+        );
+
+        // (load side): tampering `derive_completed: true` index to drop derive-written `w.vram` must fail closed!
+        let partial_post_dir = dir.join("partial_post_load");
+        fs::create_dir_all(&partial_post_dir).unwrap();
+        let mut partial_idx = KewIndex::from_file(&post_kew_dir.join(KEW_INDEX_FILENAME)).unwrap();
+        fs::copy(post_kew_dir.join(&partial_idx.shards[0].file), partial_post_dir.join(&partial_idx.shards[0].file))
+            .unwrap();
+        partial_idx.buffers.remove("w.vram");
+        // Re-sign fingerprint to ensure the fail-closed check is on missing derive-written buffer, not just SHA mismatch.
+        partial_idx.manifest_sha256 = Some(kern_edge_manifest::kew_weights_fingerprint_with_context(
+            &m,
+            partial_idx.buffers.keys().map(String::as_str),
+            true,
+            &ctx_a_v1,
+        ));
+        fs::write(partial_post_dir.join(KEW_INDEX_FILENAME), serde_json::to_string_pretty(&partial_idx).unwrap())
+            .unwrap();
+        assert!(
+            mgr_post
+                .load_weights_hybrid_with_context(
+                    &verified,
+                    &st_v1,
+                    &[],
+                    Some(&partial_post_dir),
+                    LoadOptions::default(),
+                    Some(&ctx_a_v1),
+                )
+                .is_err(),
+            "load_weights_hybrid must fail closed when derive_completed omits a derive-written buffer"
+        );
+
+        // Explicit `--kew-cache` missing `index.json` must fail closed (never silently fall back)!
+        let mut mgr_empty =
+            MemoryManager::allocate_on_gpu(gpu, &verified, MemConfig::default(), &calib_a, None).unwrap();
+        assert!(
+            mgr_empty
+                .load_weights_hybrid_with_context(
+                    &verified,
+                    &st_v1,
+                    &[],
+                    Some(&empty_kew),
+                    LoadOptions::default(),
+                    None
+                )
+                .is_err(),
+            "explicit --kew-cache lacking index.json must fail closed"
+        );
+
+        // 2. Atomic repack over live `FileMmapReadOnly` reader -> ZERO SIGBUS, old bytes intact;
+        //    and reloading misaligned `.safetensors` onto live `FileMmapReadOnly` succeeds without panic!
+        let mut mgr_live =
+            MemoryManager::allocate_on_gpu(gpu, &verified, MemConfig::default(), &calib_a, None).unwrap();
+        mgr_live
+            .load_weights_hybrid_with_context(
+                &verified,
+                &st_v1,
+                &[],
+                Some(&kew_dir),
+                LoadOptions::default(),
+                Some(&ctx_a_v1),
+            )
+            .unwrap();
+        assert_eq!(mgr_live.file_mmap_bytes(), 8192);
+
+        // Repack in-place into SAME `kew_dir` with `st_v2` while `mgr_live` holds `FileMmapReadOnly`!
+        pack_kew_selective_with_context(
+            &verified,
+            None,
+            &st_v2,
+            &[],
+            &kew_dir,
+            DEFAULT_MAX_SHARD_BYTES,
+            PackMode::All,
+            None,
+            &ctx_a_v2,
+        )
+        .unwrap();
+        let mut still_v1 = vec![0u8; 8192];
+        mgr_live.copy_from_buffer("w.ro", &mut still_v1).unwrap();
+        assert_eq!(still_v1, w_ro_v1, "atomic rename must preserve old unlinked inode with 0 SIGBUS");
+
+        // Reload misaligned `.safetensors` directly onto `mgr_live` (currently holding `FileMmapReadOnly`).
+        mgr_live.load_weights(&verified, &st_misaligned).unwrap();
+        assert_eq!(mgr_live.file_mmap_bytes(), 0);
+        let mut got_v3 = vec![0u8; 8192];
+        mgr_live.copy_from_buffer("w.ro", &mut got_v3).unwrap();
+        assert_eq!(got_v3, w_ro_v3, "reload onto FileMmapReadOnly must transition to writable anon cleanly");
+
+        // 3. Partial post-derive pack omitting `w.vram` (derive-written) must fail closed!
+        assert!(
+            pack_kew_from_memory(
+                &verified,
+                &mgr_live,
+                &dir.join("bad_partial_kew"),
+                DEFAULT_MAX_SHARD_BYTES,
+                PackMode::OnlyTier(ArenaTier::HostPinned),
+                true,
+                None,
+            )
+            .is_err(),
+            "post-derive pack omitting derive-written VRAM weight must fail closed"
+        );
+
+        // 4. `KewReader` rejects path traversal, tampered dtype, misaligned offset, and truncated shard!
+        let idx_path = kew_dir.join(KEW_INDEX_FILENAME);
+        let orig_idx = KewIndex::from_file(&idx_path).unwrap();
+
+        // 4a. Path traversal
+        let mut bad_trav = orig_idx.clone();
+        bad_trav.shards[0].file = "../escape.kew".into();
+        let trav_dir = dir.join("bad_trav");
+        fs::create_dir_all(&trav_dir).unwrap();
+        fs::write(trav_dir.join(KEW_INDEX_FILENAME), serde_json::to_string_pretty(&bad_trav).unwrap()).unwrap();
+        assert!(KewReader::open(&trav_dir, IoEngine::Auto).is_err(), "path traversal must fail closed");
+
+        // 4b. Tampered dtype
+        let dtype_dir = dir.join("bad_dtype");
+        fs::create_dir_all(&dtype_dir).unwrap();
+        fs::copy(kew_dir.join(&orig_idx.shards[0].file), dtype_dir.join(&orig_idx.shards[0].file)).unwrap();
+        let mut bad_dtype = orig_idx.clone();
+        bad_dtype.buffers.get_mut("w.vram").unwrap().dtype = kern_edge_manifest::DType::Bf16;
+        fs::write(dtype_dir.join(KEW_INDEX_FILENAME), serde_json::to_string_pretty(&bad_dtype).unwrap()).unwrap();
+        let r_dtype = KewReader::open(&dtype_dir, IoEngine::Auto).unwrap();
+        assert!(
+            r_dtype.validate_against_manifest_with_context(&m, None, &ctx_a_v2).is_err(),
+            "tampered entry.dtype must fail closed"
+        );
+
+        // 4c. Truncated shard (`fstat` check rejects at `KewReader::open`, AND tampered `total_bytes`
+        //     matching the 128-byte file is caught by `entry.offset + entry.disk_bytes > shard_len`).
+        let trunc_dir = dir.join("bad_trunc");
+        fs::create_dir_all(&trunc_dir).unwrap();
+        fs::write(trunc_dir.join(&orig_idx.shards[0].file), [0u8; 128]).unwrap();
+        fs::write(trunc_dir.join(KEW_INDEX_FILENAME), serde_json::to_string_pretty(&orig_idx).unwrap()).unwrap();
+        assert!(
+            KewReader::open(&trunc_dir, IoEngine::Auto).is_err(),
+            "truncated shard must fail closed at KewReader::open via fstat"
+        );
+        let mut trunc_idx = orig_idx.clone();
+        trunc_idx.shards[0].total_bytes = 128;
+        fs::write(trunc_dir.join(KEW_INDEX_FILENAME), serde_json::to_string_pretty(&trunc_idx).unwrap()).unwrap();
+        let r_trunc = KewReader::open(&trunc_dir, IoEngine::Auto).unwrap();
+        assert!(
+            r_trunc.validate_against_manifest_with_context(&m, None, &ctx_a_v2).is_err(),
+            "entry exceeding shard length must fail closed at validate"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn budget_priority_zero_buffer_and_alignment() {
+        let dir = spill_test_dir("budget_priority_align");
+        let st_dir = dir.join("st");
+        let spill_dir = dir.join("spill");
+        fs::create_dir_all(&st_dir).unwrap();
+        fs::create_dir_all(&spill_dir).unwrap();
+
+        let opt_w = vec![0x2Au8; 65_536];
+        let mmap_w = vec![0x55u8; 65_536];
+        write_safetensors_file(
+            &st_dir.join("model.safetensors"),
+            &[("opt", "U8", &[65_536], &opt_w), ("ro", "U8", &[65_536], &mmap_w)],
+        );
+
+        // Mandatory state backing (64 KiB) + optional overflowable weight (64 KiB) +
+        // file-mmapable `pin_strategy: "none"` weight (64 KiB) on budgeted arena + mailbox (4 KiB).
+        let manifest_json = r#"{
+          "schema_version": "edge-1",
+          "model": "test-budget-priority",
+          "arenas": {
+            "vmm":       { "tier": "vram_vmm", "chunk_mib": 2, "min_mib": 2 },
+            "ram_pool":  { "tier": "host_pinned", "numa": "gpu_local", "pin_strategy": "pin_after_fill", "respect_ram_budget": true },
+            "ram_none":  { "tier": "host_pinned", "numa": "any",       "pin_strategy": "none",           "respect_ram_budget": true },
+            "ram_stage": { "tier": "host_pinned", "numa": "any",       "pin_strategy": "none",           "respect_ram_budget": false },
+            "mailbox":   { "tier": "host_mapped", "numa": "gpu_local", "coherent": true },
+            "ssd_ro":    { "tier": "nvme_direct", "io_engine": "auto", "align_bytes": 4096 }
+          },
+          "states": {
+            "kv": {
+              "arena": "vmm", "kind": "paged_tokens",
+              "bytes_per_token": 4096, "page_tokens": 16, "initial_pages": 1, "backing_pages": 1,
+              "backing_arena": "ram_pool"
+            }
+          },
+          "buffers": {
+            "ram.aa_opt": { "arena": "ram_pool",  "dtype": "u8",  "shape": [65536], "kind": "weight", "bind": ["opt"], "overflow_arena": "ssd_ro" },
+            "ram.ro":     { "arena": "ram_none",  "dtype": "u8",  "shape": [65536], "kind": "weight", "bind": ["ro"] },
+            "ram.stg":    { "arena": "ram_stage", "dtype": "u8",  "shape": [65536], "align": 4096, "kind": "workspace" },
+            "mb.req":     { "arena": "mailbox",   "dtype": "u32", "shape": [1], "align": 64, "reset_before_exec": 0, "kind": "workspace" },
+            "mb.done":    { "arena": "mailbox",   "dtype": "u32", "shape": [1], "align": 64, "reset_before_exec": 0, "kind": "workspace" },
+            "mb.ids":     { "arena": "mailbox",   "dtype": "i64", "shape": [1], "align": 64, "kind": "input", "fill": "ngram_ids" }
+          },
+          "modules": {
+            "m": { "target": "cubin",    "source": "m.cubin", "sha256": "1111111111111111111111111111111111111111111111111111111111111111" },
+            "c": { "target": "cpu_cabi", "source": "c.so",    "sha256": "2222222222222222222222222222222222222222222222222222222222222222" }
+          },
+          "ops": {
+            "ring":    { "params": ["out buffer<u32>@mailbox"], "impl": { "launches": [{ "entry": "memop:write_u32", "args": [{ "param": 0 }, { "u32": 1 }] }] } },
+            "wait":    { "params": ["in buffer<u32>@mailbox"],  "impl": { "launches": [{ "entry": "memop:wait_u32_ge", "args": [{ "param": 0 }, { "u32": 1 }] }] } },
+            "use_kv":  { "params": ["inout state@vmm"],         "impl": { "launches": [{ "module": "m", "entry": "k", "grid": [1,1,1], "block": [32,1,1] }] } },
+            "use_cpu": { "params": ["in buffer<u8>@ram_none", "in buffer<u8>@ram_stage"], "impl": { "launches": [{ "module": "c", "entry": "c", "params": ["bytes<16>"], "args": [{ "pack": { "size": 16, "fields": [{ "at": 0, "param": 0 }, { "at": 8, "param": 1 }] } }] }] } }
+          },
+          "workers": {
+            "nv": {
+              "device": "nvme",
+              "watch":  { "buf": "mb.req", "mode": "monotonic_u32" },
+              "reads":  ["ram.aa_opt", "mb.ids"],
+              "writes": ["ram.stg"],
+              "op":     "extern:nvme_gather_fixed",
+              "args":   [{ "buf": "ram.aa_opt" }, { "buf": "mb.ids" }, { "buf": "ram.stg" }, { "watch_value": true }],
+              "signal": { "buf": "mb.done", "mode": "stream_write_u32", "value": "watch_seq" }
+            }
+          },
+          "programs": {
+            "p": {
+              "step": { "max_seqs": 1, "tokens_per_seq": 1 },
+              "active_workers": ["nv"],
+              "calls": [
+                { "op": "ring", "triggers_worker": "nv", "bypass_signals": ["mb.done"], "args": [{ "buf": "mb.req" }] },
+                { "op": "wait", "args": [{ "buf": "mb.done" }] },
+                { "op": "use_kv", "args": [{ "state": "kv" }] },
+                { "op": "use_cpu", "args": [{ "buf": "ram.ro" }, { "buf": "ram.stg" }] }
+              ]
+            }
+          }
+        }"#;
+        let m = Manifest::from_json_str(manifest_json).unwrap();
+        let verified = verify(&m, None).unwrap();
+        let gpu = test_gpu_index();
+
+        // Budget = mailbox (4096) + kv.backing (65536) = 69632 B.
+        // MUST preserve 100% of kv.backing AND overflow `ram.aa_opt` to NVMe!
+        // Deferred budget lets `ram.ro` load via FileMmapReadOnly without blowing the 69632 B budget!
+        let tight = MemConfig { ram_budget_bytes: 4096 + 65_536, ..MemConfig::default() };
+        let mut mgr = MemoryManager::allocate_on_gpu(gpu, &verified, tight, &BTreeMap::new(), None).unwrap();
+        mgr.set_nvme_spill_dir(&spill_dir);
+        assert_eq!(mgr.state("kv").unwrap().backing_bytes, 65_536, "mandatory KV backing must be preserved");
+        assert!(mgr.is_overflowed("ram.aa_opt"), "optional weight must overflow first");
+        mgr.load_weights(&verified, &st_dir).unwrap();
+
+        let bd = mgr.tier_bytes_breakdown();
+        assert_eq!(bd.host_pinned, 65_536, "pinned host_backing included in host_pinned");
+        assert_eq!(bd.host_file_mmap, 65_536, "FileMmapReadOnly tracked separately");
+        assert_eq!(bd.host_unpinned_anon, 65_536, "unpinned workspace tracked separately");
+        assert_eq!(bd.host_mapped, 4096);
+        assert_eq!(mgr.ram_budget().used_bytes(), 65_536 + 4096, "HostMappedArena charged & FileMmapReadOnly free");
+
+        // Budget too small for mandatory KV backing must fail closed with RamBudgetExceeded!
+        let too_small = MemConfig { ram_budget_bytes: 4096 + 32_768, ..MemConfig::default() };
+        let err = MemoryManager::allocate_on_gpu(gpu, &verified, too_small, &BTreeMap::new(), None).err().unwrap();
+        assert!(matches!(err, MemError::RamBudgetExceeded { .. }), "fail-closed expected, got {err}");
+
+        // 64 MiB `PinStrategy::None` buffer `zero_buffer` keeps VmRSS delta < 1 MiB,
+        // AND `align > page_size()` (8192 & 65536) is respected in `host_pinned` (both modes) and `host_mapped`!
+        let align_json = r#"{
+          "schema_version": "edge-1",
+          "model": "test-zero-buffer-align",
+          "arenas": {
+            "ram_none": { "tier": "host_pinned", "numa": "any",       "pin_strategy": "none",           "respect_ram_budget": false },
+            "ram_pin":  { "tier": "host_pinned", "numa": "gpu_local", "pin_strategy": "pin_after_fill", "respect_ram_budget": false },
+            "mailbox":  { "tier": "host_mapped", "numa": "gpu_local", "coherent": true }
+          },
+          "buffers": {
+            "ram.big_ws":  { "arena": "ram_none", "dtype": "u8",  "shape": [67108864], "kind": "workspace" },
+            "ram.a64k":    { "arena": "ram_pin",  "dtype": "u8",  "shape": [4096], "align": 65536, "kind": "workspace" },
+            "mb.a8k":      { "arena": "mailbox",  "dtype": "u64", "shape": [1],    "align": 8192,  "kind": "workspace" }
+          },
+          "modules": {
+            "m": { "target": "cubin",    "source": "m.cubin", "sha256": "1111111111111111111111111111111111111111111111111111111111111111" },
+            "c": { "target": "cpu_cabi", "source": "c.so",    "sha256": "2222222222222222222222222222222222222222222222222222222222222222" }
+          },
+          "ops": {
+            "c_op": { "params": ["inout buffer<u8>@ram_none"], "impl": { "launches": [{ "module": "c", "entry": "c", "params": ["bytes<8>"], "args": [{ "pack": { "size": 8, "fields": [{ "at": 0, "param": 0 }] } }] }] } },
+            "g_op": { "params": ["inout buffer<u8>@ram_pin", "inout buffer<u64>@mailbox"], "impl": { "launches": [{ "module": "m", "entry": "g", "grid": [1,1,1], "block": [32,1,1] }] } }
+          },
+          "programs": {
+            "p": { "init": true, "calls": [
+              { "op": "c_op", "args": [{ "buf": "ram.big_ws" }] },
+              { "op": "g_op", "args": [{ "buf": "ram.a64k" }, { "buf": "mb.a8k" }] }
+            ]}
+          }
+        }"#;
+        let ma = Manifest::from_json_str(align_json).unwrap();
+        let va = verify(&ma, None).unwrap();
+        for pin_mode in [PinMode::PinAfterFill, PinMode::NaiveHostAlloc] {
+            let mut amgr =
+                MemoryManager::allocate_with_pin_mode(gpu, &va, MemConfig::default(), &BTreeMap::new(), None, pin_mode)
+                    .unwrap();
+            let a64 = amgr.buffer("ram.a64k").unwrap();
+            assert_eq!(a64.host_ptr.unwrap() as usize % 65536, 0, "host_pinned host_ptr align=65536");
+            assert_eq!(a64.dev_ptr % 65536, 0, "host_pinned dev_ptr align=65536");
+            let mb8 = amgr.buffer("mb.a8k").unwrap();
+            assert_eq!(mb8.host_ptr.unwrap() as usize % 8192, 0, "host_mapped host_ptr align=8192");
+            assert_eq!(mb8.dev_ptr % 8192, 0, "host_mapped dev_ptr align=8192");
+
+            // `zero_buffer` on untouched 64 MiB `PinStrategy::None` buffer must not fault pages into RSS!
+            let rss_before = read_proc_mem_status().rss_bytes;
+            amgr.zero_buffer("ram.big_ws").unwrap();
+            let rss_after = read_proc_mem_status().rss_bytes;
+            assert!(
+                rss_after.saturating_sub(rss_before) < 1024 * 1024,
+                "zero_buffer on 64 MiB untouched PinStrategy::None spiked RSS by {} B",
+                rss_after.saturating_sub(rss_before)
+            );
+            // Dirty first 4 KiB page, then zero_buffer -> must read back zeros!
+            let big_ptr = amgr.buffer("ram.big_ws").unwrap().host_ptr.unwrap();
+            // SAFETY: `big_ptr` owns 64 MiB writable anonymous host memory.
+            unsafe { std::ptr::write_bytes(big_ptr, 0xCC, 4096) };
+            amgr.zero_buffer("ram.big_ws").unwrap();
+            // SAFETY: `big_ptr` remains mapped after MADV_DONTNEED and faults zero pages on read.
+            let page0 = unsafe { std::slice::from_raw_parts(big_ptr, 4096) };
+            assert!(page0.iter().all(|&b| b == 0), "zero_buffer must clear dirtied pages");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nvme_scratch_reuse_validation_and_slice_spill() {
+        let dir = spill_test_dir("nvme_scratch_slice_spill");
+        let path = dir.join("tbl.bin");
+        let data: Vec<u8> = (0..16_384usize).map(|i| ((i * 23 + 9) & 0xFF) as u8).collect();
+        fs::write(&path, &data).unwrap();
+
+        // 1. `NvmeBacking::open_existing` rejects truncated/misaligned descriptors fail-closed.
+        assert!(NvmeBacking::open_existing(path.clone(), 128, 4096, 4096, 4096, false).is_err());
+        assert!(NvmeBacking::open_existing(path.clone(), 0, 4096, 4000, 4096, false).is_err());
+        assert!(NvmeBacking::open_existing(path.clone(), 0, 32_768, 32_768, 4096, false).is_err());
+
+        // Mismatched engine.align (8192) > backing's 4096B base_offset/disk_bytes alignment fails closed.
+        let backing_4k_odd = NvmeBacking::open_existing(path.clone(), 4096, 4096, 4096, 4096, false).unwrap();
+        let eng_8k = NvmeDirectEngine::new(IoEngine::Pread, 16, 8192).unwrap();
+        let mut tmp = vec![0u8; 64];
+        // SAFETY: `tmp` holds 64 writable bytes.
+        assert!(unsafe { eng_8k.gather_fixed(&backing_4k_odd, &[0], 64, tmp.as_mut_ptr(), None) }.is_err());
+
+        // 2. Reusable `GatherScratch` reuses the exact same `AlignedBuf` allocation across calls!
+        let backing_4k = NvmeBacking::open_existing(path.clone(), 0, 16_384, 16_384, 4096, false).unwrap();
+        let engine = NvmeDirectEngine::new(IoEngine::Auto, 16, 4096).unwrap();
+        let mut dst = vec![0u8; 2 * 128];
+        // SAFETY: `dst` holds 256 writable bytes.
+        unsafe { engine.gather_fixed(&backing_4k, &[64, 4096 + 64], 128, dst.as_mut_ptr(), None) }.unwrap();
+        let ptr1 = engine.gather_scratch_stage_ptr().expect("scratch allocated on first gather");
+        // SAFETY: `dst` holds 256 writable bytes.
+        unsafe { engine.gather_fixed(&backing_4k, &[128, 8192 + 128], 128, dst.as_mut_ptr(), None) }.unwrap();
+        let ptr2 = engine.gather_scratch_stage_ptr().expect("scratch retained on second gather");
+        assert_eq!(ptr1, ptr2, "steady-state gather_fixed must reuse scratch AlignedBuf (0 allocs)");
+        assert_eq!(&dst[0..128], &data[128..256]);
+        assert_eq!(&dst[128..256], &data[8192 + 128..8192 + 256]);
+
+        // 3. Per-session `spill_state_backing_slice_odirect` / `restore_state_backing_slice_odirect`
+        //    never mutates sibling slices and leaves 0 `.spill.tmp` files!
+        let manifest_json = r#"{
+          "schema_version": "edge-1",
+          "model": "test-slice-spill",
+          "arenas": {
+            "vmm":      { "tier": "vram_vmm", "chunk_mib": 2, "min_mib": 2 },
+            "ram_pool": { "tier": "host_pinned", "numa": "gpu_local", "pin_strategy": "pin_after_fill" }
+          },
+          "states": {
+            "kv": {
+              "arena": "vmm", "kind": "paged_tokens",
+              "bytes_per_token": 1024, "page_tokens": 16, "initial_pages": 1, "backing_pages": 2,
+              "backing_arena": "ram_pool"
+            }
+          },
+          "buffers": {},
+          "modules": {
+            "m": { "target": "cubin", "source": "m.cubin", "sha256": "1111111111111111111111111111111111111111111111111111111111111111" }
+          },
+          "ops": { "k": { "params": ["inout state@vmm"], "impl": { "launches": [{ "module": "m", "entry": "k", "grid": [1,1,1], "block": [32,1,1] }] } } },
+          "programs": { "p": { "init": true, "calls": [{ "op": "k", "args": [{ "state": "kv" }] }] } }
+        }"#;
+        let m = Manifest::from_json_str(manifest_json).unwrap();
+        let verified = verify(&m, None).unwrap();
+        let mut mgr =
+            MemoryManager::allocate_on_gpu(test_gpu_index(), &verified, MemConfig::default(), &BTreeMap::new(), None)
+                .unwrap();
+        let backing_ptr = mgr.state("kv").unwrap().backing_host_ptr.unwrap();
+        let slice_a: Vec<u8> = (0..16_384usize).map(|i| ((i * 3 + 1) & 0xFF) as u8).collect();
+        let slice_b: Vec<u8> = (0..16_384usize).map(|i| ((i * 11 + 77) & 0xFF) as u8).collect();
+        // SAFETY: `backing_ptr` owns 32 KiB writable host backing memory.
+        unsafe {
+            std::ptr::copy_nonoverlapping(slice_a.as_ptr(), backing_ptr, 16_384);
+            std::ptr::copy_nonoverlapping(slice_b.as_ptr(), backing_ptr.add(16_384), 16_384);
+        }
+        let spill_a = dir.join("sess_a.spill");
+        mgr.spill_state_backing_slice_odirect("kv", 0, 16_384, &spill_a).unwrap();
+        // Wipe slice A only, restore slice A, verify slice A restored AND slice B untouched!
+        // SAFETY: `backing_ptr` owns `[0..16384)`.
+        unsafe { std::ptr::write_bytes(backing_ptr, 0, 16_384) };
+        mgr.restore_state_backing_slice_odirect("kv", 0, 16_384, &spill_a).unwrap();
+        // SAFETY: `backing_ptr` owns `[0..32768)`.
+        let got_all = unsafe { std::slice::from_raw_parts(backing_ptr, 32_768) };
+        assert_eq!(&got_all[0..16_384], &slice_a[..]);
+        assert_eq!(&got_all[16_384..32_768], &slice_b[..], "restoring slice A must never mutate slice B");
+
+        // Verify truncated spill file fails closed on restore.
+        let trunc_spill = dir.join("trunc.spill");
+        fs::write(&trunc_spill, [0u8; 4096]).unwrap();
+        assert!(mgr.restore_state_backing_slice_odirect("kv", 0, 16_384, &trunc_spill).is_err());
+
+        // No `.spill.tmp` artifacts left behind.
+        for ent in fs::read_dir(&dir).unwrap() {
+            let name = ent.unwrap().file_name();
+            assert!(!name.to_string_lossy().contains(".tmp"), "leaked temp spill file: {name:?}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn numa_sparse_topology_and_pcie_current_link() {
+        // Cached topology pointer stability & sparse InterleaveMask from online node IDs.
+        let t1 = cached_numa_topology();
+        let t2 = cached_numa_topology();
+        assert!(std::ptr::eq(t1, t2), "detect_numa_topology must be cached in OnceLock");
+        assert_eq!(
+            NumaBindTarget::from_policy_with_nodes(NumaPolicy::NumaTp, 0, [0u32, 2]),
+            NumaBindTarget::InterleaveMask(0b101),
+            "sparse [0, 2] must produce mask 0b101, not 0b011"
+        );
+        assert_eq!(
+            NumaBindTarget::from_policy_with_nodes(NumaPolicy::NumaTp, 0, [2u32]),
+            NumaBindTarget::Any,
+            "single online node requires no interleave mask"
+        );
+
+        // Sparse NUMA distance table zips against online node IDs instead of dense 0..N.
+        let dists = parse_numa_distances_for_online_nodes("20 10 30\n", &[0, 4, 9], 4);
+        assert_eq!(dists, vec![(10, 4), (20, 0), (30, 9)]);
+
+        // Propagate mbind errors for BOTH SingleNode and InterleaveMask on multi-node hosts.
+        assert!(crate::arena::should_propagate_mbind_error(2, NumaBindTarget::InterleaveMask(0b101)));
+        assert!(crate::arena::should_propagate_mbind_error(2, NumaBindTarget::SingleNode(0)));
+        assert!(!crate::arena::should_propagate_mbind_error(1, NumaBindTarget::SingleNode(0)));
+        assert!(!crate::arena::should_propagate_mbind_error(2, NumaBindTarget::Any));
+
+        // `probe_pcie_link_in_dir` prefers negotiated `current_link_*` over `max_link_*`.
+        let dir = spill_test_dir("pcie_current_link");
+        fs::write(dir.join("max_link_speed"), "32.0 GT/s PCIe\n").unwrap();
+        fs::write(dir.join("max_link_width"), "16\n").unwrap();
+        fs::write(dir.join("current_link_speed"), "16.0 GT/s PCIe\n").unwrap();
+        fs::write(dir.join("current_link_width"), "8\n").unwrap();
+        let negotiated = probe_pcie_link_in_dir(&dir);
+        assert_eq!(negotiated.gen, 4, "must report current_link_speed (Gen4), not max (Gen5)");
+        assert_eq!(negotiated.width, 8, "must report current_link_width (x8), not max (x16)");
+
+        // Fallback when `current_link_speed` is Unknown while `current_link_width` is still readable.
+        fs::write(dir.join("current_link_speed"), "Unknown\n").unwrap();
+        let partial_fb = probe_pcie_link_in_dir(&dir);
+        assert_eq!(partial_fb.gen, 5);
+        assert_eq!(partial_fb.width, 8);
+
+        // Full fallback when `current_*` files are absent.
+        let _ = fs::remove_file(dir.join("current_link_speed"));
+        let _ = fs::remove_file(dir.join("current_link_width"));
+        let max_fb = probe_pcie_link_in_dir(&dir);
+        assert_eq!(max_fb.gen, 5);
+        assert_eq!(max_fb.width, 16);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offset_d2h_and_state_slice_copy() {
+        let manifest_json = r#"{
+          "schema_version": "edge-1",
+          "model": "test-offset-d2h-slice",
+          "vars": { "S": { "max": 2, "role": "num_seqs" } },
+          "arenas": {
+            "vram":     { "tier": "vram_static" },
+            "vmm":      { "tier": "vram_vmm", "chunk_mib": 2, "min_mib": 2 },
+            "ram_pool": { "tier": "host_pinned", "numa": "gpu_local", "pin_strategy": "eager" }
+          },
+          "states": {
+            "gdn": { "arena": "vmm", "kind": "per_seq", "bytes_per_seq": 4096 }
+          },
+          "buffers": {
+            "logits.gpu": { "arena": "vram",     "dtype": "f32", "shape": [4, 64], "kind": "output" },
+            "logits.ram": { "arena": "ram_pool", "dtype": "f32", "shape": [4, 64], "kind": "output" }
+          },
+          "modules": {
+            "m": { "target": "cubin", "source": "m.cubin", "sha256": "1111111111111111111111111111111111111111111111111111111111111111" }
+          },
+          "ops": {
+            "k": {
+              "params": ["out buffer<f32>@vram", "out buffer<f32>@ram_pool", "inout state@vmm"],
+              "impl": { "launches": [{ "module": "m", "entry": "k", "grid": ["S",1,1], "block": [32,1,1] }] }
+            }
+          },
+          "programs": {
+            "p": { "init": true, "calls": [{ "op": "k", "args": [
+              { "buf": "logits.gpu" }, { "buf": "logits.ram" }, { "state": "gdn" }
+            ]}] }
+          }
+        }"#;
+        let m = Manifest::from_json_str(manifest_json).unwrap();
+        let verified = verify(&m, None).unwrap();
+        let mut mgr =
+            MemoryManager::allocate_on_gpu(test_gpu_index(), &verified, MemConfig::default(), &BTreeMap::new(), None)
+                .unwrap();
+
+        // `copy_d2h_offset` reads exact last row from VRAM and host buffers, failing closed on OOB.
+        let row_bytes = 64 * 4usize; // 256 B
+        let mut all_rows = vec![0u8; 4 * row_bytes];
+        for r in 0..4usize {
+            for b in 0..row_bytes {
+                all_rows[r * row_bytes + b] = ((r * 53 + b) & 0xFF) as u8;
+            }
+        }
+        mgr.copy_to_buffer("logits.gpu", &all_rows).unwrap();
+        mgr.copy_to_buffer("logits.ram", &all_rows).unwrap();
+
+        for bname in ["logits.gpu", "logits.ram"] {
+            let mut last_row = vec![0u8; row_bytes];
+            mgr.copy_d2h_offset(bname, 3 * row_bytes, &mut last_row).unwrap();
+            assert_eq!(last_row, &all_rows[3 * row_bytes..4 * row_bytes]);
+            assert!(mgr.copy_d2h_offset(bname, 3 * row_bytes + 4, &mut last_row).is_err());
+        }
+
+        // `copy_state_slice_h2d` / `copy_state_slice_d2h` copies slot 1 without disturbing slots 0 & 2.
+        let slot0 = vec![0x10u8; 4096];
+        let slot1 = vec![0x21u8; 4096];
+        let slot2 = vec![0x32u8; 4096];
+        mgr.copy_state_slice_h2d("gdn", 0, &slot0).unwrap();
+        mgr.copy_state_slice_h2d("gdn", 4096, &slot1).unwrap();
+        mgr.copy_state_slice_h2d("gdn", 8192, &slot2).unwrap();
+
+        let mut got0 = vec![0u8; 4096];
+        let mut got1 = vec![0u8; 4096];
+        let mut got2 = vec![0u8; 4096];
+        mgr.copy_state_slice_d2h("gdn", 0, &mut got0).unwrap();
+        mgr.copy_state_slice_d2h("gdn", 4096, &mut got1).unwrap();
+        mgr.copy_state_slice_d2h("gdn", 8192, &mut got2).unwrap();
+        assert_eq!(got0, slot0);
+        assert_eq!(got1, slot1);
+        assert_eq!(got2, slot2);
+
+        // Overwrite slot 1 only and assert slots 0 & 2 are untouched!
+        let slot1_new = vec![0x99u8; 4096];
+        mgr.copy_state_slice_h2d("gdn", 4096, &slot1_new).unwrap();
+        mgr.copy_state_slice_d2h("gdn", 0, &mut got0).unwrap();
+        mgr.copy_state_slice_d2h("gdn", 4096, &mut got1).unwrap();
+        mgr.copy_state_slice_d2h("gdn", 8192, &mut got2).unwrap();
+        assert_eq!(got0, slot0);
+        assert_eq!(got1, slot1_new);
+        assert_eq!(got2, slot2);
+
+        // OOB slice copy must fail closed!
+        let active = mgr.state("gdn").unwrap().active_bytes;
+        assert!(mgr.copy_state_slice_d2h("gdn", active - 2048, &mut got1).is_err());
+        assert!(mgr.copy_state_slice_h2d("gdn", active - 2048, &slot1).is_err());
     }
 }

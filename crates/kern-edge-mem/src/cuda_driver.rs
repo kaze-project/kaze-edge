@@ -456,7 +456,12 @@ impl CudaDriver {
             cuEventCreate: load_cuda_sym!(lib, "cuEventCreate"),
             cuEventRecord: load_cuda_sym!(lib, "cuEventRecord"),
             cuEventSynchronize: load_cuda_sym!(lib, "cuEventSynchronize"),
-            cuEventElapsedTime_v2: load_cuda_sym!(lib, "cuEventElapsedTime_v2"),
+            // SAFETY: Both `cuEventElapsedTime_v2` (CUDA 12.8+) and `cuEventElapsedTime` (CUDA 2.0+)
+            // share the identical LP64 signature `(float*, CUevent, CUevent) -> CUresult`.
+            cuEventElapsedTime_v2: match unsafe { lib.symbol_opt("cuEventElapsedTime_v2") } {
+                Some(sym) => sym,
+                None => load_cuda_sym!(lib, "cuEventElapsedTime"),
+            },
             cuEventDestroy_v2: load_cuda_sym!(lib, "cuEventDestroy_v2"),
 
             cuMemGetInfo_v2: load_cuda_sym!(lib, "cuMemGetInfo_v2"),
@@ -509,7 +514,7 @@ impl CudaDriver {
             cuModuleUnload: load_cuda_sym!(lib, "cuModuleUnload"),
             cuModuleGetFunction: load_cuda_sym!(lib, "cuModuleGetFunction"),
             cuFuncGetParamInfo: load_cuda_sym!(lib, "cuFuncGetParamInfo"),
-            // SAFETY: `cuFuncGetParamCount` signature matches CUDA 12.6+ Driver API headers.
+            // SAFETY: `cuFuncGetParamCount` signature matches CUDA 13.2+ Driver API headers.
             cuFuncGetParamCount: unsafe { lib.symbol_opt("cuFuncGetParamCount") },
             cuFuncGetAttribute: load_cuda_sym!(lib, "cuFuncGetAttribute"),
             cuFuncSetAttribute: load_cuda_sym!(lib, "cuFuncSetAttribute"),

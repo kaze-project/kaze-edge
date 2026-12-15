@@ -12,8 +12,9 @@ use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void, CStr, CString};
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::Path;
+use std::sync::OnceLock;
 
 #[cfg(target_arch = "x86_64")]
 mod arch {
@@ -112,6 +113,7 @@ struct CpuSet {
 unsafe extern "C" {
     fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
     fn close(fd: c_int) -> c_int;
+    fn dup(oldfd: c_int) -> c_int;
     fn pread(fd: c_int, buf: *mut c_void, count: usize, offset: i64) -> isize;
     fn pwrite(fd: c_int, buf: *const c_void, count: usize, offset: i64) -> isize;
     fn fsync(fd: c_int) -> c_int;
@@ -174,6 +176,24 @@ pub unsafe fn pwrite_fd(fd: c_int, buf: *const c_void, count: usize, offset: i64
 pub unsafe fn fsync_fd(fd: c_int) -> c_int {
     // SAFETY: Caller guarantees `fd` is a valid open descriptor.
     unsafe { fsync(fd) }
+}
+
+/// Queries the exact byte length of an open file descriptor via `fstat` (zero path TOCTOU and
+/// zero architecture-dependent `struct stat` layout assumptions).
+///
+/// # Safety
+/// `fd` must be a valid open file descriptor.
+pub unsafe fn fd_file_len(fd: c_int) -> Result<u64, MemError> {
+    // SAFETY: Caller guarantees `fd` is a valid open descriptor; `dup` returns a fresh
+    // descriptor referring to the same open file description without closing `fd`.
+    let dup_fd = unsafe { dup(fd) };
+    if dup_fd < 0 {
+        return Err(MemError::Os { op: "dup(fd_file_len)", source: io::Error::last_os_error() });
+    }
+    // SAFETY: `dup_fd` is a newly created exclusively owned descriptor closed when `file` drops.
+    let file = unsafe { File::from_raw_fd(dup_fd) };
+    let meta = file.metadata().map_err(|source| MemError::Os { op: "fstat(fd_file_len)", source })?;
+    Ok(meta.len())
 }
 
 /// Thin wrapper around POSIX `unlink(2)`.
@@ -596,7 +616,26 @@ pub enum NumaBindTarget {
 
 impl NumaBindTarget {
     /// Resolves a manifest [`NumaPolicy`] given the GPU-local NUMA node `G` and total node count.
+    ///
+    /// Prefer [`Self::from_policy_and_topology`] so sparse online NUMA node IDs (e.g. `[0, 2]`)
+    /// produce an exact bitmask without targeting offline node IDs.
     pub fn from_policy(policy: NumaPolicy, gpu_numa_node: i32, num_numa_nodes: u32) -> Self {
+        let n = num_numa_nodes.clamp(1, 64);
+        Self::from_policy_with_nodes(policy, gpu_numa_node, 0..n)
+    }
+
+    /// Resolves a manifest [`NumaPolicy`] using the actual online node IDs in `topo`
+    /// (handling sparse NUMA topologies such as `[0, 2]` or `[0, 4, 9]` cleanly).
+    pub fn from_policy_and_topology(policy: NumaPolicy, gpu_numa_node: i32, topo: &NumaTopology) -> Self {
+        Self::from_policy_with_nodes(policy, gpu_numa_node, topo.node_cpus.keys().copied())
+    }
+
+    /// Resolves a manifest [`NumaPolicy`] using an explicit sequence of online NUMA node IDs.
+    pub fn from_policy_with_nodes(
+        policy: NumaPolicy,
+        gpu_numa_node: i32,
+        online_nodes: impl IntoIterator<Item = u32>,
+    ) -> Self {
         match policy {
             NumaPolicy::Any => NumaBindTarget::Any,
             NumaPolicy::GpuLocal => {
@@ -607,11 +646,15 @@ impl NumaBindTarget {
                 }
             }
             NumaPolicy::NumaTp => {
-                let n = num_numa_nodes.clamp(1, 64);
-                if n <= 1 {
+                let mut mask = 0u64;
+                for nid in online_nodes {
+                    if nid < 64 {
+                        mask |= 1u64 << nid;
+                    }
+                }
+                if mask.count_ones() <= 1 {
                     NumaBindTarget::Any
                 } else {
-                    let mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
                     NumaBindTarget::InterleaveMask(mask)
                 }
             }
@@ -790,17 +833,27 @@ pub fn numa_node_physical_cores(node: u32) -> Vec<u32> {
     }
 }
 
-/// Reads ACPI/SLIT NUMA distances from `from_node` to all NUMA nodes (`(distance, node_id)` sorted).
-pub fn numa_nodes_by_distance(from_node: u32) -> Vec<(u32, u32)> {
-    let path = format!("/sys/devices/system/node/node{from_node}/distance");
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return vec![(10, from_node)];
+/// Parses ACPI/SLIT NUMA distance text emitted by Linux `for_each_online_node` against the
+/// sorted list of `online_nodes` (handling sparse NUMA node IDs such as `[0, 4, 9]`).
+pub fn parse_numa_distances_for_online_nodes(
+    distance_text: &str,
+    online_nodes: &[u32],
+    from_node: u32,
+) -> Vec<(u32, u32)> {
+    let mut pairs: Vec<(u32, u32)> = if online_nodes.is_empty() {
+        distance_text
+            .split_whitespace()
+            .enumerate()
+            .filter_map(|(idx, tok)| tok.parse::<u32>().ok().map(|d| (d, idx as u32)))
+            .collect()
+    } else {
+        online_nodes
+            .iter()
+            .copied()
+            .zip(distance_text.split_whitespace())
+            .filter_map(|(nid, tok)| tok.parse::<u32>().ok().map(|d| (d, nid)))
+            .collect()
     };
-    let mut pairs: Vec<(u32, u32)> = text
-        .split_whitespace()
-        .enumerate()
-        .filter_map(|(idx, tok)| tok.parse::<u32>().ok().map(|d| (d, idx as u32)))
-        .collect();
     if pairs.is_empty() {
         return vec![(10, from_node)];
     }
@@ -808,8 +861,19 @@ pub fn numa_nodes_by_distance(from_node: u32) -> Vec<(u32, u32)> {
     pairs
 }
 
-/// Detects host NUMA nodes and per-node logical + physical CPU core IDs.
-pub fn detect_numa_topology() -> NumaTopology {
+/// Reads ACPI/SLIT NUMA distances from `from_node` to all online NUMA nodes (`(distance, node_id)` sorted).
+pub fn numa_nodes_by_distance(from_node: u32) -> Vec<(u32, u32)> {
+    let path = format!("/sys/devices/system/node/node{from_node}/distance");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return vec![(10, from_node)];
+    };
+    let online_nodes: Vec<u32> = cached_numa_topology().node_cpus.keys().copied().collect();
+    parse_numa_distances_for_online_nodes(&text, &online_nodes, from_node)
+}
+
+static NUMA_TOPOLOGY_CACHE: OnceLock<NumaTopology> = OnceLock::new();
+
+fn detect_numa_topology_uncached() -> NumaTopology {
     let online_path = Path::new("/sys/devices/system/node/online");
     let nodes = std::fs::read_to_string(online_path).map(|s| parse_cpulist(&s)).unwrap_or_else(|_| vec![0]);
 
@@ -825,6 +889,17 @@ pub fn detect_numa_topology() -> NumaTopology {
     }
 
     NumaTopology { num_nodes: nodes.len().max(1) as u32, node_cpus, node_physical_cores }
+}
+
+/// Returns a process-wide cached reference to the detected host NUMA topology
+/// (avoids repeated `/sys/devices/system/{node,cpu}` directory storms on per-buffer allocations).
+pub fn cached_numa_topology() -> &'static NumaTopology {
+    NUMA_TOPOLOGY_CACHE.get_or_init(detect_numa_topology_uncached)
+}
+
+/// Detects host NUMA nodes and per-node logical + physical CPU core IDs (cached once per process).
+pub fn detect_numa_topology() -> NumaTopology {
+    cached_numa_topology().clone()
 }
 
 /// Process resident memory telemetry read from Linux `/proc/self/status`.
@@ -904,16 +979,10 @@ pub struct PcieLinkInfo {
     pub width: u32,
 }
 
-/// Probes PCIe max link generation and lane width from `/sys/bus/pci/devices/<bdf>/max_link_{speed,width}`.
-/// Returns `PcieLinkInfo { gen: 0, width: 0 }` on empty/UMA BDF or missing sysfs attributes.
-pub fn probe_pcie_link(bdf: &str) -> PcieLinkInfo {
-    let normalized = bdf.trim().to_ascii_lowercase();
-    if normalized.is_empty() {
-        return PcieLinkInfo::default();
-    }
-    let speed =
-        std::fs::read_to_string(format!("/sys/bus/pci/devices/{normalized}/max_link_speed")).ok().unwrap_or_default();
-    let gen = if speed.contains("64.0") {
+/// Parses a Linux sysfs PCIe link speed string (e.g. `"16.0 GT/s PCIe"`) into PCIe generation (`1..=6`),
+/// returning `0` if unrecognized/unknown.
+pub fn parse_pcie_link_speed_gen(speed: &str) -> u32 {
+    if speed.contains("64.0") {
         6
     } else if speed.contains("32.0") {
         5
@@ -927,12 +996,47 @@ pub fn probe_pcie_link(bdf: &str) -> PcieLinkInfo {
         1
     } else {
         0
+    }
+}
+
+/// Probes PCIe negotiated link generation and lane width from a sysfs device directory,
+/// preferring `current_link_{speed,width}` and falling back to `max_link_{speed,width}` only
+/// when `current_*` is unreadable or unknown.
+pub fn probe_pcie_link_in_dir(dev_dir: &Path) -> PcieLinkInfo {
+    let cur_gen = std::fs::read_to_string(dev_dir.join("current_link_speed"))
+        .ok()
+        .map(|s| parse_pcie_link_speed_gen(&s))
+        .unwrap_or(0);
+    let gen = if cur_gen > 0 {
+        cur_gen
+    } else {
+        std::fs::read_to_string(dev_dir.join("max_link_speed")).ok().map(|s| parse_pcie_link_speed_gen(&s)).unwrap_or(0)
     };
-    let width = std::fs::read_to_string(format!("/sys/bus/pci/devices/{normalized}/max_link_width"))
+
+    let cur_width = std::fs::read_to_string(dev_dir.join("current_link_width"))
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
         .unwrap_or(0);
+    let width = if cur_width > 0 {
+        cur_width
+    } else {
+        std::fs::read_to_string(dev_dir.join("max_link_width"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0)
+    };
     PcieLinkInfo { gen, width }
+}
+
+/// Probes negotiated PCIe link generation and lane width from `/sys/bus/pci/devices/<bdf>/current_link_{speed,width}`
+/// (falling back to `max_link_{speed,width}` only if `current_*` is unreadable/unknown).
+/// Returns `PcieLinkInfo { gen: 0, width: 0 }` on empty/UMA BDF or missing sysfs attributes.
+pub fn probe_pcie_link(bdf: &str) -> PcieLinkInfo {
+    let normalized = bdf.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return PcieLinkInfo::default();
+    }
+    probe_pcie_link_in_dir(Path::new(&format!("/sys/bus/pci/devices/{normalized}")))
 }
 
 /// Probes the highest supported host CPU SIMD ISA tier from Linux `/proc/cpuinfo`.

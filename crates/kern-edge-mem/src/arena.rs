@@ -9,8 +9,8 @@ use crate::cuda_driver::{
     CU_MEM_ALLOC_GRANULARITY_MINIMUM, CU_MEM_HANDLE_TYPE_NONE, CU_MEM_LOCATION_TYPE_DEVICE,
 };
 use crate::numa::{
-    advise_hugepage, detect_numa_topology, mbind_pages, mmap_anonymous, mmap_file_readonly, munmap_region,
-    NumaBindTarget,
+    advise_hugepage, cached_numa_topology, mbind_pages, mmap_anonymous, mmap_file_readonly, munmap_region,
+    page_align_up, page_size, NumaBindTarget,
 };
 use crate::MemError;
 use kern_edge_manifest::{align_up, ArenaTier, NumaPolicy, MAILBOX_CACHE_LINE_BYTES};
@@ -21,6 +21,56 @@ use std::time::Instant;
 
 /// Serializes CUDA VMM unmap/release teardown against driver-internal heap races.
 static VMM_TEARDOWN_LOCK: Mutex<()> = Mutex::new(());
+
+/// Returns `true` when a `SYS_mbind` failure must be propagated fail-closed (explicit NUMA
+/// placement on a multi-node host, covering both `SingleNode` and `InterleaveMask`).
+#[inline]
+pub(crate) fn should_propagate_mbind_error(num_nodes: u32, target: NumaBindTarget) -> bool {
+    num_nodes > 1 && matches!(target, NumaBindTarget::SingleNode(_) | NumaBindTarget::InterleaveMask(_))
+}
+
+/// Allocates an anonymous `MAP_PRIVATE | MAP_ANONYMOUS` mapping whose base address is strictly
+/// aligned to `align` (supporting `align > page_size()` via over-map + page-aligned head/tail
+/// `munmap` trimming so `[ptr, ptr + mapped_len)` is exact).
+fn mmap_anonymous_aligned(logical_bytes: usize, align: usize, tier: ArenaTier) -> Result<(*mut u8, usize), MemError> {
+    if align == 0 || !align.is_power_of_two() {
+        return Err(MemError::InvalidAlignment { tier, align: align as u64 });
+    }
+    let ps = page_size();
+    let aligned_len = page_align_up(logical_bytes)
+        .ok_or_else(|| MemError::InvalidArgument(format!("mmap length {logical_bytes} overflows page alignment")))?;
+    if align <= ps {
+        return mmap_anonymous(aligned_len);
+    }
+    let extra = align - ps;
+    let over_len = aligned_len
+        .checked_add(extra)
+        .ok_or_else(|| MemError::InvalidArgument(format!("aligned mmap length ({aligned_len} + {extra}) overflow")))?;
+    let (raw_base, total_mapped) = mmap_anonymous(over_len)?;
+    let raw_addr = raw_base as usize;
+    let aligned_addr_u64 = match align_up(raw_addr as u64, align as u64) {
+        Some(v) => v,
+        None => {
+            // SAFETY: Releases the fresh mapping on arithmetic overflow.
+            unsafe { munmap_region(raw_base, total_mapped) };
+            return Err(MemError::InvalidArgument("aligned mmap base address overflow".into()));
+        }
+    };
+    let aligned_addr = aligned_addr_u64 as usize;
+    let lead = aligned_addr - raw_addr;
+    let end_used = lead + aligned_len;
+    debug_assert!(lead % ps == 0 && end_used <= total_mapped && (total_mapped - end_used) % ps == 0);
+    if lead > 0 {
+        // SAFETY: `[raw_base, raw_base + lead)` is a page-aligned unused prefix of the fresh mapping.
+        unsafe { munmap_region(raw_base, lead) };
+    }
+    let tail = total_mapped - end_used;
+    if tail > 0 {
+        // SAFETY: `[raw_base + end_used, raw_base + total_mapped)` is a page-aligned unused suffix.
+        unsafe { munmap_region(raw_base.add(end_used), tail) };
+    }
+    Ok((aligned_addr as *mut u8, aligned_len))
+}
 
 // ---------------------------------------------------------------------------
 // `--ram-budget` Accounting Ledger
@@ -162,6 +212,14 @@ impl VramBuffer {
             // SAFETY: `self.dev_ptr` owns `self.bytes.max(1)` bytes of device memory.
             unsafe { (drv.cuMemsetD8_v2)(self.dev_ptr, 0, self.bytes.max(1) as usize) },
             "cuMemsetD8_v2",
+        )?;
+        // `cuMemsetD8_v2` executes asynchronously on legacy stream 0, which has no implicit
+        // ordering with `CU_STREAM_NON_BLOCKING` compute/DMA streams. Synchronize stream 0
+        // before returning so subsequent non-blocking launches never race with zero-init.
+        drv.check(
+            // SAFETY: Context is bound above and `null_mut()` denotes the legacy default stream.
+            unsafe { (drv.cuStreamSynchronize)(std::ptr::null_mut()) },
+            "cuStreamSynchronize(vram_zero)",
         )
     }
 
@@ -371,6 +429,11 @@ impl VramVmmPool {
         self.chunk_bytes
     }
 
+    /// Number of currently mapped physical VMM chunks (handles).
+    pub fn chunk_count(&self) -> usize {
+        self.chunks.len()
+    }
+
     /// Maps additional physical chunks at the tail until `active_bytes >= target_bytes`.
     /// Returns the new `active_bytes`.
     pub fn grow_to(&mut self, target_bytes: u64) -> Result<u64, MemError> {
@@ -444,8 +507,9 @@ impl VramVmmPool {
                 unsafe { (drv.cuMemsetD8_v2)(self.base_ptr + offset, 0, step as usize) },
                 "cuMemsetD8_v2(vmm_grow)",
             ) {
-                // SAFETY: Rolls back mapping and handle if zeroing fails.
+                // SAFETY: Drain any pending legacy-stream-0 work before unmapping and rolling back.
                 unsafe {
+                    let _ = (drv.cuStreamSynchronize)(std::ptr::null_mut());
                     let _ = (drv.cuMemUnmap)(self.base_ptr + offset, step as usize);
                     let _ = (drv.cuMemRelease)(handle);
                 }
@@ -455,6 +519,17 @@ impl VramVmmPool {
 
             self.chunks.push(VmmChunk { offset, size: step, handle });
             self.active_bytes += step;
+        }
+
+        // Synchronize legacy stream 0 so all `cuMemsetD8_v2` zero-fills complete before any
+        // `CU_STREAM_NON_BLOCKING` compute/DMA stream touches the newly mapped chunks.
+        if let Err(e) = drv.check(
+            // SAFETY: Context is bound above and `null_mut()` denotes the legacy default stream.
+            unsafe { (drv.cuStreamSynchronize)(std::ptr::null_mut()) },
+            "cuStreamSynchronize(vmm_grow)",
+        ) {
+            let _ = self.shrink_tail_to(orig_active);
+            return Err(e);
         }
 
         Ok(self.active_bytes)
@@ -468,6 +543,13 @@ impl VramVmmPool {
         }
         self.ctx.bind_to_thread()?;
         let drv = self.ctx.driver();
+        // Drain any asynchronous legacy-stream-0 work (e.g. `cuMemsetD8_v2` during `grow_to`
+        // rollback) strictly prior to unmapping and releasing physical VMM handles.
+        drv.check(
+            // SAFETY: Context is bound above and `null_mut()` denotes the legacy default stream.
+            unsafe { (drv.cuStreamSynchronize)(std::ptr::null_mut()) },
+            "cuStreamSynchronize(vmm_shrink)",
+        )?;
         let _serial = VMM_TEARDOWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
         while let Some(top) = self.chunks.last() {
@@ -510,6 +592,12 @@ impl Drop for VramVmmPool {
         let _serial = VMM_TEARDOWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _ = self.ctx.bind_to_thread();
         let drv = self.ctx.driver();
+        if !self.chunks.is_empty() {
+            // SAFETY: Drain any pending legacy-stream-0 work (e.g. `cuMemsetD8_v2`) before unmap.
+            unsafe {
+                let _ = (drv.cuStreamSynchronize)(std::ptr::null_mut());
+            }
+        }
         for chunk in self.chunks.drain(..).rev() {
             // SAFETY: Each chunk in `self.chunks` was mapped and created by `self` and is torn down once.
             unsafe {
@@ -571,11 +659,13 @@ enum HostPinnedBacking {
 pub struct HostPinnedRegion {
     ctx: Arc<CudaContext>,
     backing: HostPinnedBacking,
-    /// Exact base pointer returned by `mmap` (may differ from `host_ptr` by a sub-page delta for file `mmap`).
+    /// Exact base pointer returned by `mmap` or `cuMemHostAlloc` (may differ from `host_ptr`
+    /// by a sub-page delta for file `mmap` or an over-allocation alignment offset).
     mmap_base: *mut u8,
     host_ptr: *mut u8,
     mapped_len: usize,
     logical_bytes: usize,
+    align: usize,
     dev_ptr: u64,
     pinned: bool,
     allow_pin: bool,
@@ -599,21 +689,38 @@ impl HostPinnedRegion {
         gpu_numa_node: i32,
         budget: Option<&Arc<RamBudgetLedger>>,
     ) -> Result<Self, MemError> {
+        Self::alloc_unpinned_aligned(ctx, logical_bytes, page_size(), numa_policy, gpu_numa_node, budget)
+    }
+
+    /// Allocates an unpinned, NUMA-policy-bound anonymous mapping whose `host_ptr` is strictly
+    /// aligned to `align` (supporting `align > page_size()` via over-map and page-aligned trim).
+    pub fn alloc_unpinned_aligned(
+        ctx: Arc<CudaContext>,
+        logical_bytes: usize,
+        align: usize,
+        numa_policy: NumaPolicy,
+        gpu_numa_node: i32,
+        budget: Option<&Arc<RamBudgetLedger>>,
+    ) -> Result<Self, MemError> {
+        let req_align = align.max(1);
+        if !req_align.is_power_of_two() {
+            return Err(MemError::InvalidAlignment { tier: ArenaTier::HostPinned, align: req_align as u64 });
+        }
         let budget_guard = match budget {
             Some(ledger) => Some(ledger.try_reserve(logical_bytes as u64)?),
             None => None,
         };
 
-        let (host_ptr, mapped_len) = mmap_anonymous(logical_bytes)?;
-        // SAFETY: `(host_ptr, mapped_len)` is a fresh page-aligned anonymous mapping from `mmap_anonymous`.
+        let (host_ptr, mapped_len) = mmap_anonymous_aligned(logical_bytes, req_align, ArenaTier::HostPinned)?;
+        // SAFETY: `(host_ptr, mapped_len)` is a fresh page-aligned anonymous mapping.
         unsafe { advise_hugepage(host_ptr, mapped_len) };
 
-        let topo = detect_numa_topology();
+        let topo = cached_numa_topology();
         let effective_gpu_node = if gpu_numa_node >= 0 { gpu_numa_node } else { ctx.numa_node() };
-        let target = NumaBindTarget::from_policy(numa_policy, effective_gpu_node, topo.num_nodes);
+        let target = NumaBindTarget::from_policy_and_topology(numa_policy, effective_gpu_node, topo);
         // SAFETY: `(host_ptr, mapped_len)` is a valid page-aligned anonymous mapping.
         if let Err(e) = unsafe { mbind_pages(host_ptr, mapped_len, target) } {
-            if topo.num_nodes > 1 && matches!(target, NumaBindTarget::SingleNode(_)) {
+            if should_propagate_mbind_error(topo.num_nodes, target) {
                 // SAFETY: Unmaps the fresh mapping on fatal NUMA bind failure before returning.
                 unsafe { munmap_region(host_ptr, mapped_len) };
                 return Err(e);
@@ -627,6 +734,7 @@ impl HostPinnedRegion {
             host_ptr,
             mapped_len,
             logical_bytes,
+            align: req_align,
             dev_ptr: 0,
             pinned: false,
             allow_pin: true,
@@ -645,15 +753,40 @@ impl HostPinnedRegion {
         gpu_numa_node: i32,
         budget: Option<&Arc<RamBudgetLedger>>,
     ) -> Result<(Self, u64), MemError> {
+        Self::alloc_naive_host_alloc_aligned(ctx, logical_bytes, page_size(), numa_policy, gpu_numa_node, budget)
+    }
+
+    /// Baseline naive allocator using `cuMemHostAlloc(DEVICEMAP | PORTABLE)` upfront with strict
+    /// `align` alignment on both `host_ptr` and `dev_ptr` (supporting `align > page_size()`).
+    pub fn alloc_naive_host_alloc_aligned(
+        ctx: Arc<CudaContext>,
+        logical_bytes: usize,
+        align: usize,
+        numa_policy: NumaPolicy,
+        gpu_numa_node: i32,
+        budget: Option<&Arc<RamBudgetLedger>>,
+    ) -> Result<(Self, u64), MemError> {
+        let req_align = align.max(1);
+        if !req_align.is_power_of_two() {
+            return Err(MemError::InvalidAlignment { tier: ArenaTier::HostPinned, align: req_align as u64 });
+        }
         let budget_guard = match budget {
             Some(ledger) => Some(ledger.try_reserve(logical_bytes as u64)?),
             None => None,
         };
         ctx.bind_to_thread()?;
         let drv = ctx.driver();
-        let alloc_len = align_up(logical_bytes.max(4096) as u64, 4096)
+        let ps = page_size();
+        let base_alloc_len = align_up(logical_bytes.max(ps) as u64, ps as u64)
             .ok_or_else(|| MemError::InvalidArgument("naive host alloc size overflow".into()))?
             as usize;
+        let alloc_len = if req_align > ps {
+            base_alloc_len
+                .checked_add(req_align)
+                .ok_or_else(|| MemError::InvalidArgument("naive host aligned alloc size overflow".into()))?
+        } else {
+            base_alloc_len
+        };
         let t0 = Instant::now();
         let mut raw_ptr: *mut c_void = std::ptr::null_mut();
         drv.check(
@@ -663,10 +796,10 @@ impl HostPinnedRegion {
             },
             "cuMemHostAlloc(naive)",
         )?;
-        let mut dev_ptr: CUdeviceptr = 0;
+        let mut raw_dev_ptr: CUdeviceptr = 0;
         if let Err(e) = drv.check(
             // SAFETY: `raw_ptr` was just allocated with `CU_MEMHOSTALLOC_DEVICEMAP`.
-            unsafe { (drv.cuMemHostGetDevicePointer_v2)(&mut dev_ptr, raw_ptr, 0) },
+            unsafe { (drv.cuMemHostGetDevicePointer_v2)(&mut raw_dev_ptr, raw_ptr, 0) },
             "cuMemHostGetDevicePointer_v2(naive)",
         ) {
             // SAFETY: Releases the allocation above on failure.
@@ -675,6 +808,26 @@ impl HostPinnedRegion {
             }
             return Err(e);
         }
+        let raw_addr = raw_ptr as usize;
+        let aligned_addr = match align_up(raw_addr as u64, req_align as u64) {
+            Some(v) => v as usize,
+            None => {
+                // SAFETY: Releases the allocation above on overflow.
+                unsafe {
+                    let _ = (drv.cuMemFreeHost)(raw_ptr);
+                }
+                return Err(MemError::InvalidArgument("naive host aligned ptr overflow".into()));
+            }
+        };
+        let delta = aligned_addr - raw_addr;
+        let dev_ptr = raw_dev_ptr + delta as u64;
+        if dev_ptr % (req_align as u64) != 0 {
+            // SAFETY: Releases the allocation above if device pointer cannot satisfy `req_align`.
+            unsafe {
+                let _ = (drv.cuMemFreeHost)(raw_ptr);
+            }
+            return Err(MemError::InvalidAlignment { tier: ArenaTier::HostPinned, align: req_align as u64 });
+        }
         let alloc_ms = t0.elapsed().as_millis() as u64;
         let effective_gpu_node = if gpu_numa_node >= 0 { gpu_numa_node } else { ctx.numa_node() };
         Ok((
@@ -682,9 +835,10 @@ impl HostPinnedRegion {
                 ctx,
                 backing: HostPinnedBacking::NaiveCudaHostAlloc,
                 mmap_base: raw_ptr.cast::<u8>(),
-                host_ptr: raw_ptr.cast::<u8>(),
-                mapped_len: alloc_len,
+                host_ptr: aligned_addr as *mut u8,
+                mapped_len: base_alloc_len,
                 logical_bytes,
+                align: req_align,
                 dev_ptr,
                 pinned: true,
                 allow_pin: true,
@@ -704,7 +858,19 @@ impl HostPinnedRegion {
         gpu_numa_node: i32,
         budget: Option<&Arc<RamBudgetLedger>>,
     ) -> Result<Self, MemError> {
-        let mut reg = Self::alloc_unpinned(ctx, logical_bytes, numa_policy, gpu_numa_node, budget)?;
+        Self::alloc_pinned_zeroed_aligned(ctx, logical_bytes, page_size(), numa_policy, gpu_numa_node, budget)
+    }
+
+    /// Allocates with strict `align` alignment, touches/zeros on the bound NUMA node, and pins.
+    pub fn alloc_pinned_zeroed_aligned(
+        ctx: Arc<CudaContext>,
+        logical_bytes: usize,
+        align: usize,
+        numa_policy: NumaPolicy,
+        gpu_numa_node: i32,
+        budget: Option<&Arc<RamBudgetLedger>>,
+    ) -> Result<Self, MemError> {
+        let mut reg = Self::alloc_unpinned_aligned(ctx, logical_bytes, align, numa_policy, gpu_numa_node, budget)?;
         reg.touch_pages_zero();
         reg.pin()?;
         Ok(reg)
@@ -887,6 +1053,10 @@ impl HostPinnedRegion {
         self.mapped_len
     }
 
+    pub fn align(&self) -> usize {
+        self.align
+    }
+
     pub fn numa_policy(&self) -> NumaPolicy {
         self.numa_policy
     }
@@ -895,9 +1065,74 @@ impl HostPinnedRegion {
         self.numa_node
     }
 
+    pub fn has_budget_guard(&self) -> bool {
+        self._budget_guard.is_some()
+    }
+
+    pub fn attach_budget_guard(&mut self, guard: RamBudgetGuard) {
+        self._budget_guard = Some(guard);
+    }
+
+    /// Transitions a read-only file-mmapped region back to a writable anonymous NUMA-bound
+    /// mapping (preserving `logical_bytes`, `align`, `numa_policy`, and `allow_pin`), reserving
+    /// `logical_bytes` from `budget` if provided and not yet guarded. No-op if already writable
+    /// (except attaching a deferred budget guard when `budget` is `Some` and unguarded).
+    pub fn ensure_writable_anon(&mut self, budget: Option<&Arc<RamBudgetLedger>>) -> Result<(), MemError> {
+        if self.backing != HostPinnedBacking::FileMmapReadOnly {
+            if self._budget_guard.is_none() {
+                if let Some(ledger) = budget {
+                    self._budget_guard = Some(ledger.try_reserve(self.logical_bytes as u64)?);
+                }
+            }
+            return Ok(());
+        }
+        let budget_guard = match budget {
+            Some(ledger) => Some(ledger.try_reserve(self.logical_bytes as u64)?),
+            None => None,
+        };
+        let (new_ptr, new_mapped_len) = mmap_anonymous_aligned(self.logical_bytes, self.align, ArenaTier::HostPinned)?;
+        // SAFETY: `(new_ptr, new_mapped_len)` is a fresh page-aligned anonymous mapping.
+        unsafe { advise_hugepage(new_ptr, new_mapped_len) };
+
+        let topo = cached_numa_topology();
+        let target = NumaBindTarget::from_policy_and_topology(self.numa_policy, self.numa_node, topo);
+        // SAFETY: `(new_ptr, new_mapped_len)` is a valid page-aligned anonymous mapping.
+        if let Err(e) = unsafe { mbind_pages(new_ptr, new_mapped_len, target) } {
+            if should_propagate_mbind_error(topo.num_nodes, target) {
+                // SAFETY: Unmaps the fresh mapping on fatal NUMA bind failure before returning.
+                unsafe { munmap_region(new_ptr, new_mapped_len) };
+                return Err(e);
+            }
+        }
+
+        // SAFETY: `self.mmap_base..+self.mapped_len` is an exclusively owned `FileMmapReadOnly` mapping.
+        unsafe {
+            munmap_region(self.mmap_base, self.mapped_len);
+        }
+        self.backing = HostPinnedBacking::Mmap;
+        self.mmap_base = new_ptr;
+        self.host_ptr = new_ptr;
+        self.mapped_len = new_mapped_len;
+        self.dev_ptr = 0;
+        self.pinned = false;
+        self._budget_guard = budget_guard;
+        Ok(())
+    }
+
     pub fn as_slice(&self) -> &[u8] {
         // SAFETY: `self` owns `[self.host_ptr, +self.logical_bytes)` with `logical_bytes <= mapped_len`.
         unsafe { std::slice::from_raw_parts(self.host_ptr, self.logical_bytes) }
+    }
+
+    /// Fallible mutable slice accessor failing closed on `FileMmapReadOnly` without panicking.
+    pub fn try_as_mut_slice(&mut self) -> Result<&mut [u8], MemError> {
+        if self.backing == HostPinnedBacking::FileMmapReadOnly {
+            return Err(MemError::InvalidArgument(
+                "cannot take mutable slice of read-only file-mmapped HostPinnedRegion".into(),
+            ));
+        }
+        // SAFETY: `&mut self` grants exclusive writable access to `[self.host_ptr, +self.logical_bytes)`.
+        Ok(unsafe { std::slice::from_raw_parts_mut(self.host_ptr, self.logical_bytes) })
     }
 
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
@@ -934,9 +1169,9 @@ impl Drop for HostPinnedRegion {
             }
             HostPinnedBacking::NaiveCudaHostAlloc => {
                 let _ = self.ctx.bind_to_thread();
-                // SAFETY: Releases the `cuMemHostAlloc` allocation once on drop.
+                // SAFETY: Releases the original `cuMemHostAlloc` base pointer (`mmap_base`) once on drop.
                 unsafe {
-                    let _ = (self.ctx.driver().cuMemFreeHost)(self.host_ptr.cast::<c_void>());
+                    let _ = (self.ctx.driver().cuMemFreeHost)(self.mmap_base.cast::<c_void>());
                 }
             }
         }
@@ -1042,6 +1277,7 @@ pub struct HostMappedArena {
     capacity_bytes: usize,
     cursor: usize,
     resets: Vec<ResetEntry>,
+    _budget_guard: Option<RamBudgetGuard>,
 }
 
 // SAFETY: `HostMappedArena` exclusively owns its coherent mapped slab; bump allocation needs `&mut self`.
@@ -1056,56 +1292,107 @@ impl HostMappedArena {
         numa_policy: NumaPolicy,
         gpu_numa_node: i32,
     ) -> Result<Self, MemError> {
+        Self::new_with_budget(ctx, capacity_bytes, page_size(), numa_policy, gpu_numa_node, None)
+    }
+
+    /// Allocates a coherent `host_mapped` arena whose base is aligned to `max_align` (supporting
+    /// `max_align > page_size()`), enforcing NUMA binding on multi-node hosts and charging
+    /// `capacity_bytes` against `budget` when `Some`.
+    pub fn new_with_budget(
+        ctx: Arc<CudaContext>,
+        capacity_bytes: usize,
+        max_align: usize,
+        numa_policy: NumaPolicy,
+        gpu_numa_node: i32,
+        budget: Option<&Arc<RamBudgetLedger>>,
+    ) -> Result<Self, MemError> {
+        let req_align = max_align.max(MAILBOX_CACHE_LINE_BYTES as usize);
+        if !req_align.is_power_of_two() {
+            return Err(MemError::InvalidAlignment { tier: ArenaTier::HostMapped, align: req_align as u64 });
+        }
         ctx.bind_to_thread()?;
-        let cap = capacity_bytes.max(4096);
+        let cap = page_align_up(capacity_bytes.max(page_size()))
+            .ok_or_else(|| MemError::InvalidArgument("host_mapped capacity overflow".into()))?;
+        let budget_guard = match budget {
+            Some(ledger) => Some(ledger.try_reserve(cap as u64)?),
+            None => None,
+        };
         let drv = ctx.driver();
 
-        // Primary path: mmap + mbind(G) + touch + cuMemHostRegister_v2 (guarantees NUMA node G!)
-        let (backing, host_base, dev_base, actual_cap) = match mmap_anonymous(cap) {
-            Ok((ptr, mapped_len)) => {
-                let topo = detect_numa_topology();
-                let eff_node = if gpu_numa_node >= 0 { gpu_numa_node } else { ctx.numa_node() };
-                let target = NumaBindTarget::from_policy(numa_policy, eff_node, topo.num_nodes);
-                // SAFETY: `(ptr, mapped_len)` is a fresh page-aligned anonymous mapping.
-                let _ = unsafe { mbind_pages(ptr, mapped_len, target) };
-                // SAFETY: Zeroes the entire newly mapped anonymous region to fault pages on the bound node.
-                unsafe {
-                    std::ptr::write_bytes(ptr, 0, mapped_len);
-                }
+        let topo = cached_numa_topology();
+        let eff_node = if gpu_numa_node >= 0 { gpu_numa_node } else { ctx.numa_node() };
+        let target = NumaBindTarget::from_policy_and_topology(numa_policy, eff_node, topo);
+        let strict_numa = should_propagate_mbind_error(topo.num_nodes, target);
 
-                // SAFETY: Registers the live page-aligned anonymous mapping with CUDA.
-                let reg_rc = unsafe {
-                    (drv.cuMemHostRegister_v2)(
-                        ptr.cast::<c_void>(),
-                        mapped_len,
-                        CU_MEMHOSTREGISTER_DEVICEMAP | CU_MEMHOSTREGISTER_PORTABLE,
-                    )
-                };
-                if reg_rc == crate::cuda_driver::CUDA_SUCCESS {
-                    let mut dev_ptr: CUdeviceptr = 0;
-                    if let Err(e) = drv.check(
-                        // SAFETY: `ptr` was just registered with `CU_MEMHOSTREGISTER_DEVICEMAP`.
-                        unsafe { (drv.cuMemHostGetDevicePointer_v2)(&mut dev_ptr, ptr.cast::<c_void>(), 0) },
-                        "cuMemHostGetDevicePointer_v2",
-                    ) {
-                        // SAFETY: Rolls back CUDA host registration and anonymous mapping on error.
-                        unsafe {
-                            let _ = (drv.cuMemHostUnregister)(ptr.cast::<c_void>());
-                            munmap_region(ptr, mapped_len);
+        // Primary path: aligned mmap + mbind(target) + touch + cuMemHostRegister_v2 (guarantees NUMA locality!).
+        let (backing, host_base, dev_base, actual_cap) =
+            match mmap_anonymous_aligned(cap, req_align, ArenaTier::HostMapped) {
+                Ok((ptr, mapped_len)) => {
+                    // SAFETY: `(ptr, mapped_len)` is a fresh page-aligned anonymous mapping.
+                    if let Err(e) = unsafe { mbind_pages(ptr, mapped_len, target) } {
+                        if strict_numa {
+                            // SAFETY: Releases the fresh mapping on fatal NUMA bind failure.
+                            unsafe { munmap_region(ptr, mapped_len) };
+                            return Err(e);
                         }
+                    }
+                    // SAFETY: Zeroes the entire newly mapped anonymous region to fault pages on the bound node.
+                    unsafe {
+                        std::ptr::write_bytes(ptr, 0, mapped_len);
+                    }
+
+                    // SAFETY: Registers the live page-aligned anonymous mapping with CUDA.
+                    let reg_rc = unsafe {
+                        (drv.cuMemHostRegister_v2)(
+                            ptr.cast::<c_void>(),
+                            mapped_len,
+                            CU_MEMHOSTREGISTER_DEVICEMAP | CU_MEMHOSTREGISTER_PORTABLE,
+                        )
+                    };
+                    if reg_rc == crate::cuda_driver::CUDA_SUCCESS {
+                        let mut dev_ptr: CUdeviceptr = 0;
+                        if let Err(e) = drv.check(
+                            // SAFETY: `ptr` was just registered with `CU_MEMHOSTREGISTER_DEVICEMAP`.
+                            unsafe { (drv.cuMemHostGetDevicePointer_v2)(&mut dev_ptr, ptr.cast::<c_void>(), 0) },
+                            "cuMemHostGetDevicePointer_v2",
+                        ) {
+                            // SAFETY: Rolls back CUDA host registration and anonymous mapping on error.
+                            unsafe {
+                                let _ = (drv.cuMemHostUnregister)(ptr.cast::<c_void>());
+                                munmap_region(ptr, mapped_len);
+                            }
+                            return Err(e);
+                        }
+                        (MappedBacking::MmapRegistered { host_ptr: ptr, mapped_len }, ptr as usize, dev_ptr, mapped_len)
+                    } else {
+                        // SAFETY: Registration failed; unmap the unused anonymous region.
+                        unsafe { munmap_region(ptr, mapped_len) };
+                        if strict_numa {
+                            // Do NOT silently fall back to NUMA-unaware `cuMemHostAlloc` on multi-node hosts.
+                            drv.check(reg_rc, "cuMemHostRegister_v2(host_mapped)")?;
+                            unreachable!();
+                        }
+                        Self::alloc_via_cuda_host_alloc(&ctx, cap)?
+                    }
+                }
+                Err(e) => {
+                    if strict_numa {
                         return Err(e);
                     }
-                    (MappedBacking::MmapRegistered { host_ptr: ptr, mapped_len }, ptr as usize, dev_ptr, mapped_len)
-                } else {
-                    // SAFETY: Registration failed; unmap the unused anonymous region before fallback.
-                    unsafe { munmap_region(ptr, mapped_len) };
                     Self::alloc_via_cuda_host_alloc(&ctx, cap)?
                 }
-            }
-            Err(_) => Self::alloc_via_cuda_host_alloc(&ctx, cap)?,
-        };
+            };
 
-        Ok(Self { ctx, backing, host_base, dev_base, capacity_bytes: actual_cap, cursor: 0, resets: Vec::new() })
+        Ok(Self {
+            ctx,
+            backing,
+            host_base,
+            dev_base,
+            capacity_bytes: actual_cap,
+            cursor: 0,
+            resets: Vec::new(),
+            _budget_guard: budget_guard,
+        })
     }
 
     fn alloc_via_cuda_host_alloc(
@@ -1150,8 +1437,10 @@ impl HostMappedArena {
         self.capacity_bytes
     }
 
-    /// Allocates a sub-region strictly aligned to `max(align, 64)` bytes and padded on the tail
-    /// to a 64-byte cache-line boundary so adjacent allocations NEVER share a cache line.
+    /// Allocates a sub-region strictly aligned on BOTH absolute `host_ptr` and `dev_ptr` to
+    /// `max(align, 64)` bytes and padded on the tail to a 64-byte cache-line boundary so adjacent
+    /// allocations NEVER share a cache line. Fails closed if simultaneous host+device alignment is
+    /// unsatisfiable or exhausts slab capacity.
     pub fn alloc_isolated(
         &mut self,
         bytes: usize,
@@ -1162,8 +1451,18 @@ impl HostMappedArena {
             return Err(MemError::InvalidAlignment { tier: ArenaTier::HostMapped, align });
         }
         let eff_align = align.max(MAILBOX_CACHE_LINE_BYTES);
-        let off = align_up(self.cursor as u64, eff_align)
-            .ok_or_else(|| MemError::InvalidArgument("host_mapped offset overflow".into()))? as usize;
+        // For a single relative offset `off` to satisfy `(host_base + off) % eff_align == 0` AND
+        // `(dev_base + off) % eff_align == 0`, both bases must be congruent modulo `eff_align`.
+        if (self.host_base as u64) % eff_align != self.dev_base % eff_align {
+            return Err(MemError::InvalidAlignment { tier: ArenaTier::HostMapped, align: eff_align });
+        }
+        let abs_cursor = (self.host_base as u64)
+            .checked_add(self.cursor as u64)
+            .ok_or_else(|| MemError::InvalidArgument("host_mapped cursor overflow".into()))?;
+        let aligned_host = align_up(abs_cursor, eff_align)
+            .ok_or_else(|| MemError::InvalidArgument("host_mapped offset overflow".into()))?;
+        let off = usize::try_from(aligned_host - self.host_base as u64)
+            .map_err(|_| MemError::InvalidArgument("host_mapped offset exceeds usize".into()))?;
         let padded_end = align_up(
             (off as u64)
                 .checked_add(bytes.max(1) as u64)
@@ -1179,8 +1478,14 @@ impl HostMappedArena {
             )));
         }
 
+        let host_ptr = self.host_base + off;
+        let dev_ptr = self.dev_base + off as u64;
+        if (host_ptr as u64) % eff_align != 0 || dev_ptr % eff_align != 0 {
+            return Err(MemError::InvalidAlignment { tier: ArenaTier::HostMapped, align: eff_align });
+        }
+
         self.cursor = padded_end;
-        let region = MappedRegion { host_ptr: self.host_base + off, dev_ptr: self.dev_base + off as u64, bytes };
+        let region = MappedRegion { host_ptr, dev_ptr, bytes };
         if let Some(val) = reset_before_exec {
             self.resets.push(ResetEntry { region, value: val });
         }

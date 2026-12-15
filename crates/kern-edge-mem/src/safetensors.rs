@@ -4,11 +4,13 @@
 //! and direct chunked H2D loading into `vram_static`.
 
 use crate::arena::{HostPinnedRegion, VramBuffer};
-use crate::cuda_driver::CudaContext;
-use crate::nvme::{AlignedBuf, DirectFile, NvmeBacking, NvmeDirectEngine};
+use crate::cuda_driver::{CUevent, CUstream, CudaContext, CU_EVENT_DISABLE_TIMING, CU_STREAM_NON_BLOCKING};
+use crate::nvme::{AlignedBuf, DirectFile, NvmeBacking, NvmeDirectEngine, TempFileGuard};
 use crate::os::{fadvise_dontneed, read_exact_at};
 use crate::MemError;
-use kern_edge_manifest::{align_up, BindEntry, BindSegment, BufferSpec, DType, NumaPolicy, KEW_ALIGN_BYTES};
+use kern_edge_manifest::{
+    align_up, BindEntry, BindSegment, BufferSpec, DType, NumaPolicy, KEW_ALIGN_BYTES, MAX_SAFETENSORS_HEADER_BYTES,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -17,8 +19,243 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 const PREAD_CHUNK_BYTES: usize = 8 * 1024 * 1024; // 8 MiB per work unit + fadvise
-const H2D_STAGE_BYTES: usize = 32 * 1024 * 1024; // 32 MiB reusable pinned H2D staging slab
+const H2D_STAGE_BYTES: usize = 32 * 1024 * 1024; // 32 MiB total double-buffered pinned H2D staging (2 x 16 MiB)
 const MAX_OVERLAP_CLUSTER_ROWS: usize = 1_048_576;
+
+/// Retains pinned staging slabs that still had unconfirmed in-flight `io_uring` DMA after a
+/// catastrophic ring error so `cuMemHostUnregister` / `munmap` is never called while kernel NVMe
+/// DMA may still target them (matching `nvme::retain_in_flight_dma_buf`, zero `mem::forget`).
+static LEAKED_IN_FLIGHT_PINNED_SLABS: Mutex<Vec<HostPinnedRegion>> = Mutex::new(Vec::new());
+
+/// Reusable double-buffered pinned host staging pipeline (`2 x slot_bytes`) driving asynchronous
+/// `cuMemcpyHtoDAsync_v2` transfers on a dedicated `CU_STREAM_NON_BLOCKING` copy stream.
+///
+/// Synchronizes the copy stream in [`Drop`] before unmapping/unregistering pinned slabs so early
+/// errors or unwinds never cause GPU DMA use-after-free.
+pub(crate) struct AsyncH2dPipeline {
+    ctx: Arc<CudaContext>,
+    stream: CUstream,
+    events: [CUevent; 2],
+    slabs: [Option<HostPinnedRegion>; 2],
+    in_flight: [bool; 2],
+    cur_slot: usize,
+    slot_bytes: usize,
+}
+
+impl AsyncH2dPipeline {
+    pub(crate) fn new(
+        ctx: Arc<CudaContext>,
+        slot_bytes: usize,
+        align: usize,
+        gpu_numa_node: i32,
+    ) -> Result<Self, MemError> {
+        let slot_bytes = slot_bytes.max(align.max(4096));
+        ctx.bind_to_thread()?;
+        let drv = ctx.driver();
+
+        let mut stream: CUstream = std::ptr::null_mut();
+        drv.check(
+            // SAFETY: Context is bound above and `&mut stream` is valid writable storage.
+            unsafe { (drv.cuStreamCreate)(&mut stream, CU_STREAM_NON_BLOCKING) },
+            "cuStreamCreate(h2d_pipeline)",
+        )?;
+
+        let mut events: [CUevent; 2] = [std::ptr::null_mut(); 2];
+        for (idx, ev) in events.iter_mut().enumerate() {
+            if let Err(e) = drv.check(
+                // SAFETY: Context is bound above and `ev` is valid writable storage.
+                unsafe { (drv.cuEventCreate)(ev, CU_EVENT_DISABLE_TIMING) },
+                "cuEventCreate(h2d_pipeline)",
+            ) {
+                for prev in &events[..idx] {
+                    if !prev.is_null() {
+                        // SAFETY: Destroys previously created event on partial init error.
+                        unsafe {
+                            let _ = (drv.cuEventDestroy_v2)(*prev);
+                        }
+                    }
+                }
+                // SAFETY: Destroys stream on partial init error.
+                unsafe {
+                    let _ = (drv.cuStreamDestroy_v2)(stream);
+                }
+                return Err(e);
+            }
+        }
+
+        let slab0 = match HostPinnedRegion::alloc_pinned_zeroed_aligned(
+            Arc::clone(&ctx),
+            slot_bytes,
+            align,
+            NumaPolicy::GpuLocal,
+            gpu_numa_node,
+            None,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                // SAFETY: Cleans up CUDA stream and events on slab allocation error.
+                unsafe {
+                    for ev in events {
+                        let _ = (drv.cuEventDestroy_v2)(ev);
+                    }
+                    let _ = (drv.cuStreamDestroy_v2)(stream);
+                }
+                return Err(e);
+            }
+        };
+        let slab1 = match HostPinnedRegion::alloc_pinned_zeroed_aligned(
+            Arc::clone(&ctx),
+            slot_bytes,
+            align,
+            NumaPolicy::GpuLocal,
+            gpu_numa_node,
+            None,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                // SAFETY: Cleans up CUDA stream and events on slab allocation error.
+                unsafe {
+                    for ev in events {
+                        let _ = (drv.cuEventDestroy_v2)(ev);
+                    }
+                    let _ = (drv.cuStreamDestroy_v2)(stream);
+                }
+                return Err(e);
+            }
+        };
+
+        Ok(Self {
+            ctx,
+            stream,
+            events,
+            slabs: [Some(slab0), Some(slab1)],
+            in_flight: [false, false],
+            cur_slot: 0,
+            slot_bytes,
+        })
+    }
+
+    pub(crate) fn slot_bytes(&self) -> usize {
+        self.slot_bytes
+    }
+
+    /// Retains the current staging slab safely in process-global storage after a catastrophic
+    /// `io_uring` error so host DMA cannot write into freed pinned memory if the caller keeps
+    /// the reader alive.
+    pub(crate) fn retain_current_slab_on_poison(&mut self) {
+        if let Some(slab) = self.slabs[self.cur_slot].take() {
+            let mut guard = LEAKED_IN_FLIGHT_PINNED_SLABS.lock().unwrap_or_else(|e| e.into_inner());
+            guard.push(slab);
+        }
+    }
+
+    /// Waits for any prior async H2D using the current slab slot to finish, returning mutable
+    /// access to that slab for the next disk read.
+    pub(crate) fn acquire_slot(&mut self, h2d_ns: &mut u128) -> Result<&mut HostPinnedRegion, MemError> {
+        let slot = self.cur_slot;
+        if self.in_flight[slot] {
+            self.ctx.bind_to_thread()?;
+            let drv = self.ctx.driver();
+            let t0 = Instant::now();
+            drv.check(
+                // SAFETY: `self.events[slot]` was recorded on `self.stream` and remains live.
+                unsafe { (drv.cuEventSynchronize)(self.events[slot]) },
+                "cuEventSynchronize(h2d_pipeline)",
+            )?;
+            *h2d_ns += t0.elapsed().as_nanos();
+            self.in_flight[slot] = false;
+        }
+        self.slabs[slot]
+            .as_mut()
+            .ok_or_else(|| MemError::InvalidArgument("h2d pipeline slab was retained after fatal I/O error".into()))
+    }
+
+    /// Enqueues one or more asynchronous H2D copies from the current slab slot onto the copy
+    /// stream, records the slot's completion event, and flips to the opposite slab slot.
+    pub(crate) fn submit_slot_transfers(
+        &mut self,
+        transfers: &[(&VramBuffer, u64, usize, usize)],
+        h2d_ns: &mut u128,
+    ) -> Result<(), MemError> {
+        if transfers.is_empty() {
+            return Ok(());
+        }
+        let slot = self.cur_slot;
+        let t0 = Instant::now();
+        {
+            let slab = self.slabs[slot].as_ref().ok_or_else(|| {
+                MemError::InvalidArgument("h2d pipeline slab was retained after fatal I/O error".into())
+            })?;
+            let slice = slab.as_slice();
+            for &(vbuf, voff, soff, slen) in transfers {
+                if slen == 0 {
+                    continue;
+                }
+                // SAFETY: `self.stream` is a live `CUstream` and `self.slabs[slot]` stays pinned
+                // and untouched until `self.events[slot]` completes (also synchronized in `Drop`).
+                unsafe {
+                    vbuf.copy_from_host_async(voff, &slice[soff..soff + slen], self.stream)?;
+                }
+            }
+        }
+        self.ctx.bind_to_thread()?;
+        let drv = self.ctx.driver();
+        drv.check(
+            // SAFETY: `self.events[slot]` and `self.stream` are live CUDA handles on this context.
+            unsafe { (drv.cuEventRecord)(self.events[slot], self.stream) },
+            "cuEventRecord(h2d_pipeline)",
+        )?;
+        *h2d_ns += t0.elapsed().as_nanos();
+        self.in_flight[slot] = true;
+        self.cur_slot ^= 1;
+        Ok(())
+    }
+
+    /// Synchronizes all outstanding async H2D copies before returning to callers.
+    pub(crate) fn finish(&mut self, h2d_ns: &mut u128) -> Result<(), MemError> {
+        if self.in_flight[0] || self.in_flight[1] {
+            self.ctx.bind_to_thread()?;
+            let drv = self.ctx.driver();
+            let t0 = Instant::now();
+            drv.check(
+                // SAFETY: `self.stream` is a live `CUstream` owned by `self`.
+                unsafe { (drv.cuStreamSynchronize)(self.stream) },
+                "cuStreamSynchronize(h2d_pipeline)",
+            )?;
+            *h2d_ns += t0.elapsed().as_nanos();
+            self.in_flight = [false, false];
+        }
+        Ok(())
+    }
+}
+
+impl Drop for AsyncH2dPipeline {
+    fn drop(&mut self) {
+        let _ = self.ctx.bind_to_thread();
+        let drv = self.ctx.driver();
+        // Always drain `self.stream` BEFORE `self.slabs` drop and unregister/unmap host memory.
+        if !self.stream.is_null() {
+            // SAFETY: `self.stream` is owned by `self`; synchronizing drains in-flight H2D reads.
+            unsafe {
+                let _ = (drv.cuStreamSynchronize)(self.stream);
+            }
+        }
+        for ev in self.events {
+            if !ev.is_null() {
+                // SAFETY: Destroys each owned `CUevent` once on drop.
+                unsafe {
+                    let _ = (drv.cuEventDestroy_v2)(ev);
+                }
+            }
+        }
+        if !self.stream.is_null() {
+            // SAFETY: Stream was synchronized above and is destroyed once on drop.
+            unsafe {
+                let _ = (drv.cuStreamDestroy_v2)(self.stream);
+            }
+        }
+    }
+}
 
 /// Metadata for a single tensor discovered in a `.safetensors` shard header.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,9 +353,9 @@ impl SafetensorsIndex {
                 MemError::Weights(format!("failed to read header length of `{}`: {e}", spath.display()))
             })?;
             let hdr_len = u64::from_le_bytes(hdr_len_buf);
-            if hdr_len > file_len.saturating_sub(8) {
+            if hdr_len == 0 || hdr_len > MAX_SAFETENSORS_HEADER_BYTES || hdr_len > file_len.saturating_sub(8) {
                 return Err(MemError::Weights(format!(
-                    "`{}` header length {hdr_len} exceeds file size {file_len}",
+                    "`{}` header length {hdr_len} invalid (file_len={file_len}, cap={MAX_SAFETENSORS_HEADER_BYTES})",
                     spath.display()
                 )));
             }
@@ -559,11 +796,11 @@ impl SafetensorsIndex {
         region.pin()
     }
 
-    /// Loads a batch of VRAM weight buffers using ONE reusable 32 MiB NUMA-local pinned
-    /// staging slab + parallel multi-threaded `pread` (`POSIX_FADV_DONTNEED`) + pinned H2D
-    /// (`cuMemcpyHtoD_v2`).
+    /// Loads a batch of VRAM weight buffers using a reusable 32 MiB (`2 x 16 MiB`) NUMA-local
+    /// double-buffered pinned staging slab + parallel multi-threaded `pread` (`POSIX_FADV_DONTNEED`)
+    /// + asynchronous `cuMemcpyHtoDAsync_v2` on a dedicated copy stream.
     ///
-    /// Returns `(read_ms, h2d_ms)` for structured telemetry.
+    /// Returns `(read_ms, h2d_ms)` with disk I/O cleanly separated from H2D copy time.
     pub fn load_many_into_vram(
         &self,
         items: &[(Vec<CopyOp>, &VramBuffer, u64)],
@@ -574,22 +811,18 @@ impl SafetensorsIndex {
         if items.is_empty() {
             return Ok((0, 0));
         }
-        let max_buf = items.iter().map(|(_, vb, _)| vb.bytes() as usize).max().unwrap_or(0);
-        let stage_len = max_buf.clamp(4096, H2D_STAGE_BYTES);
-        let mut stage = HostPinnedRegion::alloc_pinned_zeroed(
-            Arc::clone(ctx),
-            stage_len,
-            NumaPolicy::GpuLocal,
-            gpu_numa_node,
-            None,
-        )?;
+        let total_vram_bytes: usize =
+            items.iter().map(|(_, vb, _)| vb.bytes() as usize).fold(0usize, usize::saturating_add);
+        let half_cap = H2D_STAGE_BYTES / 2; // 16 MiB per slab -> 32 MiB total double-buffer
+        let slot_len = total_vram_bytes.clamp(4096, half_cap);
+        let mut pipe = AsyncH2dPipeline::new(Arc::clone(ctx), slot_len, 4096, gpu_numa_node)?;
+        let slot_cap = pipe.slot_bytes();
 
         let mut total_read_ns: u128 = 0;
         let mut total_h2d_ns: u128 = 0;
 
-        // Partition into small buffers (<= stage_len) that can be batched together in parallel,
-        // and large buffers (> stage_len, e.g. large embedding or output projection tables)
-        // streamed in 32 MiB chunks.
+        // Partition into small buffers (<= slot_cap) batched together in parallel into one slab,
+        // and large buffers (> slot_cap) streamed double-buffered in `slot_cap` chunks.
         let mut batch_copies: Vec<CopyOp> = Vec::new();
         let mut batch_transfers: Vec<(&VramBuffer, u64, usize, usize)> = Vec::new();
         let mut batch_cursor: usize = 0;
@@ -597,23 +830,19 @@ impl SafetensorsIndex {
         let flush_batch = |batch_copies: &mut Vec<CopyOp>,
                            batch_transfers: &mut Vec<(&VramBuffer, u64, usize, usize)>,
                            batch_cursor: &mut usize,
-                           stage: &mut HostPinnedRegion,
+                           pipe: &mut AsyncH2dPipeline,
                            total_read_ns: &mut u128,
                            total_h2d_ns: &mut u128|
          -> Result<(), MemError> {
             if batch_transfers.is_empty() {
                 return Ok(());
             }
+            let slab = pipe.acquire_slot(total_h2d_ns)?;
             let t_read = Instant::now();
-            self.load_into_slice(batch_copies, &mut stage.as_mut_slice()[..*batch_cursor], num_threads)?;
+            self.load_into_slice(batch_copies, &mut slab.as_mut_slice()[..*batch_cursor], num_threads)?;
             *total_read_ns += t_read.elapsed().as_nanos();
 
-            let t_h2d = Instant::now();
-            let stage_slice = stage.as_slice();
-            for &(vbuf, voff, soff, slen) in batch_transfers.iter() {
-                vbuf.copy_from_host(voff, &stage_slice[soff..soff + slen])?;
-            }
-            *total_h2d_ns += t_h2d.elapsed().as_nanos();
+            pipe.submit_slot_transfers(batch_transfers, total_h2d_ns)?;
 
             batch_copies.clear();
             batch_transfers.clear();
@@ -624,13 +853,13 @@ impl SafetensorsIndex {
         for (copies, vbuf, vram_base_off) in items {
             let bbytes = usize::try_from(vbuf.bytes())
                 .map_err(|_| MemError::Weights("VRAM buffer size exceeds usize".into()))?;
-            if bbytes <= stage_len {
-                if batch_cursor.checked_add(bbytes).is_none_or(|n| n > stage_len) {
+            if bbytes <= slot_cap {
+                if batch_cursor.checked_add(bbytes).is_none_or(|n| n > slot_cap) {
                     flush_batch(
                         &mut batch_copies,
                         &mut batch_transfers,
                         &mut batch_cursor,
-                        &mut stage,
+                        &mut pipe,
                         &mut total_read_ns,
                         &mut total_h2d_ns,
                     )?;
@@ -647,12 +876,12 @@ impl SafetensorsIndex {
                 batch_transfers.push((vbuf, *vram_base_off, soff, bbytes));
                 batch_cursor += bbytes;
             } else {
-                // Flush pending small batch first, then stream this large buffer in stage_len chunks.
+                // Flush pending small batch first, then stream this large buffer double-buffered.
                 flush_batch(
                     &mut batch_copies,
                     &mut batch_transfers,
                     &mut batch_cursor,
-                    &mut stage,
+                    &mut pipe,
                     &mut total_read_ns,
                     &mut total_h2d_ns,
                 )?;
@@ -668,7 +897,7 @@ impl SafetensorsIndex {
                             .map_err(|_| MemError::Weights("VRAM stream op total_bytes exceeds usize".into()))?;
                         let mut off = 0usize;
                         while off < total {
-                            let take = (total - off).min(stage_len);
+                            let take = (total - off).min(slot_cap);
                             let src_off = op
                                 .src_file_offset
                                 .checked_add(off as u64)
@@ -686,22 +915,22 @@ impl SafetensorsIndex {
                                 src_pitch: take as u64,
                                 dst_pitch: take as u64,
                             };
+                            let slab = pipe.acquire_slot(&mut total_h2d_ns)?;
                             let t_read = Instant::now();
                             self.load_into_slice(
                                 std::slice::from_ref(&sub),
-                                &mut stage.as_mut_slice()[..take],
+                                &mut slab.as_mut_slice()[..take],
                                 num_threads,
                             )?;
                             total_read_ns += t_read.elapsed().as_nanos();
 
-                            let t_h2d = Instant::now();
-                            vbuf.copy_from_host(dst_vram, &stage.as_slice()[..take])?;
-                            total_h2d_ns += t_h2d.elapsed().as_nanos();
+                            pipe.submit_slot_transfers(&[(vbuf, dst_vram, 0, take)], &mut total_h2d_ns)?;
                             off += take;
                         }
                     } else {
-                        // Strided 2D copy fallback for large non-contiguous tensors.
-                        let t_read = Instant::now();
+                        // Strided 2D copy: chunk rows into the double-buffered pinned slab so
+                        // `pread` and async H2D overlap with zero per-row sync round-trips and
+                        // cleanly separated `read_ns` vs `h2d_ns`.
                         let file = self.shard_files.get(op.shard_idx).ok_or_else(|| {
                             MemError::Weights(format!(
                                 "VRAM 2D copy shard_idx {} out of bounds (index has {} shards)",
@@ -711,27 +940,82 @@ impl SafetensorsIndex {
                         })?;
                         let rb = usize::try_from(op.row_bytes)
                             .map_err(|_| MemError::Weights("VRAM 2D row_bytes exceeds usize".into()))?;
-                        let mut row_buf = vec![0u8; rb];
-                        for r in 0..op.rows {
-                            let src_off = r
-                                .checked_mul(op.src_pitch)
-                                .and_then(|v| op.src_file_offset.checked_add(v))
-                                .ok_or_else(|| MemError::Weights("VRAM 2D src offset overflow".into()))?;
-                            let dst_vram = r
-                                .checked_mul(op.dst_pitch)
-                                .and_then(|v| op.dst_offset.checked_add(v))
-                                .and_then(|v| vram_base_off.checked_add(v))
-                                .ok_or_else(|| MemError::Weights("VRAM 2D dst offset overflow".into()))?;
-                            read_exact_at(file, &mut row_buf, src_off)
-                                .map_err(|e| MemError::Weights(format!("pread 2D row: {e}")))?;
-                            let t_h2d = Instant::now();
-                            vbuf.copy_from_host(dst_vram, &row_buf)?;
-                            total_h2d_ns += t_h2d.elapsed().as_nanos();
+                        if rb <= slot_cap {
+                            let max_rows_per_chunk = (slot_cap / rb).max(1) as u64;
+                            let packed_dst = op.dst_pitch == op.row_bytes;
+                            let mut row_transfers: Vec<(&VramBuffer, u64, usize, usize)> = Vec::new();
+                            let mut r = 0u64;
+                            while r < op.rows {
+                                let chunk_rows = (op.rows - r).min(max_rows_per_chunk);
+                                let chunk_bytes = (chunk_rows as usize) * rb;
+                                let slab = pipe.acquire_slot(&mut total_h2d_ns)?;
+                                let slab_slice = slab.as_mut_slice();
+                                let t_read = Instant::now();
+                                for dr in 0..chunk_rows {
+                                    let row_idx = r + dr;
+                                    let src_off = row_idx
+                                        .checked_mul(op.src_pitch)
+                                        .and_then(|v| op.src_file_offset.checked_add(v))
+                                        .ok_or_else(|| MemError::Weights("VRAM 2D src offset overflow".into()))?;
+                                    let soff = (dr as usize) * rb;
+                                    read_exact_at(file, &mut slab_slice[soff..soff + rb], src_off)
+                                        .map_err(|e| MemError::Weights(format!("pread 2D row: {e}")))?;
+                                }
+                                total_read_ns += t_read.elapsed().as_nanos();
+
+                                if packed_dst {
+                                    let dst_vram = r
+                                        .checked_mul(op.dst_pitch)
+                                        .and_then(|v| op.dst_offset.checked_add(v))
+                                        .and_then(|v| vram_base_off.checked_add(v))
+                                        .ok_or_else(|| MemError::Weights("VRAM 2D dst offset overflow".into()))?;
+                                    pipe.submit_slot_transfers(&[(vbuf, dst_vram, 0, chunk_bytes)], &mut total_h2d_ns)?;
+                                } else {
+                                    row_transfers.clear();
+                                    for dr in 0..chunk_rows {
+                                        let row_idx = r + dr;
+                                        let dst_vram = row_idx
+                                            .checked_mul(op.dst_pitch)
+                                            .and_then(|v| op.dst_offset.checked_add(v))
+                                            .and_then(|v| vram_base_off.checked_add(v))
+                                            .ok_or_else(|| MemError::Weights("VRAM 2D dst offset overflow".into()))?;
+                                        row_transfers.push((vbuf, dst_vram, (dr as usize) * rb, rb));
+                                    }
+                                    pipe.submit_slot_transfers(&row_transfers, &mut total_h2d_ns)?;
+                                }
+                                r += chunk_rows;
+                            }
+                        } else {
+                            // Single row wider than `slot_cap`: stream row in `slot_cap` pieces.
+                            for r in 0..op.rows {
+                                let row_src_base = r
+                                    .checked_mul(op.src_pitch)
+                                    .and_then(|v| op.src_file_offset.checked_add(v))
+                                    .ok_or_else(|| MemError::Weights("VRAM 2D src offset overflow".into()))?;
+                                let row_dst_base = r
+                                    .checked_mul(op.dst_pitch)
+                                    .and_then(|v| op.dst_offset.checked_add(v))
+                                    .and_then(|v| vram_base_off.checked_add(v))
+                                    .ok_or_else(|| MemError::Weights("VRAM 2D dst offset overflow".into()))?;
+                                let mut off = 0usize;
+                                while off < rb {
+                                    let take = (rb - off).min(slot_cap);
+                                    let slab = pipe.acquire_slot(&mut total_h2d_ns)?;
+                                    let t_read = Instant::now();
+                                    read_exact_at(file, &mut slab.as_mut_slice()[..take], row_src_base + off as u64)
+                                        .map_err(|e| MemError::Weights(format!("pread 2D row chunk: {e}")))?;
+                                    total_read_ns += t_read.elapsed().as_nanos();
+                                    pipe.submit_slot_transfers(
+                                        &[(vbuf, row_dst_base + off as u64, 0, take)],
+                                        &mut total_h2d_ns,
+                                    )?;
+                                    off += take;
+                                }
+                            }
                         }
                         if let Some(span) = op.rows.checked_mul(op.src_pitch) {
                             fadvise_dontneed(file, op.src_file_offset, span);
                         }
-                        total_read_ns += t_read.elapsed().as_nanos();
                     }
                 }
             }
@@ -741,10 +1025,11 @@ impl SafetensorsIndex {
             &mut batch_copies,
             &mut batch_transfers,
             &mut batch_cursor,
-            &mut stage,
+            &mut pipe,
             &mut total_read_ns,
             &mut total_h2d_ns,
         )?;
+        pipe.finish(&mut total_h2d_ns)?;
 
         Ok(((total_read_ns / 1_000_000) as u64, (total_h2d_ns / 1_000_000) as u64))
     }
@@ -752,6 +1037,9 @@ impl SafetensorsIndex {
     /// Streams `copies` into a 4096B-aligned `O_DIRECT` [`NvmeBacking`] file at `out_path`
     /// using a bounded 8 MiB aligned buffer (`pread` + `POSIX_FADV_DONTNEED` -> `O_DIRECT` write)
     /// so materializing large overflowed tables adds <= 8 MiB peak RSS.
+    ///
+    /// Guards `out_path` with an RAII unlink guard so mid-write errors never leak temp files,
+    /// and zeroes only the alignment padding tail `[logical_rem..win_disk_len]`.
     pub fn materialize_nvme_backing(
         &self,
         copies: &[CopyOp],
@@ -772,6 +1060,7 @@ impl SafetensorsIndex {
                 .map_err(|e| MemError::Os { op: "create_dir_all(nvme_spill)", source: e })?;
         }
 
+        let mut unlink_guard = TempFileGuard::new(out_path.to_path_buf());
         {
             let wf = DirectFile::create_readwrite(out_path)?;
             let win_cap = usize::try_from(disk_bytes.min(window_aligned))
@@ -784,95 +1073,39 @@ impl SafetensorsIndex {
             while win_start < disk_bytes {
                 let win_disk_len = (disk_bytes - win_start).min(win_cap as u64) as usize;
                 let win_end = win_start + win_disk_len as u64;
-                stage.as_mut_slice()[..win_disk_len].fill(0);
+                let logical_rem = logical_bytes.saturating_sub(win_start).min(win_disk_len as u64) as usize;
 
                 let clipped = clip_copies_to_window(copies, win_start, win_end);
+                let clipped_total: u64 = clipped.iter().map(CopyOp::total_bytes).sum();
+                if clipped_total == logical_rem as u64 {
+                    if logical_rem < win_disk_len {
+                        stage.as_mut_slice()[logical_rem..win_disk_len].fill(0);
+                    }
+                } else {
+                    stage.as_mut_slice()[..win_disk_len].fill(0);
+                }
+
                 if !clipped.is_empty() {
                     self.load_into_slice(&clipped, &mut stage.as_mut_slice()[..win_disk_len], num_threads)?;
                 }
 
                 // SAFETY: `stage` is `align`-aligned with length >= `win_disk_len`, and both
                 // `win_start` and `win_disk_len` are multiples of `align`.
-                unsafe {
-                    engine.write_raw_aligned(&wf, win_start, stage.as_ptr(), win_disk_len)?;
+                if let Err(e) = unsafe { engine.write_raw_aligned(&wf, win_start, stage.as_ptr(), win_disk_len) } {
+                    if engine.is_poisoned() {
+                        crate::nvme::retain_in_flight_dma_buf(stage);
+                    }
+                    return Err(e);
                 }
                 win_start = win_end;
             }
+            wf.sync_all()?;
         }
 
-        NvmeBacking::open_existing(out_path.to_path_buf(), 0, logical_bytes, disk_bytes, align, true)
-    }
-
-    /// Loads `copies` directly into a GPU [`VramBuffer`] using a bounded host staging buffer.
-    pub fn load_into_vram(
-        &self,
-        copies: &[CopyOp],
-        vram_buf: &VramBuffer,
-        vram_base_offset: u64,
-        _num_threads: usize,
-    ) -> Result<(), MemError> {
-        let mut stage = vec![0u8; H2D_STAGE_BYTES.min(16 * 1024 * 1024)];
-        for (ci, op) in copies.iter().enumerate() {
-            let file = self.shard_files.get(op.shard_idx).ok_or_else(|| {
-                MemError::Weights(format!(
-                    "copy[{ci}] shard_idx {} out of bounds (index has {} shards)",
-                    op.shard_idx,
-                    self.shard_files.len()
-                ))
-            })?;
-            if op.rows == 0 || op.row_bytes == 0 {
-                continue;
-            }
-            if op.is_contiguous() {
-                let total_u64 = op
-                    .checked_total_bytes()
-                    .ok_or_else(|| MemError::Weights(format!("copy[{ci}] total_bytes overflow")))?;
-                let total = usize::try_from(total_u64)
-                    .map_err(|_| MemError::Weights(format!("copy[{ci}] total_bytes exceeds usize")))?;
-                let mut off = 0usize;
-                while off < total {
-                    let take = (total - off).min(stage.len());
-                    let src_off = op
-                        .src_file_offset
-                        .checked_add(off as u64)
-                        .ok_or_else(|| MemError::Weights(format!("copy[{ci}] src offset overflow")))?;
-                    let dst_off = vram_base_offset
-                        .checked_add(op.dst_offset)
-                        .and_then(|v| v.checked_add(off as u64))
-                        .ok_or_else(|| MemError::Weights(format!("copy[{ci}] dst offset overflow")))?;
-                    read_exact_at(file, &mut stage[..take], src_off)
-                        .map_err(|e| MemError::Weights(format!("pread into VRAM stage: {e}")))?;
-                    fadvise_dontneed(file, src_off, take as u64);
-                    vram_buf.copy_from_host(dst_off, &stage[..take])?;
-                    off += take;
-                }
-            } else {
-                // Row-strided 2D copy into VRAM
-                let rb = usize::try_from(op.row_bytes)
-                    .map_err(|_| MemError::Weights(format!("copy[{ci}] row_bytes exceeds usize")))?;
-                if rb > stage.len() {
-                    stage.resize(rb, 0);
-                }
-                for r in 0..op.rows {
-                    let src_off = r
-                        .checked_mul(op.src_pitch)
-                        .and_then(|v| op.src_file_offset.checked_add(v))
-                        .ok_or_else(|| MemError::Weights(format!("copy[{ci}] 2D src offset overflow")))?;
-                    let dst_off = r
-                        .checked_mul(op.dst_pitch)
-                        .and_then(|v| op.dst_offset.checked_add(v))
-                        .and_then(|v| vram_base_offset.checked_add(v))
-                        .ok_or_else(|| MemError::Weights(format!("copy[{ci}] 2D dst offset overflow")))?;
-                    read_exact_at(file, &mut stage[..rb], src_off)
-                        .map_err(|e| MemError::Weights(format!("pread 2D row: {e}")))?;
-                    vram_buf.copy_from_host(dst_off, &stage[..rb])?;
-                }
-                if let Some(span) = op.rows.checked_mul(op.src_pitch) {
-                    fadvise_dontneed(file, op.src_file_offset, span);
-                }
-            }
-        }
-        Ok(())
+        let backing = NvmeBacking::open_existing(out_path.to_path_buf(), 0, logical_bytes, disk_bytes, align, true)?;
+        // `NvmeBacking` (`temp_owned: true`) now owns deletion on drop.
+        unlink_guard.disarm();
+        Ok(backing)
     }
 }
 
