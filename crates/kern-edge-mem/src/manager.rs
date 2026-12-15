@@ -6,9 +6,9 @@
 use crate::arena::{
     HostMappedArena, HostPinnedRegion, MappedRegion, PinMode, RamBudgetLedger, VramBuffer, VramVmmPool,
 };
-use crate::cuda_driver::CudaContext;
+use crate::cuda_driver::{CUdeviceptr, CUstream, CudaContext, CudaDriver};
 use crate::kew::{KewReader, KewVramLoadItem};
-use crate::numa::{page_size, read_proc_mem_status};
+use crate::numa::{page_size, probe_mem_available_bytes, read_proc_mem_status};
 use crate::nvme::{
     restore_region_odirect, spill_region_odirect, AlignedBuf, NvmeBacking, NvmeDirectEngine, NvmeGatherStats,
 };
@@ -45,7 +45,7 @@ const AUTO_VRAM_HEADROOM_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB headroom for 
 const MIN_VRAM_SAFETY_BYTES: u64 = 256 * 1024 * 1024;
 
 fn required_mmap_align(bspec: &BufferSpec) -> u64 {
-    let elem = bspec.dtype.bytes().max(1);
+    let elem = bspec.dtype.byte_width_if_whole().unwrap_or(1).max(1);
     bspec.align.unwrap_or(elem).max(elem)
 }
 
@@ -227,6 +227,12 @@ pub struct AllocateOptions {
     /// caches detected via [`peek_kew_derive_completed`] so dead `Source` buffers neither cause
     /// phantom OOMs nor strand `BytePool` VRAM).
     pub skip_source_buffers: bool,
+    /// Optional explicit unified memory budget (in bytes) for UMA mode.
+    ///
+    /// When `None` and the primary GPU is integrated (`CudaContext::is_integrated()`), auto-derived
+    /// from `probe_mem_available_bytes().saturating_sub(headroom)`. Setting `Some(bytes)` activates
+    /// unified UMA ledger accounting and `uma_fold` arena folding deterministically even on discrete GPUs.
+    pub uma_unified_budget_bytes: Option<u64>,
 }
 
 /// Typed physical memory accounting breakdown across GPU and host backing categories.
@@ -306,8 +312,18 @@ struct BytePoolMeta {
     explicit_cap_bytes: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum StateGeometry {
+    PagedTokens { page_bytes: u64 },
+    PerSeq { bytes_per_seq: u64 },
+    BytePool,
+}
+
 struct OwnedState {
     region: StateRegion,
+    device: u32,
+    min_bytes: u64,
+    geometry: StateGeometry,
     primary: StateBacking,
     host_backing: Option<HostPinnedRegion>,
     byte_pool_meta: Option<BytePoolMeta>,
@@ -315,6 +331,7 @@ struct OwnedState {
 
 struct AllocatedBuffers {
     vram_buffers: BTreeMap<String, VramBuffer>,
+    buffer_devices: BTreeMap<String, u32>,
     host_pinned_buffers: BTreeMap<String, HostPinnedRegion>,
     host_mapped_arenas: BTreeMap<String, HostMappedArena>,
     host_mapped_buffer_arenas: BTreeMap<String, String>,
@@ -326,6 +343,62 @@ struct AllocatedBuffers {
     deferred_budget_buffers: BTreeSet<String>,
     deferred_overflow_arenas: BTreeMap<String, String>,
     alloc_pin_ms: u64,
+}
+
+/// Computes total physical + reserved-unfaulted unified memory bytes across all tiers during provisioning.
+fn allocated_uma_used_bytes(allocated: &AllocatedBuffers, states: &BTreeMap<String, OwnedState>) -> u64 {
+    let mut total = 0u64;
+    for vbuf in allocated.vram_buffers.values() {
+        total = total.saturating_add(vbuf.bytes());
+    }
+    for (bname, hreg) in &allocated.host_pinned_buffers {
+        if !hreg.is_readonly() && !allocated.deferred_budget_buffers.contains(bname) {
+            total = total.saturating_add(hreg.logical_bytes() as u64);
+        }
+    }
+    for arena in allocated.host_mapped_arenas.values() {
+        total = total.saturating_add(arena.capacity_bytes() as u64);
+    }
+    for os in states.values() {
+        total = total.saturating_add(os.region.active_bytes);
+        if let Some(ref hb) = os.host_backing {
+            if !hb.is_readonly() {
+                total = total.saturating_add(hb.logical_bytes() as u64);
+            }
+        }
+    }
+    total
+}
+
+/// Computes reserved-but-unfaulted anonymous `host_pinned` bytes (such as `Pin-After-Fill` buffers
+/// prior to weight loading) that `cuMemGetInfo_v2` cannot yet observe on UMA systems.
+fn allocated_unfaulted_host_pinned_bytes(allocated: &AllocatedBuffers, states: &BTreeMap<String, OwnedState>) -> u64 {
+    let mut total = 0u64;
+    for (bname, hreg) in &allocated.host_pinned_buffers {
+        if !hreg.is_pinned() && !hreg.is_readonly() && !allocated.deferred_budget_buffers.contains(bname) {
+            total = total.saturating_add(hreg.logical_bytes() as u64);
+        }
+    }
+    for os in states.values() {
+        if let Some(ref hb) = os.host_backing {
+            if !hb.is_pinned() && !hb.is_readonly() {
+                total = total.saturating_add(hb.logical_bytes() as u64);
+            }
+        }
+    }
+    total
+}
+
+fn check_uma_budget(uma_unified_budget: Option<u64>, used: u64, requested: u64) -> Result<(), MemError> {
+    if let Some(cap) = uma_unified_budget {
+        if used.checked_add(requested).is_none_or(|next| next > cap) {
+            return Err(MemError::RamBudgetExceeded {
+                requested_bytes: requested,
+                remaining_bytes: cap.saturating_sub(used),
+            });
+        }
+    }
+    Ok(())
 }
 
 type PinThreadOutput = (Vec<(String, u64, u64)>, Option<MemError>);
@@ -425,12 +498,15 @@ pub struct MemoryManager {
     alloc_pin_ms: u64,
     resolved_calib: BTreeMap<String, ConstValue>,
     source_buffers_skipped: bool,
+    uma_active: bool,
+    uma_unified_budget: Option<u64>,
     budget: Arc<RamBudgetLedger>,
 
     // Arena backing ownership: Rust drops struct fields in top-to-bottom declaration order,
-    // so every GPU/host/NVMe allocation drops BEFORE `ctx` (and each CUDA allocation also holds
-    // its own `Arc<CudaContext>` keeping the primary context alive until teardown completes).
+    // so every GPU/host/NVMe allocation drops BEFORE `device_contexts` and `ctx` (and each CUDA
+    // allocation also holds its own `Arc<CudaContext>` keeping its primary context alive until teardown).
     vram_buffers: BTreeMap<String, VramBuffer>,
+    buffer_devices: BTreeMap<String, u32>,
     host_pinned_buffers: BTreeMap<String, HostPinnedRegion>,
     host_mapped_arenas: BTreeMap<String, HostMappedArena>,
     host_mapped_buffer_arenas: BTreeMap<String, String>,
@@ -449,6 +525,7 @@ pub struct MemoryManager {
     deferred_budget_buffers: BTreeSet<String>,
     deferred_overflow_arenas: BTreeMap<String, String>,
 
+    device_contexts: BTreeMap<u32, Arc<CudaContext>>,
     ctx: Arc<CudaContext>,
 }
 
@@ -513,7 +590,7 @@ impl MemoryManager {
             mem_config,
             resolved_calib,
             expert_cache_cap_bytes,
-            AllocateOptions { pin_mode, skip_source_buffers: false },
+            AllocateOptions { pin_mode, skip_source_buffers: false, uma_unified_budget_bytes: None },
         )
     }
 
@@ -542,10 +619,68 @@ impl MemoryManager {
         alloc_opts: AllocateOptions,
     ) -> Result<Self, MemError> {
         let manifest = verified.manifest();
+        let primary_ordinal = u32::try_from(gpu_index)
+            .map_err(|_| MemError::InvalidArgument(format!("negative CUDA device index {gpu_index}")))?;
+        let driver = CudaDriver::load()?;
+        let device_count = driver.device_count()?;
+        if primary_ordinal >= device_count {
+            return Err(MemError::InvalidArgument(format!(
+                "requested CUDA device {primary_ordinal}, but only {device_count} CUDA device(s) available"
+            )));
+        }
+
+        let requested_devices: BTreeSet<u32> = manifest.arenas.values().filter_map(Arena::device).collect();
+        let is_multi_gpu_manifest = requested_devices.iter().any(|&d| d > 0);
+        if is_multi_gpu_manifest {
+            for &d in &requested_devices {
+                if d >= device_count {
+                    return Err(MemError::InvalidArgument(format!(
+                        "manifest arena requests CUDA device {d}, but only {device_count} CUDA device(s) available"
+                    )));
+                }
+            }
+        }
+
         let ctx = CudaContext::new(gpu_index)?;
+        let mut device_contexts: BTreeMap<u32, Arc<CudaContext>> = BTreeMap::new();
+        if !is_multi_gpu_manifest {
+            // Single-GPU manifest: logical device 0 binds to the caller-selected `gpu_index`.
+            device_contexts.insert(0, Arc::clone(&ctx));
+        } else {
+            device_contexts.insert(primary_ordinal, Arc::clone(&ctx));
+            for &d in &requested_devices {
+                if let std::collections::btree_map::Entry::Vacant(e) = device_contexts.entry(d) {
+                    let sec = Arc::new(CudaContext::retain(d)?);
+                    e.insert(sec);
+                }
+            }
+            // Restore primary context on the calling thread after retaining secondary contexts.
+            ctx.set_current()?;
+            // Best-effort bidirectional P2P enablement across distinct GPU pairs.
+            let dev_ids: Vec<u32> = device_contexts.keys().copied().collect();
+            for &src_d in &dev_ids {
+                for &dst_d in &dev_ids {
+                    if src_d != dst_d {
+                        if let (Some(src_c), Some(dst_c)) = (device_contexts.get(&src_d), device_contexts.get(&dst_d)) {
+                            let _ = driver.enable_peer_access(src_c, dst_c);
+                        }
+                    }
+                }
+            }
+        }
+
         let gpu_numa_node = if mem_config.gpu_numa_node >= 0 { mem_config.gpu_numa_node } else { ctx.numa_node() };
         let effective_cfg = MemConfig { ram_budget_bytes: mem_config.ram_budget_bytes, gpu_numa_node };
         let budget = RamBudgetLedger::new(effective_cfg.ram_budget_bytes);
+
+        let uma_active = ctx.is_integrated() || alloc_opts.uma_unified_budget_bytes.is_some();
+        let uma_unified_budget: Option<u64> = if let Some(explicit) = alloc_opts.uma_unified_budget_bytes {
+            Some(explicit)
+        } else if ctx.is_integrated() {
+            probe_mem_available_bytes().map(|avail| avail.saturating_sub(AUTO_VRAM_HEADROOM_BYTES))
+        } else {
+            None
+        };
 
         let vars_max: BTreeMap<String, u64> = manifest.vars.iter().map(|(k, v)| (k.clone(), v.max)).collect();
         let mut effective_calib: BTreeMap<String, ConstValue> =
@@ -572,68 +707,85 @@ impl MemoryManager {
         });
 
         let (mandatory_bufs, overflowable_bufs): (Vec<_>, Vec<_>) = ordered_bufs.into_iter().partition(|(_, bl)| {
-            !(matches!(manifest.arenas.get(&bl.arena), Some(Arena::HostPinned { respect_ram_budget: true, .. }))
-                && bl.overflow_arena.is_some())
+            !(matches!(
+                manifest.arenas.get(&bl.arena),
+                Some(Arena::HostPinned { respect_ram_budget, .. })
+                    if *respect_ram_budget || uma_unified_budget.is_some()
+            ) && bl.overflow_arena.is_some())
         });
 
         // Step 1 + 2: Pre-create `host_mapped` arenas & `nvme_direct` engines, then allocate all
         // mandatory (non-overflowable) buffers.
         let mut allocated = Self::init_arenas_and_allocate_mandatory(
             &ctx,
+            &device_contexts,
             manifest,
             &mandatory_bufs,
             &overflowable_bufs,
             &derive_written,
             gpu_numa_node,
             &budget,
+            uma_unified_budget,
             alloc_opts.pin_mode,
         )?;
 
+        // Query per-device VMM granularity and total aligned VRAM across all active devices.
+        let mut device_vmm_info: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
+        for (&dev_id, dev_ctx) in &device_contexts {
+            let d_gran = VramVmmPool::query_granularity(dev_ctx).unwrap_or(2 * 1024 * 1024);
+            let d_total = dev_ctx.total_mem().unwrap_or(0);
+            let d_total_aligned = if d_total > 0 { align_down(d_total, d_gran).max(d_gran) } else { u64::MAX };
+            device_vmm_info.insert(dev_id, (d_gran, d_total_aligned));
+        }
+        let primary_vmm_gran =
+            device_vmm_info.get(&0).or_else(|| device_vmm_info.values().next()).map_or(2 * 1024 * 1024, |&(g, _)| g);
+
         // Step 3: Provision Pass A states (`per_seq` and `paged_tokens`) BEFORE overflowable
         // weight buffers so mandatory KV/GDN host `backing_arena`s never starve.
-        let gran = VramVmmPool::query_granularity(&ctx).unwrap_or(2 * 1024 * 1024);
-        let total_vram = ctx.total_mem().unwrap_or(0);
-        let total_vram_aligned = if total_vram > 0 { align_down(total_vram, gran).max(gran) } else { u64::MAX };
-
         let (mut states, mut state_regions, byte_pool_states) = Self::provision_states_pass_a(
             &ctx,
+            &device_contexts,
+            &device_vmm_info,
             manifest,
             &eval_env,
             &effective_calib,
-            gran,
-            total_vram_aligned,
             gpu_numa_node,
             &budget,
+            uma_unified_budget,
+            &allocated,
         )?;
 
         // Step 4: Allocate optional `overflow_arena` host_pinned buffers (overflowing to NVMe
-        // cleanly when `--ram-budget` is tight after mandatory buffers + state backings).
+        // cleanly when `--ram-budget` or unified UMA budget is tight after mandatory buffers + states).
         Self::allocate_buffer_slice(
             &ctx,
+            &device_contexts,
             manifest,
             &overflowable_bufs,
             &derive_written,
             gpu_numa_node,
             &budget,
+            uma_unified_budget,
+            &states,
             alloc_opts.pin_mode,
             &mut allocated,
         )?;
 
         // Step 5: Provision Pass B `byte_pool` states (`expert_cache`), auto-sizing from remaining
-        // free VRAM minus headroom and reserving VA covering Pass A active VMM + live Source VRAM.
-        let source_vram_bytes: u64 =
-            allocated.source_buffers.iter().filter_map(|n| allocated.vram_buffers.get(n)).map(VramBuffer::bytes).sum();
+        // free VRAM (adjusted for unfaulted host RAM & unified UMA budget when UMA mode is active).
         Self::provision_states_pass_b(
             &ctx,
+            &device_contexts,
+            &device_vmm_info,
             manifest,
             &byte_pool_states,
             &eval_env,
-            gran,
-            total_vram_aligned,
-            source_vram_bytes,
             gpu_numa_node,
             &budget,
+            uma_active,
+            uma_unified_budget,
             expert_cache_cap_bytes,
+            &allocated,
             &mut states,
             &mut state_regions,
         )?;
@@ -644,12 +796,15 @@ impl MemoryManager {
         Ok(Self {
             mem_config: effective_cfg,
             pin_mode: alloc_opts.pin_mode,
-            vmm_granularity_bytes: gran,
+            vmm_granularity_bytes: primary_vmm_gran,
             alloc_pin_ms: allocated.alloc_pin_ms,
             resolved_calib: effective_calib,
             source_buffers_skipped: alloc_opts.skip_source_buffers,
+            uma_active,
+            uma_unified_budget,
             budget,
             vram_buffers: allocated.vram_buffers,
+            buffer_devices: allocated.buffer_devices,
             host_pinned_buffers: allocated.host_pinned_buffers,
             host_mapped_arenas: allocated.host_mapped_arenas,
             host_mapped_buffer_arenas: allocated.host_mapped_buffer_arenas,
@@ -665,6 +820,7 @@ impl MemoryManager {
             overflowed_buffers: allocated.overflowed_buffers,
             deferred_budget_buffers: allocated.deferred_budget_buffers,
             deferred_overflow_arenas: allocated.deferred_overflow_arenas,
+            device_contexts,
             ctx,
         })
     }
@@ -672,16 +828,19 @@ impl MemoryManager {
     #[allow(clippy::too_many_arguments)]
     fn init_arenas_and_allocate_mandatory(
         ctx: &Arc<CudaContext>,
+        device_contexts: &BTreeMap<u32, Arc<CudaContext>>,
         manifest: &Manifest,
         mandatory_bufs: &[(&String, &kern_edge_manifest::BufferLayout)],
         overflowable_bufs: &[(&String, &kern_edge_manifest::BufferLayout)],
         derive_written: &BTreeSet<String>,
         gpu_numa_node: i32,
         budget: &Arc<RamBudgetLedger>,
+        uma_unified_budget: Option<u64>,
         pin_mode: PinMode,
     ) -> Result<AllocatedBuffers, MemError> {
         let mut allocated = AllocatedBuffers {
             vram_buffers: BTreeMap::new(),
+            buffer_devices: BTreeMap::new(),
             host_pinned_buffers: BTreeMap::new(),
             host_mapped_arenas: BTreeMap::new(),
             host_mapped_buffer_arenas: BTreeMap::new(),
@@ -694,6 +853,7 @@ impl MemoryManager {
             deferred_overflow_arenas: BTreeMap::new(),
             alloc_pin_ms: 0,
         };
+        let empty_states = BTreeMap::new();
 
         // Size `host_mapped` slabs strictly in exact allocation order, tracking maximum requested
         // alignment per arena so `HostMappedArena::new_with_budget` aligns `host_base`/`dev_base`
@@ -723,7 +883,8 @@ impl MemoryManager {
             }
         }
 
-        // Pre-create `host_mapped` arenas (charging `RamBudgetLedger`) and `nvme_direct` engines.
+        // Pre-create `host_mapped` arenas (charging `RamBudgetLedger` and UMA unified budget)
+        // and `nvme_direct` engines.
         for (aname, arena) in &manifest.arenas {
             match arena {
                 Arena::HostMapped { numa, .. } => {
@@ -742,6 +903,13 @@ impl MemoryManager {
                     } else {
                         base_cap
                     };
+                    let aligned_cap = crate::numa::page_align_up(cap.max(page_size()))
+                        .ok_or_else(|| MemError::InvalidArgument("host_mapped capacity overflow".into()))?;
+                    check_uma_budget(
+                        uma_unified_budget,
+                        allocated_uma_used_bytes(&allocated, &empty_states),
+                        aligned_cap as u64,
+                    )?;
                     let mapped = HostMappedArena::new_with_budget(
                         Arc::clone(ctx),
                         cap,
@@ -762,11 +930,14 @@ impl MemoryManager {
 
         Self::allocate_buffer_slice(
             ctx,
+            device_contexts,
             manifest,
             mandatory_bufs,
             derive_written,
             gpu_numa_node,
             budget,
+            uma_unified_budget,
+            &empty_states,
             pin_mode,
             &mut allocated,
         )?;
@@ -777,11 +948,14 @@ impl MemoryManager {
     #[allow(clippy::too_many_arguments)]
     fn allocate_buffer_slice(
         ctx: &Arc<CudaContext>,
+        device_contexts: &BTreeMap<u32, Arc<CudaContext>>,
         manifest: &Manifest,
         slice: &[(&String, &kern_edge_manifest::BufferLayout)],
         derive_written: &BTreeSet<String>,
         gpu_numa_node: i32,
         budget: &Arc<RamBudgetLedger>,
+        uma_unified_budget: Option<u64>,
+        states: &BTreeMap<String, OwnedState>,
         pin_mode: PinMode,
         allocated: &mut AllocatedBuffers,
     ) -> Result<(), MemError> {
@@ -792,10 +966,46 @@ impl MemoryManager {
             }
             let arena = &manifest.arenas[&bl.arena];
             match arena {
-                Arena::VramStatic {} | Arena::VramVmm { .. } => {
-                    let vbuf = VramBuffer::alloc_zeroed(Arc::clone(ctx), bl.bytes)?;
+                Arena::VramStatic { device, uma_fold } => {
+                    check_uma_budget(uma_unified_budget, allocated_uma_used_bytes(allocated, states), bl.bytes)?;
+                    let dev_ctx = device_contexts.get(device).ok_or_else(|| {
+                        MemError::InvalidArgument(format!(
+                            "buffer `{bname}` references unavailable CUDA device {device}"
+                        ))
+                    })?;
+                    let fold = *uma_fold && (dev_ctx.is_integrated() || uma_unified_budget.is_some());
+                    let vbuf = if fold {
+                        VramBuffer::alloc_uma_folded_zeroed(Arc::clone(dev_ctx), bl.bytes, bl.align)?
+                    } else {
+                        VramBuffer::alloc_zeroed(Arc::clone(dev_ctx), bl.bytes)?
+                    };
+                    let host_ptr = vbuf.host_ptr();
                     let dev_ptr = vbuf.dev_ptr();
                     allocated.vram_buffers.insert(bname.clone(), vbuf);
+                    allocated.buffer_devices.insert(bname.clone(), *device);
+                    allocated.buffers.insert(
+                        bname.clone(),
+                        BufferAddr {
+                            host_ptr,
+                            dev_ptr,
+                            bytes: bl.bytes,
+                            tier: bl.tier,
+                            align: bl.align,
+                            reset_before_exec: bl.reset_before_exec,
+                        },
+                    );
+                }
+                Arena::VramVmm { device, .. } => {
+                    check_uma_budget(uma_unified_budget, allocated_uma_used_bytes(allocated, states), bl.bytes)?;
+                    let dev_ctx = device_contexts.get(device).ok_or_else(|| {
+                        MemError::InvalidArgument(format!(
+                            "buffer `{bname}` references unavailable CUDA device {device}"
+                        ))
+                    })?;
+                    let vbuf = VramBuffer::alloc_zeroed(Arc::clone(dev_ctx), bl.bytes)?;
+                    let dev_ptr = vbuf.dev_ptr();
+                    allocated.vram_buffers.insert(bname.clone(), vbuf);
+                    allocated.buffer_devices.insert(bname.clone(), *device);
                     allocated.buffers.insert(
                         bname.clone(),
                         BufferAddr {
@@ -814,8 +1024,11 @@ impl MemoryManager {
                         *respect_ram_budget && is_file_mmap_eligible(bname, bspec, allow_pin, derive_written);
 
                     if !defer_budget_for_mmap {
-                        let enforce = *respect_ram_budget && !budget.is_unrestricted();
-                        if enforce && !budget.would_fit(bl.bytes) {
+                        let enforce_ram = *respect_ram_budget && !budget.is_unrestricted();
+                        let ram_fits = !enforce_ram || budget.would_fit(bl.bytes);
+                        let uma_used = allocated_uma_used_bytes(allocated, states);
+                        let uma_fits = check_uma_budget(uma_unified_budget, uma_used, bl.bytes).is_ok();
+                        if !ram_fits || !uma_fits {
                             if let Some(ref ov_arena) = bl.overflow_arena {
                                 allocated.overflowed_buffers.insert(bname.clone());
                                 allocated.nvme_buffer_arenas.insert(bname.clone(), ov_arena.clone());
@@ -832,10 +1045,13 @@ impl MemoryManager {
                                 );
                                 continue;
                             }
-                            return Err(MemError::RamBudgetExceeded {
-                                requested_bytes: bl.bytes,
-                                remaining_bytes: budget.remaining_bytes(),
-                            });
+                            if !ram_fits {
+                                return Err(MemError::RamBudgetExceeded {
+                                    requested_bytes: bl.bytes,
+                                    remaining_bytes: budget.remaining_bytes(),
+                                });
+                            }
+                            check_uma_budget(uma_unified_budget, uma_used, bl.bytes)?;
                         }
                     }
 
@@ -953,14 +1169,16 @@ impl MemoryManager {
 
     #[allow(clippy::too_many_arguments)]
     fn provision_states_pass_a<'a>(
-        ctx: &Arc<CudaContext>,
+        primary_ctx: &Arc<CudaContext>,
+        device_contexts: &BTreeMap<u32, Arc<CudaContext>>,
+        device_vmm_info: &BTreeMap<u32, (u64, u64)>,
         manifest: &'a Manifest,
         eval_env: &EvalEnv<'_>,
         effective_calib: &BTreeMap<String, ConstValue>,
-        gran: u64,
-        total_vram_aligned: u64,
         gpu_numa_node: i32,
         budget: &Arc<RamBudgetLedger>,
+        uma_unified_budget: Option<u64>,
+        allocated: &AllocatedBuffers,
     ) -> Result<(BTreeMap<String, OwnedState>, BTreeMap<String, StateRegion>, Vec<(&'a String, &'a StateSpec)>), MemError>
     {
         let max_seqs = manifest.vars.values().find(|v| v.role == Some(VarRole::NumSeqs)).map_or(1, |v| v.max);
@@ -976,6 +1194,8 @@ impl MemoryManager {
             .iter()
             .find(|(_, spec)| spec.role == Some(CalibRole::KvBackingPages))
             .and_then(|(k, _)| effective_calib.get(k).copied().and_then(ConstValue::as_u64));
+        let transient_states: BTreeSet<&str> =
+            manifest.programs.values().flat_map(|p| p.transient_vmm_states.iter().map(String::as_str)).collect();
 
         let mut states = BTreeMap::new();
         let mut state_regions = BTreeMap::new();
@@ -990,47 +1210,172 @@ impl MemoryManager {
                 MemError::InvalidArgument(format!("state `{sname}` references unknown arena `{}`", st.arena()))
             })?;
             // Fail closed on non-VRAM state arenas instead of silently allocating VRAM.
-            if !matches!(arena, Arena::VramStatic {} | Arena::VramVmm { .. }) {
+            let Some(state_device) = arena.device() else {
                 return Err(MemError::InvalidArgument(format!(
                     "state `{sname}` must reside in a VRAM arena (`vram_static` or `vram_vmm`), got `{}`",
                     arena.tier()
                 )));
-            }
+            };
+            let dev_ctx = device_contexts.get(&state_device).ok_or_else(|| {
+                MemError::InvalidArgument(format!("state `{sname}` references unavailable CUDA device {state_device}"))
+            })?;
+            let (gran, total_vram_aligned) = device_vmm_info[&state_device];
             let has_state_capacity_fill = manifest.buffers.values().any(|bspec| {
                 bspec.fill == Some(Fill::StateCapacity)
                     && bspec.domain.as_ref().and_then(|d| d.capacity_of.as_deref()) == Some(sname.as_str())
             });
+            let is_transient = transient_states.contains(sname.as_str());
             let is_vmm = matches!(arena, Arena::VramVmm { .. });
 
-            let (reserve_bytes, initial_bytes, vmm_chunk, backing_target_bytes) = match st {
-                StateSpec::PerSeq { bytes_per_seq, .. } => {
-                    let need = bytes_per_seq
-                        .checked_mul(max_seqs.saturating_add(1))
-                        .ok_or_else(|| MemError::InvalidArgument(format!("state `{sname}` byte size overflow")))?;
-                    // Reserve elastic GPU VA (0 physical VRAM cost) for VMM `PerSeq` states
-                    // carrying `fill: "state_capacity"` so they can grow at invariant `base_dev_ptr`.
-                    let reserve = if is_vmm && has_state_capacity_fill { need.max(total_vram_aligned) } else { need };
-                    (reserve, need, gran, None)
-                }
-                StateSpec::PagedTokens { bytes_per_token, page_tokens, initial_pages, backing_pages, .. } => {
-                    let pages = if let Some(expr) = initial_pages {
-                        expr.eval(eval_env)
-                            .map_err(|e| {
-                                MemError::InvalidArgument(format!("state `{sname}` initial_pages eval failed: {e}"))
-                            })?
-                            .max(1)
-                    } else if let Some(p) = role_kv_resident_pages {
-                        p.max(1)
-                    } else {
-                        let target_toks = max_tokens.max(4096).saturating_add(512).saturating_mul(max_seqs.min(4));
-                        target_toks.div_ceil((*page_tokens).max(1)).max(1024)
+            let (reserve_bytes, initial_bytes, min_bytes, vmm_chunk, backing_target_bytes, geometry) = match st {
+                StateSpec::PerSeq { bytes_per_seq, initial_seqs, max_seqs: spec_max_seqs, .. } => {
+                    let init_seqs_val = match initial_seqs {
+                        Some(expr) => Some(expr.eval(eval_env).map_err(|e| {
+                            MemError::InvalidArgument(format!("state `{sname}` initial_seqs eval failed: {e}"))
+                        })?),
+                        None => None,
                     };
+                    let max_seqs_val = match spec_max_seqs {
+                        Some(expr) => Some(expr.eval(eval_env).map_err(|e| {
+                            MemError::InvalidArgument(format!("state `{sname}` max_seqs eval failed: {e}"))
+                        })?),
+                        None => None,
+                    };
+                    if let (Some(lo), Some(hi)) = (init_seqs_val, max_seqs_val) {
+                        if lo > hi {
+                            return Err(MemError::InvalidArgument(format!(
+                                "state `{sname}` initial_seqs ({lo}) exceeds max_seqs ({hi})"
+                            )));
+                        }
+                    }
+                    let effective_initial_seqs =
+                        init_seqs_val.unwrap_or_else(|| max_seqs_val.map_or(max_seqs, |ms| max_seqs.min(ms)));
+                    let need = if init_seqs_val.is_none() && is_transient && is_vmm {
+                        0
+                    } else {
+                        let slots = effective_initial_seqs.checked_add(1).ok_or_else(|| {
+                            MemError::InvalidArgument(format!("state `{sname}` initial_seqs + 1 overflow"))
+                        })?;
+                        bytes_per_seq
+                            .checked_mul(slots)
+                            .ok_or_else(|| MemError::InvalidArgument(format!("state `{sname}` byte size overflow")))?
+                    };
+                    let min_b = if is_vmm && (has_state_capacity_fill || is_transient) { 0 } else { need };
+                    let reserve = if is_vmm {
+                        if let Some(ms) = max_seqs_val {
+                            let max_slots = ms.checked_add(1).ok_or_else(|| {
+                                MemError::InvalidArgument(format!("state `{sname}` max_seqs + 1 overflow"))
+                            })?;
+                            let max_va = bytes_per_seq.checked_mul(max_slots).ok_or_else(|| {
+                                MemError::InvalidArgument(format!("state `{sname}` max_seqs byte size overflow"))
+                            })?;
+                            need.max(max_va.min(total_vram_aligned))
+                        } else if has_state_capacity_fill || is_transient {
+                            need.max(total_vram_aligned)
+                        } else {
+                            need
+                        }
+                    } else {
+                        need
+                    };
+                    (reserve, need, min_b, gran, None, StateGeometry::PerSeq { bytes_per_seq: *bytes_per_seq })
+                }
+                StateSpec::PagedTokens {
+                    bytes_per_token,
+                    page_tokens,
+                    min_pages,
+                    initial_pages,
+                    max_pages,
+                    backing_pages,
+                    ..
+                } => {
                     let bytes_per_page = bytes_per_token
                         .checked_mul(*page_tokens)
                         .ok_or_else(|| MemError::InvalidArgument(format!("state `{sname}` bytes_per_page overflow")))?;
+                    let min_pages_val = match min_pages {
+                        Some(expr) => Some(expr.eval(eval_env).map_err(|e| {
+                            MemError::InvalidArgument(format!("state `{sname}` min_pages eval failed: {e}"))
+                        })?),
+                        None => None,
+                    };
+                    let init_pages_expr = match initial_pages {
+                        Some(expr) => Some(expr.eval(eval_env).map_err(|e| {
+                            MemError::InvalidArgument(format!("state `{sname}` initial_pages eval failed: {e}"))
+                        })?),
+                        None => None,
+                    };
+                    let max_pages_val = match max_pages {
+                        Some(expr) => Some(expr.eval(eval_env).map_err(|e| {
+                            MemError::InvalidArgument(format!("state `{sname}` max_pages eval failed: {e}"))
+                        })?),
+                        None => None,
+                    };
+                    if let (Some(lo), Some(hi)) = (min_pages_val, max_pages_val) {
+                        if lo > hi {
+                            return Err(MemError::InvalidArgument(format!(
+                                "state `{sname}` min_pages ({lo}) exceeds max_pages ({hi})"
+                            )));
+                        }
+                    }
+
+                    let pages = if let Some(p) = init_pages_expr {
+                        if let Some(lo) = min_pages_val {
+                            if p < lo {
+                                return Err(MemError::InvalidArgument(format!(
+                                    "state `{sname}` initial_pages ({p}) < min_pages ({lo})"
+                                )));
+                            }
+                        }
+                        if let Some(hi) = max_pages_val {
+                            if p > hi {
+                                return Err(MemError::InvalidArgument(format!(
+                                    "state `{sname}` initial_pages ({p}) > max_pages ({hi})"
+                                )));
+                            }
+                        }
+                        if is_vmm {
+                            p
+                        } else {
+                            p.max(1)
+                        }
+                    } else if is_vmm && (is_transient || min_pages_val == Some(0)) {
+                        0
+                    } else if let Some(p) = role_kv_resident_pages {
+                        let mut clamped = p.max(1);
+                        if let Some(lo) = min_pages_val {
+                            clamped = clamped.max(lo);
+                        }
+                        if let Some(hi) = max_pages_val {
+                            clamped = clamped.min(hi);
+                        }
+                        clamped
+                    } else if let Some(p) = min_pages_val {
+                        if is_vmm {
+                            p
+                        } else {
+                            p.max(1)
+                        }
+                    } else {
+                        let target_toks = max_tokens.max(4096).saturating_add(512).saturating_mul(max_seqs.min(4));
+                        let mut fallback = target_toks.div_ceil((*page_tokens).max(1)).max(1024);
+                        if let Some(hi) = max_pages_val {
+                            fallback = fallback.min(hi);
+                        }
+                        fallback
+                    };
+
                     let need = bytes_per_page.checked_mul(pages).ok_or_else(|| {
                         MemError::InvalidArgument(format!("state `{sname}` initial byte size overflow"))
                     })?;
+                    let min_b = if let Some(mp) = min_pages_val {
+                        bytes_per_page.checked_mul(mp).ok_or_else(|| {
+                            MemError::InvalidArgument(format!("state `{sname}` min_pages byte size overflow"))
+                        })?
+                    } else if is_vmm && (has_state_capacity_fill || is_transient) {
+                        0
+                    } else {
+                        need
+                    };
 
                     let back_bytes = if let Some(expr) = backing_pages {
                         let bp = expr
@@ -1050,44 +1395,77 @@ impl MemoryManager {
                         None
                     };
 
-                    // Reserve elastic GPU VA (0 physical VRAM cost) up to `max_context`
-                    // derived bytes (or `total_vram_aligned` for `fill: "state_capacity"` states)
-                    // while keeping `initial_bytes = need` so KV can grow into shrunk `expert_cache`
-                    // VRAM at invariant `base_dev_ptr`.
+                    // Reserve elastic GPU VA (0 physical VRAM cost) up to declarative `max_pages * page_bytes`
+                    // (capped at `total_vram_aligned`), preserving existing `max_context`/`state_capacity`
+                    // fallback whenever `max_pages` is omitted.
                     let reserve = if is_vmm {
-                        let mc_bytes = max_context
-                            .map(|mc| {
-                                let mc_pages = mc.div_ceil((*page_tokens).max(1)).saturating_mul(max_seqs.max(1));
-                                bytes_per_page.saturating_mul(mc_pages)
-                            })
-                            .unwrap_or(0);
-                        let elastic_ceiling = if has_state_capacity_fill {
-                            total_vram_aligned
+                        if let Some(mp) = max_pages_val {
+                            let max_va = bytes_per_page.checked_mul(mp).ok_or_else(|| {
+                                MemError::InvalidArgument(format!("state `{sname}` max_pages byte size overflow"))
+                            })?;
+                            need.max(max_va.min(total_vram_aligned))
                         } else {
-                            mc_bytes.max(back_bytes.unwrap_or(0))
-                        };
-                        need.max(elastic_ceiling.min(total_vram_aligned))
+                            let mc_bytes = max_context
+                                .map(|mc| {
+                                    let mc_pages = mc.div_ceil((*page_tokens).max(1)).saturating_mul(max_seqs.max(1));
+                                    bytes_per_page.saturating_mul(mc_pages)
+                                })
+                                .unwrap_or(0);
+                            let elastic_ceiling = if has_state_capacity_fill || is_transient {
+                                total_vram_aligned
+                            } else {
+                                mc_bytes.max(back_bytes.unwrap_or(0))
+                            };
+                            need.max(elastic_ceiling.min(total_vram_aligned))
+                        }
                     } else {
                         need
                     };
-                    (reserve, need, gran, back_bytes)
+                    (reserve, need, min_b, gran, back_bytes, StateGeometry::PagedTokens { page_bytes: bytes_per_page })
                 }
                 StateSpec::BytePool { .. } => unreachable!(),
             };
 
+            let planned_vram = if is_vmm {
+                if initial_bytes == 0 {
+                    0
+                } else {
+                    align_up(initial_bytes, gran).unwrap_or(initial_bytes)
+                }
+            } else {
+                initial_bytes
+            };
+            let planned_backing =
+                if st.backing_arena().is_some() { backing_target_bytes.unwrap_or(planned_vram) } else { 0 };
+            check_uma_budget(
+                uma_unified_budget,
+                allocated_uma_used_bytes(allocated, &states),
+                planned_vram.saturating_add(planned_backing),
+            )?;
+
+            let eff_numa = if dev_ctx.device_ordinal() == primary_ctx.device_ordinal() {
+                gpu_numa_node
+            } else {
+                dev_ctx.numa_node()
+            };
+            let uma_fold_active = dev_ctx.is_integrated() || uma_unified_budget.is_some();
             let owned = Self::provision_one_state(
-                ctx,
+                dev_ctx,
+                state_device,
                 manifest,
                 sname,
                 st,
                 arena,
                 reserve_bytes,
                 initial_bytes,
+                min_bytes,
                 vmm_chunk,
                 backing_target_bytes,
+                geometry,
                 None,
-                gpu_numa_node,
+                eff_numa,
                 budget,
+                uma_fold_active,
             )?;
             state_regions.insert(sname.clone(), owned.region);
             states.insert(sname.clone(), owned);
@@ -1098,39 +1476,61 @@ impl MemoryManager {
 
     #[allow(clippy::too_many_arguments)]
     fn provision_states_pass_b(
-        ctx: &Arc<CudaContext>,
+        primary_ctx: &Arc<CudaContext>,
+        device_contexts: &BTreeMap<u32, Arc<CudaContext>>,
+        device_vmm_info: &BTreeMap<u32, (u64, u64)>,
         manifest: &Manifest,
         byte_pool_states: &[(&String, &StateSpec)],
         eval_env: &EvalEnv<'_>,
-        gran: u64,
-        total_vram_aligned: u64,
-        source_vram_bytes: u64,
         gpu_numa_node: i32,
         budget: &Arc<RamBudgetLedger>,
+        uma_active: bool,
+        uma_unified_budget: Option<u64>,
         expert_cache_cap_bytes: Option<u64>,
+        allocated: &AllocatedBuffers,
         states: &mut BTreeMap<String, OwnedState>,
         state_regions: &mut BTreeMap<String, StateRegion>,
     ) -> Result<(), MemError> {
-        // Sum Pass A VMM `active_bytes` (reclaimable physical VRAM) rather than `reserved_bytes`
-        // so elastic VA headroom on KV/GDN does not inflate `BytePool` VA past `total_vram_aligned`.
-        let pass_a_vmm_active_bytes: u64 = states
-            .values()
-            .filter(|os| matches!(os.primary, StateBacking::Vmm(_)))
-            .map(|os| os.region.active_bytes)
-            .sum();
-        let num_byte_pools = byte_pool_states.len().max(1) as u64;
+        // Count remaining Pass B pools per device so multi-GPU manifests size each GPU independently.
+        let mut pools_remaining_by_dev: BTreeMap<u32, u64> = BTreeMap::new();
+        for &(_, st) in byte_pool_states {
+            if let Some(dev) = manifest.arenas.get(st.arena()).and_then(Arena::device) {
+                *pools_remaining_by_dev.entry(dev).or_insert(0) += 1;
+            }
+        }
+        // Snapshot Pass A active VMM bytes per device before Pass B adds BytePools.
+        let mut pass_a_vmm_by_dev: BTreeMap<u32, u64> = BTreeMap::new();
+        for os in states.values() {
+            if matches!(os.primary, StateBacking::Vmm(_)) {
+                let entry = pass_a_vmm_by_dev.entry(os.device).or_insert(0);
+                *entry = entry.saturating_add(os.region.active_bytes);
+            }
+        }
+        let mut source_vram_by_dev: BTreeMap<u32, u64> = BTreeMap::new();
+        for sname in &allocated.source_buffers {
+            if let Some(vbuf) = allocated.vram_buffers.get(sname) {
+                let dev = allocated.buffer_devices.get(sname).copied().unwrap_or(0);
+                let entry = source_vram_by_dev.entry(dev).or_insert(0);
+                *entry = entry.saturating_add(vbuf.bytes());
+            }
+        }
+
         for &(sname, st) in byte_pool_states {
             let StateSpec::BytePool { min_bytes, max_bytes, .. } = st else { unreachable!() };
             let arena = manifest.arenas.get(st.arena()).ok_or_else(|| {
                 MemError::InvalidArgument(format!("state `{sname}` references unknown arena `{}`", st.arena()))
             })?;
             // Fail closed on non-VRAM `BytePool` arenas.
-            if !matches!(arena, Arena::VramStatic {} | Arena::VramVmm { .. }) {
+            let Some(state_device) = arena.device() else {
                 return Err(MemError::InvalidArgument(format!(
                     "state `{sname}` must reside in a VRAM arena (`vram_static` or `vram_vmm`), got `{}`",
                     arena.tier()
                 )));
-            }
+            };
+            let dev_ctx = device_contexts.get(&state_device).ok_or_else(|| {
+                MemError::InvalidArgument(format!("state `{sname}` references unavailable CUDA device {state_device}"))
+            })?;
+            let (gran, total_vram_aligned) = device_vmm_info[&state_device];
             let manifest_chunk = match arena {
                 Arena::VramVmm { chunk_mib, .. } => (*chunk_mib).saturating_mul(1024 * 1024).max(gran),
                 _ => gran,
@@ -1145,37 +1545,123 @@ impl MemoryManager {
                 }
                 None => u64::MAX,
             };
-            let free_vram =
-                if expert_cache_cap_bytes.is_none() { ctx.mem_info().map(|(free, _)| free).unwrap_or(0) } else { 0 };
-            let (reserve_bytes, initial_bytes, vmm_chunk) = plan_byte_pool_vmm(
-                *min_bytes,
-                upper,
-                manifest_chunk,
-                gran,
-                total_vram_aligned,
-                free_vram,
-                num_byte_pools,
-                pass_a_vmm_active_bytes,
-                source_vram_bytes,
-                expert_cache_cap_bytes,
-            );
 
+            let dev_pools_rem = pools_remaining_by_dev.get(&state_device).copied().unwrap_or(1).max(1);
+            let pass_a_vmm_active_bytes = pass_a_vmm_by_dev.get(&state_device).copied().unwrap_or(0);
+            let source_vram_bytes = source_vram_by_dev.get(&state_device).copied().unwrap_or(0);
+
+            let dev_uma_active = uma_active || dev_ctx.is_integrated();
+            let unfaulted_host =
+                if dev_uma_active { allocated_unfaulted_host_pinned_bytes(allocated, states) } else { 0 };
+            let raw_free_vram = if expert_cache_cap_bytes.is_none() {
+                dev_ctx.mem_info().map(|(free, _)| free).unwrap_or(0)
+            } else {
+                0
+            };
+            // On UMA, subtract reserved-but-unfaulted `Pin-After-Fill` allocations from
+            // `cuMemGetInfo_v2` so `expert_cache` never double-allocates the same physical RAM!
+            let free_vram = raw_free_vram.saturating_sub(unfaulted_host);
+
+            let backing_mult = if st.backing_arena().is_some() { 2u64 } else { 1u64 };
+            let unified_used = allocated_uma_used_bytes(allocated, states);
+            let aligned_min = align_up(*min_bytes, gran).unwrap_or(*min_bytes);
+
+            let (reserve_bytes, initial_bytes, vmm_chunk) = if let Some(uma_cap) = uma_unified_budget {
+                let unified_remaining = uma_cap.saturating_sub(unified_used);
+                if let Some(cap) = expert_cache_cap_bytes {
+                    let aligned_cap = align_up(cap.max(gran), gran).unwrap_or(cap);
+                    check_uma_budget(uma_unified_budget, unified_used, aligned_cap.saturating_mul(backing_mult))?;
+                    plan_byte_pool_vmm(
+                        *min_bytes,
+                        upper,
+                        manifest_chunk,
+                        gran,
+                        total_vram_aligned,
+                        free_vram,
+                        dev_pools_rem,
+                        pass_a_vmm_active_bytes,
+                        source_vram_bytes,
+                        Some(cap),
+                    )
+                } else {
+                    let per_pool_budget =
+                        align_down(unified_remaining / dev_pools_rem.saturating_mul(backing_mult), gran);
+                    if *min_bytes > 0 && per_pool_budget < aligned_min {
+                        return Err(MemError::RamBudgetExceeded {
+                            requested_bytes: aligned_min.saturating_mul(backing_mult),
+                            remaining_bytes: unified_remaining,
+                        });
+                    }
+                    if per_pool_budget < gran {
+                        // `min_bytes == 0` and remaining unified budget is below one VMM chunk:
+                        // reserve full VA ceiling with 0 initial physical bytes.
+                        let va_cap = upper.min(total_vram_aligned);
+                        let res = va_cap.max(gran);
+                        (res, 0, gran)
+                    } else {
+                        let capped_upper = upper.min(per_pool_budget);
+                        let (_, init, chunk) = plan_byte_pool_vmm(
+                            *min_bytes,
+                            capped_upper,
+                            manifest_chunk,
+                            gran,
+                            total_vram_aligned,
+                            free_vram,
+                            dev_pools_rem,
+                            pass_a_vmm_active_bytes,
+                            source_vram_bytes,
+                            None,
+                        );
+                        let va_cap = upper.min(total_vram_aligned);
+                        let elastic_headroom = pass_a_vmm_active_bytes.saturating_add(source_vram_bytes);
+                        let res = init.saturating_add(elastic_headroom).min(va_cap).max(init).max(aligned_min);
+                        (res, init, chunk)
+                    }
+                }
+            } else {
+                plan_byte_pool_vmm(
+                    *min_bytes,
+                    upper,
+                    manifest_chunk,
+                    gran,
+                    total_vram_aligned,
+                    free_vram,
+                    dev_pools_rem,
+                    pass_a_vmm_active_bytes,
+                    source_vram_bytes,
+                    expert_cache_cap_bytes,
+                )
+            };
+
+            let eff_numa = if dev_ctx.device_ordinal() == primary_ctx.device_ordinal() {
+                gpu_numa_node
+            } else {
+                dev_ctx.numa_node()
+            };
+            let uma_fold_active = dev_ctx.is_integrated() || uma_unified_budget.is_some();
             let owned = Self::provision_one_state(
-                ctx,
+                dev_ctx,
+                state_device,
                 manifest,
                 sname,
                 st,
                 arena,
                 reserve_bytes,
                 initial_bytes,
+                *min_bytes,
                 vmm_chunk,
                 None,
+                StateGeometry::BytePool,
                 Some(BytePoolMeta { upper_bytes: upper, explicit_cap_bytes: expert_cache_cap_bytes }),
-                gpu_numa_node,
+                eff_numa,
                 budget,
+                uma_fold_active,
             )?;
             state_regions.insert(sname.clone(), owned.region);
             states.insert(sname.clone(), owned);
+            if let Some(cnt) = pools_remaining_by_dev.get_mut(&state_device) {
+                *cnt = cnt.saturating_sub(1);
+            }
         }
         Ok(())
     }
@@ -1183,17 +1669,21 @@ impl MemoryManager {
     #[allow(clippy::too_many_arguments)]
     fn provision_one_state(
         ctx: &Arc<CudaContext>,
+        device: u32,
         manifest: &Manifest,
         sname: &str,
         st: &StateSpec,
         arena: &Arena,
         reserve_bytes: u64,
         initial_bytes: u64,
+        min_bytes: u64,
         vmm_chunk: u64,
         backing_target_bytes: Option<u64>,
+        geometry: StateGeometry,
         byte_pool_meta: Option<BytePoolMeta>,
         gpu_numa_node: i32,
         budget: &Arc<RamBudgetLedger>,
+        uma_fold_active: bool,
     ) -> Result<OwnedState, MemError> {
         let (primary, base_dev_ptr, reserved_bytes, active_bytes) = match arena {
             Arena::VramVmm { .. } => {
@@ -1203,8 +1693,12 @@ impl MemoryManager {
                 let act = pool.active_bytes();
                 (StateBacking::Vmm(pool), base, res, act)
             }
-            Arena::VramStatic {} => {
-                let vbuf = VramBuffer::alloc_zeroed(Arc::clone(ctx), initial_bytes)?;
+            Arena::VramStatic { uma_fold, .. } => {
+                let vbuf = if uma_fold_active && *uma_fold {
+                    VramBuffer::alloc_uma_folded_zeroed(Arc::clone(ctx), initial_bytes, page_size() as u64)?
+                } else {
+                    VramBuffer::alloc_zeroed(Arc::clone(ctx), initial_bytes)?
+                };
                 let base = vbuf.dev_ptr();
                 let bytes = vbuf.bytes();
                 (StateBacking::Static(vbuf), base, bytes, bytes)
@@ -1269,11 +1763,118 @@ impl MemoryManager {
             backing_dev_ptr,
             backing_bytes,
         };
-        Ok(OwnedState { region, primary, host_backing, byte_pool_meta })
+        Ok(OwnedState { region, device, min_bytes, geometry, primary, host_backing, byte_pool_meta })
     }
 
     pub fn cuda_ctx(&self) -> &Arc<CudaContext> {
         &self.ctx
+    }
+
+    /// Returns the retained [`CudaContext`] for logical GPU `device`, if provisioned.
+    pub fn device_context(&self, device: u32) -> Option<&Arc<CudaContext>> {
+        self.device_contexts.get(&device)
+    }
+
+    /// Returns all retained GPU device contexts keyed by logical device index.
+    pub fn device_contexts(&self) -> &BTreeMap<u32, Arc<CudaContext>> {
+        &self.device_contexts
+    }
+
+    fn device_context_or_err(&self, device: u32) -> Result<&Arc<CudaContext>, MemError> {
+        self.device_contexts
+            .get(&device)
+            .ok_or_else(|| MemError::InvalidArgument(format!("CUDA device {device} is not provisioned")))
+    }
+
+    /// Returns the GPU device index owning VRAM buffer `name` (`None` for host/NVMe or unknown buffers).
+    pub fn buffer_device(&self, name: &str) -> Option<u32> {
+        self.buffer_devices.get(name).copied()
+    }
+
+    /// Returns the GPU device index owning persistent state `name` (`None` if unknown).
+    pub fn state_device(&self, name: &str) -> Option<u32> {
+        self.states.get(name).map(|os| os.device)
+    }
+
+    /// Returns the resolved minimum physical byte floor for persistent state `name` (`None` if unknown).
+    pub fn state_min_bytes(&self, name: &str) -> Option<u64> {
+        self.states.get(name).map(|os| os.min_bytes)
+    }
+
+    /// Returns `true` when unified-memory (UMA) accounting/folding mode is active.
+    pub fn is_uma_mode(&self) -> bool {
+        self.uma_active
+    }
+
+    /// Returns the active unified UMA memory budget in bytes (`None` in discrete-GPU mode).
+    pub fn uma_unified_budget_bytes(&self) -> Option<u64> {
+        self.uma_unified_budget
+    }
+
+    /// Returns total live unified memory bytes (`vram_static + vram_vmm + host_pinned + host_unpinned_anon + host_mapped`),
+    /// excluding deferred read-only file-mmap candidates not yet reconciled into anonymous RAM.
+    pub fn uma_unified_used_bytes(&self) -> u64 {
+        let mut total = 0u64;
+        for vbuf in self.vram_buffers.values() {
+            total = total.saturating_add(vbuf.bytes());
+        }
+        for os in self.states.values() {
+            total = total.saturating_add(os.region.active_bytes);
+            if let Some(ref hb) = os.host_backing {
+                if !hb.is_readonly() {
+                    total = total.saturating_add(hb.logical_bytes() as u64);
+                }
+            }
+        }
+        for (bname, hreg) in &self.host_pinned_buffers {
+            let excluded_deferred = self.deferred_budget_buffers.contains(bname) && !hreg.has_budget_guard();
+            if !hreg.is_readonly() && !excluded_deferred {
+                total = total.saturating_add(hreg.logical_bytes() as u64);
+            }
+        }
+        for arena in self.host_mapped_arenas.values() {
+            total = total.saturating_add(arena.capacity_bytes() as u64);
+        }
+        total
+    }
+
+    fn current_unfaulted_host_pinned_bytes(&self) -> u64 {
+        let mut total = 0u64;
+        for (bname, hreg) in &self.host_pinned_buffers {
+            let excluded_deferred = self.deferred_budget_buffers.contains(bname) && !hreg.has_budget_guard();
+            if !hreg.is_pinned() && !hreg.is_readonly() && !excluded_deferred {
+                total = total.saturating_add(hreg.logical_bytes() as u64);
+            }
+        }
+        for os in self.states.values() {
+            if let Some(ref hb) = os.host_backing {
+                if !hb.is_pinned() && !hb.is_readonly() {
+                    total = total.saturating_add(hb.logical_bytes() as u64);
+                }
+            }
+        }
+        total
+    }
+
+    /// Issues an asynchronous cross-GPU peer copy of `bytes` from `(src_device, src_ptr)` to
+    /// `(dst_device, dst_ptr)` on `stream` (backing `extern:peer_copy`).
+    ///
+    /// # Safety
+    /// `src_ptr` and `dst_ptr` must be valid device allocations for `bytes` on `src_device` and
+    /// `dst_device` respectively, and `stream` must be a valid `CUstream` (or null).
+    pub unsafe fn peer_copy_async(
+        &self,
+        dst_device: u32,
+        dst_ptr: CUdeviceptr,
+        src_device: u32,
+        src_ptr: CUdeviceptr,
+        bytes: usize,
+        stream: CUstream,
+    ) -> Result<(), MemError> {
+        let dst_ctx = self.device_context_or_err(dst_device)?;
+        let src_ctx = self.device_context_or_err(src_device)?;
+        // SAFETY: Caller upholds all `CudaDriver::memcpy_peer_async` invariants.
+        unsafe { self.ctx.driver().memcpy_peer_async(dst_ptr, dst_ctx, src_ptr, src_ctx, bytes, stream) }
     }
 
     pub fn mem_config(&self) -> MemConfig {
@@ -1613,10 +2214,20 @@ impl MemoryManager {
     ///
     /// Fails closed on `StateBacking::Static` whenever `target_bytes != vbuf.bytes()`.
     pub fn set_state_active_bytes(&mut self, name: &str, target_bytes: u64) -> Result<u64, MemError> {
+        let current_uma_used = self.uma_unified_used_bytes();
+        let uma_budget = self.uma_unified_budget;
         let owned =
             self.states.get_mut(name).ok_or_else(|| MemError::InvalidArgument(format!("unknown state `{name}`")))?;
         match &mut owned.primary {
             StateBacking::Vmm(pool) => {
+                if let Some(cap) = uma_budget {
+                    let aligned_target = align_up(target_bytes, pool.granularity())
+                        .ok_or_else(|| MemError::InvalidArgument("VMM grow_to target overflow".into()))?;
+                    if aligned_target > pool.active_bytes() {
+                        let delta = aligned_target - pool.active_bytes();
+                        check_uma_budget(Some(cap), current_uma_used, delta)?;
+                    }
+                }
                 let res = pool.resize_to(target_bytes);
                 let live = pool.active_bytes();
                 owned.region.active_bytes = live;
@@ -1646,8 +2257,8 @@ impl MemoryManager {
         if let Some(hreg) = self.host_pinned_buffers.get_mut(name) {
             return hreg.reset_zero();
         }
-        if let Some(vbuf) = self.vram_buffers.get(name) {
-            return vbuf.zero();
+        if let Some(vbuf) = self.vram_buffers.get_mut(name) {
+            return vbuf.zero_mut();
         }
         if let Some(hp) = addr.host_ptr {
             if !hp.is_null() && addr.bytes > 0 {
@@ -1716,7 +2327,9 @@ impl MemoryManager {
                 || self.host_mapped_buffer_arenas.contains_key(name)
         });
         if needs_gpu_sync {
-            self.ctx.synchronize()?;
+            for dev_ctx in self.device_contexts.values() {
+                dev_ctx.synchronize()?;
+            }
         }
 
         let to_release = std::mem::take(&mut self.source_buffers);
@@ -1725,6 +2338,7 @@ impl MemoryManager {
 
         for bname in to_release {
             let removed_addr = self.buffers.remove(&bname);
+            self.buffer_devices.remove(&bname);
             if let Some(vbuf) = self.vram_buffers.remove(&bname) {
                 freed_bytes = freed_bytes.saturating_add(vbuf.bytes());
             }
@@ -1770,62 +2384,72 @@ impl MemoryManager {
     ///
     /// Returns the total newly mapped physical VRAM bytes across all grown `BytePool`s.
     pub fn reclaim_free_vram_for_byte_pools(&mut self) -> Result<u64, MemError> {
-        let auto_pools: Vec<String> = self
-            .states
-            .iter()
-            .filter_map(|(name, os)| {
-                let meta = os.byte_pool_meta?;
-                if meta.explicit_cap_bytes.is_some() {
-                    return None;
+        let mut auto_pools_by_dev: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+        for (name, os) in &self.states {
+            let Some(meta) = os.byte_pool_meta else {
+                continue;
+            };
+            if meta.explicit_cap_bytes.is_some() {
+                continue;
+            }
+            if let StateBacking::Vmm(pool) = &os.primary {
+                if pool.active_bytes() < pool.reserved_bytes().min(meta.upper_bytes) {
+                    auto_pools_by_dev.entry(os.device).or_default().push(name.clone());
                 }
-                match &os.primary {
-                    StateBacking::Vmm(pool) if pool.active_bytes() < pool.reserved_bytes().min(meta.upper_bytes) => {
-                        Some(name.clone())
-                    }
-                    _ => None,
-                }
-            })
-            .collect();
-        if auto_pools.is_empty() {
+            }
+        }
+        if auto_pools_by_dev.is_empty() {
             return Ok(0);
         }
 
-        let (free_vram, _total_vram) = self.ctx.mem_info()?;
-        let gran = self.vmm_granularity_bytes.max(1);
-        let avail = align_down(free_vram.saturating_sub(AUTO_VRAM_HEADROOM_BYTES), gran);
-        if avail == 0 {
-            return Ok(0);
-        }
-
-        let per_pool_add = avail / (auto_pools.len() as u64);
         let mut total_grown = 0u64;
-        for name in auto_pools {
-            let Some(owned) = self.states.get_mut(&name) else {
+        for (dev_id, auto_pools) in auto_pools_by_dev {
+            let Some(dev_ctx) = self.device_contexts.get(&dev_id).cloned() else {
                 continue;
             };
-            let Some(meta) = owned.byte_pool_meta else {
-                continue;
-            };
-            let StateBacking::Vmm(pool) = &mut owned.primary else {
-                continue;
-            };
-            let cur = pool.active_bytes();
-            let ceiling = pool.reserved_bytes().min(meta.upper_bytes);
-            if cur >= ceiling {
+            let (raw_free_vram, _total_vram) = dev_ctx.mem_info()?;
+            let unfaulted_host =
+                if self.uma_active || dev_ctx.is_integrated() { self.current_unfaulted_host_pinned_bytes() } else { 0 };
+            let free_vram = raw_free_vram.saturating_sub(unfaulted_host);
+            let gran = VramVmmPool::query_granularity(&dev_ctx).unwrap_or(self.vmm_granularity_bytes).max(1);
+            let mut avail = align_down(free_vram.saturating_sub(AUTO_VRAM_HEADROOM_BYTES), gran);
+            if let Some(uma_cap) = self.uma_unified_budget {
+                let uma_rem = align_down(uma_cap.saturating_sub(self.uma_unified_used_bytes()), gran);
+                avail = avail.min(uma_rem);
+            }
+            if avail == 0 {
                 continue;
             }
-            let chunk = pool.chunk_bytes().max(gran);
-            let desired = cur.saturating_add(per_pool_add).min(ceiling);
-            let target = if desired == ceiling { desired } else { align_down(desired, chunk).max(cur) };
-            if target <= cur {
-                continue;
+
+            let per_pool_add = avail / (auto_pools.len() as u64);
+            for name in auto_pools {
+                let Some(owned) = self.states.get_mut(&name) else {
+                    continue;
+                };
+                let Some(meta) = owned.byte_pool_meta else {
+                    continue;
+                };
+                let StateBacking::Vmm(pool) = &mut owned.primary else {
+                    continue;
+                };
+                let cur = pool.active_bytes();
+                let ceiling = pool.reserved_bytes().min(meta.upper_bytes);
+                if cur >= ceiling {
+                    continue;
+                }
+                let chunk = pool.chunk_bytes().max(gran);
+                let desired = cur.saturating_add(per_pool_add).min(ceiling);
+                let target = if desired == ceiling { desired } else { align_down(desired, chunk).max(cur) };
+                if target <= cur {
+                    continue;
+                }
+                let new_active = pool.grow_to(target)?;
+                owned.region.active_bytes = new_active;
+                if let Some(sr) = self.state_regions.get_mut(&name) {
+                    sr.active_bytes = new_active;
+                }
+                total_grown = total_grown.saturating_add(new_active.saturating_sub(cur));
             }
-            let new_active = pool.grow_to(target)?;
-            owned.region.active_bytes = new_active;
-            if let Some(sr) = self.state_regions.get_mut(&name) {
-                sr.active_bytes = new_active;
-            }
-            total_grown = total_grown.saturating_add(new_active.saturating_sub(cur));
         }
 
         Ok(total_grown)
@@ -1847,7 +2471,10 @@ impl MemoryManager {
             .ok_or_else(|| MemError::Weights(format!("unallocated buffer `{bname}`")))?;
 
         let guard = if needs_budget && !already_guarded {
-            match self.budget.try_reserve(buf_bytes) {
+            let uma_used = self.uma_unified_used_bytes();
+            let uma_check = check_uma_budget(self.uma_unified_budget, uma_used, buf_bytes);
+            let res = uma_check.and_then(|()| self.budget.try_reserve(buf_bytes));
+            match res {
                 Ok(g) => Some(g),
                 Err(MemError::RamBudgetExceeded { requested_bytes, remaining_bytes }) => {
                     if let Some(ov_arena) = self.deferred_overflow_arenas.remove(bname) {
@@ -2179,32 +2806,67 @@ impl MemoryManager {
                 }
             }
 
-            // 4. Batched double-buffered pinned async H2D for `.kew` `vram_static` buffers.
+            // 4. Batched double-buffered pinned async H2D for `.kew` `vram_static` buffers
+            //    (writing directly into UMA-folded `host_ptr` with 0 H2D bounce copies when folded,
+            //    and batching discrete VRAM buffers per GPU device context!).
             let (kew_vram_read_ms, kew_vram_h2d_ms) =
                 if main_err.is_none() && !pin_send_failed && !kew_vram_work.is_empty() {
-                    let vram_items: Vec<KewVramLoadItem<'_>> = kew_vram_work
-                        .iter()
-                        .map(|(bname, expected_bytes, dtype)| {
-                            let vbuf = &self.vram_buffers[bname];
+                    let mut vram_by_dev: BTreeMap<u32, Vec<KewVramLoadItem<'_>>> = BTreeMap::new();
+                    for (bname, expected_bytes, dtype) in &kew_vram_work {
+                        let vbuf = &self.vram_buffers[bname];
+                        if let Some(hp) = vbuf.host_ptr() {
+                            // SAFETY: UMA-folded `VramBuffer` owns `expected_bytes <= vbuf.bytes()`
+                            // writable host-mapped bytes, and `&mut self` guarantees exclusive access.
+                            let slice = unsafe { std::slice::from_raw_parts_mut(hp, *expected_bytes as usize) };
+                            match reader.load_buffer_into_slice(bname, Some(*dtype), slice) {
+                                Ok(r_ns) => {
+                                    kew_host_read_ns += r_ns;
+                                    vram_bytes_loaded += vbuf.bytes();
+                                    kew_buffers_loaded += 1;
+                                    buffers_loaded += 1;
+                                }
+                                Err(e) => {
+                                    main_err = Some(e);
+                                    break;
+                                }
+                            }
+                        } else {
+                            let dev_id = self.buffer_devices.get(bname).copied().unwrap_or(0);
                             vram_bytes_loaded += vbuf.bytes();
                             kew_buffers_loaded += 1;
                             buffers_loaded += 1;
-                            KewVramLoadItem {
+                            vram_by_dev.entry(dev_id).or_default().push(KewVramLoadItem {
                                 buf_name: bname.as_str(),
                                 vram_buf: vbuf,
                                 vram_base_offset: 0,
                                 expected_bytes: *expected_bytes,
                                 expected_dtype: Some(*dtype),
-                            }
-                        })
-                        .collect();
-                    match reader.load_many_into_vram(&vram_items, &self.ctx, self.mem_config.gpu_numa_node) {
-                        Ok(times) => times,
-                        Err(e) => {
-                            main_err = Some(e);
-                            (0, 0)
+                            });
                         }
                     }
+                    let mut total_r = 0u64;
+                    let mut total_h = 0u64;
+                    if main_err.is_none() {
+                        for (dev_id, dev_items) in vram_by_dev {
+                            let dev_ctx = self.device_contexts.get(&dev_id).unwrap_or(&self.ctx);
+                            let eff_numa = if dev_ctx.device_ordinal() == self.ctx.device_ordinal() {
+                                self.mem_config.gpu_numa_node
+                            } else {
+                                dev_ctx.numa_node()
+                            };
+                            match reader.load_many_into_vram(&dev_items, dev_ctx, eff_numa) {
+                                Ok((r, h)) => {
+                                    total_r = total_r.saturating_add(r);
+                                    total_h = total_h.saturating_add(h);
+                                }
+                                Err(e) => {
+                                    main_err = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    (total_r, total_h)
                 } else {
                     (0, 0)
                 };
@@ -2488,22 +3150,53 @@ impl MemoryManager {
         }
 
         let (vram_read_ms, vram_h2d_ms) = if main_err.is_none() && !pin_send_failed && !vram_names.is_empty() {
-            let vram_items: Vec<(Vec<CopyOp>, &VramBuffer, u64)> = vram_names
-                .into_iter()
-                .map(|(name, copies)| {
-                    let vb = &self.vram_buffers[&name];
+            let mut vram_by_dev: BTreeMap<u32, Vec<(Vec<CopyOp>, &VramBuffer, u64)>> = BTreeMap::new();
+            for (name, copies) in vram_names {
+                let vb = &self.vram_buffers[&name];
+                if let Some(hp) = vb.host_ptr() {
+                    // Zero-copy UMA-folded `VramStatic` load: read directly into unified physical
+                    // pages via `pread` with 0 H2D bounce copies!
+                    // SAFETY: UMA-folded `VramBuffer` owns `vb.bytes()` writable host bytes, and
+                    // `&mut self` guarantees exclusive access during weight loading.
+                    let slice = unsafe { std::slice::from_raw_parts_mut(hp, vb.bytes() as usize) };
+                    let tr = Instant::now();
+                    if let Err(e) = st.load_into_slice(&copies, slice, threads) {
+                        main_err = Some(e);
+                        break;
+                    }
+                    host_read_ns += tr.elapsed().as_nanos();
                     vram_bytes_loaded += vb.bytes();
                     buffers_loaded += 1;
-                    (copies, vb, 0u64)
-                })
-                .collect();
-            match st.load_many_into_vram(&vram_items, &self.ctx, self.mem_config.gpu_numa_node, threads) {
-                Ok(times) => times,
-                Err(e) => {
-                    main_err = Some(e);
-                    (0, 0)
+                } else {
+                    let dev_id = self.buffer_devices.get(&name).copied().unwrap_or(0);
+                    vram_bytes_loaded += vb.bytes();
+                    buffers_loaded += 1;
+                    vram_by_dev.entry(dev_id).or_default().push((copies, vb, 0u64));
                 }
             }
+            let mut total_r = 0u64;
+            let mut total_h = 0u64;
+            if main_err.is_none() {
+                for (dev_id, dev_items) in vram_by_dev {
+                    let dev_ctx = self.device_contexts.get(&dev_id).unwrap_or(&self.ctx);
+                    let eff_numa = if dev_ctx.device_ordinal() == self.ctx.device_ordinal() {
+                        self.mem_config.gpu_numa_node
+                    } else {
+                        dev_ctx.numa_node()
+                    };
+                    match st.load_many_into_vram(&dev_items, dev_ctx, eff_numa, threads) {
+                        Ok((r, h)) => {
+                            total_r = total_r.saturating_add(r);
+                            total_h = total_h.saturating_add(h);
+                        }
+                        Err(e) => {
+                            main_err = Some(e);
+                            break;
+                        }
+                    }
+                }
+            }
+            (total_r, total_h)
         } else {
             (0, 0)
         };
@@ -2702,8 +3395,9 @@ impl MemoryManager {
     /// Bounds-checked slice D2H copy of `[byte_offset, byte_offset + dst.len())` from persistent
     /// state `name`'s mapped device region (for single-slot `PerSeq` checkpoints).
     pub fn copy_state_slice_d2h(&self, name: &str, byte_offset: u64, dst: &mut [u8]) -> Result<(), MemError> {
-        let st =
-            self.state_regions.get(name).ok_or_else(|| MemError::InvalidArgument(format!("unknown state `{name}`")))?;
+        let owned =
+            self.states.get(name).ok_or_else(|| MemError::InvalidArgument(format!("unknown state `{name}`")))?;
+        let st = &owned.region;
         if byte_offset.checked_add(dst.len() as u64).is_none_or(|end| end > st.active_bytes) {
             return Err(MemError::InvalidArgument(format!(
                 "state slice read [{byte_offset}, +{}) exceeds state `{name}` active_bytes {} B",
@@ -2721,8 +3415,9 @@ impl MemoryManager {
             .base_dev_ptr
             .checked_add(byte_offset)
             .ok_or_else(|| MemError::InvalidArgument(format!("state `{name}` device pointer offset overflow")))?;
-        self.ctx.bind_to_thread()?;
-        let drv = self.ctx.driver();
+        let dev_ctx = self.device_context_or_err(owned.device)?;
+        let _guard = dev_ctx.make_current_guard()?;
+        let drv = dev_ctx.driver();
         // SAFETY: Context is bound, `[st.base_dev_ptr + byte_offset, +dst.len())` lies inside
         // mapped `[0, st.active_bytes)`, and `dst` is valid writable host memory.
         drv.check(
@@ -2740,8 +3435,10 @@ impl MemoryManager {
     /// Bounds-checked slice H2D copy of `src` into `[byte_offset, byte_offset + src.len())` of
     /// persistent state `name`'s mapped device region (for single-slot `PerSeq` checkpoint restore).
     pub fn copy_state_slice_h2d(&mut self, name: &str, byte_offset: u64, src: &[u8]) -> Result<(), MemError> {
-        let st =
-            self.state_regions.get(name).ok_or_else(|| MemError::InvalidArgument(format!("unknown state `{name}`")))?;
+        let owned =
+            self.states.get(name).ok_or_else(|| MemError::InvalidArgument(format!("unknown state `{name}`")))?;
+        let st = owned.region;
+        let state_device = owned.device;
         if byte_offset.checked_add(src.len() as u64).is_none_or(|end| end > st.active_bytes) {
             return Err(MemError::InvalidArgument(format!(
                 "state slice write [{byte_offset}, +{}) exceeds state `{name}` active_bytes {} B",
@@ -2759,8 +3456,9 @@ impl MemoryManager {
             .base_dev_ptr
             .checked_add(byte_offset)
             .ok_or_else(|| MemError::InvalidArgument(format!("state `{name}` device pointer offset overflow")))?;
-        self.ctx.bind_to_thread()?;
-        let drv = self.ctx.driver();
+        let dev_ctx = self.device_context_or_err(state_device)?;
+        let _guard = dev_ctx.make_current_guard()?;
+        let drv = dev_ctx.driver();
         drv.check(
             // SAFETY: Context is bound, `&mut self` grants exclusive device write access,
             // `[st.base_dev_ptr + byte_offset, +src.len())` lies inside mapped `[0, st.active_bytes)`,
@@ -2774,6 +3472,413 @@ impl MemoryManager {
             unsafe { (drv.cuStreamSynchronize)(std::ptr::null_mut()) },
             "cuStreamSynchronize(state_slice_h2d)",
         )
+    }
+
+    /// Zeroes ONLY slot `slot` (`[slot * bytes_per_seq .. (slot + 1) * bytes_per_seq)`) of a
+    /// `PerSeq` state on GPU (`cuMemsetD8_v2` + legacy stream-0 sync on that state's device
+    /// context) and in its optional host backing pool, without disturbing any sibling slot.
+    pub fn reset_state_slot(&mut self, state_name: &str, slot: usize) -> Result<(), MemError> {
+        let (state_device, base_dev_ptr, active_bytes, bytes_per_seq) = {
+            let owned = self
+                .states
+                .get(state_name)
+                .ok_or_else(|| MemError::InvalidArgument(format!("unknown state `{state_name}`")))?;
+            let StateGeometry::PerSeq { bytes_per_seq } = owned.geometry else {
+                return Err(MemError::InvalidArgument(format!(
+                    "reset_state_slot requires a `per_seq` state, got `{state_name}`"
+                )));
+            };
+            (owned.device, owned.region.base_dev_ptr, owned.region.active_bytes, bytes_per_seq)
+        };
+        if bytes_per_seq == 0 {
+            return Ok(());
+        }
+        let slot_u64 = slot as u64;
+        let start = slot_u64.checked_mul(bytes_per_seq).ok_or_else(|| {
+            MemError::InvalidArgument(format!("state `{state_name}` slot {slot} byte offset overflow"))
+        })?;
+        let end = start
+            .checked_add(bytes_per_seq)
+            .ok_or_else(|| MemError::InvalidArgument(format!("state `{state_name}` slot {slot} byte end overflow")))?;
+        if end > active_bytes {
+            return Err(MemError::InvalidArgument(format!(
+                "state `{state_name}` slot {slot} [{start}, {end}) exceeds active_bytes ({active_bytes} B)"
+            )));
+        }
+        if base_dev_ptr == 0 {
+            return Err(MemError::InvalidArgument(format!("state `{state_name}` has no mapped device allocation")));
+        }
+        let dev_addr = base_dev_ptr.checked_add(start).ok_or_else(|| {
+            MemError::InvalidArgument(format!("state `{state_name}` slot {slot} device pointer overflow"))
+        })?;
+        let len_usize = usize::try_from(bytes_per_seq).map_err(|_| {
+            MemError::InvalidArgument(format!("state `{state_name}` bytes_per_seq ({bytes_per_seq}) exceeds usize"))
+        })?;
+
+        let dev_ctx = self.device_context_or_err(state_device)?;
+        let _guard = dev_ctx.make_current_guard()?;
+        let drv = dev_ctx.driver();
+        drv.check(
+            // SAFETY: Context is bound, `&mut self` grants exclusive device write access, and
+            // `[dev_addr, +len_usize)` lies strictly within mapped `[0, active_bytes)`.
+            unsafe { (drv.cuMemsetD8_v2)(dev_addr, 0, len_usize) },
+            "cuMemsetD8_v2(reset_state_slot)",
+        )?;
+        drv.check(
+            // SAFETY: Context is bound and `null_mut()` denotes the legacy default stream.
+            unsafe { (drv.cuStreamSynchronize)(std::ptr::null_mut()) },
+            "cuStreamSynchronize(reset_state_slot)",
+        )?;
+
+        if let Some(owned) = self.states.get_mut(state_name) {
+            if let Some(ref mut hreg) = owned.host_backing {
+                let cap = hreg.logical_bytes() as u64;
+                if start < cap {
+                    let start_usize = usize::try_from(start).map_err(|_| {
+                        MemError::InvalidArgument(format!("state `{state_name}` slot {slot} host offset exceeds usize"))
+                    })?;
+                    let end_usize = usize::try_from(end.min(cap)).map_err(|_| {
+                        MemError::InvalidArgument(format!("state `{state_name}` slot {slot} host end exceeds usize"))
+                    })?;
+                    let slice = hreg.try_as_mut_slice()?;
+                    slice[start_usize..end_usize].fill(0);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Copies a session's discontiguous physical pages `page_ids` from a `PagedTokens` state's
+    /// mapped device region into contiguous host slice `out` (validating every `page_id` against
+    /// `active_bytes` and `out.len() == page_ids.len() * page_bytes`).
+    pub fn copy_state_pages_d2h(&self, state_name: &str, page_ids: &[u32], out: &mut [u8]) -> Result<(), MemError> {
+        let owned = self
+            .states
+            .get(state_name)
+            .ok_or_else(|| MemError::InvalidArgument(format!("unknown state `{state_name}`")))?;
+        let StateGeometry::PagedTokens { page_bytes } = owned.geometry else {
+            return Err(MemError::InvalidArgument(format!(
+                "copy_state_pages_d2h requires a `paged_tokens` state, got `{state_name}`"
+            )));
+        };
+        if page_bytes == 0 {
+            return Err(MemError::InvalidArgument(format!("state `{state_name}` has zero page_bytes")));
+        }
+        let expected_len = (page_ids.len() as u64)
+            .checked_mul(page_bytes)
+            .ok_or_else(|| MemError::InvalidArgument(format!("state `{state_name}` page transfer length overflow")))?;
+        if out.len() as u64 != expected_len {
+            return Err(MemError::InvalidArgument(format!(
+                "state `{state_name}` copy_state_pages_d2h buffer len ({} B) != {} pages * {page_bytes} B ({expected_len} B)",
+                out.len(),
+                page_ids.len()
+            )));
+        }
+        if page_ids.is_empty() {
+            return Ok(());
+        }
+        let st = &owned.region;
+        if st.base_dev_ptr == 0 {
+            return Err(MemError::InvalidArgument(format!("state `{state_name}` has no mapped device allocation")));
+        }
+        let active_pages = st.active_bytes / page_bytes;
+        for (idx, &pid) in page_ids.iter().enumerate() {
+            let pid_u64 = pid as u64;
+            let off = pid_u64.checked_mul(page_bytes).ok_or_else(|| {
+                MemError::InvalidArgument(format!("state `{state_name}` page_ids[{idx}]={pid} offset overflow"))
+            })?;
+            let end = off.checked_add(page_bytes).ok_or_else(|| {
+                MemError::InvalidArgument(format!("state `{state_name}` page_ids[{idx}]={pid} end overflow"))
+            })?;
+            if end > st.active_bytes {
+                return Err(MemError::InvalidArgument(format!(
+                    "state `{state_name}` page_ids[{idx}]={pid} out of bounds (active_pages={active_pages}, active_bytes={} B, page_bytes={page_bytes} B)",
+                    st.active_bytes
+                )));
+            }
+            st.base_dev_ptr.checked_add(off).ok_or_else(|| {
+                MemError::InvalidArgument(format!("state `{state_name}` page_ids[{idx}]={pid} device pointer overflow"))
+            })?;
+        }
+
+        let page_bytes_usize = usize::try_from(page_bytes)
+            .map_err(|_| MemError::InvalidArgument(format!("state `{state_name}` page_bytes exceeds usize")))?;
+        let dev_ctx = self.device_context_or_err(owned.device)?;
+        let _guard = dev_ctx.make_current_guard()?;
+        let drv = dev_ctx.driver();
+
+        let mut i = 0usize;
+        while i < page_ids.len() {
+            let start_pid = page_ids[i] as u64;
+            let mut run = 1usize;
+            while i + run < page_ids.len() && page_ids[i + run] as u64 == start_pid + run as u64 {
+                run += 1;
+            }
+            let dev_addr = st.base_dev_ptr + start_pid * page_bytes;
+            let dst_off = i * page_bytes_usize;
+            let run_bytes = run * page_bytes_usize;
+            drv.check(
+                // SAFETY: Context is bound, every page in `start_pid..start_pid + run` was validated
+                // inside `[0, st.active_bytes)`, and `out[dst_off..dst_off + run_bytes]` is in bounds.
+                unsafe {
+                    (drv.cuMemcpyDtoH_v2)(out[dst_off..dst_off + run_bytes].as_mut_ptr().cast(), dev_addr, run_bytes)
+                },
+                "cuMemcpyDtoH_v2(state_pages)",
+            )?;
+            i += run;
+        }
+        Ok(())
+    }
+
+    /// Copies contiguous host slice `data` into a session's discontiguous physical pages
+    /// `page_ids` inside a `PagedTokens` state's mapped device region (validating every `page_id`
+    /// against `active_bytes` and `data.len() == page_ids.len() * page_bytes`).
+    pub fn copy_state_pages_h2d(&mut self, state_name: &str, page_ids: &[u32], data: &[u8]) -> Result<(), MemError> {
+        let owned = self
+            .states
+            .get(state_name)
+            .ok_or_else(|| MemError::InvalidArgument(format!("unknown state `{state_name}`")))?;
+        let StateGeometry::PagedTokens { page_bytes } = owned.geometry else {
+            return Err(MemError::InvalidArgument(format!(
+                "copy_state_pages_h2d requires a `paged_tokens` state, got `{state_name}`"
+            )));
+        };
+        if page_bytes == 0 {
+            return Err(MemError::InvalidArgument(format!("state `{state_name}` has zero page_bytes")));
+        }
+        let expected_len = (page_ids.len() as u64)
+            .checked_mul(page_bytes)
+            .ok_or_else(|| MemError::InvalidArgument(format!("state `{state_name}` page transfer length overflow")))?;
+        if data.len() as u64 != expected_len {
+            return Err(MemError::InvalidArgument(format!(
+                "state `{state_name}` copy_state_pages_h2d buffer len ({} B) != {} pages * {page_bytes} B ({expected_len} B)",
+                data.len(),
+                page_ids.len()
+            )));
+        }
+        if page_ids.is_empty() {
+            return Ok(());
+        }
+        let st = owned.region;
+        let state_device = owned.device;
+        if st.base_dev_ptr == 0 {
+            return Err(MemError::InvalidArgument(format!("state `{state_name}` has no mapped device allocation")));
+        }
+        let active_pages = st.active_bytes / page_bytes;
+        for (idx, &pid) in page_ids.iter().enumerate() {
+            let pid_u64 = pid as u64;
+            let off = pid_u64.checked_mul(page_bytes).ok_or_else(|| {
+                MemError::InvalidArgument(format!("state `{state_name}` page_ids[{idx}]={pid} offset overflow"))
+            })?;
+            let end = off.checked_add(page_bytes).ok_or_else(|| {
+                MemError::InvalidArgument(format!("state `{state_name}` page_ids[{idx}]={pid} end overflow"))
+            })?;
+            if end > st.active_bytes {
+                return Err(MemError::InvalidArgument(format!(
+                    "state `{state_name}` page_ids[{idx}]={pid} out of bounds (active_pages={active_pages}, active_bytes={} B, page_bytes={page_bytes} B)",
+                    st.active_bytes
+                )));
+            }
+            st.base_dev_ptr.checked_add(off).ok_or_else(|| {
+                MemError::InvalidArgument(format!("state `{state_name}` page_ids[{idx}]={pid} device pointer overflow"))
+            })?;
+        }
+
+        let page_bytes_usize = usize::try_from(page_bytes)
+            .map_err(|_| MemError::InvalidArgument(format!("state `{state_name}` page_bytes exceeds usize")))?;
+        let dev_ctx = self.device_context_or_err(state_device)?;
+        let _guard = dev_ctx.make_current_guard()?;
+        let drv = dev_ctx.driver();
+
+        let mut i = 0usize;
+        while i < page_ids.len() {
+            let start_pid = page_ids[i] as u64;
+            let mut run = 1usize;
+            while i + run < page_ids.len() && page_ids[i + run] as u64 == start_pid + run as u64 {
+                run += 1;
+            }
+            let dev_addr = st.base_dev_ptr + start_pid * page_bytes;
+            let src_off = i * page_bytes_usize;
+            let run_bytes = run * page_bytes_usize;
+            drv.check(
+                // SAFETY: Context is bound, `&mut self` grants exclusive device write access, every
+                // page in `start_pid..start_pid + run` was validated inside `[0, st.active_bytes)`,
+                // and `data[src_off..src_off + run_bytes]` is in bounds.
+                unsafe {
+                    (drv.cuMemcpyHtoD_v2)(dev_addr, data[src_off..src_off + run_bytes].as_ptr().cast(), run_bytes)
+                },
+                "cuMemcpyHtoD_v2(state_pages)",
+            )?;
+            i += run;
+        }
+        // Synchronize legacy stream 0 once after all page transfers so non-blocking compute streams
+        // observe every completed page write.
+        drv.check(
+            // SAFETY: Context is bound and `null_mut()` denotes the legacy default stream.
+            unsafe { (drv.cuStreamSynchronize)(std::ptr::null_mut()) },
+            "cuStreamSynchronize(state_pages_h2d)",
+        )
+    }
+
+    /// Copies one or more `(src_offset, dst_offset, len_bytes)` byte slices inside persistent state
+    /// `state_name`'s mapped device region directly on GPU via `cuMemcpyDtoDAsync_v2` (zero host
+    /// bounce allocations and zero PCIe transfers), followed by a single legacy stream-0
+    /// synchronization so non-blocking compute streams observe every copy cleanly.
+    ///
+    /// Entries with `len_bytes == 0 || src_offset == dst_offset` are skipped. Every active entry is
+    /// validated upfront against `active_bytes` with checked arithmetic and intra-copy overlap
+    /// (`src < dst + len && dst < src + len`) fails closed before any GPU or host copy runs.
+    /// When the state also has a writable `host_backing` covering both ranges, mirrors the copy in
+    /// host backing so it remains coherent.
+    pub fn copy_state_slices_d2d(&mut self, state_name: &str, copies: &[(u64, u64, u64)]) -> Result<(), MemError> {
+        let (state_device, sr) = {
+            let owned = self
+                .states
+                .get(state_name)
+                .ok_or_else(|| MemError::InvalidArgument(format!("unknown state `{state_name}`")))?;
+            (owned.device, owned.region)
+        };
+        if copies.is_empty() {
+            return Ok(());
+        }
+
+        // Validate every active entry upfront before mutating GPU or host backing state.
+        let mut active_count = 0usize;
+        for (idx, &(src_off, dst_off, len)) in copies.iter().enumerate() {
+            if len == 0 || src_off == dst_off {
+                continue;
+            }
+            let src_end = src_off.checked_add(len).ok_or_else(|| {
+                MemError::InvalidArgument(format!("state `{state_name}` d2d copy[{idx}] src offset overflow"))
+            })?;
+            let dst_end = dst_off.checked_add(len).ok_or_else(|| {
+                MemError::InvalidArgument(format!("state `{state_name}` d2d copy[{idx}] dst offset overflow"))
+            })?;
+            if src_end > sr.active_bytes || dst_end > sr.active_bytes {
+                return Err(MemError::InvalidArgument(format!(
+                    "state `{state_name}` d2d copy[{idx}] ([{src_off}, {src_end}) -> [{dst_off}, {dst_end})) exceeds active_bytes ({} B)",
+                    sr.active_bytes
+                )));
+            }
+            if src_off < dst_end && dst_off < src_end {
+                return Err(MemError::InvalidArgument(format!(
+                    "state `{state_name}` d2d copy[{idx}] has overlapping src [{src_off}, {src_end}) and dst [{dst_off}, {dst_end})"
+                )));
+            }
+            usize::try_from(len).map_err(|_| {
+                MemError::InvalidArgument(format!("state `{state_name}` d2d copy[{idx}] len ({len}) exceeds usize"))
+            })?;
+            if sr.base_dev_ptr != 0 {
+                sr.base_dev_ptr.checked_add(src_end).ok_or_else(|| {
+                    MemError::InvalidArgument(format!(
+                        "state `{state_name}` d2d copy[{idx}] src device pointer overflow"
+                    ))
+                })?;
+                sr.base_dev_ptr.checked_add(dst_end).ok_or_else(|| {
+                    MemError::InvalidArgument(format!(
+                        "state `{state_name}` d2d copy[{idx}] dst device pointer overflow"
+                    ))
+                })?;
+            }
+            active_count += 1;
+        }
+        if active_count == 0 {
+            return Ok(());
+        }
+
+        if sr.base_dev_ptr != 0 {
+            let dev_ctx = self.device_context_or_err(state_device)?;
+            let _guard = dev_ctx.make_current_guard()?;
+            let drv = dev_ctx.driver();
+            for &(src_off, dst_off, len) in copies {
+                if len == 0 || src_off == dst_off {
+                    continue;
+                }
+                let src_ptr = sr.base_dev_ptr + src_off;
+                let dst_ptr = sr.base_dev_ptr + dst_off;
+                let len_usize = len as usize;
+                drv.check(
+                    // SAFETY: Context is bound, `&mut self` grants exclusive device write access,
+                    // `[src_ptr, +len_usize)` and `[dst_ptr, +len_usize)` were validated strictly
+                    // within mapped `[0, sr.active_bytes)` and non-overlapping, and `null_mut()`
+                    // denotes the legacy default stream.
+                    unsafe { (drv.cuMemcpyDtoDAsync_v2)(dst_ptr, src_ptr, len_usize, std::ptr::null_mut()) },
+                    "cuMemcpyDtoDAsync_v2(state_slices)",
+                )?;
+            }
+            // Synchronize legacy stream 0 once so `CU_STREAM_NON_BLOCKING` execution streams
+            // observe every completed D2D copy cleanly.
+            drv.check(
+                // SAFETY: Context is bound and `null_mut()` denotes the legacy default stream.
+                unsafe { (drv.cuStreamSynchronize)(std::ptr::null_mut()) },
+                "cuStreamSynchronize(state_slices_d2d)",
+            )?;
+        }
+
+        if let Some(owned) = self.states.get_mut(state_name) {
+            if let Some(ref mut hreg) = owned.host_backing {
+                let cap = hreg.logical_bytes() as u64;
+                let has_covered = copies.iter().any(|&(src_off, dst_off, len)| {
+                    len > 0 && src_off != dst_off && src_off + len <= cap && dst_off + len <= cap
+                });
+                if has_covered {
+                    let slice = hreg.try_as_mut_slice()?;
+                    for &(src_off, dst_off, len) in copies {
+                        if len == 0 || src_off == dst_off {
+                            continue;
+                        }
+                        let src_end = src_off + len;
+                        let dst_end = dst_off + len;
+                        if src_end <= cap && dst_end <= cap {
+                            slice.copy_within(src_off as usize..src_end as usize, dst_off as usize);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Copies one or more `(src_page, dst_page)` physical pages inside a `PagedTokens` state
+    /// directly on GPU via [`Self::copy_state_slices_d2d`] (zero host bounce allocations and zero
+    /// PCIe transfers), failing closed on non-`PagedTokens` states, zero `page_bytes`, or OOB page IDs.
+    pub fn copy_state_pages_d2d(&mut self, state_name: &str, page_moves: &[(u32, u32)]) -> Result<(), MemError> {
+        let page_bytes = {
+            let owned = self
+                .states
+                .get(state_name)
+                .ok_or_else(|| MemError::InvalidArgument(format!("unknown state `{state_name}`")))?;
+            let StateGeometry::PagedTokens { page_bytes } = owned.geometry else {
+                return Err(MemError::InvalidArgument(format!(
+                    "copy_state_pages_d2d requires a `paged_tokens` state, got `{state_name}`"
+                )));
+            };
+            if page_bytes == 0 {
+                return Err(MemError::InvalidArgument(format!("state `{state_name}` has zero page_bytes")));
+            }
+            page_bytes
+        };
+        if page_moves.is_empty() {
+            return Ok(());
+        }
+        let mut copies = Vec::with_capacity(page_moves.len());
+        for (idx, &(src_page, dst_page)) in page_moves.iter().enumerate() {
+            if src_page == dst_page {
+                continue;
+            }
+            let src_off = u64::from(src_page).checked_mul(page_bytes).ok_or_else(|| {
+                MemError::InvalidArgument(format!(
+                    "state `{state_name}` page_moves[{idx}] src_page={src_page} offset overflow"
+                ))
+            })?;
+            let dst_off = u64::from(dst_page).checked_mul(page_bytes).ok_or_else(|| {
+                MemError::InvalidArgument(format!(
+                    "state `{state_name}` page_moves[{idx}] dst_page={dst_page} offset overflow"
+                ))
+            })?;
+            copies.push((src_off, dst_off, page_bytes));
+        }
+        self.copy_state_slices_d2d(state_name, &copies)
     }
 }
 

@@ -116,6 +116,7 @@ unsafe extern "C" {
     fn dup(oldfd: c_int) -> c_int;
     fn pread(fd: c_int, buf: *mut c_void, count: usize, offset: i64) -> isize;
     fn pwrite(fd: c_int, buf: *const c_void, count: usize, offset: i64) -> isize;
+    fn ftruncate(fd: c_int, length: i64) -> c_int;
     fn fsync(fd: c_int) -> c_int;
     fn unlink(path: *const c_char) -> c_int;
     fn posix_memalign(memptr: *mut *mut c_void, alignment: usize, size: usize) -> c_int;
@@ -167,6 +168,15 @@ pub unsafe fn pread_fd(fd: c_int, buf: *mut c_void, count: usize, offset: i64) -
 pub unsafe fn pwrite_fd(fd: c_int, buf: *const c_void, count: usize, offset: i64) -> isize {
     // SAFETY: Caller guarantees `buf` points to `count` readable bytes.
     unsafe { pwrite(fd, buf, count, offset) }
+}
+
+/// Thin wrapper around POSIX `ftruncate(2)`.
+///
+/// # Safety
+/// `fd` must be a valid open writable file descriptor.
+pub unsafe fn ftruncate_fd(fd: c_int, length: i64) -> c_int {
+    // SAFETY: Caller guarantees `fd` is a valid open writable descriptor.
+    unsafe { ftruncate(fd, length) }
 }
 
 /// Thin wrapper around POSIX `fsync(2)`.
@@ -962,6 +972,24 @@ pub fn parse_proc_meminfo(raw: &str) -> Option<HostRamInfo> {
         (None, Some(a)) => Some(HostRamInfo { total_bytes: a, available_bytes: a }),
         (None, None) => None,
     }
+}
+
+/// Parses `MemAvailable:` (in bytes) from Linux `/proc/meminfo` contents.
+pub fn parse_mem_available_bytes(raw: &str) -> Option<u64> {
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            if let Some(kib) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
+                return kib.checked_mul(1024);
+            }
+        }
+    }
+    None
+}
+
+/// Probes host available physical RAM (`MemAvailable:`) in bytes from Linux `/proc/meminfo`.
+pub fn probe_mem_available_bytes() -> Option<u64> {
+    let raw = std::fs::read_to_string("/proc/meminfo").ok()?;
+    parse_mem_available_bytes(&raw)
 }
 
 /// Probes host total and available physical RAM in bytes from `/proc/meminfo`.

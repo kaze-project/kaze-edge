@@ -165,21 +165,32 @@ impl RamBudgetLedger {
 // Tier 1: `vram_static`
 // ---------------------------------------------------------------------------
 
-/// Standalone GPU static VRAM allocation (`cuMemAlloc_v2`), freed on drop.
+enum VramBacking {
+    /// Standard discrete device VRAM allocation (`cuMemAlloc_v2` / `cuMemFree_v2`).
+    Device,
+    /// Zero-copy UMA-folded unified allocation (`cuMemHostAlloc(DEVICEMAP | PORTABLE)` +
+    /// `cuMemHostGetDevicePointer_v2`), exposing both `host_ptr` and `dev_ptr` so weight
+    /// loads write directly into physical pages with zero H2D bounce copies.
+    UmaFolded { raw_host_ptr: *mut u8, host_ptr: *mut u8 },
+}
+
+/// Standalone GPU static VRAM allocation (`cuMemAlloc_v2`, or UMA-folded `cuMemHostAlloc`
+/// with `CU_MEMHOSTALLOC_DEVICEMAP`), freed on drop.
 pub struct VramBuffer {
     ctx: Arc<CudaContext>,
+    backing: VramBacking,
     dev_ptr: CUdeviceptr,
     bytes: u64,
 }
 
-// SAFETY: `VramBuffer` owns a unique GPU device allocation; CUDA Driver API calls are thread-safe.
+// SAFETY: `VramBuffer` owns a unique GPU device (or UMA-folded mapped) allocation; CUDA Driver API calls are thread-safe.
 unsafe impl Send for VramBuffer {}
-// SAFETY: Shared references perform bounds-checked CUDA operations on the retained context.
+// SAFETY: Shared references perform bounds-checked CUDA operations or read-only host copies on the retained context.
 unsafe impl Sync for VramBuffer {}
 
 impl VramBuffer {
     pub fn alloc(ctx: Arc<CudaContext>, bytes: u64) -> Result<Self, MemError> {
-        ctx.bind_to_thread()?;
+        let _guard = ctx.make_current_guard()?;
         let alloc_bytes = bytes.max(1) as usize;
         let mut dev_ptr: CUdeviceptr = 0;
         let drv = ctx.driver();
@@ -188,7 +199,7 @@ impl VramBuffer {
             unsafe { (drv.cuMemAlloc_v2)(&mut dev_ptr, alloc_bytes) },
             "cuMemAlloc_v2",
         )?;
-        Ok(Self { ctx, dev_ptr, bytes })
+        Ok(Self { ctx, backing: VramBacking::Device, dev_ptr, bytes })
     }
 
     pub fn alloc_zeroed(ctx: Arc<CudaContext>, bytes: u64) -> Result<Self, MemError> {
@@ -197,19 +208,114 @@ impl VramBuffer {
         Ok(buf)
     }
 
+    /// Allocates zero-copy UMA-folded device-mapped host memory (`cuMemHostAlloc` with
+    /// `CU_MEMHOSTALLOC_DEVICEMAP | CU_MEMHOSTALLOC_PORTABLE` + `cuMemHostGetDevicePointer_v2`)
+    /// exposing both `host_ptr` and `dev_ptr` aligned to `align`.
+    pub fn alloc_uma_folded(ctx: Arc<CudaContext>, bytes: u64, align: u64) -> Result<Self, MemError> {
+        let req_align = align.max(1);
+        if !req_align.is_power_of_two() {
+            return Err(MemError::InvalidAlignment { tier: ArenaTier::VramStatic, align: req_align });
+        }
+        let _guard = ctx.make_current_guard()?;
+        let ps = page_size() as u64;
+        let base_bytes = bytes.max(1);
+        let alloc_u64 = if req_align > ps {
+            base_bytes
+                .checked_add(req_align)
+                .ok_or_else(|| MemError::InvalidArgument("UMA-folded allocation size overflow".into()))?
+        } else {
+            base_bytes
+        };
+        let alloc_len = usize::try_from(alloc_u64)
+            .map_err(|_| MemError::InvalidArgument(format!("UMA-folded size {alloc_u64} exceeds usize")))?;
+
+        let drv = ctx.driver();
+        let mut raw_ptr: *mut c_void = std::ptr::null_mut();
+        drv.check(
+            // SAFETY: Context is bound above and `&mut raw_ptr` is valid writable storage.
+            unsafe {
+                (drv.cuMemHostAlloc)(&mut raw_ptr, alloc_len, CU_MEMHOSTALLOC_DEVICEMAP | CU_MEMHOSTALLOC_PORTABLE)
+            },
+            "cuMemHostAlloc(uma_fold)",
+        )?;
+        let mut raw_dev_ptr: CUdeviceptr = 0;
+        if let Err(e) = drv.check(
+            // SAFETY: `raw_ptr` was just allocated with `CU_MEMHOSTALLOC_DEVICEMAP`.
+            unsafe { (drv.cuMemHostGetDevicePointer_v2)(&mut raw_dev_ptr, raw_ptr, 0) },
+            "cuMemHostGetDevicePointer_v2(uma_fold)",
+        ) {
+            // SAFETY: Frees the fresh host allocation on device-pointer query failure.
+            unsafe {
+                let _ = (drv.cuMemFreeHost)(raw_ptr);
+            }
+            return Err(e);
+        }
+
+        let raw_addr = raw_ptr as usize;
+        let aligned_addr = match align_up(raw_addr as u64, req_align) {
+            Some(v) => v as usize,
+            None => {
+                // SAFETY: Releases the fresh allocation on alignment overflow.
+                unsafe {
+                    let _ = (drv.cuMemFreeHost)(raw_ptr);
+                }
+                return Err(MemError::InvalidArgument("UMA-folded aligned pointer overflow".into()));
+            }
+        };
+        let delta = aligned_addr - raw_addr;
+        let dev_ptr = raw_dev_ptr + delta as u64;
+        if dev_ptr % req_align != 0 {
+            // SAFETY: Releases the fresh allocation if device pointer cannot satisfy `req_align`.
+            unsafe {
+                let _ = (drv.cuMemFreeHost)(raw_ptr);
+            }
+            return Err(MemError::InvalidAlignment { tier: ArenaTier::VramStatic, align: req_align });
+        }
+
+        Ok(Self {
+            ctx,
+            backing: VramBacking::UmaFolded { raw_host_ptr: raw_ptr.cast::<u8>(), host_ptr: aligned_addr as *mut u8 },
+            dev_ptr,
+            bytes,
+        })
+    }
+
+    /// Allocates zero-copy UMA-folded memory and zeroes it directly on the host (0 H2D traffic).
+    pub fn alloc_uma_folded_zeroed(ctx: Arc<CudaContext>, bytes: u64, align: u64) -> Result<Self, MemError> {
+        let mut buf = Self::alloc_uma_folded(ctx, bytes, align)?;
+        buf.zero_mut()?;
+        Ok(buf)
+    }
+
     pub fn dev_ptr(&self) -> u64 {
         self.dev_ptr
+    }
+
+    pub fn host_ptr(&self) -> Option<*mut u8> {
+        match self.backing {
+            VramBacking::Device => None,
+            VramBacking::UmaFolded { host_ptr, .. } => Some(host_ptr),
+        }
+    }
+
+    pub fn is_uma_folded(&self) -> bool {
+        matches!(self.backing, VramBacking::UmaFolded { .. })
+    }
+
+    pub fn device_ordinal(&self) -> u32 {
+        self.ctx.device_ordinal()
     }
 
     pub fn bytes(&self) -> u64 {
         self.bytes
     }
 
+    /// Zeroes this buffer via `cuMemsetD8_v2` + legacy stream-0 sync (safe on `&self`).
     pub fn zero(&self) -> Result<(), MemError> {
-        self.ctx.bind_to_thread()?;
+        let _guard = self.ctx.make_current_guard()?;
         let drv = self.ctx.driver();
         drv.check(
-            // SAFETY: `self.dev_ptr` owns `self.bytes.max(1)` bytes of device memory.
+            // SAFETY: `self.dev_ptr` owns `self.bytes.max(1)` bytes of device-accessible memory.
             unsafe { (drv.cuMemsetD8_v2)(self.dev_ptr, 0, self.bytes.max(1) as usize) },
             "cuMemsetD8_v2",
         )?;
@@ -221,6 +327,25 @@ impl VramBuffer {
             unsafe { (drv.cuStreamSynchronize)(std::ptr::null_mut()) },
             "cuStreamSynchronize(vram_zero)",
         )
+    }
+
+    /// Zeroes this buffer exclusively (`&mut self`), using direct host `write_bytes` for
+    /// UMA-folded buffers to avoid GPU memset overhead.
+    pub fn zero_mut(&mut self) -> Result<(), MemError> {
+        match self.backing {
+            VramBacking::Device => self.zero(),
+            VramBacking::UmaFolded { host_ptr, .. } => {
+                if self.bytes > 0 {
+                    let len = usize::try_from(self.bytes)
+                        .map_err(|_| MemError::InvalidArgument("UMA-folded zero len exceeds usize".into()))?;
+                    // SAFETY: `&mut self` grants exclusive writable access to `[host_ptr, +len)`.
+                    unsafe {
+                        std::ptr::write_bytes(host_ptr, 0, len);
+                    }
+                }
+                Ok(())
+            }
+        }
     }
 
     pub fn copy_from_host(&self, offset: u64, src: &[u8]) -> Result<(), MemError> {
@@ -236,7 +361,7 @@ impl VramBuffer {
         if src.is_empty() {
             return Ok(());
         }
-        self.ctx.bind_to_thread()?;
+        let _guard = self.ctx.make_current_guard()?;
         let drv = self.ctx.driver();
         drv.check(
             // SAFETY: Bounds check above verifies `[offset, end) <= self.bytes`, and `src` is readable.
@@ -266,7 +391,15 @@ impl VramBuffer {
         if dst.is_empty() {
             return Ok(());
         }
-        self.ctx.bind_to_thread()?;
+        if let VramBacking::UmaFolded { host_ptr, .. } = self.backing {
+            // SAFETY: Bounds check above verifies `[offset, end) <= self.bytes`, and `host_ptr`
+            // is a live host-accessible mapping owned by `self` disjoint from `dst`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(host_ptr.add(offset as usize), dst.as_mut_ptr(), dst.len());
+            }
+            return Ok(());
+        }
+        let _guard = self.ctx.make_current_guard()?;
         let drv = self.ctx.driver();
         drv.check(
             // SAFETY: Bounds check above verifies `[offset, end) <= self.bytes`, and `dst` is writable.
@@ -292,7 +425,7 @@ impl VramBuffer {
         if src.is_empty() {
             return Ok(());
         }
-        self.ctx.bind_to_thread()?;
+        let _guard = self.ctx.make_current_guard()?;
         let drv = self.ctx.driver();
         drv.check(
             // SAFETY: Bounds check verifies device destination range; caller guarantees `stream`
@@ -307,11 +440,23 @@ impl VramBuffer {
 
 impl Drop for VramBuffer {
     fn drop(&mut self) {
-        if self.dev_ptr != 0 {
-            let _ = self.ctx.bind_to_thread();
-            // SAFETY: `self.dev_ptr` was allocated by `cuMemAlloc_v2` and is freed once on drop.
-            unsafe {
-                let _ = (self.ctx.driver().cuMemFree_v2)(self.dev_ptr);
+        let _guard = self.ctx.make_current_guard().ok();
+        match self.backing {
+            VramBacking::Device => {
+                if self.dev_ptr != 0 {
+                    // SAFETY: `self.dev_ptr` was allocated by `cuMemAlloc_v2` and is freed once on drop.
+                    unsafe {
+                        let _ = (self.ctx.driver().cuMemFree_v2)(self.dev_ptr);
+                    }
+                }
+            }
+            VramBacking::UmaFolded { raw_host_ptr, .. } => {
+                if !raw_host_ptr.is_null() {
+                    // SAFETY: `raw_host_ptr` was allocated by `cuMemHostAlloc` and is freed once on drop.
+                    unsafe {
+                        let _ = (self.ctx.driver().cuMemFreeHost)(raw_host_ptr.cast::<c_void>());
+                    }
+                }
             }
         }
     }
@@ -380,7 +525,7 @@ impl VramVmmPool {
         initial_mapped_bytes: u64,
         chunk_bytes: u64,
     ) -> Result<Self, MemError> {
-        ctx.bind_to_thread()?;
+        let _guard = ctx.make_current_guard()?;
         let gran = Self::query_granularity(&ctx)?;
         let chunk_bytes = align_up(chunk_bytes.max(gran), gran)
             .ok_or_else(|| MemError::InvalidArgument("VMM chunk_bytes overflow".into()))?;
@@ -434,6 +579,10 @@ impl VramVmmPool {
         self.chunks.len()
     }
 
+    pub fn device_ordinal(&self) -> u32 {
+        self.ctx.device_ordinal()
+    }
+
     /// Maps additional physical chunks at the tail until `active_bytes >= target_bytes`.
     /// Returns the new `active_bytes`.
     pub fn grow_to(&mut self, target_bytes: u64) -> Result<u64, MemError> {
@@ -449,7 +598,7 @@ impl VramVmmPool {
             return Ok(self.active_bytes);
         }
 
-        self.ctx.bind_to_thread()?;
+        let _guard = self.ctx.make_current_guard()?;
         let drv = self.ctx.driver();
         let prop = Self::alloc_prop(self.ctx.device());
         let access = CUmemAccessDesc {
@@ -541,7 +690,7 @@ impl VramVmmPool {
         if target_bytes >= self.active_bytes {
             return Ok(self.active_bytes);
         }
-        self.ctx.bind_to_thread()?;
+        let _guard = self.ctx.make_current_guard()?;
         let drv = self.ctx.driver();
         // Drain any asynchronous legacy-stream-0 work (e.g. `cuMemsetD8_v2` during `grow_to`
         // rollback) strictly prior to unmapping and releasing physical VMM handles.
@@ -590,7 +739,7 @@ impl VramVmmPool {
 impl Drop for VramVmmPool {
     fn drop(&mut self) {
         let _serial = VMM_TEARDOWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = self.ctx.bind_to_thread();
+        let _guard = self.ctx.make_current_guard().ok();
         let drv = self.ctx.driver();
         if !self.chunks.is_empty() {
             // SAFETY: Drain any pending legacy-stream-0 work (e.g. `cuMemsetD8_v2`) before unmap.
@@ -774,7 +923,7 @@ impl HostPinnedRegion {
             Some(ledger) => Some(ledger.try_reserve(logical_bytes as u64)?),
             None => None,
         };
-        ctx.bind_to_thread()?;
+        let _guard = ctx.make_current_guard()?;
         let drv = ctx.driver();
         let ps = page_size();
         let base_alloc_len = align_up(logical_bytes.max(ps) as u64, ps as u64)
@@ -987,7 +1136,7 @@ impl HostPinnedRegion {
     /// Registers a raw page-aligned host range with CUDA (`cuMemHostRegister_v2` +
     /// `cuMemHostGetDevicePointer_v2`), usable from a background pinning thread.
     pub(crate) fn register_raw_range(ctx: &CudaContext, host_ptr: *mut u8, mapped_len: usize) -> Result<u64, MemError> {
-        ctx.bind_to_thread()?;
+        let _guard = ctx.make_current_guard()?;
         let drv = ctx.driver();
         drv.check(
             // SAFETY: Callers pass a live page-aligned `mmap` region owned by `HostPinnedRegion`.
@@ -1150,7 +1299,7 @@ impl Drop for HostPinnedRegion {
         match self.backing {
             HostPinnedBacking::Mmap => {
                 if self.pinned {
-                    let _ = self.ctx.bind_to_thread();
+                    let _guard = self.ctx.make_current_guard().ok();
                     // SAFETY: Unregisters the region registered via `cuMemHostRegister_v2` before unmap.
                     unsafe {
                         let _ = (self.ctx.driver().cuMemHostUnregister)(self.host_ptr.cast::<c_void>());
@@ -1168,7 +1317,7 @@ impl Drop for HostPinnedRegion {
                 }
             }
             HostPinnedBacking::NaiveCudaHostAlloc => {
-                let _ = self.ctx.bind_to_thread();
+                let _guard = self.ctx.make_current_guard().ok();
                 // SAFETY: Releases the original `cuMemHostAlloc` base pointer (`mmap_base`) once on drop.
                 unsafe {
                     let _ = (self.ctx.driver().cuMemFreeHost)(self.mmap_base.cast::<c_void>());
@@ -1310,7 +1459,7 @@ impl HostMappedArena {
         if !req_align.is_power_of_two() {
             return Err(MemError::InvalidAlignment { tier: ArenaTier::HostMapped, align: req_align as u64 });
         }
-        ctx.bind_to_thread()?;
+        let _guard = ctx.make_current_guard()?;
         let cap = page_align_up(capacity_bytes.max(page_size()))
             .ok_or_else(|| MemError::InvalidArgument("host_mapped capacity overflow".into()))?;
         let budget_guard = match budget {
@@ -1577,7 +1726,7 @@ impl HostMappedArena {
 
 impl Drop for HostMappedArena {
     fn drop(&mut self) {
-        let _ = self.ctx.bind_to_thread();
+        let _guard = self.ctx.make_current_guard().ok();
         let drv = self.ctx.driver();
         match self.backing {
             MappedBacking::MmapRegistered { host_ptr, mapped_len } => {

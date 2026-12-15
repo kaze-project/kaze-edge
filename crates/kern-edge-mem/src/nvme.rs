@@ -2,10 +2,10 @@
 //! `SYS_io_setup` Linux AIO fallback, and `pread`/`pwrite` fallback — zero external crates).
 
 use crate::os::{
-    close_fd, fadvise_dontneed, fd_file_len, free_raw, fsync_fd, io_destroy_raw, io_getevents_raw, io_setup_raw,
-    io_submit_raw, io_uring_enter_raw, io_uring_setup_raw, mmap_raw, munmap_raw, open_file, posix_memalign_raw,
-    pread_fd, pwrite_fd, read_exact_at, MAP_FAILED, MAP_POPULATE, MAP_SHARED, O_CREAT, O_DIRECT, O_RDONLY, O_RDWR,
-    O_TRUNC, PROT_READ, PROT_WRITE,
+    close_fd, fadvise_dontneed, fd_file_len, free_raw, fsync_fd, ftruncate_fd, io_destroy_raw, io_getevents_raw,
+    io_setup_raw, io_submit_raw, io_uring_enter_raw, io_uring_setup_raw, mmap_raw, munmap_raw, open_file,
+    posix_memalign_raw, pread_fd, pwrite_fd, read_exact_at, MAP_FAILED, MAP_POPULATE, MAP_SHARED, O_CREAT, O_DIRECT,
+    O_RDONLY, O_RDWR, O_TRUNC, PROT_READ, PROT_WRITE,
 };
 use crate::MemError;
 use kern_edge_manifest::{align_up, ArenaTier, IoEngine, KEW_ALIGN_BYTES};
@@ -30,6 +30,7 @@ const IOCB_CMD_PWRITE: u16 = 1;
 const EAGAIN: i32 = 11;
 const EBUSY: i32 = 16;
 const EINVAL: i32 = 22;
+const EOPNOTSUPP: i32 = 95;
 
 const MAX_EAGAIN_RETRIES: u32 = 128;
 const FATAL_CQ_DRAIN_ITERS: u32 = 500;
@@ -49,6 +50,11 @@ pub(crate) fn retain_in_flight_dma_buf(buf: AlignedBuf) {
 #[inline]
 pub(crate) fn is_einval(err: &MemError) -> bool {
     matches!(err, MemError::Os { source, .. } if source.raw_os_error() == Some(EINVAL))
+}
+
+#[inline]
+pub(crate) fn is_odirect_unsupported(err: &MemError) -> bool {
+    matches!(err, MemError::Os { source, .. } if matches!(source.raw_os_error(), Some(EINVAL | EOPNOTSUPP)))
 }
 
 /// RAII temporary-file guard that unlinks `path` on drop unless explicitly disarmed.
@@ -216,6 +222,24 @@ impl DirectFile {
     pub fn file_len(&self) -> Result<u64, MemError> {
         // SAFETY: `self.fd` is a valid open descriptor owned by `self`.
         unsafe { fd_file_len(self.fd) }
+    }
+
+    /// Truncates or extends the file to `size` bytes via `ftruncate(2)`.
+    pub fn set_len(&self, size: u64) -> Result<(), MemError> {
+        let len_i64 = i64::try_from(size)
+            .map_err(|_| MemError::InvalidArgument(format!("DirectFile::set_len size {size} exceeds i64")))?;
+        loop {
+            // SAFETY: `self.fd` is a valid open writable descriptor owned by `self`.
+            let rc = unsafe { ftruncate_fd(self.fd, len_i64) };
+            if rc == 0 {
+                return Ok(());
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(MemError::Os { op: "ftruncate(DirectFile)", source: err });
+        }
     }
 
     /// Flushes data and metadata to disk via `fsync(2)`.
@@ -1864,4 +1888,225 @@ pub fn spill_aligned_buf(engine: &NvmeDirectEngine, path: &Path, buf: &AlignedBu
 pub fn restore_aligned_buf(engine: &NvmeDirectEngine, path: &Path, buf: &mut AlignedBuf) -> Result<u64, MemError> {
     // SAFETY: `buf.as_mut_ptr()` is valid and writable for `buf.len()` bytes.
     unsafe { restore_region_odirect(engine, path, buf.as_mut_ptr(), buf.len() as u64) }
+}
+
+fn pwrite_all_odirect(file: &DirectFile, file_offset: u64, src: *const u8, len: usize) -> Result<(), MemError> {
+    let mut written = 0usize;
+    while written < len {
+        let cur_off = file_offset
+            .checked_add(written as u64)
+            .and_then(|v| i64::try_from(v).ok())
+            .ok_or_else(|| MemError::InvalidArgument("O_DIRECT pwrite offset overflow".into()))?;
+        let rem = len - written;
+        // SAFETY: Caller guarantees `[src, src + len)` is valid readable 4096B-aligned memory
+        // and `written < len` stays strictly within bounds.
+        let rc = unsafe { pwrite_fd(file.raw_fd(), src.add(written).cast::<c_void>(), rem, cur_off) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(MemError::Os { op: "pwrite(write_bytes_odirect_atomic)", source: err });
+        }
+        if rc == 0 {
+            return Err(MemError::InvalidArgument(format!(
+                "short O_DIRECT pwrite to `{}`: wrote 0 B with {rem} B remaining",
+                file.path()
+            )));
+        }
+        written += rc as usize;
+    }
+    Ok(())
+}
+
+fn write_bytes_odirect_temp(tmp_path: &Path, data: &[u8]) -> Result<(), MemError> {
+    let file = DirectFile::create_readwrite(tmp_path)?;
+    if !data.is_empty() {
+        let align_u64 = KEW_ALIGN_BYTES;
+        let align = align_u64 as usize;
+        let total_len = data.len();
+        let aligned_total = align_up(total_len as u64, align_u64)
+            .ok_or_else(|| MemError::InvalidArgument("O_DIRECT atomic write aligned size overflow".into()))?;
+        let buf_len = aligned_total.min(SPILL_CHUNK_BYTES as u64) as usize;
+        let mut stage = AlignedBuf::new(buf_len, align)?;
+
+        let mut off = 0usize;
+        while off < total_len {
+            let chunk_len = (total_len - off).min(buf_len);
+            let disk_len = align_up(chunk_len as u64, align_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or_else(|| MemError::InvalidArgument("O_DIRECT atomic write chunk alignment overflow".into()))?;
+            let slice = stage.as_mut_slice();
+            slice[..chunk_len].copy_from_slice(&data[off..off + chunk_len]);
+            if chunk_len < disk_len {
+                // Zero only the < 4 KiB alignment padding tail of the final chunk.
+                slice[chunk_len..disk_len].fill(0);
+            }
+            pwrite_all_odirect(&file, off as u64, stage.as_ptr(), disk_len)?;
+            off += chunk_len;
+        }
+        if aligned_total != total_len as u64 {
+            file.set_len(total_len as u64)?;
+        }
+    }
+    file.sync_all()?;
+    drop(file);
+    Ok(())
+}
+
+fn write_bytes_buffered_temp(tmp_path: &Path, data: &[u8]) -> Result<(), MemError> {
+    let mut file =
+        File::create(tmp_path).map_err(|source| MemError::Os { op: "create(write_bytes_buffered)", source })?;
+    let mut off = 0usize;
+    while off < data.len() {
+        let take = (data.len() - off).min(SPILL_CHUNK_BYTES);
+        file.write_all(&data[off..off + take])
+            .map_err(|source| MemError::Os { op: "write(write_bytes_buffered)", source })?;
+        fadvise_dontneed(&file, off as u64, take as u64);
+        off += take;
+    }
+    file.sync_all().map_err(|source| MemError::Os { op: "sync_all(write_bytes_buffered)", source })?;
+    Ok(())
+}
+
+fn write_bytes_odirect_atomic_impl(
+    path: &Path,
+    data: &[u8],
+    simulated_odirect_errno: Option<i32>,
+) -> Result<u64, MemError> {
+    if path.as_os_str().is_empty() {
+        return Err(MemError::InvalidArgument("write_bytes_odirect_atomic requires a non-empty path".into()));
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|source| MemError::Os { op: "create_dir_all(write_bytes_odirect_atomic)", source })?;
+    }
+    let tmp_path = unique_temp_sibling(path, "spill.tmp");
+    let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
+
+    let odirect_res = match simulated_odirect_errno {
+        Some(errno) => {
+            Err(MemError::Os { op: "open(simulated_odirect)", source: std::io::Error::from_raw_os_error(errno) })
+        }
+        None => write_bytes_odirect_temp(&tmp_path, data),
+    };
+    match odirect_res {
+        Ok(()) => {}
+        Err(e) if is_odirect_unsupported(&e) => {
+            write_bytes_buffered_temp(&tmp_path, data)?;
+        }
+        Err(e) => return Err(e),
+    }
+
+    std::fs::rename(&tmp_path, path)
+        .map_err(|source| MemError::Os { op: "rename(write_bytes_odirect_atomic)", source })?;
+    tmp_guard.disarm();
+    fsync_parent_dir(path);
+    Ok(data.len() as u64)
+}
+
+/// Atomically writes `data` to `path` via 4096B-aligned `O_DIRECT` I/O (zero Linux Page Cache
+/// pollution) using a single reusable `<= 16 MiB` [`AlignedBuf`], trimming the `< 4 KiB` tail via
+/// `ftruncate`, calling `fsync`, and atomically renaming an RAII-guarded sibling `.tmp` file onto
+/// `path`.
+///
+/// If the target filesystem rejects `O_DIRECT` open/write with `EINVAL` or `EOPNOTSUPP` (e.g.
+/// `tmpfs`), seamlessly falls back to a buffered atomic temp write + `sync_all()` + `rename()`.
+pub fn write_bytes_odirect_atomic(path: &Path, data: &[u8]) -> Result<u64, MemError> {
+    write_bytes_odirect_atomic_impl(path, data, None)
+}
+
+fn read_bytes_odirect_inner(path: &Path) -> Result<Vec<u8>, MemError> {
+    let file = DirectFile::open_readonly(path)?;
+    let file_len = file.file_len()?;
+    if file_len == 0 {
+        return Ok(Vec::new());
+    }
+    let file_len_usize = usize::try_from(file_len)
+        .map_err(|_| MemError::InvalidArgument(format!("file `{}` length {file_len} exceeds usize", path.display())))?;
+    let align_u64 = KEW_ALIGN_BYTES;
+    let align = align_u64 as usize;
+    let aligned_total = align_up(file_len, align_u64)
+        .ok_or_else(|| MemError::InvalidArgument("O_DIRECT read aligned size overflow".into()))?;
+    let buf_len = aligned_total.min(SPILL_CHUNK_BYTES as u64) as usize;
+    let mut stage = AlignedBuf::new(buf_len, align)?;
+    let mut out = Vec::with_capacity(file_len_usize);
+
+    let mut off = 0u64;
+    while off < file_len {
+        if off % align_u64 != 0 {
+            return Err(MemError::Os {
+                op: "pread(unaligned_partial_odirect)",
+                source: std::io::Error::from_raw_os_error(EINVAL),
+            });
+        }
+        let rem = file_len - off;
+        let req_len = align_up(rem.min(buf_len as u64), align_u64)
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or_else(|| MemError::InvalidArgument("O_DIRECT read chunk alignment overflow".into()))?;
+        let off_i64 =
+            i64::try_from(off).map_err(|_| MemError::InvalidArgument("O_DIRECT pread offset exceeds i64".into()))?;
+        let got = loop {
+            // SAFETY: `file` is a valid open `O_DIRECT` fd, `stage` is a 4096B-aligned writable
+            // `AlignedBuf` with `stage.len() >= req_len`, and `off_i64` & `req_len` are 4096B-aligned.
+            let rc = unsafe { pread_fd(file.raw_fd(), stage.as_mut_ptr().cast::<c_void>(), req_len, off_i64) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(MemError::Os { op: "pread(read_bytes_odirect)", source: err });
+            }
+            break rc as usize;
+        };
+        if got == 0 {
+            return Err(MemError::InvalidArgument(format!(
+                "unexpected EOF reading `{}` at offset {off}/{file_len}",
+                path.display()
+            )));
+        }
+        let take = got.min(rem as usize);
+        out.extend_from_slice(&stage.as_slice()[..take]);
+        off += take as u64;
+    }
+    Ok(out)
+}
+
+fn read_bytes_odirect_impl(path: &Path, simulated_odirect_errno: Option<i32>) -> Result<Vec<u8>, MemError> {
+    let odirect_res = match simulated_odirect_errno {
+        Some(errno) => {
+            Err(MemError::Os { op: "open(simulated_odirect)", source: std::io::Error::from_raw_os_error(errno) })
+        }
+        None => read_bytes_odirect_inner(path),
+    };
+    match odirect_res {
+        Ok(bytes) => Ok(bytes),
+        Err(e) if is_odirect_unsupported(&e) => {
+            std::fs::read(path).map_err(|source| MemError::Os { op: "read(read_bytes_odirect_fallback)", source })
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Reads the entire contents of `path` via 4096B-aligned `O_DIRECT` chunks (zero Linux Page Cache
+/// pollution) using a single reusable `<= 16 MiB` [`AlignedBuf`].
+///
+/// If the filesystem rejects `O_DIRECT` open/read with `EINVAL` or `EOPNOTSUPP` (e.g. `tmpfs`),
+/// seamlessly falls back to `std::fs::read(path)`.
+pub fn read_bytes_odirect(path: &Path) -> Result<Vec<u8>, MemError> {
+    read_bytes_odirect_impl(path, None)
+}
+
+#[cfg(test)]
+pub(crate) fn write_bytes_odirect_atomic_with_simulated_errno(
+    path: &Path,
+    data: &[u8],
+    errno: i32,
+) -> Result<u64, MemError> {
+    write_bytes_odirect_atomic_impl(path, data, Some(errno))
+}
+
+#[cfg(test)]
+pub(crate) fn read_bytes_odirect_with_simulated_errno(path: &Path, errno: i32) -> Result<Vec<u8>, MemError> {
+    read_bytes_odirect_impl(path, Some(errno))
 }

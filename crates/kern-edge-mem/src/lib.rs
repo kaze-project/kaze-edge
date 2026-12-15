@@ -18,7 +18,7 @@ pub use arena::{
 };
 pub use cuda_driver::{
     CUcontext, CUdevice, CUdeviceptr, CUevent, CUfunction, CUgraph, CUgraphExec, CUgraphNode, CUmodule, CUresult,
-    CUstream, CudaContext, CudaDriver, CUDA_KERNEL_NODE_PARAMS, CUDA_MEMCPY2D, CUDA_SUCCESS,
+    CUstream, CudaContext, CudaContextGuard, CudaDriver, CUDA_KERNEL_NODE_PARAMS, CUDA_MEMCPY2D, CUDA_SUCCESS,
 };
 pub use kew::{
     canonical_manifest_sha256, pack_kew, pack_kew_from_memory, pack_kew_from_memory_with_context, pack_kew_selective,
@@ -30,15 +30,16 @@ pub use manager::{
 };
 pub use numa::{
     advise_hugepage, cached_numa_topology, detect_gpu_numa_node, detect_numa_topology, fadvise_dontneed, mbind_pages,
-    numa_node_physical_cores, numa_nodes_by_distance, parse_byte_size, parse_cpulist,
+    numa_node_physical_cores, numa_nodes_by_distance, parse_byte_size, parse_cpulist, parse_mem_available_bytes,
     parse_numa_distances_for_online_nodes, parse_pcie_link_speed_gen, physical_cores_from_cpus,
-    pin_current_thread_to_cpu, probe_cpu_isa, probe_host_ram, probe_pcie_link, probe_pcie_link_in_dir,
-    query_page_numa_node, read_exact_at, read_proc_mem_status, DynLib, HostRamInfo, NumaBindTarget, NumaTopology,
-    PcieLinkInfo, ProcMemStatus,
+    pin_current_thread_to_cpu, probe_cpu_isa, probe_host_ram, probe_mem_available_bytes, probe_pcie_link,
+    probe_pcie_link_in_dir, query_page_numa_node, read_exact_at, read_proc_mem_status, DynLib, HostRamInfo,
+    NumaBindTarget, NumaTopology, PcieLinkInfo, ProcMemStatus,
 };
 pub use nvme::{
-    restore_aligned_buf, restore_region_odirect, spill_aligned_buf, spill_region_odirect, AlignedBuf, DirectFile,
-    NvmeBacking, NvmeDirectEngine, NvmeGatherStats, SPILL_CHUNK_BYTES,
+    read_bytes_odirect, restore_aligned_buf, restore_region_odirect, spill_aligned_buf, spill_region_odirect,
+    write_bytes_odirect_atomic, AlignedBuf, DirectFile, NvmeBacking, NvmeDirectEngine, NvmeGatherStats,
+    SPILL_CHUNK_BYTES,
 };
 pub use safetensors::{CopyOp, SafetensorsIndex, TensorMeta};
 
@@ -1086,19 +1087,32 @@ mod tests {
         assert_eq!(&iout[16..24], &a[8..16]);
         assert_eq!(&iout[24..32], &b[8..16]);
 
-        // 3. Raw `u8` container concatenating U8 (16B) + F32 (8B) = 24B
-        let raw_spec: kern_edge_manifest::BufferSpec = serde_json::from_str(
+        // 3. `u8` buffer must NOT bypass dtype validation when binding a non-u8 (`F32`) tensor!
+        let mismatch_spec: kern_edge_manifest::BufferSpec = serde_json::from_str(
             r#"{
                 "arena": "ram_pool", "dtype": "u8", "shape": [24], "kind": "weight",
                 "bind": ["a", "s"]
             }"#,
         )
         .unwrap();
-        let rcopies = idx.plan_buffer_copies("raw_b", &raw_spec, 24).unwrap();
-        let mut rout = vec![0u8; 24];
-        idx.load_into_slice(&rcopies, &mut rout, 2).unwrap();
-        assert_eq!(&rout[0..16], &a[..]);
-        assert_eq!(&rout[16..24], &scale[..]);
+        let err = idx
+            .plan_buffer_copies("mismatch_u8", &mismatch_spec, 24)
+            .expect_err("u8 buffer must reject mismatched F32 tensor dtype");
+        assert!(err.to_string().contains("dtype mismatch"), "got: {err}");
+
+        // Same-dtype multi-tensor concat (`u8` + `u8` = 32B) succeeds cleanly.
+        let concat_spec: kern_edge_manifest::BufferSpec = serde_json::from_str(
+            r#"{
+                "arena": "ram_pool", "dtype": "u8", "shape": [32], "kind": "weight",
+                "bind": ["a", "b"]
+            }"#,
+        )
+        .unwrap();
+        let ccopies = idx.plan_buffer_copies("concat_u8", &concat_spec, 32).unwrap();
+        let mut cout = vec![0u8; 32];
+        idx.load_into_slice(&ccopies, &mut cout, 2).unwrap();
+        assert_eq!(&cout[0..16], &a[..]);
+        assert_eq!(&cout[16..32], &b[..]);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2949,7 +2963,11 @@ mod tests {
             MemConfig::default(),
             &BTreeMap::new(),
             Some(2 * 1024 * 1024),
-            AllocateOptions { pin_mode: PinMode::PinAfterFill, skip_source_buffers: true },
+            AllocateOptions {
+                pin_mode: PinMode::PinAfterFill,
+                skip_source_buffers: true,
+                uma_unified_budget_bytes: None,
+            },
         )
         .unwrap();
         assert!(mgr_skip.source_buffers_skipped());
@@ -3649,5 +3667,988 @@ mod tests {
         let active = mgr.state("gdn").unwrap().active_bytes;
         assert!(mgr.copy_state_slice_d2h("gdn", active - 2048, &mut got1).is_err());
         assert!(mgr.copy_state_slice_h2d("gdn", active - 2048, &slot1).is_err());
+    }
+
+    #[test]
+    fn cpu_sub_byte_safetensors_fp4_i4_u4_validation_and_slicing() {
+        let dir = spill_test_dir("sub_byte_st");
+
+        // Packed 4-bit tensors (2 elements per byte):
+        // - `w_fp4`: [4, 8] FP4_E2M1 -> 4 * 4 = 16 bytes
+        // - `w_i4`:  [4, 8] I4       -> 4 * 4 = 16 bytes
+        // - `w_u4`:  [8]    U4       -> 4 bytes (1D packed vector)
+        // - `w_odd`: [4, 7] FP4_E2M1 -> odd inner dim (invalid!)
+        // - `w_badlen`: [4, 8] I4 with 15 bytes instead of 16 (invalid!)
+        let fp4_data: Vec<u8> = (0u8..16).map(|i| 0x10 + i).collect();
+        let i4_data: Vec<u8> = (0u8..16).map(|i| 0x80 + i).collect();
+        let u4_data: Vec<u8> = vec![0xA1, 0xB2, 0xC3, 0xD4];
+        let odd_data: Vec<u8> = vec![0x55; 14];
+        let badlen_data: Vec<u8> = vec![0x77; 15];
+
+        write_safetensors_file(
+            &dir.join("quant.safetensors"),
+            &[
+                ("w_fp4", "FP4_E2M1", &[4, 8], &fp4_data),
+                ("w_fp4_b", "F4_E2M1", &[4, 8], &i4_data),
+                ("w_i4", "I4", &[4, 8], &i4_data),
+                ("w_u4", "UINT4", &[8], &u4_data),
+                ("w_odd", "FP4_E2M1", &[4, 7], &odd_data),
+                ("w_badlen", "INT4", &[4, 8], &badlen_data),
+            ],
+        );
+
+        let idx = SafetensorsIndex::open(&dir).expect("open sub-byte safetensors");
+
+        // 1. Whole-tensor FP4_E2M1, I4, and 1D U4 binds load exact packed bytes.
+        let fp4_spec: kern_edge_manifest::BufferSpec = serde_json::from_str(
+            r#"{ "arena": "vram", "dtype": "fp4e2m1", "shape": [4, 8], "kind": "weight", "bind": ["w_fp4"] }"#,
+        )
+        .unwrap();
+        let fp4_copies = idx.plan_buffer_copies("b_fp4", &fp4_spec, 16).unwrap();
+        let mut got_fp4 = vec![0u8; 16];
+        idx.load_into_slice(&fp4_copies, &mut got_fp4, 2).unwrap();
+        assert_eq!(got_fp4, fp4_data);
+
+        let u4_spec: kern_edge_manifest::BufferSpec = serde_json::from_str(
+            r#"{ "arena": "vram", "dtype": "u4", "shape": [8], "kind": "weight", "bind": [{ "tensor": "w_u4" }] }"#,
+        )
+        .unwrap();
+        let u4_copies = idx.plan_buffer_copies("b_u4", &u4_spec, 4).unwrap();
+        let mut got_u4 = vec![0u8; 4];
+        idx.load_into_slice(&u4_copies, &mut got_u4, 1).unwrap();
+        assert_eq!(got_u4, u4_data);
+
+        // 2. Even-aligned 2D sub-byte column slice rows=[1,3), cols=[2,6) -> 2 rows x 2 bytes/row = 4 bytes!
+        let slice_spec: kern_edge_manifest::BufferSpec = serde_json::from_str(
+            r#"{
+                "arena": "vram", "dtype": "fp4e2m1", "shape": [2, 4], "kind": "weight",
+                "bind": [{ "tensor": "w_fp4", "rows": [1, 3], "cols": [2, 6] }]
+            }"#,
+        )
+        .unwrap();
+        let sc = idx.plan_buffer_copies("b_slice", &slice_spec, 4).unwrap();
+        let mut got_slice = vec![0u8; 4];
+        idx.load_into_slice(&sc, &mut got_slice, 2).unwrap();
+        // Row 1 bytes [4..8] cols 2..6 -> bytes [5, 6]; Row 2 bytes [8..12] cols 2..6 -> bytes [9, 10]
+        assert_eq!(got_slice, vec![fp4_data[5], fp4_data[6], fp4_data[9], fp4_data[10]]);
+
+        // 3. Sub-byte row-block interleave (FP4_E2M1 + F4_E2M1 alias) -> 32 bytes.
+        let inter_spec: kern_edge_manifest::BufferSpec = serde_json::from_str(
+            r#"{
+                "arena": "vram", "dtype": "fp4e2m1", "shape": [8, 8], "kind": "weight",
+                "bind": [{ "tensor": "w_fp4", "interleave": { "with": "w_fp4_b", "rows": 2 } }]
+            }"#,
+        )
+        .unwrap();
+        let ic = idx.plan_buffer_copies("b_inter", &inter_spec, 32).unwrap();
+        let mut got_inter = vec![0u8; 32];
+        idx.load_into_slice(&ic, &mut got_inter, 2).unwrap();
+        assert_eq!(&got_inter[0..8], &fp4_data[0..8]);
+        assert_eq!(&got_inter[8..16], &i4_data[0..8]);
+        assert_eq!(&got_inter[16..24], &fp4_data[8..16]);
+        assert_eq!(&got_inter[24..32], &i4_data[8..16]);
+
+        // 4. Reject odd column slice boundaries on packed 4-bit tensors.
+        let odd_col_spec: kern_edge_manifest::BufferSpec = serde_json::from_str(
+            r#"{
+                "arena": "vram", "dtype": "fp4e2m1", "shape": [2, 4], "kind": "weight",
+                "bind": [{ "tensor": "w_fp4", "rows": [0, 2], "cols": [1, 5] }]
+            }"#,
+        )
+        .unwrap();
+        let err_col = idx.plan_buffer_copies("b_odd_col", &odd_col_spec, 4).expect_err("odd col slice must fail");
+        assert!(err_col.to_string().contains("aligned to 2"), "got: {err_col}");
+
+        // 5. Reject odd inner tensor dimension (`[4, 7]`).
+        let odd_dim_spec: kern_edge_manifest::BufferSpec = serde_json::from_str(
+            r#"{ "arena": "vram", "dtype": "fp4e2m1", "shape": [4, 8], "kind": "weight", "bind": ["w_odd"] }"#,
+        )
+        .unwrap();
+        let err_odd = idx.plan_buffer_copies("b_odd_dim", &odd_dim_spec, 14).expect_err("odd inner dim must fail");
+        assert!(err_odd.to_string().contains("multiple of 2"), "got: {err_odd}");
+
+        // 6. Reject wrong packed byte length (`15 != 16`).
+        let badlen_spec: kern_edge_manifest::BufferSpec = serde_json::from_str(
+            r#"{ "arena": "vram", "dtype": "i4", "shape": [4, 8], "kind": "weight", "bind": ["w_badlen"] }"#,
+        )
+        .unwrap();
+        let err_bl = idx.plan_buffer_copies("b_badlen", &badlen_spec, 16).expect_err("wrong byte_len must fail");
+        assert!(err_bl.to_string().contains("byte_len"), "got: {err_bl}");
+
+        // 7. Reject mismatched dtypes (`u8` buffer cannot bypass and bind `FP4_E2M1` or `I4`,
+        //    and `i4` cannot bind `u4` or `fp4e2m1`).
+        let u8_bypass_spec: kern_edge_manifest::BufferSpec = serde_json::from_str(
+            r#"{ "arena": "vram", "dtype": "u8", "shape": [16], "kind": "weight", "bind": ["w_fp4"] }"#,
+        )
+        .unwrap();
+        let err_u8 = idx.plan_buffer_copies("b_u8_bypass", &u8_bypass_spec, 16).expect_err("u8 bypass must fail");
+        assert!(err_u8.to_string().contains("dtype mismatch"), "got: {err_u8}");
+
+        let cross_4bit: kern_edge_manifest::BufferSpec = serde_json::from_str(
+            r#"{ "arena": "vram", "dtype": "i4", "shape": [4, 8], "kind": "weight", "bind": ["w_fp4"] }"#,
+        )
+        .unwrap();
+        let err_x = idx.plan_buffer_copies("b_cross4", &cross_4bit, 16).expect_err("i4 vs fp4 must fail");
+        assert!(err_x.to_string().contains("dtype mismatch"), "got: {err_x}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gpu_declarative_elastic_paged_and_per_seq_va_reservation() {
+        // Page size = 131072 * 16 = 2 MiB (exact VMM granularity):
+        //   min_pages = 1 (2 MiB), initial_pages = 2 (4 MiB), max_pages = 8 (16 MiB).
+        // PerSeq: bytes_per_seq = 1 MiB:
+        //   initial_seqs = 1 (2 slots = 2 MiB), max_seqs = 7 (8 slots = 8 MiB).
+        let manifest_json = r#"{
+          "schema_version": "edge-1",
+          "model": "declarative-vmm-test",
+          "vars": {
+            "S": { "max": 8, "role": "num_seqs" },
+            "T": { "max": 64, "role": "total_tokens" }
+          },
+          "arenas": {
+            "elastic": { "tier": "vram_vmm", "chunk_mib": 2, "min_mib": 2 }
+          },
+          "states": {
+            "kv": {
+              "arena": "elastic",
+              "kind": "paged_tokens",
+              "bytes_per_token": 131072,
+              "page_tokens": 16,
+              "min_pages": 1,
+              "initial_pages": 2,
+              "max_pages": 8
+            },
+            "gdn": {
+              "arena": "elastic",
+              "kind": "per_seq",
+              "bytes_per_seq": 1048576,
+              "initial_seqs": 1,
+              "max_seqs": 7
+            }
+          },
+          "buffers": {},
+          "modules": {
+            "m": { "target": "cubin", "source": "m.cubin", "sha256": "1111111111111111111111111111111111111111111111111111111111111111" }
+          },
+          "ops": {
+            "k": {
+              "params": ["inout state@elastic", "inout state@elastic"],
+              "impl": { "launches": [{ "module": "m", "entry": "k", "grid": ["S", "T", 1], "block": [32,1,1] }] }
+            }
+          },
+          "programs": {
+            "p": { "init": true, "calls": [{ "op": "k", "args": [{ "state": "kv" }, { "state": "gdn" }] }] }
+          }
+        }"#;
+        let m = Manifest::from_json_str(manifest_json).unwrap();
+        let verified = verify(&m, None).unwrap();
+        let mut mgr =
+            MemoryManager::allocate_on_gpu(test_gpu_index(), &verified, MemConfig::default(), &BTreeMap::new(), None)
+                .unwrap();
+
+        let kv0 = *mgr.state("kv").unwrap();
+        assert_eq!(kv0.active_bytes, 4 * 1024 * 1024, "initial_pages=2 -> 4 MiB active");
+        assert_eq!(kv0.reserved_bytes, 16 * 1024 * 1024, "max_pages=8 -> 16 MiB VA reserved");
+        assert_eq!(mgr.state_min_bytes("kv"), Some(2 * 1024 * 1024), "min_pages=1 -> 2 MiB min_bytes");
+
+        let gdn0 = *mgr.state("gdn").unwrap();
+        assert_eq!(gdn0.active_bytes, 2 * 1024 * 1024, "initial_seqs=1 (+null slot 0) -> 2 MiB active");
+        assert_eq!(gdn0.reserved_bytes, 8 * 1024 * 1024, "max_seqs=7 (+null slot 0) -> 8 MiB VA reserved");
+        assert_eq!(mgr.state_min_bytes("gdn"), Some(2 * 1024 * 1024));
+        assert_eq!(mgr.state_min_bytes("missing"), None);
+
+        // Grow KV up to 12 MiB (6 pages) and PerSeq up to 6 MiB while preserving `base_dev_ptr`.
+        let sentinel = vec![0x5Au8; 4096];
+        mgr.copy_state_slice_h2d("kv", 0, &sentinel).unwrap();
+        assert_eq!(mgr.set_state_active_bytes("kv", 12 * 1024 * 1024).unwrap(), 12 * 1024 * 1024);
+        let kv1 = *mgr.state("kv").unwrap();
+        assert_eq!(kv1.base_dev_ptr, kv0.base_dev_ptr, "kv base_dev_ptr must stay invariant on grow");
+        assert_eq!(kv1.active_bytes, 12 * 1024 * 1024);
+        let mut rb = vec![0u8; 4096];
+        mgr.copy_state_slice_d2h("kv", 0, &mut rb).unwrap();
+        assert_eq!(rb, sentinel);
+
+        // Write into newly grown page 5 (offset 10 MiB) and read back.
+        let page5_pat = vec![0xC3u8; 4096];
+        mgr.copy_state_slice_h2d("kv", 10 * 1024 * 1024, &page5_pat).unwrap();
+        mgr.copy_state_slice_d2h("kv", 10 * 1024 * 1024, &mut rb).unwrap();
+        assert_eq!(rb, page5_pat);
+
+        // Growing past reserved `max_pages` (18 MiB > 16 MiB) must fail closed!
+        assert!(mgr.set_state_active_bytes("kv", 18 * 1024 * 1024).is_err());
+
+        // Grow PerSeq to 6 MiB at invariant `base_dev_ptr` and reject > 8 MiB.
+        assert_eq!(mgr.set_state_active_bytes("gdn", 6 * 1024 * 1024).unwrap(), 6 * 1024 * 1024);
+        assert_eq!(mgr.state("gdn").unwrap().base_dev_ptr, gdn0.base_dev_ptr);
+        assert!(mgr.set_state_active_bytes("gdn", 10 * 1024 * 1024).is_err());
+    }
+
+    #[test]
+    fn gpu_reset_state_slot_and_discontiguous_page_transfers() {
+        let manifest_json = r#"{
+          "schema_version": "edge-1",
+          "model": "slot-and-pages-test",
+          "vars": { "S": { "max": 4, "role": "num_seqs" } },
+          "arenas": {
+            "vram":     { "tier": "vram_static" },
+            "vmm":      { "tier": "vram_vmm", "chunk_mib": 2, "min_mib": 2 },
+            "ram_pool": { "tier": "host_pinned", "numa": "gpu_local", "pin_strategy": "eager" }
+          },
+          "states": {
+            "gdn": {
+              "arena": "vram",
+              "kind": "per_seq",
+              "bytes_per_seq": 4096,
+              "initial_seqs": 3,
+              "max_seqs": 3,
+              "backing_arena": "ram_pool"
+            },
+            "kv": {
+              "arena": "vmm",
+              "kind": "paged_tokens",
+              "bytes_per_token": 256,
+              "page_tokens": 16,
+              "min_pages": 4,
+              "initial_pages": 8,
+              "max_pages": 16
+            }
+          },
+          "buffers": {},
+          "modules": {
+            "m": { "target": "cubin", "source": "m.cubin", "sha256": "1111111111111111111111111111111111111111111111111111111111111111" }
+          },
+          "ops": {
+            "k": {
+              "params": ["inout state@vram", "inout state@vmm"],
+              "impl": { "launches": [{ "module": "m", "entry": "k", "grid": ["S", 1, 1], "block": [32,1,1] }] }
+            }
+          },
+          "programs": {
+            "p": { "init": true, "calls": [{ "op": "k", "args": [{ "state": "gdn" }, { "state": "kv" }] }] }
+          }
+        }"#;
+        let m = Manifest::from_json_str(manifest_json).unwrap();
+        let verified = verify(&m, None).unwrap();
+        let mut mgr =
+            MemoryManager::allocate_on_gpu(test_gpu_index(), &verified, MemConfig::default(), &BTreeMap::new(), None)
+                .unwrap();
+
+        // 1. `reset_state_slot`: fill slots 1, 2, 3 on GPU and host backing, reset ONLY slot 2.
+        let slot1: Vec<u8> = (0..4096usize).map(|i| ((i * 7 + 1) & 0xFF) as u8).collect();
+        let slot2: Vec<u8> = (0..4096usize).map(|i| ((i * 11 + 2) & 0xFF) as u8).collect();
+        let slot3: Vec<u8> = (0..4096usize).map(|i| ((i * 13 + 3) & 0xFF) as u8).collect();
+        mgr.copy_state_slice_h2d("gdn", 4096, &slot1).unwrap();
+        mgr.copy_state_slice_h2d("gdn", 8192, &slot2).unwrap();
+        mgr.copy_state_slice_h2d("gdn", 12288, &slot3).unwrap();
+
+        let bhp = mgr.state("gdn").unwrap().backing_host_ptr.expect("gdn host backing");
+        // SAFETY: `gdn` host backing has 4 * 4096 = 16384 writable bytes owned by `mgr`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(slot1.as_ptr(), bhp.add(4096), 4096);
+            std::ptr::copy_nonoverlapping(slot2.as_ptr(), bhp.add(8192), 4096);
+            std::ptr::copy_nonoverlapping(slot3.as_ptr(), bhp.add(12288), 4096);
+        }
+
+        mgr.reset_state_slot("gdn", 2).unwrap();
+
+        let mut got1 = vec![0u8; 4096];
+        let mut got2 = vec![0xEEu8; 4096];
+        let mut got3 = vec![0u8; 4096];
+        mgr.copy_state_slice_d2h("gdn", 4096, &mut got1).unwrap();
+        mgr.copy_state_slice_d2h("gdn", 8192, &mut got2).unwrap();
+        mgr.copy_state_slice_d2h("gdn", 12288, &mut got3).unwrap();
+        assert_eq!(got1, slot1, "slot 1 GPU data must remain intact");
+        assert!(got2.iter().all(|&b| b == 0), "slot 2 GPU data must be zeroed");
+        assert_eq!(got3, slot3, "slot 3 GPU data must remain intact");
+
+        // Host backing must also have slot 2 zeroed while slots 1 & 3 stay intact.
+        // SAFETY: `bhp` owns 16384 live host backing bytes.
+        let host_slice = unsafe { std::slice::from_raw_parts(bhp, 16384) };
+        assert_eq!(&host_slice[4096..8192], &slot1[..], "slot 1 host backing intact");
+        assert!(host_slice[8192..12288].iter().all(|&b| b == 0), "slot 2 host backing zeroed");
+        assert_eq!(&host_slice[12288..16384], &slot3[..], "slot 3 host backing intact");
+
+        // Fail closed on OOB slot and on non-PerSeq state.
+        assert!(mgr.reset_state_slot("gdn", 4).is_err(), "OOB slot 4 must fail closed");
+        assert!(mgr.reset_state_slot("kv", 0).is_err(), "reset_state_slot on PagedTokens must fail closed");
+
+        // 2. `copy_state_pages_h2d` / `copy_state_pages_d2h` roundtrip on discontiguous pages `[3, 0, 2]`.
+        // page_bytes = 256 * 16 = 4096 B.
+        let p_a: Vec<u8> = (0..4096usize).map(|i| ((i * 5 + 11) & 0xFF) as u8).collect();
+        let p_b: Vec<u8> = (0..4096usize).map(|i| ((i * 9 + 29) & 0xFF) as u8).collect();
+        let p_c: Vec<u8> = (0..4096usize).map(|i| ((i * 17 + 43) & 0xFF) as u8).collect();
+        let p_untouched = vec![0x7Eu8; 4096];
+        // Pre-fill physical page 1 with sentinel to verify `[3, 0, 2]` never touches page 1.
+        mgr.copy_state_slice_h2d("kv", 4096, &p_untouched).unwrap();
+
+        let mut packed_in = Vec::with_capacity(3 * 4096);
+        packed_in.extend_from_slice(&p_a);
+        packed_in.extend_from_slice(&p_b);
+        packed_in.extend_from_slice(&p_c);
+        mgr.copy_state_pages_h2d("kv", &[3, 0, 2], &packed_in).unwrap();
+
+        // Verify direct physical layout on GPU matches exact target page IDs!
+        let mut phys = vec![0u8; 4096];
+        mgr.copy_state_slice_d2h("kv", 3 * 4096, &mut phys).unwrap();
+        assert_eq!(phys, p_a);
+        mgr.copy_state_slice_d2h("kv", 0, &mut phys).unwrap();
+        assert_eq!(phys, p_b);
+        mgr.copy_state_slice_d2h("kv", 2 * 4096, &mut phys).unwrap();
+        assert_eq!(phys, p_c);
+        mgr.copy_state_slice_d2h("kv", 4096, &mut phys).unwrap();
+        assert_eq!(phys, p_untouched, "untouched physical page 1 must stay intact");
+
+        // Roundtrip readback via `copy_state_pages_d2h(&[3, 0, 2])` and coalesced contiguous `&[0, 1, 2, 3]`.
+        let mut packed_out = vec![0u8; 3 * 4096];
+        mgr.copy_state_pages_d2h("kv", &[3, 0, 2], &mut packed_out).unwrap();
+        assert_eq!(packed_out, packed_in);
+
+        let mut contig_out = vec![0u8; 4 * 4096];
+        mgr.copy_state_pages_d2h("kv", &[0, 1, 2, 3], &mut contig_out).unwrap();
+        assert_eq!(&contig_out[0..4096], &p_b[..]);
+        assert_eq!(&contig_out[4096..8192], &p_untouched[..]);
+        assert_eq!(&contig_out[8192..12288], &p_c[..]);
+        assert_eq!(&contig_out[12288..16384], &p_a[..]);
+
+        // Empty page list succeeds cleanly; OOB page ID, wrong length, and wrong state kind fail closed.
+        mgr.copy_state_pages_d2h("kv", &[], &mut []).unwrap();
+        mgr.copy_state_pages_h2d("kv", &[], &[]).unwrap();
+        let active_pages = (mgr.state("kv").unwrap().active_bytes / 4096) as u32;
+        assert!(mgr.copy_state_pages_d2h("kv", &[active_pages], &mut phys).is_err());
+        assert!(mgr.copy_state_pages_h2d("kv", &[active_pages], &p_a).is_err());
+        let mut bad_len = vec![0u8; 4095];
+        assert!(mgr.copy_state_pages_d2h("kv", &[0], &mut bad_len).is_err());
+        assert!(mgr.copy_state_pages_h2d("kv", &[0], &bad_len).is_err());
+        assert!(mgr.copy_state_pages_d2h("gdn", &[0], &mut phys).is_err());
+        assert!(mgr.copy_state_pages_h2d("gdn", &[0], &p_a).is_err());
+    }
+
+    #[test]
+    fn gpu_uma_unified_budget_prevents_double_count_and_folds_vram_static() {
+        let dir = spill_test_dir("uma_unified_and_fold");
+        let st_dir = dir.join("st");
+        let kew_dir = dir.join("kew");
+        fs::create_dir_all(&st_dir).unwrap();
+
+        // 4 MiB UMA-folded `vram_static` weight + 24 MiB unfaulted `Pin-After-Fill` host weight!
+        let vram_w: Vec<u8> = (0..(4 * 1024 * 1024usize)).map(|i| ((i * 13 + 7) & 0xFF) as u8).collect();
+        let host_w: Vec<u8> = (0..(24 * 1024 * 1024usize)).map(|i| ((i * 29 + 3) & 0xFF) as u8).collect();
+        write_safetensors_file(
+            &st_dir.join("model.safetensors"),
+            &[("v.w", "U8", &[4 * 1024 * 1024], &vram_w), ("h.w", "U8", &[24 * 1024 * 1024], &host_w)],
+        );
+
+        let manifest_json = r#"{
+          "schema_version": "edge-1",
+          "model": "uma-test",
+          "arenas": {
+            "vram":     { "tier": "vram_static", "uma_fold": true },
+            "elastic":  { "tier": "vram_vmm", "chunk_mib": 2, "min_mib": 2 },
+            "ram_pool": { "tier": "host_pinned", "numa": "gpu_local", "pin_strategy": "pin_after_fill", "respect_ram_budget": true },
+            "mailbox":  { "tier": "host_mapped", "numa": "gpu_local", "coherent": true }
+          },
+          "states": {
+            "expert_cache": {
+              "arena": "elastic",
+              "kind": "byte_pool",
+              "min_bytes": 2097152,
+              "max_bytes": 67108864,
+              "shrink_tail_first": true
+            }
+          },
+          "buffers": {
+            "w.vram":   { "arena": "vram",     "dtype": "u8",  "shape": [4194304],  "kind": "weight", "bind": ["v.w"] },
+            "w.host":   { "arena": "ram_pool", "dtype": "u8",  "shape": [25165824], "kind": "weight", "bind": ["h.w"] },
+            "mb.ready": { "arena": "mailbox",  "dtype": "u64", "shape": [1], "align": 64, "reset_before_exec": 0, "kind": "workspace" }
+          },
+          "modules": {
+            "m": { "target": "cubin", "source": "m.cubin", "sha256": "1111111111111111111111111111111111111111111111111111111111111111" }
+          },
+          "ops": {
+            "k": {
+              "params": ["in buffer<u8>@vram", "in buffer<u8>@ram_pool", "out buffer<u64>@mailbox", "inout state@elastic"],
+              "impl": { "launches": [{ "module": "m", "entry": "k", "grid": [1,1,1], "block": [32,1,1] }] }
+            }
+          },
+          "programs": {
+            "p": { "init": true, "calls": [{ "op": "k", "args": [
+              { "buf": "w.vram" }, { "buf": "w.host" }, { "buf": "mb.ready" }, { "state": "expert_cache" }
+            ]}] }
+          }
+        }"#;
+        let m = Manifest::from_json_str(manifest_json).unwrap();
+        let verified = verify(&m, None).unwrap();
+        let gpu = test_gpu_index();
+
+        // 1. Unified UMA budget = 36 MiB:
+        //    vram_static (4 MiB) + unfaulted Pin-After-Fill host_pinned (24 MiB) + host_mapped (4 KiB)
+        //    = 28 MiB + 4 KiB => remaining unified budget = 8 MiB - 4 KiB => expert_cache capped at 6 MiB!
+        //    (Without unified UMA accounting, Pass B would auto-size expert_cache to 64 MiB!)
+        let uma_budget = 36 * 1024 * 1024u64;
+        let uma_opts = AllocateOptions {
+            pin_mode: PinMode::PinAfterFill,
+            skip_source_buffers: false,
+            uma_unified_budget_bytes: Some(uma_budget),
+        };
+        let mut mgr = MemoryManager::allocate_with_options(
+            gpu,
+            &verified,
+            MemConfig::default(),
+            &BTreeMap::new(),
+            None,
+            uma_opts,
+        )
+        .expect("UMA allocate succeeds within 36 MiB unified budget");
+        assert!(mgr.is_uma_mode());
+        assert_eq!(mgr.uma_unified_budget_bytes(), Some(uma_budget));
+
+        let ec_active = mgr.state("expert_cache").unwrap().active_bytes;
+        assert_eq!(
+            ec_active,
+            6 * 1024 * 1024,
+            "expert_cache must be capped at 6 MiB by unified UMA ledger (never double-counting 24 MiB unfaulted Pin-After-Fill RAM)"
+        );
+        assert!(
+            mgr.uma_unified_used_bytes() <= uma_budget,
+            "unified used {} must stay <= budget {uma_budget}",
+            mgr.uma_unified_used_bytes()
+        );
+        // Growing expert_cache past the unified UMA budget must fail closed!
+        assert!(matches!(
+            mgr.set_state_active_bytes("expert_cache", 10 * 1024 * 1024),
+            Err(MemError::RamBudgetExceeded { .. })
+        ));
+
+        // 2. UMA Arena Folding (`uma_fold: true` on `VramStatic`): exposes BOTH `host_ptr` and `dev_ptr`!
+        let wv_addr = *mgr.buffer("w.vram").unwrap();
+        assert!(wv_addr.host_ptr.is_some(), "UMA-folded VramStatic must expose host_ptr");
+        assert_ne!(wv_addr.dev_ptr, 0, "UMA-folded VramStatic must expose CUdeviceptr");
+        assert_eq!(mgr.buffer_device("w.vram"), Some(0));
+
+        // Loading `.safetensors` writes directly into physical UMA pages with 0 H2D bounce copies!
+        let stats = mgr.load_weights(&verified, &st_dir).unwrap();
+        assert_eq!(stats.h2d_ms, 0, "UMA-folded weight load must perform 0 H2D bounce copies");
+        assert_eq!(stats.vram_bytes_loaded, 4 * 1024 * 1024);
+
+        // Verify GPU can D2D-read directly from the UMA-folded `dev_ptr` and see bit-exact weights!
+        let probe_vram = VramBuffer::alloc(Arc::clone(mgr.cuda_ctx()), 4096).unwrap();
+        let drv = mgr.cuda_ctx().driver();
+        drv.check(
+            // SAFETY: `probe_vram` and UMA-folded `wv_addr.dev_ptr` each cover >= 4096 valid device-accessible bytes.
+            unsafe { (drv.cuMemcpyDtoD_v2)(probe_vram.dev_ptr(), wv_addr.dev_ptr, 4096) },
+            "cuMemcpyDtoD_v2(uma_folded_to_vram)",
+        )
+        .unwrap();
+        let mut gpu_got = vec![0u8; 4096];
+        probe_vram.copy_to_host(0, &mut gpu_got).unwrap();
+        assert_eq!(&gpu_got[..], &vram_w[..4096]);
+
+        // Also verify `.kew` load into UMA-folded `VramStatic` succeeds with 0 H2D copies!
+        pack_kew(&verified, None, &st_dir, &kew_dir, DEFAULT_MAX_SHARD_BYTES).unwrap();
+        let mut mgr_kew = MemoryManager::allocate_with_options(
+            gpu,
+            &verified,
+            MemConfig::default(),
+            &BTreeMap::new(),
+            None,
+            uma_opts,
+        )
+        .unwrap();
+        let kstats = mgr_kew.load_weights(&verified, &kew_dir).unwrap();
+        assert_eq!(kstats.h2d_ms, 0);
+        let mut host_got = vec![0u8; 4096];
+        mgr_kew.copy_range_from_buffer("w.vram", 0, &mut host_got).unwrap();
+        assert_eq!(&host_got[..], &vram_w[..4096]);
+
+        // 3. Unified UMA budget too small to satisfy `expert_cache.min_bytes` fails closed!
+        let too_tight = AllocateOptions {
+            pin_mode: PinMode::PinAfterFill,
+            skip_source_buffers: false,
+            uma_unified_budget_bytes: Some(29 * 1024 * 1024), // 28 MiB + 4 KiB used, < 2 MiB min_bytes left
+        };
+        let err = MemoryManager::allocate_with_options(
+            gpu,
+            &verified,
+            MemConfig::default(),
+            &BTreeMap::new(),
+            None,
+            too_tight,
+        )
+        .err()
+        .expect("UMA budget unable to satisfy min_bytes must fail closed");
+        assert!(matches!(err, MemError::RamBudgetExceeded { .. }), "got: {err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gpu_multi_gpu_device_validation_context_info_and_mem_available() {
+        // 1. `parse_mem_available_bytes` + live `probe_mem_available_bytes`
+        assert_eq!(
+            parse_mem_available_bytes("MemTotal:       32768 kB\nMemAvailable:   12345 kB\n"),
+            Some(12345 * 1024)
+        );
+        assert_eq!(parse_mem_available_bytes("MemTotal: 32768 kB\n"), None);
+        let avail = probe_mem_available_bytes().expect("Linux /proc/meminfo must expose MemAvailable");
+        assert!(avail > 0);
+
+        // 2. CudaDriver / CudaContext device attributes, arch_sm, is_integrated, P2P queries & RAII guard
+        let drv = CudaDriver::load().expect("load libcuda");
+        let dev_count = drv.device_count().expect("query device count");
+        assert!(dev_count >= 1);
+
+        let ctx = CudaContext::new(test_gpu_index()).expect("open CUDA test device");
+        let (cc_maj, cc_min) = ctx.compute_capability();
+        assert!(cc_maj >= 5, "expected real compute capability major >= 5, got {cc_maj}.{cc_min}");
+        assert_eq!(ctx.arch_sm(), format!("sm_{cc_maj}{cc_min}"));
+        let _integrated: bool = ctx.is_integrated();
+        ctx.set_current().unwrap();
+        {
+            let _guard = ctx.make_current_guard().unwrap();
+        }
+        // Self-device P2P: `enable_peer_access(ctx, ctx)` is idempotent Ok(true); invalid ordinal fails closed.
+        assert!(drv.enable_peer_access(&ctx, &ctx).unwrap());
+        assert!(drv.can_access_peer(ctx.device_ordinal(), dev_count + 16).is_err());
+
+        // 3. Manifest requesting `device >= device_count` must fail closed with MemError!
+        let bad_dev = dev_count;
+        let bad_mgpu_json = format!(
+            r#"{{
+              "schema_version": "edge-1",
+              "model": "mgpu-oob-test",
+              "arenas": {{
+                "vram0": {{ "tier": "vram_static", "device": 0 }},
+                "vram_bad": {{ "tier": "vram_static", "device": {bad_dev} }}
+              }},
+              "buffers": {{
+                "x0": {{ "arena": "vram0",    "dtype": "f32", "shape": [16], "kind": "input" }},
+                "x1": {{ "arena": "vram_bad", "dtype": "f32", "shape": [16], "kind": "output" }}
+              }},
+              "modules": {{}},
+              "ops": {{
+                "xfer": {{
+                  "params": ["in buffer<f32>@vram0", "out buffer<f32>@vram_bad", "u64"],
+                  "impl": {{ "launches": [{{ "entry": "extern:peer_copy" }}] }}
+                }}
+              }},
+              "programs": {{
+                "p": {{ "init": true, "calls": [{{ "op": "xfer", "args": [{{ "buf": "x0" }}, {{ "buf": "x1" }}, {{ "u64": 64 }}] }}] }}
+              }}
+            }}"#
+        );
+        let m_bad = Manifest::from_json_str(&bad_mgpu_json).unwrap();
+        let v_bad = verify(&m_bad, None).unwrap();
+        let err =
+            MemoryManager::allocate_on_gpu(test_gpu_index(), &v_bad, MemConfig::default(), &BTreeMap::new(), None)
+                .err()
+                .expect("manifest requesting unavailable CUDA device must fail closed");
+        assert!(err.to_string().contains("CUDA device"), "got: {err}");
+
+        // 4. Valid single-GPU manifest exposes `device_context(0)`, `buffer_device`, `state_device`.
+        let ok_json = r#"{
+          "schema_version": "edge-1",
+          "model": "device-accessor-test",
+          "arenas": {
+            "vram0": { "tier": "vram_static", "device": 0 },
+            "vmm0":  { "tier": "vram_vmm", "chunk_mib": 2, "min_mib": 2, "device": 0 },
+            "ram":   { "tier": "host_pinned", "numa": "gpu_local", "pin_strategy": "eager" }
+          },
+          "states": {
+            "st0": { "arena": "vmm0", "kind": "per_seq", "bytes_per_seq": 4096 }
+          },
+          "buffers": {
+            "b_gpu": { "arena": "vram0", "dtype": "f32", "shape": [16], "kind": "workspace" },
+            "b_ram": { "arena": "ram",   "dtype": "f32", "shape": [16], "kind": "workspace" }
+          },
+          "modules": {
+            "m": { "target": "cubin", "source": "m.cubin", "sha256": "1111111111111111111111111111111111111111111111111111111111111111" }
+          },
+          "ops": {
+            "k": {
+              "params": ["inout buffer<f32>@vram0", "in buffer<f32>@ram", "inout state@vmm0"],
+              "impl": { "launches": [{ "module": "m", "entry": "k", "grid": [1,1,1], "block": [32,1,1] }] }
+            }
+          },
+          "programs": {
+            "p": { "init": true, "calls": [{ "op": "k", "args": [{ "buf": "b_gpu" }, { "buf": "b_ram" }, { "state": "st0" }] }] }
+          }
+        }"#;
+        let m_ok = Manifest::from_json_str(ok_json).unwrap();
+        let v_ok = verify(&m_ok, None).unwrap();
+        let mgr = MemoryManager::allocate_on_gpu(test_gpu_index(), &v_ok, MemConfig::default(), &BTreeMap::new(), None)
+            .unwrap();
+        assert!(mgr.device_context(0).is_some());
+        assert!(mgr.device_context(1).is_none());
+        assert_eq!(mgr.buffer_device("b_gpu"), Some(0));
+        assert_eq!(mgr.buffer_device("b_ram"), None);
+        assert_eq!(mgr.state_device("st0"), Some(0));
+        assert_eq!(mgr.state_device("missing"), None);
+
+        // Exercise `peer_copy_async` on live device 0 allocations and fail-closed on missing device 1.
+        let src_v = VramBuffer::alloc_zeroed(Arc::clone(mgr.cuda_ctx()), 256).unwrap();
+        let dst_v = VramBuffer::alloc_zeroed(Arc::clone(mgr.cuda_ctx()), 256).unwrap();
+        let pat: Vec<u8> = (0..256usize).map(|i| ((i * 37 + 5) & 0xFF) as u8).collect();
+        src_v.copy_from_host(0, &pat).unwrap();
+        // SAFETY: `src_v` and `dst_v` are valid 256-byte allocations on device 0; stream 0 is valid.
+        unsafe {
+            mgr.peer_copy_async(0, dst_v.dev_ptr(), 0, src_v.dev_ptr(), 256, std::ptr::null_mut()).unwrap();
+            assert!(
+                mgr.peer_copy_async(1, dst_v.dev_ptr(), 0, src_v.dev_ptr(), 256, std::ptr::null_mut()).is_err(),
+                "peer_copy_async to unprovisioned device 1 must fail closed"
+            );
+        }
+        mgr.cuda_ctx().synchronize().unwrap();
+        let mut rb = vec![0u8; 256];
+        dst_v.copy_to_host(0, &mut rb).unwrap();
+        assert_eq!(rb, pat);
+    }
+
+    #[test]
+    fn gpu_sub_byte_fp4_i4_u4_load_and_kew_roundtrip() {
+        let dir = spill_test_dir("gpu_sub_byte_e2e");
+        let st_dir = dir.join("st");
+        let kew_dir = dir.join("kew");
+        fs::create_dir_all(&st_dir).unwrap();
+
+        // [16, 32] FP4_E2M1 -> 256B, [16, 32] I4 -> 256B, [64] U4 -> 32B
+        let fp4_w: Vec<u8> = (0..256usize).map(|i| ((i * 19 + 3) & 0xFF) as u8).collect();
+        let i4_w: Vec<u8> = (0..256usize).map(|i| ((i * 23 + 11) & 0xFF) as u8).collect();
+        let u4_w: Vec<u8> = (0..32usize).map(|i| ((i * 7 + 5) & 0xFF) as u8).collect();
+        write_safetensors_file(
+            &st_dir.join("model.safetensors"),
+            &[("w.fp4", "FP4_E2M1", &[16, 32], &fp4_w), ("w.i4", "I4", &[16, 32], &i4_w), ("w.u4", "U4", &[64], &u4_w)],
+        );
+
+        let manifest_json = r#"{
+          "schema_version": "edge-1",
+          "model": "sub-byte-gpu-test",
+          "arenas": {
+            "vram":     { "tier": "vram_static" },
+            "ram_pool": { "tier": "host_pinned", "numa": "gpu_local", "pin_strategy": "pin_after_fill" }
+          },
+          "buffers": {
+            "b.fp4": { "arena": "vram",     "dtype": "fp4e2m1", "shape": [16, 32], "kind": "weight", "bind": ["w.fp4"] },
+            "b.i4":  { "arena": "ram_pool", "dtype": "i4",      "shape": [16, 32], "kind": "weight", "bind": ["w.i4"] },
+            "b.u4":  { "arena": "vram",     "dtype": "u4",      "shape": [64],     "kind": "weight", "bind": ["w.u4"] }
+          },
+          "modules": {
+            "m": { "target": "cubin", "source": "m.cubin", "sha256": "1111111111111111111111111111111111111111111111111111111111111111" }
+          },
+          "ops": {
+            "k": {
+              "params": ["in buffer<fp4e2m1>@vram", "in buffer<i4>@ram_pool", "in buffer<u4>@vram"],
+              "impl": { "launches": [{ "module": "m", "entry": "k", "grid": [1,1,1], "block": [32,1,1] }] }
+            }
+          },
+          "programs": {
+            "p": { "init": true, "calls": [{ "op": "k", "args": [{ "buf": "b.fp4" }, { "buf": "b.i4" }, { "buf": "b.u4" }] }] }
+          }
+        }"#;
+        let m = Manifest::from_json_str(manifest_json).unwrap();
+        let verified = verify(&m, None).unwrap();
+        let gpu = test_gpu_index();
+
+        let mut mgr =
+            MemoryManager::allocate_on_gpu(gpu, &verified, MemConfig::default(), &BTreeMap::new(), None).unwrap();
+        assert_eq!(mgr.buffer("b.fp4").unwrap().bytes, 256);
+        assert_eq!(mgr.buffer("b.i4").unwrap().bytes, 256);
+        assert_eq!(mgr.buffer("b.u4").unwrap().bytes, 32);
+
+        mgr.load_weights(&verified, &st_dir).unwrap();
+        let mut got_fp4 = vec![0u8; 256];
+        let mut got_i4 = vec![0u8; 256];
+        let mut got_u4 = vec![0u8; 32];
+        mgr.copy_from_buffer("b.fp4", &mut got_fp4).unwrap();
+        mgr.copy_from_buffer("b.i4", &mut got_i4).unwrap();
+        mgr.copy_from_buffer("b.u4", &mut got_u4).unwrap();
+        assert_eq!(got_fp4, fp4_w);
+        assert_eq!(got_i4, i4_w);
+        assert_eq!(got_u4, u4_w);
+
+        // Pack into `.kew`, verify artifacts, and reload bit-exact!
+        pack_kew(&verified, None, &st_dir, &kew_dir, DEFAULT_MAX_SHARD_BYTES).unwrap();
+        verify_artifacts(&verified, None, Some(&kew_dir)).unwrap();
+        let mut mgr_kew =
+            MemoryManager::allocate_on_gpu(gpu, &verified, MemConfig::default(), &BTreeMap::new(), None).unwrap();
+        mgr_kew.load_weights(&verified, &kew_dir).unwrap();
+        got_fp4.fill(0);
+        got_i4.fill(0);
+        got_u4.fill(0);
+        mgr_kew.copy_from_buffer("b.fp4", &mut got_fp4).unwrap();
+        mgr_kew.copy_from_buffer("b.i4", &mut got_i4).unwrap();
+        mgr_kew.copy_from_buffer("b.u4", &mut got_u4).unwrap();
+        assert_eq!(got_fp4, fp4_w);
+        assert_eq!(got_i4, i4_w);
+        assert_eq!(got_u4, u4_w);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nvme_odirect_atomic_write_and_read_roundtrip_fallback_and_cleanup() {
+        let dir = spill_test_dir("odirect_atomic");
+        let tmpfs_dir = std::env::temp_dir().join(format!(
+            "kern-edge-odirect-tmpfs-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&tmpfs_dir);
+        fs::create_dir_all(&tmpfs_dir).expect("create tmpfs test dir");
+
+        let make_payload = |len: usize, seed: u8| -> Vec<u8> {
+            (0..len).map(|i| ((i.wrapping_mul(31).wrapping_add(seed as usize) ^ (i >> 9)) & 0xFF) as u8).collect()
+        };
+
+        // 1. Roundtrip across unaligned lengths + multi-chunk > 16 MiB on primary test dir
+        //    (including auto-creating missing nested parent directories).
+        let nested_path = dir.join("nested").join("session.spill");
+        for &(len, seed) in
+            &[(0usize, 1u8), (13, 2), (4096, 3), (4097, 4), (5 * 1024 * 1024 + 17, 5), (17 * 1024 * 1024 + 31, 6)]
+        {
+            let payload = make_payload(len, seed);
+            let written = write_bytes_odirect_atomic(&nested_path, &payload).expect("write_bytes_odirect_atomic");
+            assert_eq!(written, len as u64, "written length mismatch for {len} B");
+            assert_eq!(
+                fs::metadata(&nested_path).expect("metadata").len(),
+                len as u64,
+                "on-disk file size must match exact unaligned length {len} B"
+            );
+            let got = read_bytes_odirect(&nested_path).expect("read_bytes_odirect");
+            assert_eq!(got, payload, "O_DIRECT roundtrip mismatch for {len} B");
+            let got_std = fs::read(&nested_path).expect("std::fs::read cross-check");
+            assert_eq!(got_std, payload, "std::fs::read cross-check mismatch for {len} B");
+        }
+
+        // 2. Atomic overwrite shrinking from 5 MiB + 17 B -> 13 B -> 0 B -> 4097 B.
+        let ov_path = dir.join("overwrite.spill");
+        for &(len, seed) in &[(5 * 1024 * 1024 + 17, 11u8), (13, 12), (0, 13), (4097, 14)] {
+            let payload = make_payload(len, seed);
+            let written = write_bytes_odirect_atomic(&ov_path, &payload).expect("atomic overwrite");
+            assert_eq!(written, len as u64);
+            assert_eq!(fs::metadata(&ov_path).unwrap().len(), len as u64);
+            assert_eq!(read_bytes_odirect(&ov_path).unwrap(), payload);
+        }
+
+        // 3. tmpfs directory roundtrip + deterministic EINVAL (22) & EOPNOTSUPP (95) fallback tests.
+        let tmpfs_path = tmpfs_dir.join("tmpfs_session.spill");
+        for &(len, seed) in &[(0usize, 21u8), (13, 22), (4097, 23), (5 * 1024 * 1024 + 17, 24)] {
+            let payload = make_payload(len, seed);
+            assert_eq!(write_bytes_odirect_atomic(&tmpfs_path, &payload).unwrap(), len as u64);
+            assert_eq!(read_bytes_odirect(&tmpfs_path).unwrap(), payload);
+
+            for sim_errno in [22i32, 95i32] {
+                let fb_path = tmpfs_dir.join(format!("fallback_{sim_errno}_{len}.spill"));
+                assert_eq!(
+                    nvme::write_bytes_odirect_atomic_with_simulated_errno(&fb_path, &payload, sim_errno).unwrap(),
+                    len as u64
+                );
+                assert_eq!(fs::metadata(&fb_path).unwrap().len(), len as u64);
+                let got_fb = nvme::read_bytes_odirect_with_simulated_errno(&fb_path, sim_errno).unwrap();
+                assert_eq!(got_fb, payload, "fallback errno {sim_errno} mismatch for {len} B");
+                let got_direct = read_bytes_odirect(&fb_path).unwrap();
+                assert_eq!(got_direct, payload);
+            }
+        }
+
+        // 4. Error cleanup: rename failure onto an existing directory must leave 0 leaked `.tmp` files!
+        let err_dir = dir.join("err_cleanup");
+        let target_is_dir = err_dir.join("existing_dir.spill");
+        fs::create_dir_all(&target_is_dir).expect("create target dir");
+        let err = write_bytes_odirect_atomic(&target_is_dir, &make_payload(4097, 33))
+            .expect_err("rename over directory must fail");
+        assert!(matches!(err, MemError::Os { .. }), "unexpected err: {err}");
+        let entries: Vec<String> =
+            fs::read_dir(&err_dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(entries, vec!["existing_dir.spill".to_string()], "0 leaked .tmp files allowed, found: {entries:?}");
+
+        // Non-fallback errno (EACCES = 13) must propagate rather than silently falling back, with 0 leaks.
+        let eacces_path = err_dir.join("eacces.spill");
+        assert!(nvme::write_bytes_odirect_atomic_with_simulated_errno(&eacces_path, b"abc", 13).is_err());
+        assert!(nvme::read_bytes_odirect_with_simulated_errno(&eacces_path, 13).is_err());
+        assert!(read_bytes_odirect(&err_dir.join("missing.spill")).is_err());
+        let entries_after: Vec<String> =
+            fs::read_dir(&err_dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(entries_after, vec!["existing_dir.spill".to_string()]);
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&tmpfs_dir);
+    }
+
+    #[test]
+    fn gpu_copy_state_d2d_pages_slices_host_backing_and_fail_closed() {
+        let manifest_json = r#"{
+          "schema_version": "edge-1",
+          "model": "d2d-state-copy-test",
+          "arenas": {
+            "vram":     { "tier": "vram_static" },
+            "elastic":  { "tier": "vram_vmm", "chunk_mib": 2, "min_mib": 0 },
+            "ram_back": { "tier": "host_pinned", "numa": "gpu_local", "pin_strategy": "eager" }
+          },
+          "states": {
+            "kv": {
+              "arena": "elastic",
+              "kind": "paged_tokens",
+              "bytes_per_token": 64,
+              "page_tokens": 16,
+              "min_pages": 0,
+              "initial_pages": 8,
+              "max_pages": 16,
+              "backing_arena": "ram_back",
+              "backing_pages": 16
+            },
+            "rec": {
+              "arena": "vram",
+              "kind": "per_seq",
+              "bytes_per_seq": 4096,
+              "initial_seqs": 4,
+              "max_seqs": 4,
+              "backing_arena": "ram_back"
+            }
+          },
+          "buffers": {
+            "dummy": { "arena": "vram", "dtype": "u32", "shape": [1], "kind": "output" }
+          },
+          "modules": {
+            "m": { "target": "cubin", "source": "m.cubin", "sha256": "1111111111111111111111111111111111111111111111111111111111111111" }
+          },
+          "ops": {
+            "k": {
+              "params": ["inout state@elastic", "inout state@vram", "out buffer<u32>@vram"],
+              "impl": { "launches": [{ "module": "m", "entry": "k", "grid": [1,1,1], "block": [32,1,1] }] }
+            }
+          },
+          "programs": {
+            "p": { "init": true, "calls": [{ "op": "k", "args": [{ "state": "kv" }, { "state": "rec" }, { "buf": "dummy" }] }] }
+          }
+        }"#;
+        let m = Manifest::from_json_str(manifest_json).unwrap();
+        let verified = verify(&m, None).unwrap();
+        let mut mgr =
+            MemoryManager::allocate_on_gpu(test_gpu_index(), &verified, MemConfig::default(), &BTreeMap::new(), None)
+                .expect("allocate d2d state test");
+
+        // 1. Seed `kv` pages 0..8 (1024 B/page) in both GPU VRAM and host backing.
+        let page_bytes = 1024usize;
+        let kv_region = *mgr.state("kv").expect("kv state");
+        let mut kv_seed = vec![0u8; 8 * page_bytes];
+        for p in 0..8usize {
+            let val = (0x10 + p as u8) ^ 0xA0;
+            kv_seed[p * page_bytes..(p + 1) * page_bytes].fill(val);
+            kv_seed[p * page_bytes] = p as u8;
+            kv_seed[(p + 1) * page_bytes - 1] = 0xF0 + p as u8;
+        }
+        mgr.copy_state_pages_h2d("kv", &[0, 1, 2, 3, 4, 5, 6, 7], &kv_seed).unwrap();
+        assert!(kv_region.backing_bytes >= (8 * page_bytes) as u64);
+        let kv_hptr = kv_region.backing_host_ptr.expect("kv host backing");
+        // SAFETY: `kv_hptr` owns `kv_region.backing_bytes >= kv_seed.len()` writable host bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(kv_seed.as_ptr(), kv_hptr, kv_seed.len());
+        }
+
+        // Empty move & self-move are clean no-ops.
+        mgr.copy_state_pages_d2d("kv", &[]).unwrap();
+        mgr.copy_state_pages_d2d("kv", &[(3, 3)]).unwrap();
+
+        // Sequential chain + non-contiguous moves: 5 -> 2, then 6 -> 5, plus 1 -> 7 and no-op (3, 3).
+        mgr.copy_state_pages_d2d("kv", &[(5, 2), (6, 5), (1, 7), (3, 3)]).unwrap();
+
+        let mut kv_after = vec![0u8; 8 * page_bytes];
+        mgr.copy_state_pages_d2h("kv", &[0, 1, 2, 3, 4, 5, 6, 7], &mut kv_after).unwrap();
+        fn slice_at(buf: &[u8], idx: usize, stride: usize) -> &[u8] {
+            &buf[idx * stride..(idx + 1) * stride]
+        }
+        assert_eq!(slice_at(&kv_after, 0, page_bytes), slice_at(&kv_seed, 0, page_bytes), "untouched page 0");
+        assert_eq!(slice_at(&kv_after, 1, page_bytes), slice_at(&kv_seed, 1, page_bytes), "source page 1");
+        assert_eq!(slice_at(&kv_after, 2, page_bytes), slice_at(&kv_seed, 5, page_bytes), "page 5 -> 2");
+        assert_eq!(slice_at(&kv_after, 3, page_bytes), slice_at(&kv_seed, 3, page_bytes), "self-moved page 3");
+        assert_eq!(slice_at(&kv_after, 4, page_bytes), slice_at(&kv_seed, 4, page_bytes), "untouched page 4");
+        assert_eq!(slice_at(&kv_after, 5, page_bytes), slice_at(&kv_seed, 6, page_bytes), "chained page 6 -> 5");
+        assert_eq!(slice_at(&kv_after, 6, page_bytes), slice_at(&kv_seed, 6, page_bytes), "source page 6");
+        assert_eq!(slice_at(&kv_after, 7, page_bytes), slice_at(&kv_seed, 1, page_bytes), "page 1 -> 7");
+
+        // Host backing must have mirrored every page copy coherently.
+        // SAFETY: `kv_hptr` remains valid for `kv_seed.len()` readable bytes.
+        let kv_backing_after = unsafe { std::slice::from_raw_parts(kv_hptr, kv_seed.len()) };
+        assert_eq!(kv_backing_after, kv_after.as_slice(), "kv host backing must mirror D2D page copies");
+
+        // 2. Seed `rec` slots 0..5 (4096 B/slot; `PerSeq` allocates `max_seqs + 1` = 5 slots)
+        //    and test `copy_state_slices_d2d` slot compaction + touching adjacent slices.
+        let slot_bytes = 4096usize;
+        let rec_region = *mgr.state("rec").expect("rec state");
+        let rec_slots = (rec_region.active_bytes as usize) / slot_bytes;
+        assert!(rec_slots >= 5, "expected at least 5 per_seq slots (0..=4), got {rec_slots}");
+        let mut rec_seed = vec![0u8; 5 * slot_bytes];
+        for s in 0..5usize {
+            rec_seed[s * slot_bytes..(s + 1) * slot_bytes].fill(0x30 + s as u8);
+            rec_seed[s * slot_bytes + 7] = 0xC0 + s as u8;
+        }
+        mgr.copy_state_slice_h2d("rec", 0, &rec_seed).unwrap();
+        let rec_hptr = rec_region.backing_host_ptr.expect("rec host backing");
+        // SAFETY: `rec_hptr` owns `rec_region.backing_bytes >= rec_seed.len()` writable bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(rec_seed.as_ptr(), rec_hptr, rec_seed.len());
+        }
+
+        // Move slot 4 -> slot 1, skip self-copy (slot 2 -> slot 2) and zero-len copy.
+        mgr.copy_state_slices_d2d(
+            "rec",
+            &[
+                ((4 * slot_bytes) as u64, slot_bytes as u64, slot_bytes as u64),
+                ((2 * slot_bytes) as u64, (2 * slot_bytes) as u64, slot_bytes as u64),
+                (0, slot_bytes as u64, 0),
+            ],
+        )
+        .unwrap();
+
+        let mut rec_after = vec![0u8; 5 * slot_bytes];
+        mgr.copy_state_slice_d2h("rec", 0, &mut rec_after).unwrap();
+        assert_eq!(slice_at(&rec_after, 0, slot_bytes), slice_at(&rec_seed, 0, slot_bytes), "untouched slot 0");
+        assert_eq!(slice_at(&rec_after, 1, slot_bytes), slice_at(&rec_seed, 4, slot_bytes), "slot 4 -> 1");
+        assert_eq!(slice_at(&rec_after, 2, slot_bytes), slice_at(&rec_seed, 2, slot_bytes), "untouched slot 2");
+        assert_eq!(slice_at(&rec_after, 3, slot_bytes), slice_at(&rec_seed, 3, slot_bytes), "untouched slot 3");
+        assert_eq!(slice_at(&rec_after, 4, slot_bytes), slice_at(&rec_seed, 4, slot_bytes), "source slot 4");
+
+        // SAFETY: `rec_hptr` remains valid for `rec_seed.len()` readable bytes.
+        let rec_backing_after = unsafe { std::slice::from_raw_parts(rec_hptr, rec_seed.len()) };
+        assert_eq!(rec_backing_after, rec_after.as_slice(), "rec host backing must mirror D2D slice copies");
+
+        // Adjacent touching non-overlapping slices `(0, 256, 256)` and `(256, 0, 256)` must succeed.
+        mgr.copy_state_slices_d2d("rec", &[(0, 256, 256)]).unwrap();
+        mgr.copy_state_slices_d2d("rec", &[(256, 0, 256)]).unwrap();
+
+        // 3. Fail-closed checks: unknown state, wrong state kind, OOB, overflow, and intra-copy overlap
+        //    (verifying NO partial GPU mutation happens when an invalid entry follows a valid entry).
+        assert!(matches!(mgr.copy_state_slices_d2d("missing", &[(0, 64, 64)]), Err(MemError::InvalidArgument(_))));
+        assert!(matches!(mgr.copy_state_pages_d2d("rec", &[(0, 1)]), Err(MemError::InvalidArgument(_))));
+
+        let rec_active = rec_region.active_bytes;
+        assert!(matches!(
+            mgr.copy_state_slices_d2d("rec", &[(rec_active - 64, 0, 128)]),
+            Err(MemError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            mgr.copy_state_slices_d2d("rec", &[(0, rec_active - 64, 128)]),
+            Err(MemError::InvalidArgument(_))
+        ));
+        assert!(matches!(mgr.copy_state_slices_d2d("rec", &[(u64::MAX, 0, 64)]), Err(MemError::InvalidArgument(_))));
+        assert!(matches!(mgr.copy_state_slices_d2d("rec", &[(0, 128, 256)]), Err(MemError::InvalidArgument(_))));
+        assert!(matches!(mgr.copy_state_slices_d2d("rec", &[(128, 0, 256)]), Err(MemError::InvalidArgument(_))));
+
+        let kv_active_pages = (kv_region.active_bytes / page_bytes as u64) as u32;
+        assert!(matches!(mgr.copy_state_pages_d2d("kv", &[(kv_active_pages, 0)]), Err(MemError::InvalidArgument(_))));
+        assert!(matches!(mgr.copy_state_pages_d2d("kv", &[(0, kv_active_pages)]), Err(MemError::InvalidArgument(_))));
+
+        // Upfront validation: valid first copy + overlapping second copy must fail with ZERO mutation!
+        let mut slot0_before = vec![0u8; 256];
+        mgr.copy_state_slice_d2h("rec", 0, &mut slot0_before).unwrap();
+        assert!(matches!(
+            mgr.copy_state_slices_d2d("rec", &[(3 * slot_bytes as u64, 0, 256), (0, 128, 256)]),
+            Err(MemError::InvalidArgument(_))
+        ));
+        let mut slot0_after = vec![0u8; 256];
+        mgr.copy_state_slice_d2h("rec", 0, &mut slot0_after).unwrap();
+        assert_eq!(slot0_after, slot0_before, "failed batch must not partially mutate GPU state");
     }
 }

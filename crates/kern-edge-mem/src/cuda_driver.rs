@@ -30,7 +30,9 @@ pub type CUmemGenericAllocationHandle = u64;
 
 pub const CUDA_SUCCESS: CUresult = 0;
 pub const CUDA_ERROR_INVALID_VALUE: CUresult = 1;
+pub const CUDA_ERROR_PEER_ACCESS_UNSUPPORTED: CUresult = 217;
 pub const CUDA_ERROR_NOT_READY: CUresult = 600;
+pub const CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED: CUresult = 704;
 pub const CUDA_ERROR_NOT_SUPPORTED: CUresult = 801;
 
 // Stream & Event flags
@@ -81,6 +83,7 @@ pub const CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK: c_int = 1;
 pub const CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_X: c_int = 2;
 pub const CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X: c_int = 5;
 pub const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = 16;
+pub const CU_DEVICE_ATTRIBUTE_INTEGRATED: c_int = 18;
 pub const CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY: c_int = 19;
 pub const CU_DEVICE_ATTRIBUTE_PCI_BUS_ID: c_int = 33;
 pub const CU_DEVICE_ATTRIBUTE_PCI_DEVICE_ID: c_int = 34;
@@ -243,6 +246,21 @@ pub struct CudaDriver {
     pub cuCtxSetCurrent: unsafe extern "C" fn(ctx: CUcontext) -> CUresult,
     pub cuCtxGetCurrent: unsafe extern "C" fn(pctx: *mut CUcontext) -> CUresult,
     pub cuCtxSynchronize: unsafe extern "C" fn() -> CUresult,
+
+    // Multi-GPU peer-to-peer access & copies (optional symbols for broad driver compatibility)
+    pub cuDeviceCanAccessPeer:
+        Option<unsafe extern "C" fn(canAccessPeer: *mut c_int, dev: CUdevice, peerDev: CUdevice) -> CUresult>,
+    pub cuCtxEnablePeerAccess: Option<unsafe extern "C" fn(peerContext: CUcontext, flags: c_uint) -> CUresult>,
+    pub cuMemcpyPeerAsync: Option<
+        unsafe extern "C" fn(
+            dstDevice: CUdeviceptr,
+            dstContext: CUcontext,
+            srcDevice: CUdeviceptr,
+            srcContext: CUcontext,
+            byteCount: usize,
+            hStream: CUstream,
+        ) -> CUresult,
+    >,
 
     // Streams & Events
     pub cuStreamCreate: unsafe extern "C" fn(phStream: *mut CUstream, flags: c_uint) -> CUresult,
@@ -447,6 +465,13 @@ impl CudaDriver {
             cuCtxGetCurrent: load_cuda_sym!(lib, "cuCtxGetCurrent"),
             cuCtxSynchronize: load_cuda_sym!(lib, "cuCtxSynchronize"),
 
+            // SAFETY: P2P Driver API signatures match CUDA 4.0+/12/13 LP64 headers.
+            cuDeviceCanAccessPeer: unsafe { lib.symbol_opt("cuDeviceCanAccessPeer") },
+            // SAFETY: P2P Driver API signatures match CUDA 4.0+/12/13 LP64 headers.
+            cuCtxEnablePeerAccess: unsafe { lib.symbol_opt("cuCtxEnablePeerAccess") },
+            // SAFETY: P2P Driver API signatures match CUDA 4.0+/12/13 LP64 headers.
+            cuMemcpyPeerAsync: unsafe { lib.symbol_opt("cuMemcpyPeerAsync") },
+
             cuStreamCreate: load_cuda_sym!(lib, "cuStreamCreate"),
             cuStreamDestroy_v2: load_cuda_sym!(lib, "cuStreamDestroy_v2"),
             cuStreamSynchronize: load_cuda_sym!(lib, "cuStreamSynchronize"),
@@ -549,6 +574,16 @@ impl CudaDriver {
         }
     }
 
+    pub fn device_count(&self) -> Result<u32, MemError> {
+        let mut count: c_int = 0;
+        self.check(
+            // SAFETY: `&mut count` is valid writable storage for `cuDeviceGetCount`.
+            unsafe { (self.cuDeviceGetCount)(&mut count) },
+            "cuDeviceGetCount",
+        )?;
+        u32::try_from(count).map_err(|_| MemError::InvalidArgument(format!("negative CUDA device count {count}")))
+    }
+
     pub fn device_attribute(&self, dev: CUdevice, attr: c_int) -> Result<c_int, MemError> {
         let mut v: c_int = 0;
         self.check(
@@ -557,6 +592,112 @@ impl CudaDriver {
             "cuDeviceGetAttribute",
         )?;
         Ok(v)
+    }
+
+    /// Queries whether CUDA device `src_dev` can directly access memory on peer device `dst_dev`.
+    pub fn can_access_peer(&self, src_dev: u32, dst_dev: u32) -> Result<bool, MemError> {
+        let Some(f) = self.cuDeviceCanAccessPeer else {
+            return Err(MemError::CudaDriver {
+                op: "cuDeviceCanAccessPeer".to_string(),
+                code: CUDA_ERROR_NOT_SUPPORTED,
+                message: self.error_name(CUDA_ERROR_NOT_SUPPORTED),
+            });
+        };
+        let count = self.device_count()?;
+        if src_dev >= count {
+            return Err(MemError::InvalidArgument(format!(
+                "source CUDA device {src_dev} out of range (device_count={count})"
+            )));
+        }
+        if dst_dev >= count {
+            return Err(MemError::InvalidArgument(format!(
+                "destination CUDA device {dst_dev} out of range (device_count={count})"
+            )));
+        }
+        let src_ord = c_int::try_from(src_dev)
+            .map_err(|_| MemError::InvalidArgument(format!("CUDA device ordinal {src_dev} exceeds c_int")))?;
+        let dst_ord = c_int::try_from(dst_dev)
+            .map_err(|_| MemError::InvalidArgument(format!("CUDA device ordinal {dst_dev} exceeds c_int")))?;
+        let mut dev_src: CUdevice = 0;
+        let mut dev_dst: CUdevice = 0;
+        self.check(
+            // SAFETY: `&mut dev_src` is valid writable storage for `cuDeviceGet`.
+            unsafe { (self.cuDeviceGet)(&mut dev_src, src_ord) },
+            "cuDeviceGet(src)",
+        )?;
+        self.check(
+            // SAFETY: `&mut dev_dst` is valid writable storage for `cuDeviceGet`.
+            unsafe { (self.cuDeviceGet)(&mut dev_dst, dst_ord) },
+            "cuDeviceGet(dst)",
+        )?;
+        let mut can: c_int = 0;
+        self.check(
+            // SAFETY: `dev_src` and `dev_dst` are valid `CUdevice` handles and `&mut can` is writable.
+            unsafe { f(&mut can, dev_src, dev_dst) },
+            "cuDeviceCanAccessPeer",
+        )?;
+        Ok(can != 0)
+    }
+
+    /// Enables direct peer memory access from `src_ctx` to `dst_ctx` (idempotent).
+    ///
+    /// Returns `Ok(true)` when P2P access is active (including same-device or already-enabled),
+    /// `Ok(false)` when the hardware topology does not support direct P2P between the two devices,
+    /// and `Err` on unexpected driver failures. Restores the caller's thread CUDA context on return.
+    pub fn enable_peer_access(&self, src_ctx: &CudaContext, dst_ctx: &CudaContext) -> Result<bool, MemError> {
+        if src_ctx.device_ordinal() == dst_ctx.device_ordinal() {
+            return Ok(true);
+        }
+        let Some(f) = self.cuCtxEnablePeerAccess else {
+            return Ok(false);
+        };
+        if !self.can_access_peer(src_ctx.device_ordinal(), dst_ctx.device_ordinal())? {
+            return Ok(false);
+        }
+        let _guard = src_ctx.make_current_guard()?;
+        // SAFETY: `src_ctx` is current on this thread and `dst_ctx.raw_ctx()` is a live retained context.
+        let rc = unsafe { f(dst_ctx.raw_ctx(), 0) };
+        match rc {
+            CUDA_SUCCESS | CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED => Ok(true),
+            CUDA_ERROR_PEER_ACCESS_UNSUPPORTED => Ok(false),
+            other => {
+                self.check(other, "cuCtxEnablePeerAccess")?;
+                Ok(false)
+            }
+        }
+    }
+
+    /// Issues an asynchronous peer-to-peer (or driver-staged cross-device) copy of `bytes` from
+    /// `(src_ctx, src_ptr)` to `(dst_ctx, dst_ptr)` on `stream`.
+    ///
+    /// # Safety
+    /// `src_ptr` must be valid for `bytes` readable bytes in `src_ctx`, `dst_ptr` must be valid
+    /// for `bytes` writable bytes in `dst_ctx`, and `stream` must be a valid `CUstream` (or null).
+    pub unsafe fn memcpy_peer_async(
+        &self,
+        dst_ptr: CUdeviceptr,
+        dst_ctx: &CudaContext,
+        src_ptr: CUdeviceptr,
+        src_ctx: &CudaContext,
+        bytes: usize,
+        stream: CUstream,
+    ) -> Result<(), MemError> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let Some(f) = self.cuMemcpyPeerAsync else {
+            return Err(MemError::CudaDriver {
+                op: "cuMemcpyPeerAsync".to_string(),
+                code: CUDA_ERROR_NOT_SUPPORTED,
+                message: self.error_name(CUDA_ERROR_NOT_SUPPORTED),
+            });
+        };
+        self.check(
+            // SAFETY: Caller guarantees device pointers, byte length, and stream validity; both
+            // `dst_ctx` and `src_ctx` hold live retained CUDA primary contexts.
+            unsafe { f(dst_ptr, dst_ctx.raw_ctx(), src_ptr, src_ctx.raw_ctx(), bytes, stream) },
+            "cuMemcpyPeerAsync",
+        )
     }
 
     pub fn device_pci_bus_id(&self, dev: CUdevice) -> Result<String, MemError> {
@@ -625,6 +766,26 @@ impl CudaDriver {
     }
 }
 
+/// Lightweight RAII guard binding a [`CudaContext`] to the calling thread and restoring
+/// the previously current CUDA context on drop.
+pub struct CudaContextGuard {
+    driver: &'static CudaDriver,
+    prev_ctx: CUcontext,
+    changed: bool,
+}
+
+impl Drop for CudaContextGuard {
+    fn drop(&mut self) {
+        if self.changed {
+            // SAFETY: `self.prev_ctx` was queried from `cuCtxGetCurrent` on this thread and
+            // restoring it reverses our context switch cleanly.
+            unsafe {
+                let _ = (self.driver.cuCtxSetCurrent)(self.prev_ctx);
+            }
+        }
+    }
+}
+
 /// RAII guard to a GPU device's retained CUDA primary context.
 pub struct CudaContext {
     driver: &'static CudaDriver,
@@ -633,6 +794,8 @@ pub struct CudaContext {
     ctx: CUcontext,
     pci_bus_id: String,
     numa_node: i32,
+    is_integrated: bool,
+    compute_capability: (i32, i32),
 }
 
 // SAFETY: CUDA primary contexts are thread-safe to retain/bind across threads via `cuCtxSetCurrent`.
@@ -645,6 +808,12 @@ impl CudaContext {
     /// Automatically releases the retained primary context if `cuCtxSetCurrent` fails.
     pub fn retain(device_ordinal: u32) -> Result<Self, MemError> {
         let driver = CudaDriver::load()?;
+        let count = driver.device_count()?;
+        if device_ordinal >= count {
+            return Err(MemError::InvalidArgument(format!(
+                "CUDA device {device_ordinal} out of range (device_count={count})"
+            )));
+        }
         let dev_idx = c_int::try_from(device_ordinal)
             .map_err(|_| MemError::InvalidArgument(format!("CUDA device ordinal {device_ordinal} exceeds c_int")))?;
         let mut device: CUdevice = 0;
@@ -671,8 +840,20 @@ impl CudaContext {
 
         let pci_bus_id = driver.device_pci_bus_id(device).unwrap_or_default();
         let numa_node = if pci_bus_id.is_empty() { -1 } else { crate::os::detect_gpu_numa_node(&pci_bus_id) };
+        let is_integrated = driver.device_attribute(device, CU_DEVICE_ATTRIBUTE_INTEGRATED).unwrap_or(0) != 0;
+        let cc_major = driver.device_attribute(device, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR).unwrap_or(0);
+        let cc_minor = driver.device_attribute(device, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR).unwrap_or(0);
 
-        Ok(Self { driver, device_ordinal, device, ctx, pci_bus_id, numa_node })
+        Ok(Self {
+            driver,
+            device_ordinal,
+            device,
+            ctx,
+            pci_bus_id,
+            numa_node,
+            is_integrated,
+            compute_capability: (cc_major, cc_minor),
+        })
     }
 
     /// Retains the primary CUDA context for `device_index` wrapped in an `Arc`.
@@ -707,8 +888,24 @@ impl CudaContext {
         self.numa_node
     }
 
+    /// Returns `true` when this GPU is integrated with host memory (`CU_DEVICE_ATTRIBUTE_INTEGRATED`).
+    pub fn is_integrated(&self) -> bool {
+        self.is_integrated
+    }
+
+    /// Returns `(major, minor)` CUDA compute capability (e.g. `(8, 9)` or `(12, 0)`).
+    pub fn compute_capability(&self) -> (i32, i32) {
+        self.compute_capability
+    }
+
+    /// Returns the CUDA target architecture tag (e.g. `"sm_89"`, `"sm_120"`).
+    pub fn arch_sm(&self) -> String {
+        let (major, minor) = self.compute_capability;
+        format!("sm_{major}{minor}")
+    }
+
     /// Ensures this CUDA context is current on the calling OS thread.
-    pub fn bind(&self) -> Result<(), MemError> {
+    pub fn set_current(&self) -> Result<(), MemError> {
         self.driver.check(
             // SAFETY: `self.ctx` remains retained for the lifetime of `self`.
             unsafe { (self.driver.cuCtxSetCurrent)(self.ctx) },
@@ -716,9 +913,56 @@ impl CudaContext {
         )
     }
 
-    /// Alias of [`CudaContext::bind`] ensuring this CUDA context is current on the calling thread.
+    /// Alias of [`CudaContext::set_current`] ensuring this CUDA context is current on the calling OS thread.
+    pub fn bind(&self) -> Result<(), MemError> {
+        self.set_current()
+    }
+
+    /// Alias of [`CudaContext::set_current`] ensuring this CUDA context is current on the calling thread.
     pub fn bind_to_thread(&self) -> Result<(), MemError> {
-        self.bind()
+        self.set_current()
+    }
+
+    /// Temporarily makes this CUDA context current on the calling thread and returns an RAII
+    /// [`CudaContextGuard`] restoring the caller's prior context on drop.
+    pub fn make_current_guard(&self) -> Result<CudaContextGuard, MemError> {
+        let mut prev_ctx: CUcontext = std::ptr::null_mut();
+        self.driver.check(
+            // SAFETY: `&mut prev_ctx` is valid writable storage for `cuCtxGetCurrent`.
+            unsafe { (self.driver.cuCtxGetCurrent)(&mut prev_ctx) },
+            "cuCtxGetCurrent",
+        )?;
+        let changed = prev_ctx != self.ctx;
+        if changed {
+            self.set_current()?;
+        }
+        Ok(CudaContextGuard { driver: self.driver, prev_ctx, changed })
+    }
+
+    /// Queries whether this device can directly access peer GPU `peer_device`.
+    pub fn can_access_peer(&self, peer_device: u32) -> Result<bool, MemError> {
+        self.driver.can_access_peer(self.device_ordinal, peer_device)
+    }
+
+    /// Enables direct peer access from this context to `peer_ctx` (idempotent).
+    pub fn enable_peer_access(&self, peer_ctx: &CudaContext) -> Result<bool, MemError> {
+        self.driver.enable_peer_access(self, peer_ctx)
+    }
+
+    /// Issues an asynchronous peer copy from `(self, src_ptr)` to `(dst_ctx, dst_ptr)` on `stream`.
+    ///
+    /// # Safety
+    /// Same safety contract as [`CudaDriver::memcpy_peer_async`].
+    pub unsafe fn memcpy_peer_async(
+        &self,
+        dst_ptr: CUdeviceptr,
+        dst_ctx: &CudaContext,
+        src_ptr: CUdeviceptr,
+        bytes: usize,
+        stream: CUstream,
+    ) -> Result<(), MemError> {
+        // SAFETY: Caller upholds all `CudaDriver::memcpy_peer_async` pointer and stream invariants.
+        unsafe { self.driver.memcpy_peer_async(dst_ptr, dst_ctx, src_ptr, self, bytes, stream) }
     }
 
     pub fn device_attribute(&self, attr: c_int) -> Result<i32, MemError> {
@@ -740,7 +984,7 @@ impl CudaContext {
     }
 
     pub fn mem_info(&self) -> Result<(u64, u64), MemError> {
-        self.bind()?;
+        let _guard = self.make_current_guard()?;
         let mut free: usize = 0;
         let mut total: usize = 0;
         self.driver.check(
@@ -752,7 +996,7 @@ impl CudaContext {
     }
 
     pub fn synchronize(&self) -> Result<(), MemError> {
-        self.bind()?;
+        let _guard = self.make_current_guard()?;
         self.driver.check(
             // SAFETY: Context is bound on the calling thread above.
             unsafe { (self.driver.cuCtxSynchronize)() },
@@ -768,6 +1012,8 @@ impl std::fmt::Debug for CudaContext {
             .field("device", &self.device)
             .field("pci_bus_id", &self.pci_bus_id)
             .field("numa_node", &self.numa_node)
+            .field("is_integrated", &self.is_integrated)
+            .field("compute_capability", &self.compute_capability)
             .finish()
     }
 }

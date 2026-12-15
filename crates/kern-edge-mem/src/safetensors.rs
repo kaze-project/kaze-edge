@@ -50,7 +50,7 @@ impl AsyncH2dPipeline {
         gpu_numa_node: i32,
     ) -> Result<Self, MemError> {
         let slot_bytes = slot_bytes.max(align.max(4096));
-        ctx.bind_to_thread()?;
+        let _guard = ctx.make_current_guard()?;
         let drv = ctx.driver();
 
         let mut stream: CUstream = std::ptr::null_mut();
@@ -154,7 +154,7 @@ impl AsyncH2dPipeline {
     pub(crate) fn acquire_slot(&mut self, h2d_ns: &mut u128) -> Result<&mut HostPinnedRegion, MemError> {
         let slot = self.cur_slot;
         if self.in_flight[slot] {
-            self.ctx.bind_to_thread()?;
+            let _guard = self.ctx.make_current_guard()?;
             let drv = self.ctx.driver();
             let t0 = Instant::now();
             drv.check(
@@ -198,7 +198,7 @@ impl AsyncH2dPipeline {
                 }
             }
         }
-        self.ctx.bind_to_thread()?;
+        let _guard = self.ctx.make_current_guard()?;
         let drv = self.ctx.driver();
         drv.check(
             // SAFETY: `self.events[slot]` and `self.stream` are live CUDA handles on this context.
@@ -214,7 +214,7 @@ impl AsyncH2dPipeline {
     /// Synchronizes all outstanding async H2D copies before returning to callers.
     pub(crate) fn finish(&mut self, h2d_ns: &mut u128) -> Result<(), MemError> {
         if self.in_flight[0] || self.in_flight[1] {
-            self.ctx.bind_to_thread()?;
+            let _guard = self.ctx.make_current_guard()?;
             let drv = self.ctx.driver();
             let t0 = Instant::now();
             drv.check(
@@ -231,7 +231,7 @@ impl AsyncH2dPipeline {
 
 impl Drop for AsyncH2dPipeline {
     fn drop(&mut self) {
-        let _ = self.ctx.bind_to_thread();
+        let _guard = self.ctx.make_current_guard().ok();
         let drv = self.ctx.driver();
         // Always drain `self.stream` BEFORE `self.slabs` drop and unregister/unmap host memory.
         if !self.stream.is_null() {
@@ -380,7 +380,7 @@ impl SafetensorsIndex {
                     .get("dtype")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| MemError::Weights(format!("tensor `{raw_name}` missing `dtype`")))?;
-                let Some(dtype) = parse_safetensors_dtype(dt_str) else {
+                let Some(dtype) = DType::from_safetensors_str(dt_str) else {
                     // Skip tensors with unsupported exotic dtypes unless actually bound.
                     continue;
                 };
@@ -447,10 +447,9 @@ impl SafetensorsIndex {
     /// Plans exact byte copy operations assembling `buf_spec` (`buf_bytes` total) from its
     /// `bind` entries.
     ///
-    /// - If `buf_spec.dtype == DType::U8`, the buffer acts as a raw-byte container accepting
-    ///   tensors of any dtype concatenated end-to-end.
-    /// - For any other buffer dtype (`Bf16`, `F32`, `Fp8E4m3`, `I64`, ...), every bound tensor
-    ///   must strictly match `buf_spec.dtype`.
+    /// Every bound tensor (including `u8` and packed sub-byte `fp4e2m1`/`i4`/`u4` dtypes) must
+    /// strictly match `buf_spec.dtype`, satisfy packed shape/column alignment invariants, and match
+    /// its exact packed byte length.
     pub fn plan_buffer_copies(
         &self,
         buf_name: &str,
@@ -502,17 +501,18 @@ impl SafetensorsIndex {
         let meta = self.tensors.get(tensor_name).ok_or_else(|| {
             MemError::Weights(format!("buffer `{buf_name}` bind[{bind_idx}]: tensor `{tensor_name}` not found"))
         })?;
-        // `u8` buffer acts as a raw-byte container; all other dtypes require exact match.
-        if buf_dtype != DType::U8 && meta.dtype != buf_dtype {
+        if meta.dtype != buf_dtype {
             return Err(MemError::Weights(format!(
                 "buffer `{buf_name}` bind[{bind_idx}] (`{tensor_name}`): dtype mismatch (tensor={}, buffer={buf_dtype})",
                 meta.dtype
             )));
         }
-        let expected_elems = meta.shape.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d));
-        if expected_elems.and_then(|e| e.checked_mul(meta.dtype.bytes())) != Some(meta.byte_len) {
+        let expected_bytes = meta.dtype.checked_bytes_for_shape(&meta.shape).map_err(|msg| {
+            MemError::Weights(format!("buffer `{buf_name}` bind[{bind_idx}] (`{tensor_name}`): {msg}"))
+        })?;
+        if expected_bytes != meta.byte_len {
             return Err(MemError::Weights(format!(
-                "buffer `{buf_name}` bind[{bind_idx}] (`{tensor_name}`): byte_len {} does not match shape {:?} x {}",
+                "buffer `{buf_name}` bind[{bind_idx}] (`{tensor_name}`): byte_len {} does not match shape {:?} x {} ({expected_bytes} B)",
                 meta.byte_len, meta.shape, meta.dtype
             )));
         }
@@ -529,8 +529,23 @@ impl SafetensorsIndex {
         out: &mut Vec<CopyOp>,
     ) -> Result<u64, MemError> {
         let meta = self.lookup_checked(buf_name, bi, &seg.tensor, buf_dtype)?;
+        if seg.rows.is_none() && seg.cols.is_none() && seg.interleave.is_none() {
+            let next_cursor = dst_cursor.checked_add(meta.byte_len).ok_or_else(|| {
+                MemError::Weights(format!("buffer `{buf_name}` bind[{bi}]: destination cursor overflow"))
+            })?;
+            out.push(CopyOp {
+                shard_idx: meta.shard_idx,
+                src_file_offset: meta.file_offset,
+                dst_offset: dst_cursor,
+                row_bytes: meta.byte_len,
+                rows: 1,
+                src_pitch: meta.byte_len,
+                dst_pitch: meta.byte_len,
+            });
+            return Ok(next_cursor);
+        }
+
         let (total_rows, total_cols) = shape_as_matrix(&meta.shape)?;
-        let elem_bytes = meta.dtype.bytes();
 
         let [r0, r1] = seg.rows.unwrap_or([0, total_rows]);
         let [c0, c1] = seg.cols.unwrap_or([0, total_cols]);
@@ -541,19 +556,38 @@ impl SafetensorsIndex {
             )));
         }
 
+        let div = meta.dtype.packing_divisor();
+        if div > 1 {
+            if total_cols % div != 0 {
+                return Err(MemError::Weights(format!(
+                    "buffer `{buf_name}` bind[{bi}] (`{}`): sub-byte tensor ({}) row width {total_cols} must be a multiple of {div} for segment slicing",
+                    seg.tensor, meta.dtype
+                )));
+            }
+            if c0 % div != 0 || c1 % div != 0 {
+                return Err(MemError::Weights(format!(
+                    "buffer `{buf_name}` bind[{bi}] (`{}`): sub-byte segment ({}) column slice [{c0}, {c1}) must be aligned to {div} elements",
+                    seg.tensor, meta.dtype
+                )));
+            }
+        }
+
         let sel_rows = r1 - r0;
         let sel_cols = c1 - c0;
-        let src_pitch = total_cols
-            .checked_mul(elem_bytes)
+        let src_pitch = meta
+            .dtype
+            .checked_bytes_for_elems(total_cols)
             .ok_or_else(|| MemError::Weights(format!("buffer `{buf_name}` bind[{bi}]: src_pitch overflow")))?;
-        let row_bytes = sel_cols
-            .checked_mul(elem_bytes)
+        let row_bytes = meta
+            .dtype
+            .checked_bytes_for_elems(sel_cols)
             .ok_or_else(|| MemError::Weights(format!("buffer `{buf_name}` bind[{bi}]: row_bytes overflow")))?;
         let row_byte_off = r0
             .checked_mul(src_pitch)
             .ok_or_else(|| MemError::Weights(format!("buffer `{buf_name}` bind[{bi}]: row offset overflow")))?;
-        let col_byte_off = c0
-            .checked_mul(elem_bytes)
+        let col_byte_off = meta
+            .dtype
+            .checked_bytes_for_elems(c0)
             .ok_or_else(|| MemError::Weights(format!("buffer `{buf_name}` bind[{bi}]: col offset overflow")))?;
         let start_off = meta
             .file_offset
@@ -1315,24 +1349,6 @@ fn shape_as_matrix(shape: &[u64]) -> Result<(u64, u64), MemError> {
             Ok((*r, cols))
         }
     }
-}
-
-fn parse_safetensors_dtype(name: &str) -> Option<DType> {
-    Some(match name {
-        "BF16" => DType::Bf16,
-        "F16" => DType::F16,
-        "F32" => DType::F32,
-        "F8_E4M3" => DType::Fp8E4m3,
-        "F8_E5M2" => DType::Fp8E5m2,
-        "F8_E8M0" => DType::Fp8E8m0,
-        "I8" => DType::I8,
-        "U8" => DType::U8,
-        "I32" => DType::I32,
-        "U32" => DType::U32,
-        "I64" => DType::I64,
-        "U64" => DType::U64,
-        _ => return None,
-    })
 }
 
 fn discover_shards(path: &Path) -> Result<Vec<PathBuf>, MemError> {
