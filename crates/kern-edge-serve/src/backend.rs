@@ -6,10 +6,11 @@
 //!   / subagent / prefill-interleaving / VMM-sliding / `SpillCost` integration tests.
 
 use crate::chat::ChatRenderer;
+use crate::parsers::ParserDelimiters;
 use crate::tokenizer::EdgeTokenizer;
 use crate::ServeError;
 use kern_edge_manifest::ChatConfig;
-use kern_edge_pool::FinishReason;
+use kern_edge_pool::{FinishReason, SessionPhysicalBinding};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -85,11 +86,18 @@ pub struct BackendCapabilities {
     pub supports_batched_decode: bool,
     /// Whether `demote_session_to_dram` / `promote_session_to_vram` serialize full device sequence state.
     pub supports_device_state_demote: bool,
+    /// Whether the backend supports multimodal vision encoding (`encode_vision`).
+    pub supports_vision: bool,
 }
 
 impl Default for BackendCapabilities {
     fn default() -> Self {
-        Self { max_resident_slots: usize::MAX, supports_batched_decode: true, supports_device_state_demote: true }
+        Self {
+            max_resident_slots: usize::MAX,
+            supports_batched_decode: true,
+            supports_device_state_demote: true,
+            supports_vision: false,
+        }
     }
 }
 
@@ -100,6 +108,43 @@ pub struct DecodeStepOutput {
     pub text: String,
     pub finish_reason: Option<FinishReason>,
     pub logprob: Option<TokenLogprob>,
+}
+
+/// One active sequence entry submitted to [`ServeBackend::decode_batch`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct BatchDecodeItem {
+    pub session_id: String,
+    pub slot_id: Option<u32>,
+    pub page_table: Vec<u32>,
+    pub sampling: SamplingRequest,
+    pub max_burst: usize,
+}
+
+/// Batched decode outputs for one sequence returned by [`ServeBackend::decode_batch`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct BatchDecodeResult {
+    pub session_id: String,
+    pub outputs: Vec<DecodeStepOutput>,
+}
+
+/// Content-addressed multimodal media attachment extracted from an OpenAI or Anthropic request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaAttachment {
+    /// Deterministic SHA-256-derived 64-bit content fingerprint.
+    pub content_hash: u64,
+    /// Media MIME type (e.g. `"image/png"`, `"image/jpeg"`, or `"text/uri-list"`).
+    pub mime_type: String,
+    /// Raw decoded media bytes (or UTF-8 URL bytes for external URLs).
+    pub data: Vec<u8>,
+}
+
+/// Output produced by [`ServeBackend::encode_vision`] prior to multimodal prefill.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VisionEncodeOutput {
+    /// Total number of projected visual tokens generated across the request's attachments.
+    pub media_tokens: usize,
+    /// Optional per-token 3D multimodal positional coordinates (`[t, h, w]`).
+    pub positions_3d: Option<Vec<[i32; 3]>>,
 }
 
 /// Pluggable execution backend driven by the central `kern-edge-serve` scheduler actor.
@@ -235,6 +280,123 @@ pub trait ServeBackend: Send + Sync {
         Ok(vec![self.decode_step(session_id, step_idx, max_tokens, sampling)?])
     }
 
+    /// Executes a true batched decode step across `items.len() >= 1` concurrent resident sessions
+    /// (`slot_id`, `page_table`, per-sequence `sampling` and `max_burst`). Defaults to looping
+    /// over [`Self::decode_step_batch`] for single-slot/mock backends.
+    fn decode_batch(&self, items: &[BatchDecodeItem]) -> Result<Vec<BatchDecodeResult>, ServeError> {
+        let mut results = Vec::with_capacity(items.len());
+        for item in items {
+            let outputs = self.decode_step_batch(&item.session_id, 0, usize::MAX, item.sampling, item.max_burst)?;
+            results.push(BatchDecodeResult { session_id: item.session_id.clone(), outputs });
+        }
+        Ok(results)
+    }
+
+    /// Supplies updated physical slot and KV page-table bindings (plus any Copy-on-Write
+    /// `(src_page, dst_page)` copies) assigned by `kern-edge-pool` for `session_id`.
+    fn bind_session_physical(
+        &self,
+        _session_id: &str,
+        _binding: &SessionPhysicalBinding,
+        _cow_copies: &[(u32, u32)],
+    ) -> Result<(), ServeError> {
+        Ok(())
+    }
+
+    /// Executes `(old_high_page, new_low_free_page)` KV page copies prior to a VMM tail shrink.
+    fn apply_kv_compaction(&self, _moves: &[(u32, u32)]) -> Result<(), ServeError> {
+        Ok(())
+    }
+
+    /// Executes `(session_id, old_high_slot, new_low_free_slot)` recurrent slot copies prior to
+    /// a `PerSeq` VMM tail shrink.
+    fn apply_slot_compaction(&self, _moves: &[(String, u32, u32)]) -> Result<(), ServeError> {
+        Ok(())
+    }
+
+    /// Schedules asynchronous D2H write-through with the session's live physical binding.
+    fn schedule_dram_write_through_with_binding(
+        &self,
+        session_id: &str,
+        kv_bytes: u64,
+        gdn_bytes: u64,
+        _binding: Option<&SessionPhysicalBinding>,
+    ) -> Result<(), ServeError> {
+        self.schedule_dram_write_through(session_id, kv_bytes, gdn_bytes)
+    }
+
+    /// Demotes session KV + GDN state from VRAM to Host DRAM using the pre-release physical
+    /// binding (`slot_id`, `page_table`). Defaults to [`Self::demote_session_to_dram`].
+    fn demote_session_to_dram_with_binding(
+        &self,
+        session_id: &str,
+        kv_bytes: u64,
+        gdn_bytes: u64,
+        already_written_through: bool,
+        _binding: Option<&SessionPhysicalBinding>,
+    ) -> Result<(), ServeError> {
+        self.demote_session_to_dram(session_id, kv_bytes, gdn_bytes, already_written_through)
+    }
+
+    /// Promotes session KV + GDN state from Host DRAM back into VRAM at the newly assigned
+    /// physical binding (`slot_id`, `page_table`). Defaults to [`Self::promote_session_to_vram`].
+    fn promote_session_to_vram_with_binding(
+        &self,
+        session_id: &str,
+        kv_bytes: u64,
+        gdn_bytes: u64,
+        _binding: Option<&SessionPhysicalBinding>,
+    ) -> Result<(), ServeError> {
+        self.promote_session_to_vram(session_id, kv_bytes, gdn_bytes)
+    }
+
+    /// Zero-double-buffer `O_DIRECT` spill of a cold DRAM session to NVMe with optional released
+    /// physical binding metadata. Defaults to [`Self::spill_session_to_nvme`].
+    fn spill_session_to_nvme_with_binding(
+        &self,
+        session_id: &str,
+        path: &Path,
+        total_bytes: u64,
+        _binding: Option<&SessionPhysicalBinding>,
+    ) -> Result<u64, ServeError> {
+        self.spill_session_to_nvme(session_id, path, total_bytes)
+    }
+
+    /// Zero-double-buffer `O_DIRECT` restore of an NVMe-spilled session into Host DRAM backing
+    /// with optional target physical binding metadata. Defaults to [`Self::restore_session_from_nvme`].
+    fn restore_session_from_nvme_with_binding(
+        &self,
+        session_id: &str,
+        path: &Path,
+        total_bytes: u64,
+        _binding: Option<&SessionPhysicalBinding>,
+    ) -> Result<u64, ServeError> {
+        self.restore_session_from_nvme(session_id, path, total_bytes)
+    }
+
+    /// Whether this backend supports multimodal vision encoding (`encode_vision`).
+    fn supports_vision(&self) -> bool {
+        false
+    }
+
+    /// Encodes multimodal `attachments` for `session_id` prior to prefill.
+    fn encode_vision(
+        &self,
+        _session_id: &str,
+        _attachments: &[MediaAttachment],
+    ) -> Result<VisionEncodeOutput, ServeError> {
+        Err(ServeError::Backend("vision encoding unsupported".into()))
+    }
+
+    /// Supplies optional 3D multimodal positional coordinates (`[t, h, w]`) for `session_id`.
+    fn set_session_positions_3d(
+        &self,
+        _session_id: &str,
+        _positions_3d: Option<Vec<[i32; 3]>>,
+    ) -> Result<(), ServeError> {
+        Ok(())
+    }
+
     /// Default speculative block width advertised by the loaded manifest (`1` = standard
     /// single-token decode, `> 1` = multi-token `spec_decode` step width).
     fn default_speculative_draft_tokens(&self) -> usize {
@@ -272,7 +434,8 @@ pub trait ServeBackend: Send + Sync {
 // ---------------------------------------------------------------------------
 
 /// Recorded execution trace from [`SimBackend`] for asserting interleaving, VMM sliding,
-/// dynamic offload policy updates, demotion, promotion, sampling plumbing, and NVMe `SpillCost` behavior.
+/// dynamic offload policy updates, demotion, promotion, sampling plumbing, batched decode,
+/// physical binding handoff, vision encoding, and NVMe `SpillCost` behavior.
 #[derive(Debug, Clone, Default)]
 pub struct SimTrace {
     pub vmm_resizes: Vec<(String, u64, bool)>,
@@ -289,6 +452,26 @@ pub struct SimTrace {
     pub timeline: Vec<(String, String, usize, u64)>,
     /// Recorded `(kind, session_id, sampling)` entries for prefill/decode calls.
     pub sampling_calls: Vec<(String, String, SamplingRequest)>,
+    /// Recorded batched multi-slot decode invocations (`decode_batch`).
+    pub batch_decodes: Vec<Vec<BatchDecodeItem>>,
+    /// Recorded `(session_id, binding, cow_copies)` calls to `bind_session_physical`.
+    pub physical_bindings: Vec<(String, SessionPhysicalBinding, Vec<(u32, u32)>)>,
+    /// Recorded KV page compaction move batches (`apply_kv_compaction`).
+    pub kv_compactions: Vec<Vec<(u32, u32)>>,
+    /// Recorded recurrent slot compaction move batches (`apply_slot_compaction`).
+    pub slot_compactions: Vec<Vec<(String, u32, u32)>>,
+    /// Recorded `(session_id, binding)` passed to `demote_session_to_dram_with_binding`.
+    pub demote_bindings: Vec<(String, Option<SessionPhysicalBinding>)>,
+    /// Recorded `(session_id, binding)` passed to `promote_session_to_vram_with_binding`.
+    pub promote_bindings: Vec<(String, Option<SessionPhysicalBinding>)>,
+    /// Recorded `(session_id, binding)` passed to `spill_session_to_nvme_with_binding`.
+    pub spill_bindings: Vec<(String, Option<SessionPhysicalBinding>)>,
+    /// Recorded `(session_id, binding)` passed to `restore_session_from_nvme_with_binding`.
+    pub restore_bindings: Vec<(String, Option<SessionPhysicalBinding>)>,
+    /// Recorded `(session_id, attachments)` passed to `encode_vision`.
+    pub vision_encodes: Vec<(String, Vec<MediaAttachment>)>,
+    /// Recorded `(session_id, positions_3d)` passed to `set_session_positions_3d`.
+    pub positions_3d_calls: Vec<(String, Option<Vec<[i32; 3]>>)>,
 }
 
 /// Deterministic pure-CPU backend for loopback HTTP/SSE + multi-session/subagent tests.
@@ -301,6 +484,7 @@ pub struct SimBackend {
     model_name: String,
     total_routed_expert_bytes: Option<u64>,
     base_frac_q16: u32,
+    capabilities: BackendCapabilities,
     chat_config: ChatConfig,
     chat_renderer: Option<Arc<ChatRenderer>>,
     edge_tokenizer: Option<Arc<EdgeTokenizer>>,
@@ -310,6 +494,7 @@ pub struct SimBackend {
     reply_chunks: Option<Vec<String>>,
     t0: Instant,
     session_modes: Mutex<BTreeMap<String, FinishReason>>,
+    session_step_counts: Mutex<BTreeMap<String, usize>>,
     trace: Mutex<SimTrace>,
 }
 
@@ -319,6 +504,7 @@ impl SimBackend {
             model_name: model_name.into(),
             total_routed_expert_bytes: Some(30 * 1024 * 1024 * 1024),
             base_frac_q16: 16_384,
+            capabilities: BackendCapabilities::default(),
             chat_config: ChatConfig::default(),
             chat_renderer: None,
             edge_tokenizer: None,
@@ -328,8 +514,19 @@ impl SimBackend {
             reply_chunks: None,
             t0: Instant::now(),
             session_modes: Mutex::new(BTreeMap::new()),
+            session_step_counts: Mutex::new(BTreeMap::new()),
             trace: Mutex::new(SimTrace::default()),
         }
+    }
+
+    pub fn with_capabilities(mut self, capabilities: BackendCapabilities) -> Self {
+        self.capabilities = capabilities;
+        self
+    }
+
+    pub fn with_vision_support(mut self, supports_vision: bool) -> Self {
+        self.capabilities.supports_vision = supports_vision;
+        self
     }
 
     pub fn with_delays(mut self, prefill_chunk_delay: Duration, decode_step_delay: Duration) -> Self {
@@ -396,6 +593,14 @@ impl SimBackend {
         let end = rest.find(']')?;
         rest[..end].trim().parse::<usize>().ok()
     }
+
+    fn word_token_id(word: &str) -> u32 {
+        let mut h: u32 = 1000;
+        for b in word.as_bytes() {
+            h = h.wrapping_mul(31).wrapping_add(*b as u32);
+        }
+        (h % 100_000) + 10
+    }
 }
 
 impl ServeBackend for SimBackend {
@@ -407,11 +612,42 @@ impl ServeBackend for SimBackend {
         self.total_routed_expert_bytes
     }
 
+    fn capabilities(&self) -> BackendCapabilities {
+        self.capabilities
+    }
+
     fn supports_logprobs(&self) -> bool {
         true
     }
 
+    fn supports_vision(&self) -> bool {
+        self.capabilities.supports_vision
+    }
+
+    fn encode_vision(
+        &self,
+        session_id: &str,
+        attachments: &[MediaAttachment],
+    ) -> Result<VisionEncodeOutput, ServeError> {
+        if !self.capabilities.supports_vision {
+            return Err(ServeError::Backend("vision encoding unsupported".into()));
+        }
+        self.trace.lock().expect("trace mutex").vision_encodes.push((session_id.to_string(), attachments.to_vec()));
+        let positions_3d: Vec<[i32; 3]> = (0..attachments.len()).map(|i| [0, i as i32, 0]).collect();
+        Ok(VisionEncodeOutput { media_tokens: attachments.len(), positions_3d: Some(positions_3d) })
+    }
+
+    fn set_session_positions_3d(
+        &self,
+        session_id: &str,
+        positions_3d: Option<Vec<[i32; 3]>>,
+    ) -> Result<(), ServeError> {
+        self.trace.lock().expect("trace mutex").positions_3d_calls.push((session_id.to_string(), positions_3d));
+        Ok(())
+    }
+
     fn release_session(&self, session_id: &str) {
+        self.session_step_counts.lock().expect("step counts mutex").remove(session_id);
         self.trace.lock().expect("trace mutex").released_sessions.push(session_id.to_string());
     }
 
@@ -457,12 +693,23 @@ impl ServeBackend for SimBackend {
             out.extend((0..extra_tokens).map(|i| base + i as u32));
         }
         if out.is_empty() {
-            for word in text.split_whitespace() {
-                let mut h: u32 = 1000;
-                for b in word.as_bytes() {
-                    h = h.wrapping_mul(31).wrapping_add(*b as u32);
+            let media_ph = self.chat_config.media_placeholder_token.as_deref().filter(|s| !s.is_empty());
+            if let Some(ph) = media_ph {
+                let mut rest = text;
+                while let Some(pos) = rest.find(ph) {
+                    for word in rest[..pos].split_whitespace() {
+                        out.push(Self::word_token_id(word));
+                    }
+                    out.push(Self::word_token_id(ph));
+                    rest = &rest[pos + ph.len()..];
                 }
-                out.push((h % 100_000) + 10);
+                for word in rest.split_whitespace() {
+                    out.push(Self::word_token_id(word));
+                }
+            } else {
+                for word in text.split_whitespace() {
+                    out.push(Self::word_token_id(word));
+                }
             }
             if out.is_empty() {
                 out.push(42);
@@ -518,9 +765,32 @@ impl ServeBackend for SimBackend {
         Ok(())
     }
 
+    fn demote_session_to_dram_with_binding(
+        &self,
+        session_id: &str,
+        kv_bytes: u64,
+        gdn_bytes: u64,
+        already_written_through: bool,
+        binding: Option<&SessionPhysicalBinding>,
+    ) -> Result<(), ServeError> {
+        self.trace.lock().expect("trace mutex").demote_bindings.push((session_id.to_string(), binding.cloned()));
+        self.demote_session_to_dram(session_id, kv_bytes, gdn_bytes, already_written_through)
+    }
+
     fn promote_session_to_vram(&self, session_id: &str, kv_bytes: u64, gdn_bytes: u64) -> Result<(), ServeError> {
         self.trace.lock().expect("trace mutex").promotes.push((session_id.to_string(), kv_bytes, gdn_bytes));
         Ok(())
+    }
+
+    fn promote_session_to_vram_with_binding(
+        &self,
+        session_id: &str,
+        kv_bytes: u64,
+        gdn_bytes: u64,
+        binding: Option<&SessionPhysicalBinding>,
+    ) -> Result<(), ServeError> {
+        self.trace.lock().expect("trace mutex").promote_bindings.push((session_id.to_string(), binding.cloned()));
+        self.promote_session_to_vram(session_id, kv_bytes, gdn_bytes)
     }
 
     fn spill_session_to_nvme(&self, session_id: &str, path: &Path, total_bytes: u64) -> Result<u64, ServeError> {
@@ -532,6 +802,17 @@ impl ServeBackend for SimBackend {
         Ok(total_bytes)
     }
 
+    fn spill_session_to_nvme_with_binding(
+        &self,
+        session_id: &str,
+        path: &Path,
+        total_bytes: u64,
+        binding: Option<&SessionPhysicalBinding>,
+    ) -> Result<u64, ServeError> {
+        self.trace.lock().expect("trace mutex").spill_bindings.push((session_id.to_string(), binding.cloned()));
+        self.spill_session_to_nvme(session_id, path, total_bytes)
+    }
+
     fn restore_session_from_nvme(&self, session_id: &str, path: &Path, total_bytes: u64) -> Result<u64, ServeError> {
         self.trace.lock().expect("trace mutex").nvme_restores.push((
             session_id.to_string(),
@@ -541,18 +822,60 @@ impl ServeBackend for SimBackend {
         Ok(total_bytes)
     }
 
+    fn restore_session_from_nvme_with_binding(
+        &self,
+        session_id: &str,
+        path: &Path,
+        total_bytes: u64,
+        binding: Option<&SessionPhysicalBinding>,
+    ) -> Result<u64, ServeError> {
+        self.trace.lock().expect("trace mutex").restore_bindings.push((session_id.to_string(), binding.cloned()));
+        self.restore_session_from_nvme(session_id, path, total_bytes)
+    }
+
+    fn bind_session_physical(
+        &self,
+        session_id: &str,
+        binding: &SessionPhysicalBinding,
+        cow_copies: &[(u32, u32)],
+    ) -> Result<(), ServeError> {
+        self.trace.lock().expect("trace mutex").physical_bindings.push((
+            session_id.to_string(),
+            binding.clone(),
+            cow_copies.to_vec(),
+        ));
+        Ok(())
+    }
+
+    fn apply_kv_compaction(&self, moves: &[(u32, u32)]) -> Result<(), ServeError> {
+        if !moves.is_empty() {
+            self.trace.lock().expect("trace mutex").kv_compactions.push(moves.to_vec());
+        }
+        Ok(())
+    }
+
+    fn apply_slot_compaction(&self, moves: &[(String, u32, u32)]) -> Result<(), ServeError> {
+        if !moves.is_empty() {
+            self.trace.lock().expect("trace mutex").slot_compactions.push(moves.to_vec());
+        }
+        Ok(())
+    }
+
     fn prefill_chunk(
         &self,
         session_id: &str,
         _expected_prefix: &[u32],
         tokens: &[u32],
-        _token_offset: usize,
-        _is_final_chunk: bool,
+        token_offset: usize,
+        is_final_chunk: bool,
         sampling: SamplingRequest,
         cancel: &AtomicBool,
     ) -> Result<(), ServeError> {
         if cancel.load(Ordering::Relaxed) {
             return Ok(());
+        }
+        if token_offset == 0 || is_final_chunk {
+            self.session_step_counts.lock().expect("step counts mutex").insert(session_id.to_string(), 0);
         }
         if tokens.contains(&SIM_TOOL_CALL_MARKER_TOKEN) {
             self.session_modes.lock().expect("modes mutex").insert(session_id.to_string(), FinishReason::ToolCalls);
@@ -567,6 +890,18 @@ impl ServeBackend for SimBackend {
         Ok(())
     }
 
+    fn decode_batch(&self, items: &[BatchDecodeItem]) -> Result<Vec<BatchDecodeResult>, ServeError> {
+        self.trace.lock().expect("trace mutex").batch_decodes.push(items.to_vec());
+        let mut results = Vec::with_capacity(items.len());
+        for item in items {
+            let step_idx =
+                self.session_step_counts.lock().expect("step counts mutex").get(&item.session_id).copied().unwrap_or(0);
+            let out = self.decode_step(&item.session_id, step_idx, usize::MAX, item.sampling)?;
+            results.push(BatchDecodeResult { session_id: item.session_id.clone(), outputs: vec![out] });
+        }
+        Ok(results)
+    }
+
     fn decode_step(
         &self,
         session_id: &str,
@@ -574,6 +909,7 @@ impl ServeBackend for SimBackend {
         max_tokens: usize,
         sampling: SamplingRequest,
     ) -> Result<DecodeStepOutput, ServeError> {
+        self.session_step_counts.lock().expect("step counts mutex").insert(session_id.to_string(), step_idx + 1);
         if !self.decode_step_delay.is_zero() {
             std::thread::sleep(self.decode_step_delay);
         }
@@ -607,7 +943,8 @@ impl ServeBackend for SimBackend {
         let text = if let Some(ref chunks) = self.reply_chunks {
             chunks.get(step_idx).cloned().unwrap_or_default()
         } else if finish_reason == Some(FinishReason::ToolCalls) {
-            "<tool_call>{\"name\":\"read_file\"}</tool_call>".to_string()
+            let delims = ParserDelimiters::from_config(&self.chat_config);
+            format!("{}{{\"name\":\"read_file\"}}{}", delims.tool_open, delims.tool_close)
         } else {
             format!("chunk_{step_idx} ")
         };

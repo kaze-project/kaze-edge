@@ -25,19 +25,22 @@ pub use actor::{
     DEFAULT_STREAM_BACKPRESSURE_TIMEOUT_MS, MAX_TOKENS_LIMIT,
 };
 pub use backend::{
-    BackendCapabilities, DecodeStepOutput, SamplingRequest, ServeBackend, SimBackend, SimTrace, TokenLogprob,
-    TopLogprobEntry,
+    BackendCapabilities, BatchDecodeItem, BatchDecodeResult, DecodeStepOutput, MediaAttachment, SamplingRequest,
+    ServeBackend, SimBackend, SimTrace, TokenLogprob, TopLogprobEntry, VisionEncodeOutput,
 };
 pub use chat::{ChatRenderOptions, ChatRenderer};
 pub use http::{build_router, run_server, start_server, AppState, CancelOnDropStream, PromptFrontend, ServeHandle};
 pub use parsers::{
     extract_tool_param_schemas, parse_assistant_output, parse_assistant_output_with_options,
-    parse_assistant_output_with_schemas, ParsedAssistantOutput, ParsedToolCall, ReasoningParserKind, StreamDelta,
-    StreamOutputParser, ToolParamSchemas, ToolParserKind, REASONING_CLOSE_TAG, REASONING_OPEN_TAG,
+    parse_assistant_output_with_schemas, prompt_ends_with_open_reasoning, prompt_ends_with_open_think,
+    ParsedAssistantOutput, ParsedToolCall, ParserDelimiters, ReasoningParserKind, StreamDelta, StreamOutputParser,
+    ToolParamSchemas, ToolParserKind, DEFAULT_TOOL_CLOSE_TAG, DEFAULT_TOOL_OPEN_TAG, REASONING_CLOSE_TAG,
+    REASONING_OPEN_TAG,
 };
 pub use protocol::{
-    AnthropicCountTokensRequest, AnthropicMessagesRequest, ChatMessage, CompletionPrompt, ContentBlock,
-    KvControlRequest, MessageContent, OpenAiChatRequest, OpenAiCompletionRequest, PoolStatusResponse,
+    build_multimodal_prefix_keys, canonicalize_messages, canonicalize_messages_with_media, decode_base64,
+    media_content_hash, AnthropicCountTokensRequest, AnthropicMessagesRequest, ChatMessage, CompletionPrompt,
+    ContentBlock, KvControlRequest, MessageContent, OpenAiChatRequest, OpenAiCompletionRequest, PoolStatusResponse,
     ServeStatsSnapshot, SessionStatusEntry, StopCondition, StreamOptions, VmmStatusSnapshot, VramControlRequest,
     VramControlResponse,
 };
@@ -1037,8 +1040,8 @@ mod tests {
     }
 
     #[test]
-    fn http_parsers_qwen3_coder_hermes_and_think_tags_non_stream_and_sse() {
-        // 1. qwen3_coder XML tool calls + think_tags reasoning (OpenAI JSON + OpenAI SSE + Anthropic JSON + Anthropic SSE)
+    fn http_parsers_xml_function_json_tag_and_think_tags_non_stream_and_sse() {
+        // 1. xml_function XML tool calls + think_tags reasoning (OpenAI JSON + OpenAI SSE + Anthropic JSON + Anthropic SSE)
         let chunks = vec![
             "<thi".to_string(),
             "nk>plan step".to_string(),
@@ -1046,12 +1049,13 @@ mod tests {
             "call>\n<function=read_file>\n<parameter=path>\nCargo.toml\n</parameter>\n</function>\n</tool_call>"
                 .to_string(),
         ];
-        let qwen3_cfg = ChatConfig {
-            tool_parser: Some(ToolParser::Qwen3Coder),
+        let xml_cfg = ChatConfig {
+            tool_parser: Some(ToolParser::XmlFunction),
             reasoning_parser: Some(ReasoningParser::ThinkTags),
             tool_call_end_token: Some("</tool_call>".into()),
+            ..ChatConfig::default()
         };
-        let backend = Arc::new(SimBackend::new(TEST_MODEL).with_chat_config(qwen3_cfg).with_reply_chunks(chunks));
+        let backend = Arc::new(SimBackend::new(TEST_MODEL).with_chat_config(xml_cfg).with_reply_chunks(chunks));
         let server =
             ServeHandle::start(test_cfg(), Arc::clone(&backend) as Arc<dyn ServeBackend>).expect("start server");
         let addr = server.local_addr();
@@ -1153,21 +1157,21 @@ mod tests {
 
         server.shutdown();
 
-        // 2. Hermes JSON tool parser (non-stream + SSE)
-        let hermes_chunks = vec![
+        // 2. JSON-in-tag tool parser (non-stream + SSE)
+        let json_tag_chunks = vec![
             "<tool_call>\n{\"name\":\"list_dir\",".to_string(),
             "\"arguments\":{\"path\":\".\"}}\n</tool_call>".to_string(),
         ];
-        let hermes_backend = Arc::new(
+        let json_tag_backend = Arc::new(
             SimBackend::new(TEST_MODEL)
                 .with_chat_config(ChatConfig {
-                    tool_parser: Some(ToolParser::Hermes),
+                    tool_parser: Some(ToolParser::JsonTag),
                     reasoning_parser: Some(ReasoningParser::None),
-                    tool_call_end_token: None,
+                    ..ChatConfig::default()
                 })
-                .with_reply_chunks(hermes_chunks),
+                .with_reply_chunks(json_tag_chunks),
         );
-        let server2 = ServeHandle::start(test_cfg(), hermes_backend).expect("start hermes server");
+        let server2 = ServeHandle::start(test_cfg(), json_tag_backend).expect("start json_tag server");
         let addr2 = server2.local_addr();
 
         let (st, h_oai) = http_json(
@@ -2599,6 +2603,7 @@ mod tests {
                     max_resident_slots: 1,
                     supports_batched_decode: false,
                     supports_device_state_demote: false,
+                    supports_vision: false,
                 }
             }
             fn max_context_tokens(&self) -> Option<usize> {
@@ -2755,6 +2760,7 @@ mod tests {
                 max_resident_slots: 1,
                 supports_batched_decode: false,
                 supports_device_state_demote: false,
+                supports_vision: false,
             }
         }
         fn max_context_tokens(&self) -> Option<usize> {
@@ -3292,6 +3298,8 @@ mod tests {
                 session_id: "bp_direct".into(),
                 prompt: "hi".into(),
                 prompt_tokens: Some(vec![1, 2, 3]),
+                prompt_prefix_keys: None,
+                media_attachments: Vec::new(),
                 max_tokens: Some(50),
                 sampling: SamplingRequest::default(),
                 starts_in_think: false,
@@ -3421,9 +3429,10 @@ mod tests {
         let backend = Arc::new(
             SimBackend::new(TEST_MODEL)
                 .with_chat_config(ChatConfig {
-                    tool_parser: Some(ToolParser::Qwen3Coder),
+                    tool_parser: Some(ToolParser::XmlFunction),
                     reasoning_parser: Some(ReasoningParser::ThinkTags),
                     tool_call_end_token: Some("</tool_call>".into()),
+                    ..ChatConfig::default()
                 })
                 .with_reply_chunks(chunks),
         );
@@ -4257,9 +4266,9 @@ mod tests {
         let stream_backend = Arc::new(
             SimBackend::new("anth-inc-tool")
                 .with_chat_config(ChatConfig {
-                    tool_parser: Some(ToolParser::Qwen3Coder),
+                    tool_parser: Some(ToolParser::XmlFunction),
                     reasoning_parser: Some(ReasoningParser::None),
-                    tool_call_end_token: None,
+                    ..ChatConfig::default()
                 })
                 .with_reply_chunks(chunks),
         );
@@ -4293,5 +4302,1327 @@ mod tests {
             "expected multiple incremental input_json_delta events, got {input_delta_count}:\n{sse}"
         );
         server2.shutdown();
+    }
+
+    #[test]
+    fn http_declarative_custom_delimiters_and_json_array_non_stream_and_sse() {
+        // 1. Custom `<reasoning>`/`</reasoning>` + `[TOOL_CALLS]`/`[/TOOL_CALLS]` + `ToolParser::JsonArray`
+        //    with a Jinja2 chat template ending in `<reasoning>\n` (verifying `prompt_ends_with_open_reasoning`).
+        let chunks = vec![
+            "plan multi call".to_string(),
+            "</reasoning>\nRunning two tools.\n[TOOL_".to_string(),
+            "CALLS][{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.rs\"}},".to_string(),
+            "{\"name\":\"stat\",\"arguments\":{\"path\":\"b.rs\"}}][/TOOL_CALLS]".to_string(),
+        ];
+        let custom_cfg = ChatConfig {
+            tool_parser: Some(ToolParser::JsonArray),
+            reasoning_parser: Some(ReasoningParser::ThinkTags),
+            reasoning_open: Some("<reasoning>".into()),
+            reasoning_close: Some("</reasoning>".into()),
+            tool_open: Some("[TOOL_CALLS]".into()),
+            tool_close: Some("[/TOOL_CALLS]".into()),
+            ..ChatConfig::default()
+        };
+        let custom_tmpl = "{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}{% if add_generation_prompt %}assistant:\n<reasoning>\n{% endif %}";
+        let renderer = Arc::new(ChatRenderer::from_template(custom_tmpl, None, None).expect("compile template"));
+        let backend = Arc::new(
+            SimBackend::new(TEST_MODEL)
+                .with_chat_config(custom_cfg)
+                .with_chat_renderer(renderer)
+                .with_reply_chunks(chunks),
+        );
+        let server =
+            ServeHandle::start(test_cfg(), Arc::clone(&backend) as Arc<dyn ServeBackend>).expect("start custom server");
+        let addr = server.local_addr();
+
+        // OpenAI JSON (non-streaming)
+        let (st, oai) = http_json(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[],
+            Some(json!({
+                "session_id": "custom_oai_json",
+                "messages": [{"role": "user", "content": "inspect a.rs and b.rs"}],
+                "max_tokens": 16,
+                "stream": false
+            })),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(oai["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(oai["choices"][0]["message"]["reasoning_content"], "plan multi call");
+        assert_eq!(oai["choices"][0]["message"]["content"], "Running two tools.");
+        let tcs = oai["choices"][0]["message"]["tool_calls"].as_array().expect("tool_calls array");
+        assert_eq!(tcs.len(), 2);
+        assert_eq!(tcs[0]["function"]["name"], "read_file");
+        assert_eq!(tcs[0]["function"]["arguments"], r#"{"path":"a.rs"}"#);
+        assert_eq!(tcs[1]["function"]["name"], "stat");
+        assert_eq!(tcs[1]["function"]["arguments"], r#"{"path":"b.rs"}"#);
+
+        // OpenAI SSE (streaming) — MUST emit distinct sequential tool indices 0 and 1!
+        let (st, oai_sse) = http_request_raw(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[],
+            Some(
+                &json!({
+                    "session_id": "custom_oai_sse",
+                    "messages": [{"role": "user", "content": "inspect a.rs and b.rs"}],
+                    "max_tokens": 16,
+                    "stream": true
+                })
+                .to_string(),
+            ),
+        );
+        assert_eq!(st, 200);
+        assert!(oai_sse.contains("\"reasoning_content\":\"plan multi call\""), "sse={oai_sse}");
+        assert!(oai_sse.contains("\"content\":\"Running two tools.\\n\""), "sse={oai_sse}");
+        assert!(oai_sse.contains("\"index\":0"), "missing tool index 0 in sse={oai_sse}");
+        assert!(oai_sse.contains("\"index\":1"), "missing tool index 1 in sse={oai_sse}");
+        assert!(oai_sse.contains("\"name\":\"read_file\""), "sse={oai_sse}");
+        assert!(oai_sse.contains("\"name\":\"stat\""), "sse={oai_sse}");
+        assert!(oai_sse.contains("\"finish_reason\":\"tool_calls\""), "sse={oai_sse}");
+
+        // Anthropic JSON (non-streaming)
+        let (st, anth) = http_json(
+            addr,
+            "POST",
+            "/v1/messages",
+            &[],
+            Some(json!({
+                "session_id": "custom_anth_json",
+                "messages": [{"role": "user", "content": "inspect a.rs and b.rs"}],
+                "max_tokens": 16,
+                "stream": false
+            })),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(anth["stop_reason"], "tool_use");
+        assert_eq!(anth["content"][0]["type"], "thinking");
+        assert_eq!(anth["content"][0]["thinking"], "plan multi call");
+        assert_eq!(anth["content"][1]["type"], "text");
+        assert_eq!(anth["content"][1]["text"], "Running two tools.");
+        assert_eq!(anth["content"][2]["type"], "tool_use");
+        assert_eq!(anth["content"][2]["name"], "read_file");
+        assert_eq!(anth["content"][3]["type"], "tool_use");
+        assert_eq!(anth["content"][3]["name"], "stat");
+
+        // Anthropic SSE (streaming)
+        let (st, anth_sse) = http_request_raw(
+            addr,
+            "POST",
+            "/v1/messages",
+            &[],
+            Some(
+                &json!({
+                    "session_id": "custom_anth_sse",
+                    "messages": [{"role": "user", "content": "inspect a.rs and b.rs"}],
+                    "max_tokens": 16,
+                    "stream": true
+                })
+                .to_string(),
+            ),
+        );
+        assert_eq!(st, 200);
+        assert!(anth_sse.contains("\"type\":\"thinking_delta\""), "anth_sse={anth_sse}");
+        assert_eq!(anth_sse.matches("\"type\":\"tool_use\"").count(), 2, "anth_sse={anth_sse}");
+        assert!(anth_sse.contains("\"stop_reason\":\"tool_use\""), "anth_sse={anth_sse}");
+        server.shutdown();
+
+        // 2. Raw bracketed JSON array (no delimiters in output)
+        let raw_chunks =
+            vec!["Checking now.\n[{\"name\":\"ping\",\"arguments\":{\"host\":\"127.0.0.1\"}}]".to_string()];
+        let raw_backend = Arc::new(
+            SimBackend::new(TEST_MODEL)
+                .with_chat_config(ChatConfig {
+                    tool_parser: Some(ToolParser::JsonArray),
+                    reasoning_parser: Some(ReasoningParser::None),
+                    ..ChatConfig::default()
+                })
+                .with_reply_chunks(raw_chunks),
+        );
+        let server2 = ServeHandle::start(test_cfg(), raw_backend).expect("start raw json array server");
+        let addr2 = server2.local_addr();
+        let (st, raw_oai) = http_json(
+            addr2,
+            "POST",
+            "/v1/chat/completions",
+            &[],
+            Some(json!({
+                "messages": [{"role": "user", "content": "ping"}],
+                "max_tokens": 8,
+                "stream": false
+            })),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(raw_oai["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(raw_oai["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "ping");
+        server2.shutdown();
+    }
+
+    #[test]
+    fn http_batched_b4_multi_slot_decode_shared_cow_prefix_and_distinct_sampling() {
+        struct SynchronizedMultiSlotBackend {
+            inner: SimBackend,
+            gate_session: String,
+            entered_prefill: Arc<std::sync::Barrier>,
+            release_prefill: Arc<std::sync::Barrier>,
+            gated_once: std::sync::atomic::AtomicBool,
+            bound_core: std::sync::Mutex<std::collections::BTreeSet<String>>,
+            b4_gate: Arc<(std::sync::Mutex<(bool, bool)>, std::sync::Condvar)>,
+            gated_b4_once: std::sync::atomic::AtomicBool,
+        }
+
+        impl ServeBackend for SynchronizedMultiSlotBackend {
+            fn model_name(&self) -> &str {
+                self.inner.model_name()
+            }
+            fn total_routed_expert_bytes(&self) -> Option<u64> {
+                self.inner.total_routed_expert_bytes()
+            }
+            fn capabilities(&self) -> BackendCapabilities {
+                self.inner.capabilities()
+            }
+            fn tokenize(&self, text: &str) -> Result<Vec<u32>, ServeError> {
+                self.inner.tokenize(text)
+            }
+            fn detokenize(&self, token_id: u32) -> String {
+                self.inner.detokenize(token_id)
+            }
+            fn resize_vmm_state(&self, s: &str, t: u64, f: bool) -> Result<u64, ServeError> {
+                self.inner.resize_vmm_state(s, t, f)
+            }
+            fn sync_state_capacity_scalar(&self, s: &str, a: u64) -> Result<(), ServeError> {
+                self.inner.sync_state_capacity_scalar(s, a)
+            }
+            fn schedule_dram_write_through(&self, sid: &str, k: u64, g: u64) -> Result<(), ServeError> {
+                self.inner.schedule_dram_write_through(sid, k, g)
+            }
+            fn demote_session_to_dram(&self, sid: &str, k: u64, g: u64, wt: bool) -> Result<(), ServeError> {
+                self.inner.demote_session_to_dram(sid, k, g, wt)
+            }
+            fn demote_session_to_dram_with_binding(
+                &self,
+                sid: &str,
+                k: u64,
+                g: u64,
+                wt: bool,
+                binding: Option<&kern_edge_pool::SessionPhysicalBinding>,
+            ) -> Result<(), ServeError> {
+                self.inner.demote_session_to_dram_with_binding(sid, k, g, wt, binding)
+            }
+            fn promote_session_to_vram(&self, sid: &str, k: u64, g: u64) -> Result<(), ServeError> {
+                self.inner.promote_session_to_vram(sid, k, g)
+            }
+            fn promote_session_to_vram_with_binding(
+                &self,
+                sid: &str,
+                k: u64,
+                g: u64,
+                binding: Option<&kern_edge_pool::SessionPhysicalBinding>,
+            ) -> Result<(), ServeError> {
+                self.inner.promote_session_to_vram_with_binding(sid, k, g, binding)
+            }
+            fn spill_session_to_nvme(&self, sid: &str, p: &std::path::Path, b: u64) -> Result<u64, ServeError> {
+                self.inner.spill_session_to_nvme(sid, p, b)
+            }
+            fn restore_session_from_nvme(&self, sid: &str, p: &std::path::Path, b: u64) -> Result<u64, ServeError> {
+                self.inner.restore_session_from_nvme(sid, p, b)
+            }
+            fn bind_session_physical(
+                &self,
+                sid: &str,
+                binding: &kern_edge_pool::SessionPhysicalBinding,
+                cow_copies: &[(u32, u32)],
+            ) -> Result<(), ServeError> {
+                if matches!(sid, "b4_s1" | "b4_s2" | "b4_s3" | "b4_s4") {
+                    self.bound_core.lock().unwrap().insert(sid.to_string());
+                }
+                self.inner.bind_session_physical(sid, binding, cow_copies)
+            }
+            fn apply_kv_compaction(&self, moves: &[(u32, u32)]) -> Result<(), ServeError> {
+                self.inner.apply_kv_compaction(moves)
+            }
+            fn apply_slot_compaction(&self, moves: &[(String, u32, u32)]) -> Result<(), ServeError> {
+                self.inner.apply_slot_compaction(moves)
+            }
+            fn prefill_chunk(
+                &self,
+                sid: &str,
+                ep: &[u32],
+                toks: &[u32],
+                off: usize,
+                fin: bool,
+                s: SamplingRequest,
+                cancel: &std::sync::atomic::AtomicBool,
+            ) -> Result<(), ServeError> {
+                if sid == self.gate_session && !self.gated_once.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                    self.entered_prefill.wait();
+                    self.release_prefill.wait();
+                }
+                self.inner.prefill_chunk(sid, ep, toks, off, fin, s, cancel)
+            }
+            fn decode_step(
+                &self,
+                sid: &str,
+                step: usize,
+                max_t: usize,
+                s: SamplingRequest,
+            ) -> Result<DecodeStepOutput, ServeError> {
+                self.inner.decode_step(sid, step, max_t, s)
+            }
+            fn decode_batch(&self, items: &[BatchDecodeItem]) -> Result<Vec<BatchDecodeResult>, ServeError> {
+                if items.len() < 4 && self.bound_core.lock().unwrap().len() < 4 {
+                    // Give concurrent HTTP clients `b4_s2..b4_s4` headroom to arrive before `b4_s1` completes.
+                    thread::sleep(Duration::from_millis(80));
+                }
+                let res = self.inner.decode_batch(items);
+                if items.len() == 4 && !self.gated_b4_once.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                    let (lock, cvar) = &*self.b4_gate;
+                    let mut state = lock.lock().unwrap();
+                    state.0 = true;
+                    cvar.notify_all();
+                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    while !state.1 {
+                        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                        if rem.is_zero() {
+                            break;
+                        }
+                        let (guard, timeout) = cvar.wait_timeout(state, rem).unwrap();
+                        state = guard;
+                        if timeout.timed_out() {
+                            break;
+                        }
+                    }
+                }
+                res
+            }
+        }
+
+        let mut cfg = test_cfg();
+        cfg.max_concurrent_offload = 4;
+        cfg.lifecycle_config.max_resident_slots = 4;
+        cfg.lifecycle_config.page_tokens = 16;
+        cfg.lifecycle_config.bytes_per_kv_token = 4096;
+        cfg.lifecycle_config.gdn_bytes_per_seq = 64 * MIB;
+        cfg.gate_config.hard_max_batch = 4;
+
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let b4_gate = Arc::new((std::sync::Mutex::new((false, false)), std::sync::Condvar::new()));
+        let backend = Arc::new(SynchronizedMultiSlotBackend {
+            // 4 GiB total experts fits 100% inside 16 GiB VMM -> full B=4 unlock!
+            inner: SimBackend::new(TEST_MODEL)
+                .with_total_experts_bytes(4 * GIB)
+                .with_default_reply_tokens(8)
+                .with_capabilities(BackendCapabilities {
+                    max_resident_slots: 4,
+                    supports_batched_decode: true,
+                    supports_device_state_demote: true,
+                    supports_vision: false,
+                }),
+            gate_session: "b4_s1".to_string(),
+            entered_prefill: Arc::clone(&entered),
+            release_prefill: Arc::clone(&release),
+            gated_once: std::sync::atomic::AtomicBool::new(false),
+            bound_core: std::sync::Mutex::new(std::collections::BTreeSet::new()),
+            b4_gate: Arc::clone(&b4_gate),
+            gated_b4_once: std::sync::atomic::AtomicBool::new(false),
+        });
+        let server = ServeHandle::start(cfg, Arc::clone(&backend) as Arc<dyn ServeBackend>).expect("start b4 server");
+        let addr = server.local_addr();
+
+        // 0. Seed a shared 64-token (4-page) prefix in VRAM pinned via ToolCalls so all 4
+        //    concurrent subagents immediately share the exact same 4 physical CoW prefix pages!
+        let (st_seed, _) = http_json(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[],
+            Some(json!({
+                "session_id": "seed_prefix",
+                "messages": [{"role": "user", "content": "[prefix:64] [tokens:1] [tool_call]"}],
+                "max_tokens": 1,
+                "stream": false
+            })),
+        );
+        assert_eq!(st_seed, 200);
+
+        // 1. Launch b4_s1 (pauses inside prefill_chunk so b4_s2..b4_s5 arrive before decode begins).
+        let h1 = thread::spawn(move || {
+            http_json(
+                addr,
+                "POST",
+                "/v1/chat/completions",
+                &[],
+                Some(json!({
+                    "session_id": "b4_s1",
+                    "messages": [{"role": "user", "content": "[prefix:64] [tokens:16] branch_1"}],
+                    "max_tokens": 8,
+                    "temperature": 0.1,
+                    "seed": 101,
+                    "stream": false
+                })),
+            )
+        });
+        entered.wait();
+
+        // 2. Deterministically admit b4_s2, b4_s3, b4_s4 into slots 2..4 BEFORE spawning overflow b4_s5.
+        let core_specs = [
+            ("b4_s2", 0.2f32, 102i64, 8usize, "branch_2"),
+            ("b4_s3", 0.3f32, 103i64, 8usize, "branch_3"),
+            ("b4_s4", 0.4f32, 104i64, 8usize, "branch_4"),
+        ];
+        let mut handles = vec![h1];
+        for (sid, temp, seed, max_t, branch) in core_specs {
+            let sid_s = sid.to_string();
+            let branch_s = branch.to_string();
+            handles.push(thread::spawn(move || {
+                http_json(
+                    addr,
+                    "POST",
+                    "/v1/chat/completions",
+                    &[],
+                    Some(json!({
+                        "session_id": sid_s,
+                        "messages": [{"role": "user", "content": format!("[prefix:64] [tokens:16] {branch_s}")}],
+                        "max_tokens": max_t,
+                        "temperature": temp,
+                        "seed": seed,
+                        "stream": false
+                    })),
+                )
+            }));
+        }
+        // Give the HTTP worker tasks a brief moment to enqueue b4_s2..b4_s4 into the actor channel.
+        thread::sleep(Duration::from_millis(50));
+        release.wait();
+
+        // Wait until all 4 resident slots (b4_s1..b4_s4) are active and have executed their first
+        // B=4 decode_batch step, THEN submit overflow request b4_s5 into the waiting_queue!
+        {
+            let (lock, cvar) = &*b4_gate;
+            let mut state = lock.lock().unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !state.0 {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for b4_s1..b4_s4 to reach B=4 decode_batch");
+                let (guard, timeout) = cvar.wait_timeout(state, rem).unwrap();
+                state = guard;
+                assert!(!timeout.timed_out(), "timed out waiting for b4_s1..b4_s4 to reach B=4 decode_batch");
+            }
+        }
+        handles.push(thread::spawn(move || {
+            http_json(
+                addr,
+                "POST",
+                "/v1/chat/completions",
+                &[],
+                Some(json!({
+                    "session_id": "b4_s5",
+                    "messages": [{"role": "user", "content": "[prefix:64] [tokens:16] branch_5"}],
+                    "max_tokens": 2,
+                    "temperature": 0.5f32,
+                    "seed": 105i64,
+                    "stream": false
+                })),
+            )
+        }));
+        thread::sleep(Duration::from_millis(30));
+        {
+            let (lock, cvar) = &*b4_gate;
+            let mut state = lock.lock().unwrap();
+            state.1 = true;
+            cvar.notify_all();
+        }
+
+        let mut total_completion_tokens = 0usize;
+        for h in handles {
+            let (st, resp) = h.join().expect("thread join");
+            assert_eq!(st, 200, "unexpected error response: {resp}");
+            total_completion_tokens += resp["usage"]["completion_tokens"].as_u64().unwrap() as usize;
+        }
+        assert_eq!(total_completion_tokens, 8 * 4 + 2);
+
+        let (st_ps, pool_status) = http_json(addr, "GET", "/v1/pool/status", &[], None);
+        assert_eq!(st_ps, 200);
+        let decode_steps_executed = pool_status["stats"]["decode_steps_executed"].as_u64().unwrap() as usize;
+
+        let trace = backend.inner.trace_snapshot();
+        let b4_calls: Vec<&Vec<BatchDecodeItem>> =
+            trace.batch_decodes.iter().filter(|batch| batch.len() == 4).collect();
+        assert!(
+            !b4_calls.is_empty(),
+            "expected true B=4 decode_batch invocations; got batch sizes: {:?}",
+            trace.batch_decodes.iter().map(Vec::len).collect::<Vec<_>>()
+        );
+        // Each B=4 batch increments `decode_steps_executed` ONCE for 4 tokens!
+        assert!(
+            decode_steps_executed < total_completion_tokens,
+            "decode_steps_executed ({decode_steps_executed}) must be strictly less than total tokens ({total_completion_tokens})"
+        );
+
+        let sample_batch = b4_calls[0];
+        let slots: std::collections::BTreeSet<u32> = sample_batch.iter().filter_map(|i| i.slot_id).collect();
+        assert_eq!(
+            slots,
+            [1u32, 2, 3, 4].into_iter().collect(),
+            "B=4 batch must hold distinct 1-based slots 1..=4 (never slot 0): {sample_batch:?}"
+        );
+
+        // Verify shared CoW prefix pages (first 4 pages identical across all 4 sequences) + distinct suffix pages!
+        let prefix_pages = &sample_batch[0].page_table[..4];
+        let mut suffix_pages = std::collections::BTreeSet::new();
+        let mut temps_and_seeds = std::collections::BTreeMap::new();
+        for item in sample_batch {
+            assert!(item.page_table.len() >= 5, "expected prefix + suffix pages: {:?}", item.page_table);
+            assert_eq!(
+                &item.page_table[..4],
+                prefix_pages,
+                "all 4 sessions must share identical CoW physical prefix pages"
+            );
+            assert!(suffix_pages.insert(item.page_table[4]), "suffix pages must be distinct across active sessions");
+            temps_and_seeds.insert(
+                item.session_id.clone(),
+                ((item.sampling.temperature * 10.0).round() as i32, item.sampling.seed),
+            );
+        }
+        assert_eq!(temps_and_seeds.get("b4_s1"), Some(&(1, Some(101))));
+        assert_eq!(temps_and_seeds.get("b4_s2"), Some(&(2, Some(102))));
+        assert_eq!(temps_and_seeds.get("b4_s3"), Some(&(3, Some(103))));
+        assert_eq!(temps_and_seeds.get("b4_s4"), Some(&(4, Some(104))));
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn http_per_session_demote_promote_with_exact_binding_while_other_slots_decode() {
+        struct GateFirstPrefillBackend {
+            inner: SimBackend,
+            entered: Arc<std::sync::Barrier>,
+            release: Arc<std::sync::Barrier>,
+            gated_once: std::sync::atomic::AtomicBool,
+        }
+
+        impl ServeBackend for GateFirstPrefillBackend {
+            fn model_name(&self) -> &str {
+                self.inner.model_name()
+            }
+            fn total_routed_expert_bytes(&self) -> Option<u64> {
+                self.inner.total_routed_expert_bytes()
+            }
+            fn capabilities(&self) -> BackendCapabilities {
+                self.inner.capabilities()
+            }
+            fn tokenize(&self, text: &str) -> Result<Vec<u32>, ServeError> {
+                self.inner.tokenize(text)
+            }
+            fn detokenize(&self, id: u32) -> String {
+                self.inner.detokenize(id)
+            }
+            fn resize_vmm_state(&self, s: &str, t: u64, f: bool) -> Result<u64, ServeError> {
+                self.inner.resize_vmm_state(s, t, f)
+            }
+            fn sync_state_capacity_scalar(&self, s: &str, a: u64) -> Result<(), ServeError> {
+                self.inner.sync_state_capacity_scalar(s, a)
+            }
+            fn schedule_dram_write_through(&self, sid: &str, k: u64, g: u64) -> Result<(), ServeError> {
+                self.inner.schedule_dram_write_through(sid, k, g)
+            }
+            fn demote_session_to_dram(&self, sid: &str, k: u64, g: u64, wt: bool) -> Result<(), ServeError> {
+                self.inner.demote_session_to_dram(sid, k, g, wt)
+            }
+            fn demote_session_to_dram_with_binding(
+                &self,
+                sid: &str,
+                k: u64,
+                g: u64,
+                wt: bool,
+                binding: Option<&kern_edge_pool::SessionPhysicalBinding>,
+            ) -> Result<(), ServeError> {
+                self.inner.demote_session_to_dram_with_binding(sid, k, g, wt, binding)
+            }
+            fn promote_session_to_vram(&self, sid: &str, k: u64, g: u64) -> Result<(), ServeError> {
+                self.inner.promote_session_to_vram(sid, k, g)
+            }
+            fn promote_session_to_vram_with_binding(
+                &self,
+                sid: &str,
+                k: u64,
+                g: u64,
+                binding: Option<&kern_edge_pool::SessionPhysicalBinding>,
+            ) -> Result<(), ServeError> {
+                self.inner.promote_session_to_vram_with_binding(sid, k, g, binding)
+            }
+            fn spill_session_to_nvme(&self, sid: &str, p: &std::path::Path, b: u64) -> Result<u64, ServeError> {
+                self.inner.spill_session_to_nvme(sid, p, b)
+            }
+            fn restore_session_from_nvme(&self, sid: &str, p: &std::path::Path, b: u64) -> Result<u64, ServeError> {
+                self.inner.restore_session_from_nvme(sid, p, b)
+            }
+            fn bind_session_physical(
+                &self,
+                sid: &str,
+                binding: &kern_edge_pool::SessionPhysicalBinding,
+                cow_copies: &[(u32, u32)],
+            ) -> Result<(), ServeError> {
+                self.inner.bind_session_physical(sid, binding, cow_copies)
+            }
+            fn prefill_chunk(
+                &self,
+                sid: &str,
+                ep: &[u32],
+                toks: &[u32],
+                off: usize,
+                fin: bool,
+                s: SamplingRequest,
+                cancel: &std::sync::atomic::AtomicBool,
+            ) -> Result<(), ServeError> {
+                if sid == "short_sess" && !self.gated_once.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                    self.entered.wait();
+                    self.release.wait();
+                }
+                self.inner.prefill_chunk(sid, ep, toks, off, fin, s, cancel)
+            }
+            fn decode_step(
+                &self,
+                sid: &str,
+                step: usize,
+                max_t: usize,
+                s: SamplingRequest,
+            ) -> Result<DecodeStepOutput, ServeError> {
+                self.inner.decode_step(sid, step, max_t, s)
+            }
+            fn decode_batch(&self, items: &[BatchDecodeItem]) -> Result<Vec<BatchDecodeResult>, ServeError> {
+                self.inner.decode_batch(items)
+            }
+        }
+
+        let mut cfg = test_cfg();
+        cfg.max_concurrent_offload = 4;
+        cfg.lifecycle_config.max_resident_slots = 4;
+        cfg.lifecycle_config.page_tokens = 16;
+        cfg.lifecycle_config.bytes_per_kv_token = 4096;
+        cfg.lifecycle_config.gdn_bytes_per_seq = 64 * MIB;
+        cfg.gate_config.hard_max_batch = 4;
+
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let backend = Arc::new(GateFirstPrefillBackend {
+            inner: SimBackend::new(TEST_MODEL)
+                .with_total_experts_bytes(4 * GIB)
+                .with_default_reply_tokens(10)
+                .with_capabilities(BackendCapabilities {
+                    max_resident_slots: 4,
+                    supports_batched_decode: true,
+                    supports_device_state_demote: true,
+                    supports_vision: false,
+                }),
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            gated_once: std::sync::atomic::AtomicBool::new(false),
+        });
+        let server = ServeHandle::start(cfg, Arc::clone(&backend) as Arc<dyn ServeBackend>).expect("start server");
+        let addr = server.local_addr();
+
+        // Launch short_sess (max_tokens=2 -> finishes & demotes while long_a & long_b keep decoding!).
+        let h_short = thread::spawn(move || {
+            http_json(
+                addr,
+                "POST",
+                "/v1/chat/completions",
+                &[],
+                Some(json!({
+                    "session_id": "short_sess",
+                    "messages": [{"role": "user", "content": "[tokens:32] short_req"}],
+                    "max_tokens": 2,
+                    "stream": false
+                })),
+            )
+        });
+        entered.wait();
+
+        let h_long_a = thread::spawn(move || {
+            http_json(
+                addr,
+                "POST",
+                "/v1/chat/completions",
+                &[],
+                Some(json!({
+                    "session_id": "long_a",
+                    "messages": [{"role": "user", "content": "[tokens:32] long_a_req"}],
+                    "max_tokens": 10,
+                    "stream": false
+                })),
+            )
+        });
+        let h_long_b = thread::spawn(move || {
+            http_json(
+                addr,
+                "POST",
+                "/v1/chat/completions",
+                &[],
+                Some(json!({
+                    "session_id": "long_b",
+                    "messages": [{"role": "user", "content": "[tokens:32] long_b_req"}],
+                    "max_tokens": 10,
+                    "stream": false
+                })),
+            )
+        });
+        thread::sleep(Duration::from_millis(60));
+        release.wait();
+
+        let (st_s, _) = h_short.join().unwrap();
+        assert_eq!(st_s, 200);
+        // Immediately warm `short_sess` back from DRAM -> VRAM (may even overlap with long_a/long_b!).
+        let (st_w, warm_resp) =
+            http_json(addr, "POST", "/v1/kv/warm", &[], Some(json!({ "session_id": "short_sess" })));
+        assert_eq!(st_w, 200, "warm failed: {warm_resp}");
+
+        let (st_a, _) = h_long_a.join().unwrap();
+        let (st_b, _) = h_long_b.join().unwrap();
+        assert_eq!(st_a, 200);
+        assert_eq!(st_b, 200);
+
+        let trace = backend.inner.trace_snapshot();
+        let initial_short_binding = trace
+            .physical_bindings
+            .iter()
+            .find(|(sid, _, _)| sid == "short_sess")
+            .map(|(_, b, _)| b.clone())
+            .expect("short_sess initial physical binding");
+        assert!(initial_short_binding.slot_id.is_some());
+        assert!(!initial_short_binding.page_table.is_empty());
+
+        let demote_binding = trace
+            .demote_bindings
+            .iter()
+            .find(|(sid, _)| sid == "short_sess")
+            .and_then(|(_, b)| b.clone())
+            .expect("short_sess demote must pass released SessionPhysicalBinding");
+        assert_eq!(
+            demote_binding.slot_id, initial_short_binding.slot_id,
+            "demote_session_to_dram_with_binding must pass exact released slot_id"
+        );
+        assert_eq!(
+            demote_binding.page_table, initial_short_binding.page_table,
+            "demote_session_to_dram_with_binding must pass exact released page_table"
+        );
+
+        let promote_binding = trace
+            .promote_bindings
+            .iter()
+            .find(|(sid, _)| sid == "short_sess")
+            .and_then(|(_, b)| b.clone())
+            .expect("short_sess promote must pass fresh SessionPhysicalBinding");
+        assert!(promote_binding.slot_id.is_some());
+        assert!(!promote_binding.page_table.is_empty());
+
+        // Verify long_a and long_b decoded concurrently via decode_batch on distinct slots!
+        assert!(
+            trace.batch_decodes.iter().any(|batch| {
+                let sids: std::collections::BTreeSet<&str> = batch.iter().map(|i| i.session_id.as_str()).collect();
+                sids.contains("long_a") && sids.contains("long_b")
+            }),
+            "long_a and long_b must continue batched decode while short_sess demotes/promotes"
+        );
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn http_multimodal_vlm_openai_anthropic_encode_vision_and_prefix_cache_isolation() {
+        // 1. Fail closed with HTTP 400 when backend does NOT support vision (`supports_vision == false`).
+        let text_only_backend = Arc::new(SimBackend::new(TEST_MODEL).with_vision_support(false));
+        let text_server = ServeHandle::start(test_cfg(), text_only_backend).expect("start text-only server");
+        let text_addr = text_server.local_addr();
+
+        // Base64 of b"IMG_A_BYTES" -> "SU1HX0FfQllURVM="
+        let img_a_b64 = "SU1HX0FfQllURVM=";
+        // Base64 of b"IMG_B_BYTES" -> "SU1HX0JfQllURVM="
+        let img_b_b64 = "SU1HX0JfQllURVM=";
+
+        let (st_oai_reject, oai_err) = http_json(
+            text_addr,
+            "POST",
+            "/v1/chat/completions",
+            &[],
+            Some(json!({
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "What is shown?"},
+                        {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{img_a_b64}")}}
+                    ]
+                }],
+                "max_tokens": 4,
+                "stream": false
+            })),
+        );
+        assert_eq!(st_oai_reject, 400, "non-vision backend must reject OpenAI image_url with 400: {oai_err}");
+
+        let (st_anth_reject, anth_err) = http_json(
+            text_addr,
+            "POST",
+            "/v1/messages",
+            &[],
+            Some(json!({
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "What is shown?"},
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": img_a_b64}}
+                    ]
+                }],
+                "max_tokens": 4,
+                "stream": false
+            })),
+        );
+        assert_eq!(st_anth_reject, 400, "non-vision backend must reject Anthropic image with 400: {anth_err}");
+        text_server.shutdown();
+
+        // 2. Vision-capable backend with declarative `media_placeholder_token`:
+        //    - OpenAI `image_url` base64 PNG A -> encodes vision, populates 3D positions, caches PrefixKey::media_patch(hash_a)
+        //    - Anthropic `image` base64 PNG A (identical text + identical image) -> 100% prefix cache hit!
+        //    - OpenAI `image_url` base64 PNG B (identical text + DIFFERENT image) -> cache miss at media placeholder!
+        let vlm_backend = Arc::new(
+            SimBackend::new(TEST_MODEL).with_vision_support(true).with_default_reply_tokens(2).with_chat_config(
+                ChatConfig { media_placeholder_token: Some("<|image_pad|>".into()), ..ChatConfig::default() },
+            ),
+        );
+        let vlm_server = ServeHandle::start(test_cfg(), Arc::clone(&vlm_backend) as Arc<dyn ServeBackend>)
+            .expect("start vlm server");
+        let vlm_addr = vlm_server.local_addr();
+
+        // Request 1: OpenAI image A
+        let (st1, r1) = http_json(
+            vlm_addr,
+            "POST",
+            "/v1/chat/completions",
+            &[],
+            Some(json!({
+                "session_id": "vlm_s1",
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Inspect carefully this diagram:"},
+                        {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{img_a_b64}")}},
+                        {"type": "text", "text": "Summarize key points in detail."}
+                    ]
+                }],
+                "max_tokens": 2,
+                "stream": false
+            })),
+        );
+        assert_eq!(st1, 200, "vlm req 1 failed: {r1}");
+        let prompt_tokens = r1["usage"]["prompt_tokens"].as_u64().unwrap() as usize;
+        let cached_1 = r1["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap() as usize;
+        assert!(prompt_tokens >= 8, "expected multi-token prompt, got {prompt_tokens}");
+        assert_eq!(cached_1, 0, "cold first image request must have 0 cached tokens");
+
+        // Request 2: Anthropic image A (same text + same PNG A bytes -> 100% cache hit up to prompt_tokens - 1!)
+        let (st2, r2) = http_json(
+            vlm_addr,
+            "POST",
+            "/v1/messages",
+            &[],
+            Some(json!({
+                "session_id": "vlm_s2",
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Inspect carefully this diagram:"},
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": img_a_b64}},
+                        {"type": "text", "text": "Summarize key points in detail."}
+                    ]
+                }],
+                "max_tokens": 2,
+                "stream": false
+            })),
+        );
+        assert_eq!(st2, 200, "vlm req 2 failed: {r2}");
+        let cached_2 = r2["usage"]["cache_read_input_tokens"].as_u64().unwrap() as usize;
+        let uncached_2 = r2["usage"]["input_tokens"].as_u64().unwrap() as usize;
+        assert_eq!(
+            cached_2,
+            prompt_tokens - 1,
+            "identical text + identical image must achieve full Radix prefix cache hit (prompt_tokens={prompt_tokens})"
+        );
+        assert_eq!(uncached_2, 1, "only the final token must remain uncached");
+
+        // Request 3: OpenAI image B (same text + DIFFERENT PNG B bytes -> cache miss AT image placeholder!)
+        let (st3, r3) = http_json(
+            vlm_addr,
+            "POST",
+            "/v1/chat/completions",
+            &[],
+            Some(json!({
+                "session_id": "vlm_s3",
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Inspect carefully this diagram:"},
+                        {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{img_b_b64}")}},
+                        {"type": "text", "text": "Summarize key points in detail."}
+                    ]
+                }],
+                "max_tokens": 2,
+                "stream": false
+            })),
+        );
+        assert_eq!(st3, 200, "vlm req 3 failed: {r3}");
+        let cached_3 = r3["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap() as usize;
+        assert!(
+            cached_3 > 0 && cached_3 < cached_2,
+            "different image must reuse ONLY text prefix before <|image_pad|> and miss at media patch (cached_3={cached_3}, cached_2={cached_2})"
+        );
+
+        let trace = vlm_backend.trace_snapshot();
+        assert_eq!(trace.vision_encodes.len(), 3, "encode_vision must run for all 3 multimodal requests");
+        assert_eq!(trace.vision_encodes[0].1[0].data, b"IMG_A_BYTES");
+        assert_eq!(trace.vision_encodes[1].1[0].data, b"IMG_A_BYTES");
+        assert_eq!(trace.vision_encodes[0].1[0].content_hash, trace.vision_encodes[1].1[0].content_hash);
+        assert_eq!(trace.vision_encodes[2].1[0].data, b"IMG_B_BYTES");
+        assert_ne!(trace.vision_encodes[0].1[0].content_hash, trace.vision_encodes[2].1[0].content_hash);
+        assert_eq!(trace.positions_3d_calls.len(), 3, "set_session_positions_3d must be invoked for all 3 requests");
+
+        vlm_server.shutdown();
+    }
+
+    #[test]
+    fn http_async_nvme_promote_defers_prefill_without_chunk_drop_or_prefix_downgrade() {
+        struct AsyncNvmePromoteBackend {
+            inner: SimBackend,
+            fail_restore: bool,
+            /// Simulated session token histories in VRAM, DRAM, and NVMe spill metadata.
+            vram_tokens: std::sync::Mutex<std::collections::BTreeMap<String, Vec<u32>>>,
+            dram_tokens: std::sync::Mutex<std::collections::BTreeMap<String, Vec<u32>>>,
+            spilled_tokens: std::sync::Mutex<std::collections::BTreeMap<String, Vec<u32>>>,
+            restoring_tokens: std::sync::Mutex<std::collections::BTreeMap<String, Vec<u32>>>,
+            prefill_offsets: std::sync::Mutex<Vec<(String, usize, usize)>>,
+            spilled_ready: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+            promote_gate: Arc<(std::sync::Mutex<(bool, bool)>, std::sync::Condvar)>,
+            a_decode_steps_during_promote: Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>,
+            a_started_decoding: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+        }
+
+        impl AsyncNvmePromoteBackend {
+            fn lcp(stored: &[u32], query: &[u32]) -> usize {
+                stored.iter().zip(query.iter()).take_while(|(a, b)| a == b).count()
+            }
+
+            fn on_sess_a_decode(&self) {
+                {
+                    let (lock, cvar) = &*self.a_started_decoding;
+                    let mut started = lock.lock().unwrap();
+                    if !*started {
+                        *started = true;
+                        cvar.notify_all();
+                    }
+                }
+                let (promoting, released) = {
+                    let (lock, _) = &*self.promote_gate;
+                    *lock.lock().unwrap()
+                };
+                if promoting && !released {
+                    let (lock, cvar) = &*self.a_decode_steps_during_promote;
+                    let mut steps = lock.lock().unwrap();
+                    *steps += 1;
+                    cvar.notify_all();
+                    drop(steps);
+                    thread::sleep(Duration::from_millis(15));
+                } else if !released {
+                    // Give Turn 2 of `sess_b` headroom to arrive while `sess_a` is decoding.
+                    thread::sleep(Duration::from_millis(40));
+                }
+            }
+        }
+
+        impl ServeBackend for AsyncNvmePromoteBackend {
+            fn model_name(&self) -> &str {
+                self.inner.model_name()
+            }
+            fn total_routed_expert_bytes(&self) -> Option<u64> {
+                self.inner.total_routed_expert_bytes()
+            }
+            fn capabilities(&self) -> BackendCapabilities {
+                self.inner.capabilities()
+            }
+            fn tokenize(&self, text: &str) -> Result<Vec<u32>, ServeError> {
+                self.inner.tokenize(text)
+            }
+            fn detokenize(&self, id: u32) -> String {
+                self.inner.detokenize(id)
+            }
+            fn resize_vmm_state(&self, s: &str, t: u64, f: bool) -> Result<u64, ServeError> {
+                self.inner.resize_vmm_state(s, t, f)
+            }
+            fn sync_state_capacity_scalar(&self, s: &str, a: u64) -> Result<(), ServeError> {
+                self.inner.sync_state_capacity_scalar(s, a)
+            }
+            fn schedule_dram_write_through(&self, sid: &str, k: u64, g: u64) -> Result<(), ServeError> {
+                self.inner.schedule_dram_write_through(sid, k, g)
+            }
+            fn demote_session_to_dram(&self, sid: &str, k: u64, g: u64, wt: bool) -> Result<(), ServeError> {
+                self.inner.demote_session_to_dram(sid, k, g, wt)
+            }
+            fn demote_session_to_dram_with_binding(
+                &self,
+                sid: &str,
+                k: u64,
+                g: u64,
+                wt: bool,
+                binding: Option<&kern_edge_pool::SessionPhysicalBinding>,
+            ) -> Result<(), ServeError> {
+                if let Some(toks) = self.vram_tokens.lock().unwrap().remove(sid) {
+                    self.dram_tokens.lock().unwrap().insert(sid.to_string(), toks);
+                }
+                self.inner.demote_session_to_dram_with_binding(sid, k, g, wt, binding)
+            }
+            fn promote_session_to_vram(&self, sid: &str, k: u64, g: u64) -> Result<(), ServeError> {
+                self.inner.promote_session_to_vram(sid, k, g)
+            }
+            fn promote_session_to_vram_with_binding(
+                &self,
+                sid: &str,
+                k: u64,
+                g: u64,
+                binding: Option<&kern_edge_pool::SessionPhysicalBinding>,
+            ) -> Result<(), ServeError> {
+                if let Some(toks) = self.dram_tokens.lock().unwrap().remove(sid) {
+                    self.vram_tokens.lock().unwrap().insert(sid.to_string(), toks);
+                }
+                self.inner.promote_session_to_vram_with_binding(sid, k, g, binding)
+            }
+            fn spill_session_to_nvme(&self, sid: &str, p: &std::path::Path, b: u64) -> Result<u64, ServeError> {
+                self.inner.spill_session_to_nvme(sid, p, b)
+            }
+            fn spill_session_to_nvme_with_binding(
+                &self,
+                sid: &str,
+                p: &std::path::Path,
+                b: u64,
+                binding: Option<&kern_edge_pool::SessionPhysicalBinding>,
+            ) -> Result<u64, ServeError> {
+                let toks = self
+                    .dram_tokens
+                    .lock()
+                    .unwrap()
+                    .remove(sid)
+                    .or_else(|| self.vram_tokens.lock().unwrap().remove(sid));
+                if let Some(t) = toks {
+                    self.spilled_tokens.lock().unwrap().insert(sid.to_string(), t);
+                }
+                let res = self.inner.spill_session_to_nvme_with_binding(sid, p, b, binding);
+                if sid == "sess_b" {
+                    let (lock, cvar) = &*self.spilled_ready;
+                    *lock.lock().unwrap() = true;
+                    cvar.notify_all();
+                }
+                res
+            }
+            fn restore_session_from_nvme(&self, sid: &str, p: &std::path::Path, b: u64) -> Result<u64, ServeError> {
+                self.inner.restore_session_from_nvme(sid, p, b)
+            }
+            fn restore_session_from_nvme_with_binding(
+                &self,
+                sid: &str,
+                p: &std::path::Path,
+                b: u64,
+                binding: Option<&kern_edge_pool::SessionPhysicalBinding>,
+            ) -> Result<u64, ServeError> {
+                // Move out of `spilled_tokens` while restore is in flight so a buggy premature
+                // `reusable_prefix_len` call BEFORE `IoCompletion::Promote` would see 0!
+                if let Some(t) = self.spilled_tokens.lock().unwrap().remove(sid) {
+                    self.restoring_tokens.lock().unwrap().insert(sid.to_string(), t);
+                }
+                if sid == "sess_b" {
+                    let (lock, cvar) = &*self.promote_gate;
+                    let mut st = lock.lock().unwrap();
+                    st.0 = true;
+                    cvar.notify_all();
+                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    while !st.1 {
+                        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                        if rem.is_zero() {
+                            break;
+                        }
+                        let (guard, timeout) = cvar.wait_timeout(st, rem).unwrap();
+                        st = guard;
+                        if timeout.timed_out() {
+                            break;
+                        }
+                    }
+                }
+                if self.fail_restore && sid == "sess_b" {
+                    self.restoring_tokens.lock().unwrap().remove(sid);
+                    return Err(ServeError::Io("simulated corrupt spill".into()));
+                }
+                if let Some(t) = self.restoring_tokens.lock().unwrap().remove(sid) {
+                    self.dram_tokens.lock().unwrap().insert(sid.to_string(), t);
+                }
+                self.inner.restore_session_from_nvme_with_binding(sid, p, b, binding)
+            }
+            fn release_session(&self, sid: &str) {
+                self.vram_tokens.lock().unwrap().remove(sid);
+                self.dram_tokens.lock().unwrap().remove(sid);
+                self.spilled_tokens.lock().unwrap().remove(sid);
+                self.restoring_tokens.lock().unwrap().remove(sid);
+                self.inner.release_session(sid);
+            }
+            fn reusable_prefix_len(&self, sid: &str, prefix_tokens: &[u32]) -> usize {
+                if let Some(t) = self.vram_tokens.lock().unwrap().get(sid) {
+                    return Self::lcp(t, prefix_tokens);
+                }
+                if let Some(t) = self.dram_tokens.lock().unwrap().get(sid) {
+                    return Self::lcp(t, prefix_tokens);
+                }
+                if let Some(t) = self.spilled_tokens.lock().unwrap().get(sid) {
+                    return Self::lcp(t, prefix_tokens);
+                }
+                0
+            }
+            fn bind_session_physical(
+                &self,
+                sid: &str,
+                binding: &kern_edge_pool::SessionPhysicalBinding,
+                cow_copies: &[(u32, u32)],
+            ) -> Result<(), ServeError> {
+                self.inner.bind_session_physical(sid, binding, cow_copies)
+            }
+            fn prefill_chunk(
+                &self,
+                sid: &str,
+                ep: &[u32],
+                toks: &[u32],
+                off: usize,
+                fin: bool,
+                s: SamplingRequest,
+                cancel: &std::sync::atomic::AtomicBool,
+            ) -> Result<(), ServeError> {
+                self.prefill_offsets.lock().unwrap().push((sid.to_string(), off, toks.len()));
+                let mut full = ep.to_vec();
+                full.extend_from_slice(toks);
+                self.vram_tokens.lock().unwrap().insert(sid.to_string(), full);
+                self.inner.prefill_chunk(sid, ep, toks, off, fin, s, cancel)
+            }
+            fn decode_step(
+                &self,
+                sid: &str,
+                step: usize,
+                max_t: usize,
+                s: SamplingRequest,
+            ) -> Result<DecodeStepOutput, ServeError> {
+                if sid == "sess_a" {
+                    self.on_sess_a_decode();
+                }
+                self.inner.decode_step(sid, step, max_t, s)
+            }
+            fn decode_batch(&self, items: &[BatchDecodeItem]) -> Result<Vec<BatchDecodeResult>, ServeError> {
+                if items.iter().any(|i| i.session_id == "sess_a") {
+                    self.on_sess_a_decode();
+                }
+                self.inner.decode_batch(items)
+            }
+        }
+
+        let run_scenario = |fail_restore: bool| {
+            let mut cfg = test_cfg();
+            cfg.vmm_config.total_vmm_bytes = 16 * GIB;
+            cfg.max_concurrent_offload = 4;
+            cfg.lifecycle_config.max_resident_slots = 4;
+            cfg.lifecycle_config.dram_budget_bytes = 200 * MIB;
+            cfg.lifecycle_config.gdn_bytes_per_seq = 128 * MIB;
+            cfg.lifecycle_config.bytes_per_kv_token = 4096;
+            cfg.lifecycle_config.page_tokens = 16;
+            cfg.gate_config.hard_max_batch = 4;
+
+            let spilled_ready = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+            let promote_gate = Arc::new((std::sync::Mutex::new((false, false)), std::sync::Condvar::new()));
+            let a_decode_steps_during_promote = Arc::new((std::sync::Mutex::new(0usize), std::sync::Condvar::new()));
+            let a_started_decoding = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+
+            let backend = Arc::new(AsyncNvmePromoteBackend {
+                inner: SimBackend::new(TEST_MODEL)
+                    .with_total_experts_bytes(4 * GIB)
+                    .with_default_reply_tokens(12)
+                    .with_capabilities(BackendCapabilities {
+                        max_resident_slots: 4,
+                        supports_batched_decode: true,
+                        supports_device_state_demote: true,
+                        supports_vision: false,
+                    }),
+                fail_restore,
+                vram_tokens: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+                dram_tokens: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+                spilled_tokens: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+                restoring_tokens: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+                prefill_offsets: std::sync::Mutex::new(Vec::new()),
+                spilled_ready: Arc::clone(&spilled_ready),
+                promote_gate: Arc::clone(&promote_gate),
+                a_decode_steps_during_promote: Arc::clone(&a_decode_steps_during_promote),
+                a_started_decoding: Arc::clone(&a_started_decoding),
+            });
+            let server = ServeHandle::start(cfg, Arc::clone(&backend) as Arc<dyn ServeBackend>).expect("start server");
+            let addr = server.local_addr();
+
+            // 1. Run Turn 1 of `sess_b` (32K prefix -> KV+GDN = 256 MiB > 200 MiB DRAM budget -> spills to NVMe!).
+            let (st1, _) = http_json(
+                addr,
+                "POST",
+                "/v1/chat/completions",
+                &[],
+                Some(json!({
+                    "session_id": "sess_b",
+                    "messages": [{"role": "user", "content": "[prefix:32768] [tokens:1]"}],
+                    "max_tokens": 1,
+                    "stream": false
+                })),
+            );
+            assert_eq!(st1, 200);
+
+            // Wait deterministically until background `SpillToNvme` completes.
+            {
+                let (lock, cvar) = &*spilled_ready;
+                let mut ready = lock.lock().unwrap();
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while !*ready {
+                    let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                    assert!(!rem.is_zero(), "timed out waiting for sess_b NVMe spill");
+                    let (guard, timeout) = cvar.wait_timeout(ready, rem).unwrap();
+                    ready = guard;
+                    assert!(!timeout.timed_out(), "timed out waiting for sess_b NVMe spill");
+                }
+            }
+            let (_, st_mid) = http_json(addr, "GET", "/v1/pool/status", &[], None);
+            let b_entry = st_mid["sessions"].as_array().unwrap().iter().find(|s| s["session_id"] == "sess_b").unwrap();
+            assert_eq!(b_entry["state"]["kind"], "nvme_spilled");
+
+            // 2. Start Session A decoding (`max_tokens: 12`), wait until A is actively decoding.
+            let h_a = thread::spawn(move || {
+                http_json(
+                    addr,
+                    "POST",
+                    "/v1/chat/completions",
+                    &[],
+                    Some(json!({
+                        "session_id": "sess_a",
+                        "messages": [{"role": "user", "content": "[tokens:32] active_decode"}],
+                        "max_tokens": 12,
+                        "stream": false
+                    })),
+                )
+            });
+            {
+                let (lock, cvar) = &*a_started_decoding;
+                let mut started = lock.lock().unwrap();
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while !*started {
+                    let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                    assert!(!rem.is_zero(), "timed out waiting for sess_a to begin decoding");
+                    let (guard, timeout) = cvar.wait_timeout(started, rem).unwrap();
+                    started = guard;
+                    assert!(!timeout.timed_out(), "timed out waiting for sess_a to begin decoding");
+                }
+            }
+
+            // 3. Submit Session B Turn 2 while Session A is decoding -> triggers async `PromoteFromNvme`!
+            let h_b = thread::spawn(move || {
+                http_json(
+                    addr,
+                    "POST",
+                    "/v1/chat/completions",
+                    &[],
+                    Some(json!({
+                        "session_id": "sess_b",
+                        "messages": [{"role": "user", "content": "[prefix:32768] [tokens:1] followup_turn_2"}],
+                        "max_tokens": 3,
+                        "stream": false
+                    })),
+                )
+            });
+
+            // Wait until `sess_b` enters async `restore_session_from_nvme_with_binding`.
+            {
+                let (lock, cvar) = &*promote_gate;
+                let mut st = lock.lock().unwrap();
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while !st.0 {
+                    let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                    assert!(!rem.is_zero(), "timed out waiting for sess_b PromoteFromNvme");
+                    let (guard, timeout) = cvar.wait_timeout(st, rem).unwrap();
+                    st = guard;
+                    assert!(!timeout.timed_out(), "timed out waiting for sess_b PromoteFromNvme");
+                }
+            }
+
+            // Ensure Session A runs >= 2 decode steps WHILE Session B is awaiting async PromoteFromNvme
+            // (this exact overlap previously popped and dropped Session B's only prefill chunk!).
+            {
+                let (lock, cvar) = &*a_decode_steps_during_promote;
+                let mut steps = lock.lock().unwrap();
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while *steps < 2 {
+                    let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                    assert!(!rem.is_zero(), "timed out waiting for sess_a decode steps during promote");
+                    let (guard, timeout) = cvar.wait_timeout(steps, rem).unwrap();
+                    steps = guard;
+                    assert!(!timeout.timed_out(), "timed out waiting for sess_a decode steps during promote");
+                }
+            }
+
+            // Release async `PromoteFromNvme`!
+            {
+                let (lock, cvar) = &*promote_gate;
+                let mut st = lock.lock().unwrap();
+                st.1 = true;
+                cvar.notify_all();
+            }
+
+            let (st_a, resp_a) = h_a.join().expect("sess_a thread");
+            let (st_b, resp_b) = h_b.join().expect("sess_b thread");
+            assert_eq!(st_a, 200, "sess_a failed: {resp_a}");
+
+            let (_, st_final) = http_json(addr, "GET", "/v1/pool/status", &[], None);
+            let trace = backend.inner.trace_snapshot();
+            let pf_offsets = backend.prefill_offsets.lock().unwrap().clone();
+            server.shutdown();
+            (st_b, resp_b, st_final, trace, pf_offsets)
+        };
+
+        // Scenario 1: Healthy async PromoteFromNvme -> completes cleanly with preserved cached_tokens!
+        let (st_b, resp_b, _st_final, trace, pf_offsets) = run_scenario(false);
+        assert_eq!(st_b, 200, "sess_b Turn 2 must complete cleanly after async promote: {resp_b}");
+        let cached_b = resp_b["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap() as usize;
+        assert!(
+            cached_b >= 32768,
+            "Turn 2 cached_tokens must NOT be downgraded to 0 while awaiting async promote (got {cached_b})"
+        );
+        assert_eq!(resp_b["usage"]["completion_tokens"].as_u64().unwrap(), 3);
+        assert!(
+            trace.nvme_restores.iter().any(|(sid, _, _)| sid == "sess_b"),
+            "Turn 2 must invoke restore_session_from_nvme for sess_b"
+        );
+        assert!(
+            trace.promotes.iter().any(|(sid, _, _)| sid == "sess_b"),
+            "Turn 2 must invoke promote_session_to_vram for sess_b"
+        );
+        assert!(
+            pf_offsets.iter().any(|(sid, off, _)| sid == "sess_b" && *off >= 32768),
+            "Turn 2 prefill chunk must start at restored prefix offset >= 32768 (got {pf_offsets:?})"
+        );
+
+        // Scenario 2: Failing async PromoteFromNvme -> fails cleanly with HTTP 500 (never hangs!).
+        let (st_err, resp_err, st_final_err, _trace_err, _pf_err) = run_scenario(true);
+        assert_eq!(st_err, 500, "corrupt NVMe promote must return HTTP 500 instead of hanging: {resp_err}");
+        assert!(
+            resp_err["error"]["message"].as_str().unwrap_or("").contains("simulated corrupt spill"),
+            "unexpected error envelope: {resp_err}"
+        );
+        assert!(st_final_err["stats"]["pool_action_errors"].as_u64().unwrap() >= 1);
+        assert_eq!(st_final_err["pending_prefill_jobs"].as_u64().unwrap(), 0);
+        assert_eq!(st_final_err["active_decode_sessions"].as_u64().unwrap(), 0);
     }
 }

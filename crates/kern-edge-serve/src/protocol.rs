@@ -3,9 +3,11 @@
 //! `/v1/vram`, `/v1/models`, `/v1/models/{id}`, `/v1/pool/status`, `/health`) wire DTOs,
 //! canonical message conversion, and JSON/SSE formatters.
 
-use crate::backend::TokenLogprob;
+use crate::backend::{MediaAttachment, TokenLogprob};
 use crate::parsers::{ParsedAssistantOutput, ParsedToolCall};
-use kern_edge_pool::{FinishReason, PoolAction, RequestPriority, SessionState};
+use crate::ServeError;
+use kern_edge_manifest::Sha256;
+use kern_edge_pool::{FinishReason, PoolAction, PrefixKey, RequestPriority, SessionState};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -397,6 +399,237 @@ fn canonical_role(role: &str) -> &str {
     }
 }
 
+/// Computes a deterministic 64-bit content fingerprint from SHA-256 over `(mime_type, data)`.
+pub fn media_content_hash(mime_type: &str, data: &[u8]) -> u64 {
+    let mut hasher = Sha256::new();
+    hasher.update(b"kern-edge-media-v1:");
+    hasher.update(mime_type.as_bytes());
+    hasher.update(&[0u8]);
+    hasher.update(data);
+    let digest = hasher.finalize();
+    u64::from_le_bytes([digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7]])
+}
+
+/// Decodes standard RFC 4648 base64 (ignoring ASCII whitespace) fail-closed.
+pub fn decode_base64(input: &str) -> Result<Vec<u8>, ServeError> {
+    let mut vals: Vec<u8> = Vec::with_capacity(input.len());
+    let mut pad_count = 0usize;
+    for &b in input.as_bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            pad_count += 1;
+            vals.push(0xFF);
+            continue;
+        }
+        if pad_count > 0 {
+            return Err(ServeError::Http("invalid base64 payload: data after padding".into()));
+        }
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return Err(ServeError::Http(format!("invalid base64 byte 0x{b:02x}"))),
+        };
+        vals.push(v);
+    }
+    if vals.is_empty() {
+        return Ok(Vec::new());
+    }
+    if vals.len() % 4 != 0 || pad_count > 2 {
+        return Err(ServeError::Http("invalid base64 payload length or padding".into()));
+    }
+    let mut out = Vec::with_capacity((vals.len() / 4) * 3);
+    for (chunk_idx, chunk) in vals.chunks_exact(4).enumerate() {
+        let is_last = (chunk_idx + 1) * 4 == vals.len();
+        let (a, b, c, d) = (chunk[0], chunk[1], chunk[2], chunk[3]);
+        if a == 0xFF || b == 0xFF || (!is_last && (c == 0xFF || d == 0xFF)) {
+            return Err(ServeError::Http("invalid base64 padding placement".into()));
+        }
+        out.push((a << 2) | (b >> 4));
+        if c != 0xFF {
+            out.push((b << 4) | (c >> 2));
+            if d != 0xFF {
+                out.push((c << 6) | d);
+            }
+        } else if d != 0xFF {
+            return Err(ServeError::Http("invalid base64 padding sequence".into()));
+        }
+    }
+    Ok(out)
+}
+
+fn parse_data_or_url_image(url: &str) -> Result<MediaAttachment, ServeError> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err(ServeError::Http("image_url must be a non-empty string".into()));
+    }
+    if let Some(after_scheme) = trimmed.strip_prefix("data:") {
+        let Some((meta, payload)) = after_scheme.split_once(',') else {
+            return Err(ServeError::Http("malformed data: URL in image_url block".into()));
+        };
+        let parts: Vec<&str> = meta.split(';').map(str::trim).collect();
+        let is_base64 = parts.iter().any(|p| p.eq_ignore_ascii_case("base64"));
+        if !is_base64 {
+            return Err(ServeError::Http("only base64-encoded data: URLs are supported in image_url".into()));
+        }
+        let mime_type = parts
+            .first()
+            .copied()
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("base64"))
+            .unwrap_or("application/octet-stream")
+            .to_string();
+        let data = decode_base64(payload)?;
+        let content_hash = media_content_hash(&mime_type, &data);
+        Ok(MediaAttachment { content_hash, mime_type, data })
+    } else {
+        let mime_type = "text/uri-list".to_string();
+        let data = trimmed.as_bytes().to_vec();
+        let content_hash = media_content_hash(&mime_type, &data);
+        Ok(MediaAttachment { content_hash, mime_type, data })
+    }
+}
+
+fn parse_openai_image_url_value(val: &Value) -> Result<MediaAttachment, ServeError> {
+    let url = match val {
+        Value::String(s) => s.as_str(),
+        Value::Object(map) => map
+            .get("url")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ServeError::Http("image_url object missing string `url` field".into()))?,
+        _ => return Err(ServeError::Http("image_url field must be a string or object with `url`".into())),
+    };
+    parse_data_or_url_image(url)
+}
+
+fn parse_anthropic_image_source(source: &Value) -> Result<MediaAttachment, ServeError> {
+    let obj =
+        source.as_object().ok_or_else(|| ServeError::Http("Anthropic image block missing `source` object".into()))?;
+    match obj.get("type").and_then(Value::as_str) {
+        Some("base64") => {
+            let mime_type = obj
+                .get("media_type")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("application/octet-stream")
+                .to_string();
+            let raw_b64 = obj
+                .get("data")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ServeError::Http("Anthropic base64 image source missing string `data`".into()))?;
+            let data = decode_base64(raw_b64)?;
+            let content_hash = media_content_hash(&mime_type, &data);
+            Ok(MediaAttachment { content_hash, mime_type, data })
+        }
+        Some("url") => {
+            let url = obj
+                .get("url")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ServeError::Http("Anthropic url image source missing string `url`".into()))?;
+            parse_data_or_url_image(url)
+        }
+        other => Err(ServeError::Http(format!("unsupported Anthropic image source type: {other:?}"))),
+    }
+}
+
+fn parse_media_block(block: &ContentBlock) -> Result<Option<MediaAttachment>, ServeError> {
+    match block.kind.as_str() {
+        "image_url" => {
+            let val = block
+                .extra
+                .get("image_url")
+                .ok_or_else(|| ServeError::Http("image_url content block missing `image_url` field".into()))?;
+            Ok(Some(parse_openai_image_url_value(val)?))
+        }
+        "image" => {
+            let src = block
+                .extra
+                .get("source")
+                .ok_or_else(|| ServeError::Http("image content block missing `source` field".into()))?;
+            Ok(Some(parse_anthropic_image_source(src)?))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Builds content-addressed [`PrefixKey`] entries (strictly 1-to-1 with `tokens`) mapping
+/// every occurrence/span of `placeholder_tokens` to [`PrefixKey::media_patch`] keyed by the
+/// corresponding [`MediaAttachment::content_hash`].
+///
+/// Guarantees `out.len() == tokens.len()` so `RadixPrefixTree` distinguishes identical text
+/// paired with different images and hits 100% cache on identical images.
+pub fn build_multimodal_prefix_keys(
+    tokens: &[u32],
+    placeholder_tokens: Option<&[u32]>,
+    attachments: &[MediaAttachment],
+) -> Vec<PrefixKey> {
+    let mut keys: Vec<PrefixKey> = tokens.iter().copied().map(PrefixKey::text).collect();
+    if attachments.is_empty() || tokens.is_empty() {
+        return keys;
+    }
+
+    if let Some(ph) = placeholder_tokens.filter(|p| !p.is_empty()) {
+        let mut occurrences = Vec::new();
+        let mut i = 0usize;
+        while i + ph.len() <= tokens.len() {
+            if &tokens[i..i + ph.len()] == ph {
+                occurrences.push(i);
+                i += ph.len();
+            } else {
+                i += 1;
+            }
+        }
+
+        if occurrences.len() == attachments.len() {
+            for (att_idx, &start) in occurrences.iter().enumerate() {
+                let content_hash = attachments[att_idx].content_hash;
+                for j in 0..ph.len() {
+                    keys[start + j] = PrefixKey::media_patch(content_hash, j as u32);
+                }
+            }
+            return keys;
+        }
+
+        if !occurrences.is_empty() {
+            let mut runs: Vec<(usize, usize)> = Vec::new();
+            for &start in &occurrences {
+                let end = start + ph.len();
+                if let Some(last) = runs.last_mut() {
+                    if last.1 == start {
+                        last.1 = end;
+                        continue;
+                    }
+                }
+                runs.push((start, end));
+            }
+            for (run_idx, (run_start, run_end)) in runs.into_iter().enumerate() {
+                let att = &attachments[run_idx.min(attachments.len() - 1)];
+                for (patch_idx, pos) in (run_start..run_end).enumerate() {
+                    keys[pos] = PrefixKey::media_patch(att.content_hash, patch_idx as u32);
+                }
+            }
+            return keys;
+        }
+    }
+
+    // Fallback when no placeholder token appeared in `tokens`: fold all attachment hashes
+    // deterministically into position 0 so different media inputs never falsely collide.
+    let mut hasher = Sha256::new();
+    hasher.update(b"kern-edge-media-fallback-v1:");
+    for att in attachments {
+        hasher.update(&att.content_hash.to_le_bytes());
+    }
+    let digest = hasher.finalize();
+    let combined =
+        u64::from_le_bytes([digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7]]);
+    keys[0] = PrefixKey::media_patch(combined, tokens[0]);
+    keys
+}
+
 /// Converts OpenAI or Anthropic [`ChatMessage`] slices into canonical HuggingFace Jinja2
 /// chat-template message JSON objects:
 /// - Normalizes OpenAI `"role": "developer"` to `"system"`.
@@ -419,35 +652,104 @@ pub fn canonicalize_messages(system: Option<&MessageContent>, messages: &[ChatMe
 
     for msg in messages {
         match &msg.content {
-            MessageContent::Blocks(blocks) => canonicalize_block_message(msg, blocks, &mut out),
-            _ => {
-                let mut obj = Map::new();
-                obj.insert("role".to_string(), Value::String(canonical_role(&msg.role).to_string()));
-                obj.insert("content".to_string(), message_content_to_value(&msg.content));
-                if let Some(ref name) = msg.name {
-                    obj.insert("name".to_string(), Value::String(name.clone()));
-                }
-                if let Some(ref tcid) = msg.tool_call_id {
-                    obj.insert("tool_call_id".to_string(), Value::String(tcid.clone()));
-                }
-                if let Some(ref rc) = msg.reasoning_content {
-                    obj.insert("reasoning_content".to_string(), Value::String(rc.clone()));
-                }
-                if let Some(ref tcs) = msg.tool_calls {
-                    obj.insert("tool_calls".to_string(), Value::Array(normalize_tool_calls(tcs)));
-                }
-                out.push(Value::Object(obj));
+            MessageContent::Blocks(blocks) => {
+                let mut ignored_media = Vec::new();
+                let _ = canonicalize_block_message_with_media(msg, blocks, None, false, &mut out, &mut ignored_media);
             }
+            _ => push_non_block_message(msg, &mut out),
         }
     }
     out
 }
 
-fn canonicalize_block_message(msg: &ChatMessage, blocks: &[ContentBlock], out: &mut Vec<Value>) {
+/// Canonicalizes OpenAI / Anthropic messages while extracting multimodal OpenAI `image_url`
+/// and Anthropic `image` content blocks into deterministic content-addressed [`MediaAttachment`]s.
+///
+/// When `media_placeholder` is `Some(token)` (from `ChatConfig::media_placeholder_token`),
+/// each parsed media block inserts `token` into the canonical message text so downstream
+/// tokenization and [`build_multimodal_prefix_keys`] map the exact span to [`PrefixKey::media_patch`].
+pub fn canonicalize_messages_with_media(
+    system: Option<&MessageContent>,
+    messages: &[ChatMessage],
+    media_placeholder: Option<&str>,
+) -> Result<(Vec<Value>, Vec<MediaAttachment>), ServeError> {
+    let placeholder = media_placeholder.filter(|s| !s.is_empty());
+    let mut out = Vec::with_capacity(messages.len() + usize::from(system.is_some()));
+    let mut attachments = Vec::new();
+
+    if let Some(sys) = system {
+        if !sys.is_empty() {
+            match sys {
+                MessageContent::Blocks(blocks) => {
+                    let sys_msg = ChatMessage {
+                        role: "system".to_string(),
+                        content: sys.clone(),
+                        name: None,
+                        tool_call_id: None,
+                        tool_calls: None,
+                        reasoning_content: None,
+                    };
+                    canonicalize_block_message_with_media(
+                        &sys_msg,
+                        blocks,
+                        placeholder,
+                        true,
+                        &mut out,
+                        &mut attachments,
+                    )?;
+                }
+                _ => {
+                    out.push(json!({
+                        "role": "system",
+                        "content": message_content_to_value(sys),
+                    }));
+                }
+            }
+        }
+    }
+
+    for msg in messages {
+        match &msg.content {
+            MessageContent::Blocks(blocks) => {
+                canonicalize_block_message_with_media(msg, blocks, placeholder, true, &mut out, &mut attachments)?;
+            }
+            _ => push_non_block_message(msg, &mut out),
+        }
+    }
+    Ok((out, attachments))
+}
+
+fn push_non_block_message(msg: &ChatMessage, out: &mut Vec<Value>) {
+    let mut obj = Map::new();
+    obj.insert("role".to_string(), Value::String(canonical_role(&msg.role).to_string()));
+    obj.insert("content".to_string(), message_content_to_value(&msg.content));
+    if let Some(ref name) = msg.name {
+        obj.insert("name".to_string(), Value::String(name.clone()));
+    }
+    if let Some(ref tcid) = msg.tool_call_id {
+        obj.insert("tool_call_id".to_string(), Value::String(tcid.clone()));
+    }
+    if let Some(ref rc) = msg.reasoning_content {
+        obj.insert("reasoning_content".to_string(), Value::String(rc.clone()));
+    }
+    if let Some(ref tcs) = msg.tool_calls {
+        obj.insert("tool_calls".to_string(), Value::Array(normalize_tool_calls(tcs)));
+    }
+    out.push(Value::Object(obj));
+}
+
+fn canonicalize_block_message_with_media(
+    msg: &ChatMessage,
+    blocks: &[ContentBlock],
+    media_placeholder: Option<&str>,
+    extract_media: bool,
+    out: &mut Vec<Value>,
+    attachments: &mut Vec<MediaAttachment>,
+) -> Result<(), ServeError> {
     let mut reasoning_parts = Vec::new();
     let mut tool_calls_from_blocks = Vec::new();
     let mut tool_result_msgs = Vec::new();
-    let mut remaining_blocks = Vec::new();
+    let mut remaining_blocks: Vec<ContentBlock> = Vec::new();
     let mut all_text_only = true;
 
     for b in blocks {
@@ -489,20 +791,37 @@ fn canonicalize_block_message(msg: &ChatMessage, blocks: &[ContentBlock], out: &
                 let tr_content = match &b.content {
                     Some(Value::String(s)) => Value::String(s.clone()),
                     Some(Value::Array(arr)) => {
-                        let all_text = !arr.is_empty()
-                            && arr.iter().all(|item| {
-                                item.is_string()
-                                    || (item.get("type").and_then(Value::as_str).is_none_or(|t| t == "text")
-                                        && item.get("text").and_then(Value::as_str).is_some())
-                            });
-                        if all_text {
-                            let parts: Vec<&str> = arr
+                        let mut extracted_parts: Vec<Value> = Vec::with_capacity(arr.len());
+                        let mut tr_all_text = !arr.is_empty();
+                        for item in arr {
+                            let item_type = item.get("type").and_then(Value::as_str);
+                            if extract_media && matches!(item_type, Some("image") | Some("image_url")) {
+                                if let Ok(cb) = serde_json::from_value::<ContentBlock>(item.clone()) {
+                                    if let Some(att) = parse_media_block(&cb)? {
+                                        attachments.push(att);
+                                        if let Some(ph) = media_placeholder {
+                                            extracted_parts.push(json!({"type": "text", "text": ph}));
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                            let is_text_item = item.is_string()
+                                || (item_type.is_none_or(|t| t == "text")
+                                    && item.get("text").and_then(Value::as_str).is_some());
+                            if !is_text_item {
+                                tr_all_text = false;
+                            }
+                            extracted_parts.push(item.clone());
+                        }
+                        if tr_all_text {
+                            let parts: Vec<&str> = extracted_parts
                                 .iter()
                                 .filter_map(|item| item.get("text").and_then(Value::as_str).or_else(|| item.as_str()))
                                 .collect();
                             Value::String(parts.join("\n"))
                         } else {
-                            Value::Array(arr.clone())
+                            Value::Array(extracted_parts)
                         }
                     }
                     Some(other) => other.clone(),
@@ -512,11 +831,26 @@ fn canonicalize_block_message(msg: &ChatMessage, blocks: &[ContentBlock], out: &
                 tool_result_msgs.push(Value::Object(tr));
             }
             "text" | "" => {
-                remaining_blocks.push(b);
+                remaining_blocks.push(b.clone());
+            }
+            "image_url" | "image" if extract_media => {
+                if let Some(att) = parse_media_block(b)? {
+                    attachments.push(att);
+                }
+                if let Some(ph) = media_placeholder {
+                    remaining_blocks.push(ContentBlock {
+                        kind: "text".to_string(),
+                        text: Some(ph.to_string()),
+                        ..Default::default()
+                    });
+                } else {
+                    all_text_only = false;
+                    remaining_blocks.push(b.clone());
+                }
             }
             _ => {
                 all_text_only = false;
-                remaining_blocks.push(b);
+                remaining_blocks.push(b.clone());
             }
         }
     }
@@ -525,7 +859,7 @@ fn canonicalize_block_message(msg: &ChatMessage, blocks: &[ContentBlock], out: &
     if !tool_result_msgs.is_empty() {
         out.extend(tool_result_msgs);
         if remaining_blocks.is_empty() && tool_calls_from_blocks.is_empty() && reasoning_parts.is_empty() {
-            return;
+            return Ok(());
         }
     }
 
@@ -560,6 +894,7 @@ fn canonicalize_block_message(msg: &ChatMessage, blocks: &[ContentBlock], out: &
     }
 
     out.push(Value::Object(obj));
+    Ok(())
 }
 
 fn message_content_to_value(content: &MessageContent) -> Value {
@@ -1642,5 +1977,85 @@ mod tests {
         assert!(rendered.contains("\"name\":\"ls\""), "rendered={rendered}");
         assert!(rendered.contains("id=c0"), "rendered={rendered}");
         assert!(rendered.contains("is_error=true"), "rendered={rendered}");
+    }
+
+    #[test]
+    fn multimodal_openai_and_anthropic_media_extraction_and_prefix_keys() {
+        // Base64 of b"\x89PNG\r\n" -> "iVBORw0K"
+        let openai_msg: ChatMessage = serde_json::from_value(json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Describe this:"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0K"}},
+                {"type": "image_url", "image_url": {"url": "https://example.test/img.png"}}
+            ]
+        }))
+        .expect("parse openai multimodal msg");
+
+        let (canonical, attachments) =
+            canonicalize_messages_with_media(None, &[openai_msg], Some("<|image_pad|>")).expect("canonicalize openai");
+        assert_eq!(canonical.len(), 1);
+        assert_eq!(canonical[0]["content"], "Describe this:\n<|image_pad|>\n<|image_pad|>");
+        assert_eq!(attachments.len(), 2);
+        assert_eq!(attachments[0].mime_type, "image/png");
+        assert_eq!(attachments[0].data, b"\x89PNG\r\n");
+        assert_eq!(attachments[0].content_hash, media_content_hash("image/png", b"\x89PNG\r\n"));
+        assert_eq!(attachments[1].mime_type, "text/uri-list");
+        assert_eq!(attachments[1].data, b"https://example.test/img.png");
+        assert_ne!(attachments[0].content_hash, attachments[1].content_hash);
+
+        // Anthropic base64 image block produces identical content_hash for identical mime + bytes!
+        let anth_msg: ChatMessage = serde_json::from_value(json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Describe this:"},
+                {
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": "image/png",
+                        "data": "iVBORw0K"
+                    }
+                }
+            ]
+        }))
+        .expect("parse anthropic multimodal msg");
+        let (anth_canonical, anth_attachments) =
+            canonicalize_messages_with_media(None, &[anth_msg], Some("<|image_pad|>")).expect("canonicalize anth");
+        assert_eq!(anth_canonical[0]["content"], "Describe this:\n<|image_pad|>");
+        assert_eq!(anth_attachments.len(), 1);
+        assert_eq!(anth_attachments[0].content_hash, attachments[0].content_hash);
+
+        // PrefixKey mapping distinguishes different images at the placeholder span while preserving text prefix.
+        let tokens = vec![10u32, 20, 999, 999, 30];
+        let img_a = MediaAttachment {
+            content_hash: media_content_hash("image/png", b"IMG_A"),
+            mime_type: "image/png".into(),
+            data: b"IMG_A".to_vec(),
+        };
+        let img_b = MediaAttachment {
+            content_hash: media_content_hash("image/png", b"IMG_B"),
+            mime_type: "image/png".into(),
+            data: b"IMG_B".to_vec(),
+        };
+        let keys_a = build_multimodal_prefix_keys(&tokens, Some(&[999]), std::slice::from_ref(&img_a));
+        let keys_a2 = build_multimodal_prefix_keys(&tokens, Some(&[999]), &[img_a]);
+        let keys_b = build_multimodal_prefix_keys(&tokens, Some(&[999]), &[img_b]);
+        assert_eq!(keys_a, keys_a2);
+        assert_eq!(keys_a[0], PrefixKey::text(10));
+        assert_eq!(keys_a[1], PrefixKey::text(20));
+        assert!(keys_a[2].is_media() && keys_a[3].is_media());
+        assert_ne!(keys_a[2], keys_a[3], "distinct patch indices must produce distinct keys");
+        assert_eq!(keys_a[4], PrefixKey::text(30));
+        assert_eq!(keys_a[..2], keys_b[..2], "text prefix before image must stay shared");
+        assert_ne!(keys_a[2], keys_b[2], "different images must diverge at placeholder span");
+
+        // Malformed base64 fails closed.
+        let bad_msg: ChatMessage = serde_json::from_value(json!({
+            "role": "user",
+            "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,not!valid!"}}]
+        }))
+        .unwrap();
+        assert!(canonicalize_messages_with_media(None, &[bad_msg], Some("<|image_pad|>")).is_err());
     }
 }

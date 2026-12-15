@@ -22,23 +22,24 @@
 //! - Bounded shutdown drain timeout + immediate scheduler shutdown on `SIGINT`/`SIGTERM`.
 
 use crate::actor::{spawn_scheduler_actor, GenerateCommand, SchedulerHandle, StreamEvent};
-use crate::backend::{SamplingRequest, ServeBackend, TokenLogprob};
+use crate::backend::{MediaAttachment, SamplingRequest, ServeBackend, TokenLogprob};
 use crate::chat::{ChatRenderOptions, ChatRenderer};
 use crate::parsers::{
-    extract_tool_param_schemas, parse_assistant_output_with_schemas, prompt_ends_with_open_think,
+    extract_tool_param_schemas, parse_assistant_output_with_schemas, prompt_ends_with_open_reasoning,
     ParsedAssistantOutput, ReasoningParserKind, StreamDelta, StreamOutputParser, ToolParamSchemas,
 };
 use crate::protocol::{
-    canonicalize_anthropic_tools, canonicalize_messages, extract_anthropic_enable_thinking,
-    format_anthropic_block_delta_payload, format_anthropic_block_start_payload, format_anthropic_block_stop_payload,
-    format_anthropic_message_delta_payload, format_anthropic_message_start_payload,
-    format_anthropic_parsed_json_response, format_openai_completion_json_response, format_openai_completion_sse_chunk,
-    format_openai_completion_sse_usage, format_openai_parsed_json_response_with_logprobs,
-    format_openai_sse_delta_payload_with_logprob, format_openai_sse_done_payload, format_openai_sse_reasoning_payload,
-    format_openai_sse_role_payload, format_openai_sse_tool_call_args_delta_payload,
-    format_openai_sse_tool_call_payload, format_openai_sse_tool_call_start_payload, format_openai_sse_usage_payload,
-    parse_request_priority, AnthropicCountTokensRequest, AnthropicMessagesRequest, CompletionPrompt, KvControlRequest,
-    OpenAiChatRequest, OpenAiCompletionRequest, VramControlRequest,
+    build_multimodal_prefix_keys, canonicalize_anthropic_tools, canonicalize_messages_with_media,
+    extract_anthropic_enable_thinking, format_anthropic_block_delta_payload, format_anthropic_block_start_payload,
+    format_anthropic_block_stop_payload, format_anthropic_message_delta_payload,
+    format_anthropic_message_start_payload, format_anthropic_parsed_json_response,
+    format_openai_completion_json_response, format_openai_completion_sse_chunk, format_openai_completion_sse_usage,
+    format_openai_parsed_json_response_with_logprobs, format_openai_sse_delta_payload_with_logprob,
+    format_openai_sse_done_payload, format_openai_sse_reasoning_payload, format_openai_sse_role_payload,
+    format_openai_sse_tool_call_args_delta_payload, format_openai_sse_tool_call_payload,
+    format_openai_sse_tool_call_start_payload, format_openai_sse_usage_payload, parse_request_priority,
+    AnthropicCountTokensRequest, AnthropicMessagesRequest, CompletionPrompt, KvControlRequest, OpenAiChatRequest,
+    OpenAiCompletionRequest, VramControlRequest,
 };
 use crate::tokenizer::{longest_common_byte_prefix, EdgeTokenizer, SpecialTokenBoundary};
 use crate::{ServeConfig, ServeError};
@@ -54,7 +55,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use kern_edge_manifest::{ChatConfig, ToolParser, SCHEMA_VERSION};
-use kern_edge_pool::{FinishReason, PoolError, RequestPriority};
+use kern_edge_pool::{FinishReason, PoolError, PrefixKey, RequestPriority};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
 use std::convert::Infallible;
@@ -179,20 +180,24 @@ pub struct PromptFrontend {
     pub edge_tokenizer: Option<Arc<EdgeTokenizer>>,
     pub default_speculative_draft_tokens: usize,
     pub supports_logprobs: bool,
+    pub supports_vision: bool,
     delta_cache: Arc<Mutex<PromptTokenCache>>,
 }
 
 impl PromptFrontend {
     /// Extracts pure-CPU frontend components from `backend` without cloning `Arc<dyn ServeBackend>`.
     pub fn from_backend(backend: &dyn ServeBackend) -> Self {
+        let chat_config = backend.chat_config();
+        let fallback_renderer = Arc::new(ChatRenderer::fallback_chatml_for_config(&chat_config));
         Self {
             model_name: backend.model_name().to_string(),
-            chat_config: backend.chat_config(),
+            chat_config,
             chat_renderer: backend.chat_renderer(),
-            fallback_renderer: Arc::new(ChatRenderer::fallback_chatml()),
+            fallback_renderer,
             edge_tokenizer: backend.edge_tokenizer(),
             default_speculative_draft_tokens: backend.default_speculative_draft_tokens().max(1),
             supports_logprobs: backend.supports_logprobs(),
+            supports_vision: backend.capabilities().supports_vision || backend.supports_vision(),
             delta_cache: Arc::new(Mutex::new(PromptTokenCache::default())),
         }
     }
@@ -222,16 +227,33 @@ impl PromptFrontend {
         extra_kwargs: &BTreeMap<String, Value>,
     ) -> Result<PreparedPrompt, ServeError> {
         // Route both templated and template-less checkpoints through canonical Jinja2 rendering
-        // (using `ChatRenderer::fallback_chatml()` when no checkpoint template exists).
+        // (using `ChatRenderer::fallback_chatml_for_config()` when no checkpoint template exists).
         let renderer = self.chat_renderer.as_deref().unwrap_or(self.fallback_renderer.as_ref());
-        let canonical = canonicalize_messages(system, messages);
+        let (canonical, media_attachments) =
+            canonicalize_messages_with_media(system, messages, self.chat_config.media_placeholder_token.as_deref())?;
         let prompt = renderer.render_messages_with_kwargs(&canonical, opts, extra_kwargs)?;
         let prompt_tokens = self.tokenize_with_delta_cache(session_id, &prompt)?;
 
-        let starts_in_think = ReasoningParserKind::from_config(&self.chat_config) == ReasoningParserKind::ThinkTags
-            && prompt_ends_with_open_think(&prompt);
+        let prompt_prefix_keys = match (&prompt_tokens, media_attachments.is_empty()) {
+            (Some(toks), false) => {
+                let ph_toks =
+                    self.chat_config.media_placeholder_token.as_deref().filter(|s| !s.is_empty()).and_then(|ph| {
+                        let tok = self.edge_tokenizer.as_ref()?;
+                        if let Some(id) = tok.inner().token_to_id(ph) {
+                            Some(vec![id])
+                        } else {
+                            tok.encode(ph, false).ok().filter(|v| !v.is_empty())
+                        }
+                    });
+                Some(build_multimodal_prefix_keys(toks, ph_toks.as_deref(), &media_attachments))
+            }
+            _ => None,
+        };
 
-        Ok(PreparedPrompt { prompt, prompt_tokens, starts_in_think })
+        let starts_in_think = ReasoningParserKind::from_config(&self.chat_config) == ReasoningParserKind::ThinkTags
+            && prompt_ends_with_open_reasoning(&self.chat_config, &prompt);
+
+        Ok(PreparedPrompt { prompt, prompt_tokens, prompt_prefix_keys, media_attachments, starts_in_think })
     }
 }
 
@@ -863,6 +885,8 @@ fn resolve_priority(body_priority: Option<&str>, headers: &HeaderMap) -> Request
 struct PreparedPrompt {
     prompt: String,
     prompt_tokens: Option<Vec<u32>>,
+    prompt_prefix_keys: Option<Vec<PrefixKey>>,
+    media_attachments: Vec<MediaAttachment>,
     starts_in_think: bool,
 }
 
@@ -1011,6 +1035,8 @@ async fn handle_openai_chat(State(state): State<AppState>, headers: HeaderMap, b
         session_id: session_id.clone(),
         prompt: prepared.prompt,
         prompt_tokens: prepared.prompt_tokens,
+        prompt_prefix_keys: prepared.prompt_prefix_keys,
+        media_attachments: prepared.media_attachments,
         max_tokens: requested_max_tokens,
         sampling,
         starts_in_think: prepared.starts_in_think,
@@ -1273,6 +1299,8 @@ async fn handle_openai_completions(State(state): State<AppState>, headers: Heade
         session_id: session_id.clone(),
         prompt: prompt_str.clone(),
         prompt_tokens,
+        prompt_prefix_keys: None,
+        media_attachments: Vec::new(),
         max_tokens: parsed.max_tokens,
         sampling,
         starts_in_think: false,
@@ -1543,6 +1571,8 @@ async fn handle_anthropic_messages(State(state): State<AppState>, headers: Heade
         session_id: session_id.clone(),
         prompt: prepared.prompt,
         prompt_tokens: prepared.prompt_tokens,
+        prompt_prefix_keys: prepared.prompt_prefix_keys,
+        media_attachments: prepared.media_attachments,
         max_tokens: Some(max_tokens),
         sampling,
         starts_in_think: prepared.starts_in_think,
@@ -1682,6 +1712,7 @@ struct OpenAiSseStream {
     cached_tokens: usize,
     include_usage: bool,
     include_role: bool,
+    next_tool_index: usize,
     backpressure_timed_out: Arc<AtomicBool>,
     finished: bool,
 }
@@ -1714,6 +1745,7 @@ impl OpenAiSseStream {
             cached_tokens: 0,
             include_usage,
             include_role: true,
+            next_tool_index: 0,
             backpressure_timed_out,
             finished: false,
         }
@@ -1747,7 +1779,8 @@ impl OpenAiSseStream {
                     self.pending.push_back(Event::default().data(payload.to_string()));
                 }
                 StreamDelta::ToolCall(tc) => {
-                    let idx = self.parser.tool_call_count().saturating_sub(1);
+                    let idx = self.next_tool_index;
+                    self.next_tool_index += 1;
                     let payload = format_openai_sse_tool_call_payload(
                         &self.req_id,
                         self.created,
@@ -1760,6 +1793,7 @@ impl OpenAiSseStream {
                     self.pending.push_back(Event::default().data(payload.to_string()));
                 }
                 StreamDelta::ToolCallStart { index, id, name } => {
+                    self.next_tool_index = self.next_tool_index.max(index + 1);
                     let payload = format_openai_sse_tool_call_start_payload(
                         &self.req_id,
                         self.created,

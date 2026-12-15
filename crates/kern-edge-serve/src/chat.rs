@@ -3,8 +3,10 @@
 //! (without HTML entity escaping), `items`, `raise_exception`, and single-pass prompt
 //! rendering & tokenization.
 
+use crate::parsers::ParserDelimiters;
 use crate::tokenizer::{extract_token_string, read_optional_json, EdgeTokenizer};
 use crate::ServeError;
+use kern_edge_manifest::ChatConfig;
 use minijinja::value::{Kwargs, ValueKind};
 use minijinja::{AutoEscape, Environment, Error as JinjaError, ErrorKind, State, Value as JinjaValue};
 use serde_json::Value as JsonValue;
@@ -14,10 +16,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const TEMPLATE_NAME: &str = "chat";
 
-/// Standard ChatML fallback template used when a model directory ships no Jinja2 template.
-/// Preserves `tools`, `tool_calls`, `tool_call_id`, `is_error`, and `reasoning_content` while
-/// rendering plain role/content conversations identically to classic ChatML.
-const FALLBACK_CHATML_TEMPLATE: &str = r#"{%- set has_tools = tools is defined and tools -%}
+/// Standard ChatML fallback template body used when a model directory ships no Jinja2 template.
+/// Uses declarative `_reasoning_open`/`_reasoning_close`/`_tool_open`/`_tool_close` variables
+/// prepended by [`build_fallback_chatml_template`] while preserving `tools`, `tool_calls`,
+/// `tool_call_id`, `is_error`, and `reasoning_content`.
+const FALLBACK_CHATML_BODY: &str = r#"{%- set has_tools = tools is defined and tools -%}
 {%- set has_leading_system = messages and messages[0].get('role') == 'system' -%}
 {%- if has_tools and not has_leading_system -%}
 {{- '<|im_start|>system\n# Tools\n' ~ (tools | tojson) ~ '<|im_end|>\n' -}}
@@ -27,7 +30,7 @@ const FALLBACK_CHATML_TEMPLATE: &str = r#"{%- set has_tools = tools is defined a
 {{- '<|im_start|>' ~ role ~ '\n' -}}
 {%- set reasoning = message.get('reasoning_content') -%}
 {%- if reasoning -%}
-{{- '<think>\n' ~ reasoning ~ '\n</think>\n' -}}
+{{- _reasoning_open ~ '\n' ~ reasoning ~ '\n' ~ _reasoning_close ~ '\n' -}}
 {%- endif -%}
 {%- if role == 'tool' and (message.get('tool_call_id') or message.get('is_error')) -%}
 {{- '[tool' -}}
@@ -52,7 +55,7 @@ const FALLBACK_CHATML_TEMPLATE: &str = r#"{%- set has_tools = tools is defined a
 {%- if tool_calls -%}
 {%- for tc in tool_calls -%}
 {%- set fn = tc.get('function', tc) -%}
-{{- '\n<tool_call>\n' ~ ({'name': fn.get('name', ''), 'arguments': fn.get('arguments', {})} | tojson) ~ '\n</tool_call>' -}}
+{{- '\n' ~ _tool_open ~ '\n' ~ ({'name': fn.get('name', ''), 'arguments': fn.get('arguments', {})} | tojson) ~ '\n' ~ _tool_close -}}
 {%- endfor -%}
 {%- endif -%}
 {{- '<|im_end|>\n' -}}
@@ -60,6 +63,16 @@ const FALLBACK_CHATML_TEMPLATE: &str = r#"{%- set has_tools = tools is defined a
 {%- if add_generation_prompt -%}
 {{- '<|im_start|>assistant\n' -}}
 {%- endif -%}"#;
+
+fn build_fallback_chatml_template(delims: &ParserDelimiters) -> String {
+    let ro = serde_json::to_string(&delims.reasoning_open).unwrap_or_else(|_| "\"<think>\"".to_string());
+    let rc = serde_json::to_string(&delims.reasoning_close).unwrap_or_else(|_| "\"</think>\"".to_string());
+    let to = serde_json::to_string(&delims.tool_open).unwrap_or_else(|_| "\"<tool_call>\"".to_string());
+    let tc = serde_json::to_string(&delims.tool_close).unwrap_or_else(|_| "\"</tool_call>\"".to_string());
+    format!(
+        "{{%- set _reasoning_open = {ro} -%}}{{%- set _reasoning_close = {rc} -%}}{{%- set _tool_open = {to} -%}}{{%- set _tool_close = {tc} -%}}{FALLBACK_CHATML_BODY}"
+    )
+}
 
 /// Rendering options passed to [`ChatRenderer::render_messages`] and
 /// [`ChatRenderer::render_and_tokenize`].
@@ -111,7 +124,18 @@ impl ChatRenderer {
 
     /// Returns a compiled standard ChatML fallback renderer for checkpoints without a template.
     pub fn fallback_chatml() -> Self {
-        Self::from_template(FALLBACK_CHATML_TEMPLATE, None, Some("<|im_end|>".to_string()))
+        Self::fallback_chatml_with_delimiters(&ParserDelimiters::default())
+    }
+
+    /// Returns a compiled ChatML fallback renderer using declarative delimiters from `cfg`.
+    pub fn fallback_chatml_for_config(cfg: &ChatConfig) -> Self {
+        Self::fallback_chatml_with_delimiters(&ParserDelimiters::from_config(cfg))
+    }
+
+    /// Returns a compiled ChatML fallback renderer parameterized by `delims`.
+    pub fn fallback_chatml_with_delimiters(delims: &ParserDelimiters) -> Self {
+        let tmpl = build_fallback_chatml_template(delims);
+        Self::from_template(&tmpl, None, Some("<|im_end|>".to_string()))
             .expect("built-in fallback ChatML template compiles")
     }
 
@@ -968,5 +992,33 @@ mod tests {
         let out2 =
             r2.render_messages(&[json!({"role": "user", "content": "hi"})], &ChatRenderOptions::default()).unwrap();
         assert_eq!(out2, "ROOT_JINJA:<bos>:hi");
+    }
+
+    #[test]
+    fn fallback_chatml_for_config_uses_declarative_delimiters() {
+        let cfg = ChatConfig {
+            reasoning_open: Some("<reasoning>".into()),
+            reasoning_close: Some("</reasoning>".into()),
+            tool_open: Some("[TOOL_CALLS]".into()),
+            tool_close: Some("[/TOOL_CALLS]".into()),
+            ..ChatConfig::default()
+        };
+        let renderer = ChatRenderer::fallback_chatml_for_config(&cfg);
+        let rendered = renderer
+            .render_messages(
+                &[json!({
+                    "role": "assistant",
+                    "reasoning_content": "plan",
+                    "content": "ok",
+                    "tool_calls": [{"id": "c0", "type": "function", "function": {"name": "ping", "arguments": {"host": "127.0.0.1"}}}]
+                })],
+                &ChatRenderOptions { add_generation_prompt: true, ..Default::default() },
+            )
+            .expect("render");
+        assert!(rendered.contains("<reasoning>\nplan\n</reasoning>"), "rendered={rendered}");
+        assert!(rendered.contains("[TOOL_CALLS]\n"), "rendered={rendered}");
+        assert!(rendered.contains("\n[/TOOL_CALLS]"), "rendered={rendered}");
+        assert!(!rendered.contains("<think>"), "default think tag must not appear");
+        assert!(!rendered.contains("<tool_call>"), "default tool_call tag must not appear");
     }
 }

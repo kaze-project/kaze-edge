@@ -17,19 +17,19 @@
 //! - Fail-closed VMM resync on any `execute_pool_actions` error via `query_vmm_active_bytes()`
 //!   + `state_capacity_actions()` + `set_offload_policy()`.
 
-use crate::backend::{SamplingRequest, ServeBackend, TokenLogprob};
+use crate::backend::{BatchDecodeItem, DecodeStepOutput, MediaAttachment, SamplingRequest, ServeBackend, TokenLogprob};
 use crate::parsers::{
     longest_suffix_matching_prefix, parse_assistant_output_with_schemas, ParsedAssistantOutput, ToolParamSchemas,
 };
 use crate::protocol::{
-    describe_pool_action, describe_session_state, PoolStatusResponse, ServeStatsSnapshot, SessionStatusEntry,
-    VmmStatusSnapshot, VramControlResponse,
+    build_multimodal_prefix_keys, describe_pool_action, describe_session_state, PoolStatusResponse, ServeStatsSnapshot,
+    SessionStatusEntry, VmmStatusSnapshot, VramControlResponse,
 };
 use crate::{ServeConfig, ServeError};
 use kern_edge_manifest::ToolParser;
 use kern_edge_pool::{
     ConcurrencyGate, DecodeCandidate, FinishReason, OffloadPolicy, PoolAction, PrefillJob, PrefillTimeSlicer,
-    RequestPriority, ScheduledStep, SessionPoolManager, VmmResizeAction,
+    PrefixKey, RequestPriority, ScheduledStep, SessionPhysicalBinding, SessionPoolManager, VmmResizeAction,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -84,6 +84,10 @@ pub struct GenerateCommand {
     pub session_id: String,
     pub prompt: String,
     pub prompt_tokens: Option<Vec<u32>>,
+    /// Optional content-addressed multimodal [`PrefixKey`] sequence (1-to-1 with `prompt_tokens`).
+    pub prompt_prefix_keys: Option<Vec<PrefixKey>>,
+    /// Multimodal media attachments parsed from OpenAI `image_url` / Anthropic `image` blocks.
+    pub media_attachments: Vec<MediaAttachment>,
     /// Requested max completion tokens (`None` = remaining model context up to `MAX_TOKENS_LIMIT`;
     /// `Some(0)` is rejected fail-closed with HTTP 400).
     pub max_tokens: Option<usize>,
@@ -219,6 +223,8 @@ impl SchedulerHandle {
 struct ValidatedGenerateRequest {
     session_id: String,
     tokens: Vec<u32>,
+    prefix_keys: Vec<PrefixKey>,
+    media_attachments: Vec<MediaAttachment>,
     max_tokens: usize,
     sampling: SamplingRequest,
     starts_in_think: bool,
@@ -238,6 +244,7 @@ struct ValidatedGenerateRequest {
 struct InFlightRequest {
     session_id: String,
     tokens: Vec<u32>,
+    prefix_keys: Vec<PrefixKey>,
     unmatched_start: usize,
     max_tokens: usize,
     sampling: SamplingRequest,
@@ -254,6 +261,9 @@ struct InFlightRequest {
     decode_steps_done: usize,
     generated_text: String,
     ready_at: Instant,
+    /// `true` while an async `PromoteFromNvme` job is still restoring this session's state,
+    /// deferring post-promote `reusable_prefix_len` checks, `Started`, and `slicer.enqueue_prefill`.
+    awaiting_promote: bool,
     cancel: Arc<AtomicBool>,
     backpressure_timed_out: Arc<AtomicBool>,
     stream_tx: tokio_mpsc::Sender<StreamEvent>,
@@ -341,10 +351,28 @@ fn drain_event_queue(
 // ---------------------------------------------------------------------------
 
 enum IoJob {
-    WriteThrough { session_id: String, kv_bytes: u64, gdn_bytes: u64 },
-    SpillToNvme { session_id: String, path: String, total_bytes: u64 },
-    PromoteFromNvme { session_id: String, path: String, total_bytes: u64, then_promote_dram: Option<(u64, u64)> },
-    ReleaseSession { session_id: String },
+    WriteThrough {
+        session_id: String,
+        kv_bytes: u64,
+        gdn_bytes: u64,
+        binding: Option<SessionPhysicalBinding>,
+    },
+    SpillToNvme {
+        session_id: String,
+        path: String,
+        total_bytes: u64,
+        binding: Option<SessionPhysicalBinding>,
+    },
+    PromoteFromNvme {
+        session_id: String,
+        path: String,
+        total_bytes: u64,
+        binding: Option<SessionPhysicalBinding>,
+        then_promote_dram: Option<(u64, u64)>,
+    },
+    ReleaseSession {
+        session_id: String,
+    },
 }
 
 enum IoCompletion {
@@ -369,20 +397,43 @@ impl AsyncIoWorker {
             .spawn(move || {
                 while let Ok(job) = job_rx.recv() {
                     match job {
-                        IoJob::WriteThrough { session_id, kv_bytes, gdn_bytes } => {
-                            let result = backend.schedule_dram_write_through(&session_id, kv_bytes, gdn_bytes);
+                        IoJob::WriteThrough { session_id, kv_bytes, gdn_bytes, binding } => {
+                            let result = backend.schedule_dram_write_through_with_binding(
+                                &session_id,
+                                kv_bytes,
+                                gdn_bytes,
+                                binding.as_ref(),
+                            );
                             let _ = done_tx.send(IoCompletion::WriteThrough { session_id, result });
                         }
-                        IoJob::SpillToNvme { session_id, path, total_bytes } => {
-                            let result = backend.spill_session_to_nvme(&session_id, Path::new(&path), total_bytes);
+                        IoJob::SpillToNvme { session_id, path, total_bytes, binding } => {
+                            let result = backend.spill_session_to_nvme_with_binding(
+                                &session_id,
+                                Path::new(&path),
+                                total_bytes,
+                                binding.as_ref(),
+                            );
                             let _ = done_tx.send(IoCompletion::Spill { session_id, result });
                         }
-                        IoJob::PromoteFromNvme { session_id, path, total_bytes, then_promote_dram } => {
+                        IoJob::PromoteFromNvme { session_id, path, total_bytes, binding, then_promote_dram } => {
                             let res = backend
-                                .restore_session_from_nvme(&session_id, Path::new(&path), total_bytes)
+                                .restore_session_from_nvme_with_binding(
+                                    &session_id,
+                                    Path::new(&path),
+                                    total_bytes,
+                                    binding.as_ref(),
+                                )
                                 .and_then(|_| {
                                     if let Some((kv_bytes, gdn_bytes)) = then_promote_dram {
-                                        backend.promote_session_to_vram(&session_id, kv_bytes, gdn_bytes)
+                                        if let Some(ref b) = binding {
+                                            backend.bind_session_physical(&session_id, b, &[])?;
+                                        }
+                                        backend.promote_session_to_vram_with_binding(
+                                            &session_id,
+                                            kv_bytes,
+                                            gdn_bytes,
+                                            binding.as_ref(),
+                                        )
                                     } else {
                                         Ok(())
                                     }
@@ -436,6 +487,15 @@ struct SchedulerActor {
     shutdown: bool,
 }
 
+fn effective_max_slots(pool_slots: usize, cap_slots: usize) -> usize {
+    match (pool_slots, cap_slots) {
+        (0, usize::MAX) => usize::MAX,
+        (0, c) => c.max(1),
+        (p, usize::MAX) => p,
+        (p, c) => p.min(c.max(1)),
+    }
+}
+
 /// Spawns the central scheduler actor thread and returns `(handle, join_handle)`.
 ///
 /// The actor takes sole ownership of `backend` so dropping the actor on shutdown
@@ -447,14 +507,23 @@ pub fn spawn_scheduler_actor(
     let caps = backend.capabilities();
     let mut lifecycle_cfg = cfg.lifecycle_config.clone();
     lifecycle_cfg.supports_device_state_demote &= caps.supports_device_state_demote;
+    if caps.max_resident_slots < usize::MAX {
+        let cap_slots = caps.max_resident_slots.max(1);
+        if lifecycle_cfg.max_resident_slots == 0 {
+            lifecycle_cfg.max_resident_slots = cap_slots;
+        } else {
+            lifecycle_cfg.max_resident_slots = lifecycle_cfg.max_resident_slots.min(cap_slots);
+        }
+    }
     let pool = SessionPoolManager::new(cfg.vmm_config.clone(), lifecycle_cfg)?;
 
     let mut gate_cfg = cfg.gate_config;
     if cfg.max_concurrent_offload > 0 {
         gate_cfg.hard_max_batch = gate_cfg.hard_max_batch.min(cfg.max_concurrent_offload);
     }
-    if caps.max_resident_slots <= 1 {
-        gate_cfg.hard_max_batch = 1;
+    let eff_slots = effective_max_slots(pool.max_resident_slots(), caps.max_resident_slots);
+    if eff_slots < usize::MAX {
+        gate_cfg.hard_max_batch = gate_cfg.hard_max_batch.min(eff_slots.max(1));
     }
     let gate = ConcurrencyGate::new(gate_cfg);
     let slicer = PrefillTimeSlicer::new(cfg.prefill_slicer_config);
@@ -515,8 +584,28 @@ impl SchedulerActor {
         self.started_at.elapsed().as_millis() as u64
     }
 
+    fn effective_max_resident_slots(&self) -> usize {
+        effective_max_slots(self.pool.max_resident_slots(), self.backend.capabilities().max_resident_slots)
+    }
+
+    fn active_resident_count(&self) -> usize {
+        self.prefill_reqs.len() + self.decode_reqs.len()
+    }
+
     fn is_single_slot(&self) -> bool {
-        self.backend.capabilities().max_resident_slots <= 1
+        self.effective_max_resident_slots() <= 1
+    }
+
+    fn flush_pending_compactions(&mut self) -> Result<(), ServeError> {
+        let kv_moves = self.pool.take_kv_compaction_moves();
+        if !kv_moves.is_empty() {
+            self.backend.apply_kv_compaction(&kv_moves)?;
+        }
+        let slot_moves = self.pool.take_slot_compaction_moves();
+        if !slot_moves.is_empty() {
+            self.backend.apply_slot_compaction(&slot_moves)?;
+        }
+        Ok(())
     }
 
     fn live_expert_residency(&self) -> Option<f64> {
@@ -572,7 +661,10 @@ impl SchedulerActor {
     /// Executes pool actions in non-HTTP-returning paths (teardown/tick) without silently
     /// discarding failures: always resyncs VMM/scalars/policy and records `pool_action_errors`.
     fn run_pool_actions_checked(&mut self, actions: &[PoolAction]) {
-        if !actions.is_empty() {
+        if !actions.is_empty()
+            || !self.pool.pending_kv_compaction_moves().is_empty()
+            || !self.pool.pending_slot_compaction_moves().is_empty()
+        {
             let _ = self.execute_pool_actions_with_resync(actions);
         }
     }
@@ -623,13 +715,26 @@ impl SchedulerActor {
                 IoCompletion::Promote { session_id, result } => {
                     self.dec_pending_io(&session_id);
                     self.sessions_awaiting_promote.remove(&session_id);
-                    if let Err(e) = result {
-                        self.stats.pool_action_errors += 1;
-                        let msg = e.to_string();
-                        if self.prefill_reqs.contains_key(&session_id) {
-                            self.abort_prefill_with_error(&session_id, msg, now);
-                        } else if self.decode_reqs.contains_key(&session_id) {
-                            self.abort_decode_with_error(&session_id, msg, now);
+                    match result {
+                        Ok(()) => {
+                            self.on_promote_complete(&session_id, now);
+                        }
+                        Err(e) => {
+                            self.stats.pool_action_errors += 1;
+                            let msg = e.to_string();
+                            if self.prefill_reqs.contains_key(&session_id) {
+                                let _ = self.pool.downgrade_session_prefix(&session_id, &[], now);
+                                self.abort_prefill_with_error(&session_id, msg, now);
+                                self.backend.release_session(&session_id);
+                            } else if self.decode_reqs.contains_key(&session_id) {
+                                self.abort_decode_with_error(&session_id, msg, now);
+                            } else {
+                                let _ = self.pool.downgrade_session_prefix(&session_id, &[], now);
+                                if let Ok(acts) = self.pool.abort_prefill_session(&session_id, now) {
+                                    self.run_pool_actions_checked(&acts);
+                                }
+                                self.backend.release_session(&session_id);
+                            }
                         }
                     }
                 }
@@ -637,6 +742,75 @@ impl SchedulerActor {
                     self.dec_pending_io(&session_id);
                 }
             }
+        }
+    }
+
+    fn on_promote_complete(&mut self, session_id: &str, now: u64) {
+        let (is_cancelled, awaiting, prompt_tokens, mut cached_tokens) = match self.prefill_reqs.get(session_id) {
+            Some(req) => (
+                req.cancel.load(Ordering::Relaxed) || req.stream_tx.is_closed(),
+                req.awaiting_promote,
+                req.tokens.len(),
+                req.unmatched_start,
+            ),
+            None => return,
+        };
+        if !awaiting {
+            return;
+        }
+        if is_cancelled {
+            self.cancel_prefill_session(session_id, now);
+            return;
+        }
+
+        // Re-verify physical residency NOW that async `PromoteFromNvme` (+ `PromoteFromDram`) completed.
+        if cached_tokens > 0 {
+            let post_physical = {
+                let req = &self.prefill_reqs[session_id];
+                self.backend.reusable_prefix_len(session_id, &req.tokens[..cached_tokens]).min(cached_tokens)
+            };
+            if post_physical < cached_tokens {
+                let keys_to_keep = self.prefill_reqs[session_id].prefix_keys[..post_physical].to_vec();
+                let _ = self.pool.downgrade_session_prefix(session_id, &keys_to_keep, now);
+                cached_tokens = post_physical;
+                if let Some(updated_binding) = self.pool.session_binding(session_id) {
+                    if let Err(e) = self.backend.bind_session_physical(session_id, &updated_binding, &[]) {
+                        self.abort_prefill_with_error(session_id, e.to_string(), now);
+                        return;
+                    }
+                }
+            }
+        }
+
+        let send_outcome = {
+            let req = self.prefill_reqs.get_mut(session_id).expect("prefill request present");
+            req.awaiting_promote = false;
+            req.unmatched_start = cached_tokens;
+            req.ready_at = Instant::now();
+            enqueue_stream_event(
+                &mut req.pending_events,
+                &mut req.backpressure_since,
+                &req.stream_tx,
+                StreamEvent::Started { prompt_tokens, cached_tokens },
+            )
+        };
+        if matches!(send_outcome, SendOutcome::Closed) {
+            self.cancel_prefill_session(session_id, now);
+            return;
+        }
+
+        let unmatched_len = prompt_tokens.saturating_sub(cached_tokens);
+        if unmatched_len > 0 {
+            let prio = self.prefill_reqs[session_id].priority;
+            let numeric_prio = if prio.is_foreground() { 10 } else { 1 };
+            self.slicer.enqueue_prefill(PrefillJob::with_request_priority(
+                session_id.to_string(),
+                unmatched_len,
+                numeric_prio,
+                prio,
+            ));
+        } else if let Some(req) = self.prefill_reqs.remove(session_id) {
+            self.decode_reqs.insert(session_id.to_string(), req);
         }
     }
 
@@ -849,6 +1023,9 @@ impl SchedulerActor {
             self.slicer.cancel_prefill(sid);
             self.backend.abort_prefill(sid);
             self.stats.requests_cancelled += 1;
+            if req.awaiting_promote {
+                let _ = self.pool.downgrade_session_prefix(sid, &[], now);
+            }
             if let Ok(acts) = self.pool.abort_prefill_session(sid, now) {
                 self.run_pool_actions_checked(&acts);
             }
@@ -902,7 +1079,7 @@ impl SchedulerActor {
             self.sessions_awaiting_promote.remove(sid);
             self.stats.requests_cancelled += 1;
             let prompt_tokens = req.tokens.len().saturating_sub(req.decode_steps_done);
-            let _ = self.pool.commit_session_tokens(sid, &req.tokens, now);
+            let _ = self.pool.commit_session_keys(sid, &req.prefix_keys, now);
             if let Ok(acts) = self.pool.on_finish(sid, FinishReason::Cancelled, now) {
                 self.run_pool_actions_checked(&acts);
             }
@@ -940,7 +1117,7 @@ impl SchedulerActor {
             self.stats.requests_cancelled += 1;
             req.backpressure_timed_out.store(true, Ordering::Release);
             let _ = req.stream_tx.try_send(StreamEvent::Error("stream backpressure timeout".into()));
-            let _ = self.pool.commit_session_tokens(sid, &req.tokens, now);
+            let _ = self.pool.commit_session_keys(sid, &req.prefix_keys, now);
             if let Ok(acts) = self.pool.on_finish(sid, FinishReason::Cancelled, now) {
                 self.run_pool_actions_checked(&acts);
             }
@@ -1133,6 +1310,11 @@ impl SchedulerActor {
             return Err(ServeError::Http("max_tokens must be >= 1".into()));
         }
 
+        let vision_supported = self.backend.capabilities().supports_vision || self.backend.supports_vision();
+        if !cmd.media_attachments.is_empty() && !vision_supported {
+            return Err(ServeError::Http("multimodal media attachments are not supported by active backend".into()));
+        }
+
         let tokens = match cmd.prompt_tokens {
             Some(t) => t,
             None => self.backend.tokenize(&cmd.prompt)?,
@@ -1140,6 +1322,34 @@ impl SchedulerActor {
         if tokens.is_empty() {
             return Err(ServeError::Http("prompt tokenized to 0 tokens".into()));
         }
+
+        let prefix_keys = match cmd.prompt_prefix_keys {
+            Some(keys) => {
+                if keys.len() != tokens.len() {
+                    return Err(ServeError::Http(format!(
+                        "prompt_prefix_keys length {} does not match prompt token length {}",
+                        keys.len(),
+                        tokens.len()
+                    )));
+                }
+                keys
+            }
+            None => {
+                if cmd.media_attachments.is_empty() {
+                    tokens.iter().copied().map(PrefixKey::text).collect()
+                } else {
+                    let ph_toks = self
+                        .backend
+                        .chat_config()
+                        .media_placeholder_token
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .and_then(|ph| self.backend.tokenize(ph).ok())
+                        .filter(|v| !v.is_empty());
+                    build_multimodal_prefix_keys(&tokens, ph_toks.as_deref(), &cmd.media_attachments)
+                }
+            }
+        };
 
         let clamped_max_tokens = match (cmd.max_tokens, self.backend.max_context_tokens()) {
             (_, Some(max_ctx)) if tokens.len() >= max_ctx => {
@@ -1168,6 +1378,8 @@ impl SchedulerActor {
         let validated = ValidatedGenerateRequest {
             session_id: cmd.session_id,
             tokens,
+            prefix_keys,
+            media_attachments: cmd.media_attachments,
             max_tokens: clamped_max_tokens,
             sampling: cmd.sampling,
             starts_in_think: cmd.starts_in_think,
@@ -1184,34 +1396,37 @@ impl SchedulerActor {
             stream_tx: cmd.stream_tx,
         };
 
-        // Single-slot admission queue: when slot 1 is busy, queue the validated request
-        // without touching pool/VMM state, physical residency, or sending `Started`.
-        let single_slot_busy = self.is_single_slot()
-            && (self.pinned_active_session.is_some() || !self.prefill_reqs.is_empty() || !self.decode_reqs.is_empty());
-        if single_slot_busy {
+        // Resident-slot admission queue: admit up to `effective_max_resident_slots()` concurrent
+        // active sessions, queueing overflow waiters without touching pool/VMM state or sending `Started`.
+        let max_slots = self.effective_max_resident_slots();
+        let slots_full = if max_slots <= 1 {
+            self.pinned_active_session.is_some() || self.active_resident_count() >= 1
+        } else {
+            self.active_resident_count() >= max_slots
+        };
+        if slots_full {
             self.waiting_queue.push(validated);
             return Ok(());
         }
 
         let sid = validated.session_id.clone();
         self.activate_request(validated, now)?;
-        if self.is_single_slot() && (self.prefill_reqs.contains_key(&sid) || self.decode_reqs.contains_key(&sid)) {
+        if max_slots <= 1 && (self.prefill_reqs.contains_key(&sid) || self.decode_reqs.contains_key(&sid)) {
             self.pinned_active_session = Some(sid);
         }
         Ok(())
     }
 
     fn maybe_activate_next_waiter(&mut self, now: u64) {
-        if !self.is_single_slot()
-            || self.pinned_active_session.is_some()
-            || !self.prefill_reqs.is_empty()
-            || !self.decode_reqs.is_empty()
-            || self.waiting_queue.is_empty()
-        {
+        let max_slots = self.effective_max_resident_slots();
+        if self.waiting_queue.is_empty() {
+            return;
+        }
+        if max_slots <= 1 && self.pinned_active_session.is_some() {
             return;
         }
 
-        while !self.waiting_queue.is_empty() {
+        while !self.waiting_queue.is_empty() && self.active_resident_count() < max_slots {
             let best_idx = self
                 .waiting_queue
                 .iter()
@@ -1235,7 +1450,7 @@ impl SchedulerActor {
             let err_tx = next.stream_tx.clone();
             match self.activate_request(next, now) {
                 Ok(()) => {
-                    if self.prefill_reqs.contains_key(&sid) || self.decode_reqs.contains_key(&sid) {
+                    if max_slots <= 1 && (self.prefill_reqs.contains_key(&sid) || self.decode_reqs.contains_key(&sid)) {
                         self.pinned_active_session = Some(sid);
                         break;
                     }
@@ -1253,6 +1468,11 @@ impl SchedulerActor {
         // `prefill_chunk` so fresh logits / token 0 are produced (never emitting a dummy token).
         let max_prefix_cap = prompt_tokens.saturating_sub(1);
 
+        if !req.media_attachments.is_empty() {
+            let vis = self.backend.encode_vision(&req.session_id, &req.media_attachments)?;
+            self.backend.set_session_positions_3d(&req.session_id, vis.positions_3d)?;
+        }
+
         // Query physical residency BEFORE pool activation so `token_count`, `pending_prefill_tokens`,
         // and incremental commits match physical device state from Chunk 0.
         let pre_physical = if max_prefix_cap > 0 {
@@ -1263,48 +1483,67 @@ impl SchedulerActor {
 
         let decode_headroom =
             self.compute_initial_decode_headroom(prompt_tokens, req.max_tokens, req.speculative_draft_tokens);
-        let act = self.pool.activate_session_for_prefill_with_reusable(
+        let act = self.pool.activate_session_keys_for_prefill_with_reusable(
             &req.session_id,
-            &req.tokens,
+            &req.prefix_keys,
             decode_headroom,
             Some(pre_physical),
             now,
         )?;
 
         if let Err(e) = self.execute_pool_actions_with_resync(&act.actions) {
+            self.sessions_awaiting_promote.remove(&req.session_id);
             if let Ok(rollback_acts) = self.pool.abort_prefill_session(&req.session_id, now) {
                 self.run_pool_actions_checked(&rollback_acts);
             }
             return Err(e);
         }
 
+        let awaiting_promote = self.sessions_awaiting_promote.contains(&req.session_id);
+
         // Re-verify physical residency AFTER pool actions in case a VMM shrink invalidated slot 1.
+        // When async `PromoteFromNvme` is in flight, defer this check until `IoCompletion::Promote`
+        // finishes so `cached_tokens` is never prematurely downgraded to 0.
         let mut cached_tokens = act.prefix_match.matched_tokens.min(max_prefix_cap);
-        if cached_tokens > 0 {
+        if cached_tokens > 0 && !awaiting_promote {
             let post_physical =
                 self.backend.reusable_prefix_len(&req.session_id, &req.tokens[..cached_tokens]).min(cached_tokens);
             if post_physical < cached_tokens {
-                let _ = self.pool.downgrade_session_prefix_tokens(&req.session_id, &req.tokens[..post_physical], now);
+                let _ = self.pool.downgrade_session_prefix(&req.session_id, &req.prefix_keys[..post_physical], now);
                 cached_tokens = post_physical;
             }
         }
 
+        let final_binding = self.pool.session_binding(&req.session_id).unwrap_or(act.binding);
+        if let Err(e) = self.backend.bind_session_physical(&req.session_id, &final_binding, &act.cow_copies) {
+            self.sessions_awaiting_promote.remove(&req.session_id);
+            if awaiting_promote {
+                let _ = self.pool.downgrade_session_prefix(&req.session_id, &[], now);
+            }
+            if let Ok(rollback_acts) = self.pool.abort_prefill_session(&req.session_id, now) {
+                self.run_pool_actions_checked(&rollback_acts);
+            }
+            return Err(e);
+        }
+
         let mut pending_events = VecDeque::new();
         let mut backpressure_since = None;
-        match enqueue_stream_event(
-            &mut pending_events,
-            &mut backpressure_since,
-            &req.stream_tx,
-            StreamEvent::Started { prompt_tokens, cached_tokens },
-        ) {
-            SendOutcome::Closed => {
-                self.stats.requests_cancelled += 1;
-                if let Ok(rollback_acts) = self.pool.abort_prefill_session(&req.session_id, now) {
-                    self.run_pool_actions_checked(&rollback_acts);
+        if !awaiting_promote {
+            match enqueue_stream_event(
+                &mut pending_events,
+                &mut backpressure_since,
+                &req.stream_tx,
+                StreamEvent::Started { prompt_tokens, cached_tokens },
+            ) {
+                SendOutcome::Closed => {
+                    self.stats.requests_cancelled += 1;
+                    if let Ok(rollback_acts) = self.pool.abort_prefill_session(&req.session_id, now) {
+                        self.run_pool_actions_checked(&rollback_acts);
+                    }
+                    return Ok(());
                 }
-                return Ok(());
+                SendOutcome::Delivered | SendOutcome::Buffered => {}
             }
-            SendOutcome::Delivered | SendOutcome::Buffered => {}
         }
 
         let unmatched_len = prompt_tokens.saturating_sub(cached_tokens);
@@ -1312,6 +1551,7 @@ impl SchedulerActor {
         let inflight = InFlightRequest {
             session_id: req.session_id,
             tokens: req.tokens,
+            prefix_keys: req.prefix_keys,
             unmatched_start: cached_tokens,
             max_tokens: req.max_tokens,
             sampling: req.sampling,
@@ -1327,6 +1567,7 @@ impl SchedulerActor {
             decode_steps_done: 0,
             generated_text: String::new(),
             ready_at: Instant::now(),
+            awaiting_promote,
             cancel: req.cancel,
             backpressure_timed_out: req.backpressure_timed_out,
             stream_tx: req.stream_tx,
@@ -1334,7 +1575,11 @@ impl SchedulerActor {
             backpressure_since,
         };
 
-        if unmatched_len > 0 {
+        if awaiting_promote {
+            // Defer `slicer.enqueue_prefill(...)` until `IoCompletion::Promote` completes so
+            // `PrefillTimeSlicer` never pops/drops a prefill chunk while async restore is running.
+            self.prefill_reqs.insert(sid, inflight);
+        } else if unmatched_len > 0 {
             let numeric_prio = if inflight.priority.is_foreground() { 10 } else { 1 };
             self.slicer.enqueue_prefill(PrefillJob::with_request_priority(
                 sid.clone(),
@@ -1430,17 +1675,7 @@ impl SchedulerActor {
         };
 
         match step {
-            ScheduledStep::Prefill(chunk) => {
-                if self.sessions_awaiting_promote.contains(&chunk.session_id) {
-                    // Re-queue chunk by not executing until promote finishes: instead check before
-                    // pop — if promoting, fall back to decode if available.
-                    if !decision.selected_sessions.is_empty() {
-                        self.execute_decode_step(decision.selected_sessions, now);
-                    }
-                    return;
-                }
-                self.execute_prefill_step(chunk, now);
-            }
+            ScheduledStep::Prefill(chunk) => self.execute_prefill_step(chunk, now),
             ScheduledStep::Decode { active_sessions } => self.execute_decode_step(active_sessions, now),
         }
     }
@@ -1509,7 +1744,7 @@ impl SchedulerActor {
 
         // Commit ONLY the tokens whose prefill chunk has actually completed into RadixPrefixTree.
         if let Some(req) = self.prefill_reqs.get(&chunk.session_id) {
-            let _ = self.pool.commit_session_tokens(&chunk.session_id, &req.tokens[..abs_end], now);
+            let _ = self.pool.commit_session_keys(&chunk.session_id, &req.prefix_keys[..abs_end], now);
         }
 
         if chunk.is_final_chunk {
@@ -1537,6 +1772,8 @@ impl SchedulerActor {
     }
 
     fn execute_decode_step(&mut self, active_sessions: Vec<String>, now: u64) {
+        let mut ready_sessions = Vec::with_capacity(active_sessions.len());
+
         for sid in active_sessions {
             // Check client-disconnect cancellation BEFORE executing EVERY decode step!
             let cancelled =
@@ -1546,7 +1783,7 @@ impl SchedulerActor {
                 continue;
             }
 
-            let (needed_tokens, step_idx, max_tokens, sampling, spec_draft) = match self.decode_reqs.get(&sid) {
+            let needed_tokens = match self.decode_reqs.get(&sid) {
                 Some(r) => {
                     let remaining_gen = r.max_tokens.saturating_sub(r.decode_steps_done).max(1);
                     let step_lookahead = r.speculative_draft_tokens.max(1).min(remaining_gen);
@@ -1555,16 +1792,44 @@ impl SchedulerActor {
                     if let Some(max_ctx) = self.backend.max_context_tokens() {
                         needed = needed.min(max_ctx);
                     }
-                    (needed, r.decode_steps_done, r.max_tokens, r.sampling, r.speculative_draft_tokens)
+                    needed
                 }
                 None => continue,
             };
+
+            let prev_binding = self.pool.session_binding(&sid);
             match self.pool.ensure_session_kv_capacity(&sid, needed_tokens, now) {
                 Ok(grow_acts) => {
+                    let kv_compact_remap: BTreeMap<u32, u32> =
+                        self.pool.pending_kv_compaction_moves().iter().copied().collect();
                     if !grow_acts.is_empty() {
                         if let Err(e) = self.execute_pool_actions_with_resync(&grow_acts) {
                             self.abort_decode_with_error(&sid, e.to_string(), now);
                             continue;
+                        }
+                    }
+                    if let Err(e) = self.flush_pending_compactions() {
+                        self.abort_decode_with_error(&sid, e.to_string(), now);
+                        continue;
+                    }
+                    let new_binding = self.pool.session_binding(&sid);
+                    if new_binding != prev_binding {
+                        if let Some(ref nb) = new_binding {
+                            let mut cow_copies = Vec::new();
+                            if let Some(ref pb) = prev_binding {
+                                if let (Some(&old_last), Some(&new_last)) =
+                                    (pb.page_table.last(), nb.page_table.get(pb.page_table.len().saturating_sub(1)))
+                                {
+                                    let remapped_old = kv_compact_remap.get(&old_last).copied().unwrap_or(old_last);
+                                    if remapped_old != new_last {
+                                        cow_copies.push((remapped_old, new_last));
+                                    }
+                                }
+                            }
+                            if let Err(e) = self.backend.bind_session_physical(&sid, nb, &cow_copies) {
+                                self.abort_decode_with_error(&sid, e.to_string(), now);
+                                continue;
+                            }
                         }
                     }
                 }
@@ -1573,7 +1838,64 @@ impl SchedulerActor {
                     continue;
                 }
             }
+            ready_sessions.push(sid);
+        }
 
+        if ready_sessions.is_empty() {
+            return;
+        }
+
+        let use_batched = ready_sessions.len() > 1 && self.backend.capabilities().supports_batched_decode;
+        if use_batched {
+            let mut batch_items = Vec::with_capacity(ready_sessions.len());
+            for sid in &ready_sessions {
+                let Some(r) = self.decode_reqs.get(sid) else {
+                    continue;
+                };
+                let (slot_id, page_table) = match self.pool.session_binding(sid) {
+                    Some(b) => (b.slot_id, b.page_table),
+                    None => (None, Vec::new()),
+                };
+                batch_items.push(BatchDecodeItem {
+                    session_id: sid.clone(),
+                    slot_id,
+                    page_table,
+                    sampling: r.sampling,
+                    max_burst: r.speculative_draft_tokens.max(1),
+                });
+            }
+            if batch_items.is_empty() {
+                return;
+            }
+            let batch_results = match self.backend.decode_batch(&batch_items) {
+                Ok(v) => v,
+                Err(e) => {
+                    let msg = e.to_string();
+                    for item in &batch_items {
+                        self.abort_decode_with_error(&item.session_id, msg.clone(), now);
+                    }
+                    return;
+                }
+            };
+            // Increment `decode_steps_executed` ONCE per true batched decode launch across B sequences!
+            self.stats.decode_steps_executed += 1;
+
+            let mut results_by_sid: BTreeMap<String, Vec<DecodeStepOutput>> =
+                batch_results.into_iter().map(|r| (r.session_id, r.outputs)).collect();
+            for sid in ready_sessions {
+                match results_by_sid.remove(&sid) {
+                    Some(outputs) if !outputs.is_empty() => self.process_decode_outputs(&sid, outputs, now),
+                    _ => self.abort_decode_with_error(&sid, "decode_batch returned zero tokens".into(), now),
+                }
+            }
+            return;
+        }
+
+        for sid in ready_sessions {
+            let (step_idx, max_tokens, sampling, spec_draft) = match self.decode_reqs.get(&sid) {
+                Some(r) => (r.decode_steps_done, r.max_tokens, r.sampling, r.speculative_draft_tokens),
+                None => continue,
+            };
             let outputs = match self.backend.decode_step_batch(&sid, step_idx, max_tokens, sampling, spec_draft) {
                 Ok(v) if !v.is_empty() => v,
                 Ok(_) => {
@@ -1586,188 +1908,192 @@ impl SchedulerActor {
                 }
             };
             self.stats.decode_steps_executed += 1;
+            self.process_decode_outputs(&sid, outputs, now);
+        }
+    }
 
-            let total_emitted = outputs.len();
-            let mut consumed = 0usize;
-            let mut finish_outcome: Option<(FinishReason, Option<String>, bool)> = None;
+    fn process_decode_outputs(&mut self, sid: &str, outputs: Vec<DecodeStepOutput>, _now: u64) {
+        let total_emitted = outputs.len();
+        let mut consumed = 0usize;
+        let mut finish_outcome: Option<(FinishReason, Option<String>, bool)> = None;
 
-            for out in outputs {
-                consumed += 1;
-                let (token_id, text, mut finish_reason, logprob) =
-                    (out.token_id, out.text, out.finish_reason, out.logprob);
+        for out in outputs {
+            consumed += 1;
+            let (token_id, text, mut finish_reason, logprob) = (out.token_id, out.text, out.finish_reason, out.logprob);
 
-                let Some(req) = self.decode_reqs.get_mut(&sid) else {
-                    break;
-                };
-                req.decode_steps_done += 1;
-                req.tokens.push(token_id);
+            let Some(req) = self.decode_reqs.get_mut(sid) else {
+                break;
+            };
+            req.decode_steps_done += 1;
+            req.tokens.push(token_id);
+            req.prefix_keys.push(PrefixKey::text(token_id));
 
-                // Honor `ignore_eos` and `min_tokens` on backend EOS stop.
-                if finish_reason == Some(FinishReason::Stop)
-                    && (req.sampling.ignore_eos || req.decode_steps_done < req.sampling.min_tokens)
-                    && req.decode_steps_done < req.max_tokens
-                {
-                    finish_reason = None;
+            // Honor `ignore_eos` and `min_tokens` on backend EOS stop.
+            if finish_reason == Some(FinishReason::Stop)
+                && (req.sampling.ignore_eos || req.decode_steps_done < req.sampling.min_tokens)
+                && req.decode_steps_done < req.max_tokens
+            {
+                finish_reason = None;
+            }
+
+            // Fast-path empty `stop_sequences`: zero `stop_pending` copies or `drain().collect()`.
+            let (mut emit_text, matched_stop) = if req.stop_sequences.is_empty() {
+                if !text.is_empty() {
+                    req.generated_text.push_str(&text);
                 }
-
-                // Fast-path empty `stop_sequences`: zero `stop_pending` copies or `drain().collect()`.
-                let (mut emit_text, matched_stop) = if req.stop_sequences.is_empty() {
-                    if !text.is_empty() {
-                        req.generated_text.push_str(&text);
-                    }
-                    (text, None)
-                } else {
-                    let mut emitted = String::new();
-                    let mut matched: Option<String> = None;
-                    if !text.is_empty() {
-                        req.stop_pending.push_str(&text);
-                    }
-                    if let Some((cut_at, matched_seq)) =
-                        find_earliest_stop_match(&req.stop_pending, &req.stop_sequences)
-                    {
-                        emitted = req.stop_pending[..cut_at].to_string();
-                        matched = Some(matched_seq.to_string());
-                        req.stop_pending.clear();
+                (text, None)
+            } else {
+                let mut emitted = String::new();
+                let mut matched: Option<String> = None;
+                if !text.is_empty() {
+                    req.stop_pending.push_str(&text);
+                }
+                if let Some((cut_at, matched_seq)) = find_earliest_stop_match(&req.stop_pending, &req.stop_sequences) {
+                    emitted = req.stop_pending[..cut_at].to_string();
+                    matched = Some(matched_seq.to_string());
+                    req.stop_pending.clear();
+                    req.generated_text.push_str(&emitted);
+                    finish_reason = Some(FinishReason::Stop);
+                } else if !req.stop_pending.is_empty() {
+                    let keep = longest_suffix_matching_prefix(&req.stop_pending, &req.stop_sequences);
+                    let safe_len = req.stop_pending.len().saturating_sub(keep);
+                    if safe_len > 0 {
+                        emitted = req.stop_pending.drain(..safe_len).collect();
                         req.generated_text.push_str(&emitted);
-                        finish_reason = Some(FinishReason::Stop);
-                    } else if !req.stop_pending.is_empty() {
-                        let keep = longest_suffix_matching_prefix(&req.stop_pending, &req.stop_sequences);
-                        let safe_len = req.stop_pending.len().saturating_sub(keep);
-                        if safe_len > 0 {
-                            emitted = req.stop_pending.drain(..safe_len).collect();
-                            req.generated_text.push_str(&emitted);
-                        }
                     }
-                    (emitted, matched)
-                };
-
-                let mut client_disconnected = req.cancel.load(Ordering::Relaxed);
-                let mut final_reason = if client_disconnected {
-                    Some(FinishReason::Cancelled)
-                } else if let Some(r) = finish_reason {
-                    Some(r)
-                } else if req.decode_steps_done >= req.max_tokens {
-                    Some(FinishReason::Length)
-                } else {
-                    None
-                };
-
-                // On non-stop completion, flush any buffered suffix that could no longer form a stop sequence.
-                if final_reason.is_some()
-                    && final_reason != Some(FinishReason::Cancelled)
-                    && matched_stop.is_none()
-                    && !req.stop_pending.is_empty()
-                {
-                    let tail = std::mem::take(&mut req.stop_pending);
-                    req.generated_text.push_str(&tail);
-                    emit_text.push_str(&tail);
                 }
+                (emitted, matched)
+            };
 
-                if !client_disconnected
-                    && (!emit_text.is_empty() || logprob.is_some())
-                    && matches!(
-                        enqueue_stream_event(
-                            &mut req.pending_events,
-                            &mut req.backpressure_since,
-                            &req.stream_tx,
-                            StreamEvent::Token { token_id, text: emit_text, logprob },
-                        ),
-                        SendOutcome::Closed
-                    )
-                {
-                    client_disconnected = true;
-                    final_reason = Some(FinishReason::Cancelled);
-                }
+            let mut client_disconnected = req.cancel.load(Ordering::Relaxed);
+            let mut final_reason = if client_disconnected {
+                Some(FinishReason::Cancelled)
+            } else if let Some(r) = finish_reason {
+                Some(r)
+            } else if req.decode_steps_done >= req.max_tokens {
+                Some(FinishReason::Length)
+            } else {
+                None
+            };
 
-                if let Some(reason) = final_reason {
-                    finish_outcome = Some((reason, matched_stop, client_disconnected));
-                    break;
-                }
+            // On non-stop completion, flush any buffered suffix that could no longer form a stop sequence.
+            if final_reason.is_some()
+                && final_reason != Some(FinishReason::Cancelled)
+                && matched_stop.is_none()
+                && !req.stop_pending.is_empty()
+            {
+                let tail = std::mem::take(&mut req.stop_pending);
+                req.generated_text.push_str(&tail);
+                emit_text.push_str(&tail);
             }
 
-            if let Some((mut reason, matched_stop, client_disconnected)) = finish_outcome {
-                if consumed < total_emitted {
-                    // Pass exact `discarded_tokens = total_emitted - consumed`!
-                    let discarded_tokens = total_emitted.saturating_sub(consumed);
-                    self.backend.on_generation_truncated(&sid, discarded_tokens);
-                }
-                let mut done_req = self.decode_reqs.remove(&sid).expect("req exists");
-                self.clear_pinned_if_matches(&sid);
-                self.sessions_awaiting_promote.remove(&sid);
-
-                // Single-pass parse for tool-call finish-reason derivation & non-streaming.
-                let mut effective_chat_cfg = self.backend.chat_config();
-                if done_req.suppress_tool_parsing {
-                    effective_chat_cfg.tool_parser = Some(ToolParser::None);
-                }
-                let tool_parser_active = effective_chat_cfg.tool_parser.unwrap_or(ToolParser::None) != ToolParser::None;
-                let parsed_for_done = if done_req.parse_output_on_finish || tool_parser_active {
-                    let parsed = parse_assistant_output_with_schemas(
-                        &effective_chat_cfg,
-                        &done_req.generated_text,
-                        done_req.starts_in_think,
-                        &done_req.tool_schemas,
-                        done_req.tool_call_id_prefix.as_deref(),
-                    );
-                    if tool_parser_active {
-                        if reason == FinishReason::Stop && matched_stop.is_none() && !parsed.tool_calls.is_empty() {
-                            reason = FinishReason::ToolCalls;
-                        } else if reason == FinishReason::ToolCalls && parsed.tool_calls.is_empty() {
-                            reason = FinishReason::Stop;
-                        }
-                    } else if done_req.suppress_tool_parsing && reason == FinishReason::ToolCalls {
-                        reason = FinishReason::Stop;
-                    }
-                    done_req.parse_output_on_finish.then_some(parsed)
-                } else {
-                    if done_req.suppress_tool_parsing && reason == FinishReason::ToolCalls {
-                        reason = FinishReason::Stop;
-                    }
-                    None
-                };
-
-                let finish_now = self.now_ms();
-                let prompt_tokens = done_req.tokens.len().saturating_sub(done_req.decode_steps_done);
-                let _ = self.pool.commit_session_tokens(&sid, &done_req.tokens, finish_now);
-                if let Ok(acts) = self.pool.on_finish(&sid, reason, finish_now) {
-                    self.run_pool_actions_checked(&acts);
-                }
-                if reason == FinishReason::Cancelled {
-                    self.stats.requests_cancelled += 1;
-                } else {
-                    self.stats.requests_completed += 1;
-                }
-
-                let done_ev = StreamEvent::Done {
-                    finish_reason: reason,
-                    stop_sequence: matched_stop,
-                    prompt_tokens,
-                    completion_tokens: done_req.decode_steps_done,
-                    parsed: parsed_for_done,
-                };
-                if client_disconnected || reason == FinishReason::Cancelled {
-                    let _ = done_req.stream_tx.try_send(done_ev);
-                } else {
-                    let _ = enqueue_stream_event(
-                        &mut done_req.pending_events,
-                        &mut done_req.backpressure_since,
-                        &done_req.stream_tx,
-                        done_ev,
-                    );
-                    self.handoff_draining_if_needed(done_req);
-                }
-            } else if let Some(req) = self.decode_reqs.get_mut(&sid) {
-                // Refresh `ready_at` after each decode step so equal-priority sessions round-robin
-                // fairly under `ConcurrencyGate` instead of degenerating into FIFO.
-                req.ready_at = Instant::now();
+            if !client_disconnected
+                && (!emit_text.is_empty() || logprob.is_some())
+                && matches!(
+                    enqueue_stream_event(
+                        &mut req.pending_events,
+                        &mut req.backpressure_since,
+                        &req.stream_tx,
+                        StreamEvent::Token { token_id, text: emit_text, logprob },
+                    ),
+                    SendOutcome::Closed
+                )
+            {
+                client_disconnected = true;
+                final_reason = Some(FinishReason::Cancelled);
             }
+
+            if let Some(reason) = final_reason {
+                finish_outcome = Some((reason, matched_stop, client_disconnected));
+                break;
+            }
+        }
+
+        if let Some((mut reason, matched_stop, client_disconnected)) = finish_outcome {
+            if consumed < total_emitted {
+                // Pass exact `discarded_tokens = total_emitted - consumed`!
+                let discarded_tokens = total_emitted.saturating_sub(consumed);
+                self.backend.on_generation_truncated(sid, discarded_tokens);
+            }
+            let mut done_req = self.decode_reqs.remove(sid).expect("req exists");
+            self.clear_pinned_if_matches(sid);
+            self.sessions_awaiting_promote.remove(sid);
+
+            // Single-pass parse for tool-call finish-reason derivation & non-streaming.
+            let mut effective_chat_cfg = self.backend.chat_config();
+            if done_req.suppress_tool_parsing {
+                effective_chat_cfg.tool_parser = Some(ToolParser::None);
+            }
+            let tool_parser_active = effective_chat_cfg.tool_parser.unwrap_or(ToolParser::None) != ToolParser::None;
+            let parsed_for_done = if done_req.parse_output_on_finish || tool_parser_active {
+                let parsed = parse_assistant_output_with_schemas(
+                    &effective_chat_cfg,
+                    &done_req.generated_text,
+                    done_req.starts_in_think,
+                    &done_req.tool_schemas,
+                    done_req.tool_call_id_prefix.as_deref(),
+                );
+                if tool_parser_active {
+                    if reason == FinishReason::Stop && matched_stop.is_none() && !parsed.tool_calls.is_empty() {
+                        reason = FinishReason::ToolCalls;
+                    } else if reason == FinishReason::ToolCalls && parsed.tool_calls.is_empty() {
+                        reason = FinishReason::Stop;
+                    }
+                } else if done_req.suppress_tool_parsing && reason == FinishReason::ToolCalls {
+                    reason = FinishReason::Stop;
+                }
+                done_req.parse_output_on_finish.then_some(parsed)
+            } else {
+                if done_req.suppress_tool_parsing && reason == FinishReason::ToolCalls {
+                    reason = FinishReason::Stop;
+                }
+                None
+            };
+
+            let finish_now = self.now_ms();
+            let prompt_tokens = done_req.tokens.len().saturating_sub(done_req.decode_steps_done);
+            let _ = self.pool.commit_session_keys(sid, &done_req.prefix_keys, finish_now);
+            if let Ok(acts) = self.pool.on_finish(sid, reason, finish_now) {
+                self.run_pool_actions_checked(&acts);
+            }
+            if reason == FinishReason::Cancelled {
+                self.stats.requests_cancelled += 1;
+            } else {
+                self.stats.requests_completed += 1;
+            }
+
+            let done_ev = StreamEvent::Done {
+                finish_reason: reason,
+                stop_sequence: matched_stop,
+                prompt_tokens,
+                completion_tokens: done_req.decode_steps_done,
+                parsed: parsed_for_done,
+            };
+            if client_disconnected || reason == FinishReason::Cancelled {
+                let _ = done_req.stream_tx.try_send(done_ev);
+            } else {
+                let _ = enqueue_stream_event(
+                    &mut done_req.pending_events,
+                    &mut done_req.backpressure_since,
+                    &done_req.stream_tx,
+                    done_ev,
+                );
+                self.handoff_draining_if_needed(done_req);
+            }
+        } else if let Some(req) = self.decode_reqs.get_mut(sid) {
+            // Refresh `ready_at` after each decode step so equal-priority sessions round-robin
+            // fairly under `ConcurrencyGate` instead of degenerating into FIFO.
+            req.ready_at = Instant::now();
         }
     }
 
     fn execute_pool_actions(&mut self, actions: &[PoolAction]) -> Result<(), ServeError> {
+        let kv_state_name = self.pool.vmm().config().kv_state_name.clone();
+        let gdn_state_name = self.pool.vmm().config().gdn_state_name.clone();
         let expert_state_name = self.pool.vmm().config().expert_cache_state_name.clone();
         let offload_async_io = self.pool.supports_device_state_demote();
         let mut expert_changed = false;
+        let mut batch_released_bindings: BTreeMap<String, SessionPhysicalBinding> = BTreeMap::new();
 
         let mut i = 0usize;
         while i < actions.len() {
@@ -1776,6 +2102,18 @@ impl SchedulerActor {
                     self.stats.vmm_resizes += 1;
                     match r {
                         VmmResizeAction::ShrinkState { state_name, target_bytes, shrink_tail_first, .. } => {
+                            if kv_state_name.as_deref() == Some(state_name.as_str()) {
+                                let kv_moves = self.pool.take_kv_compaction_moves();
+                                if !kv_moves.is_empty() {
+                                    self.backend.apply_kv_compaction(&kv_moves)?;
+                                }
+                            }
+                            if gdn_state_name.as_deref() == Some(state_name.as_str()) {
+                                let slot_moves = self.pool.take_slot_compaction_moves();
+                                if !slot_moves.is_empty() {
+                                    self.backend.apply_slot_compaction(&slot_moves)?;
+                                }
+                            }
                             let actual =
                                 self.backend.resize_vmm_state(state_name, *target_bytes, *shrink_tail_first)?;
                             if actual > *target_bytes {
@@ -1804,6 +2142,7 @@ impl SchedulerActor {
                     }
                 }
                 PoolAction::ScheduleDramWriteThrough { session_id, kv_bytes, gdn_bytes } => {
+                    let binding = self.pool.session_binding(session_id);
                     if offload_async_io {
                         self.dispatch_io_job(
                             session_id,
@@ -1811,19 +2150,39 @@ impl SchedulerActor {
                                 session_id: session_id.clone(),
                                 kv_bytes: *kv_bytes,
                                 gdn_bytes: *gdn_bytes,
+                                binding,
                             },
                         )?;
                     } else {
-                        self.backend.schedule_dram_write_through(session_id, *kv_bytes, *gdn_bytes)?;
+                        self.backend.schedule_dram_write_through_with_binding(
+                            session_id,
+                            *kv_bytes,
+                            *gdn_bytes,
+                            binding.as_ref(),
+                        )?;
                         let _ = self.pool.on_write_through_complete(session_id);
                     }
                 }
                 PoolAction::DemoteToDram { session_id, kv_bytes, gdn_bytes, already_written_through } => {
                     self.stats.dram_demotions += 1;
-                    self.backend.demote_session_to_dram(session_id, *kv_bytes, *gdn_bytes, *already_written_through)?;
+                    let binding = self.pool.take_released_binding(session_id);
+                    if let Some(ref b) = binding {
+                        batch_released_bindings.insert(session_id.clone(), b.clone());
+                    }
+                    self.backend.demote_session_to_dram_with_binding(
+                        session_id,
+                        *kv_bytes,
+                        *gdn_bytes,
+                        *already_written_through,
+                        binding.as_ref(),
+                    )?;
                 }
                 PoolAction::SpillToNvme { session_id, path, total_bytes, .. } => {
                     self.stats.nvme_spills += 1;
+                    let binding = self
+                        .pool
+                        .take_released_binding(session_id)
+                        .or_else(|| batch_released_bindings.get(session_id).cloned());
                     if offload_async_io {
                         self.dispatch_io_job(
                             session_id,
@@ -1831,14 +2190,21 @@ impl SchedulerActor {
                                 session_id: session_id.clone(),
                                 path: path.clone(),
                                 total_bytes: *total_bytes,
+                                binding,
                             },
                         )?;
                     } else {
-                        self.backend.spill_session_to_nvme(session_id, Path::new(path), *total_bytes)?;
+                        self.backend.spill_session_to_nvme_with_binding(
+                            session_id,
+                            Path::new(path),
+                            *total_bytes,
+                            binding.as_ref(),
+                        )?;
                     }
                 }
                 PoolAction::PromoteFromNvme { session_id, path, total_bytes } => {
                     self.stats.nvme_restores += 1;
+                    let binding = self.pool.session_binding(session_id);
                     if offload_async_io {
                         let then_promote_dram = match actions.get(i + 1) {
                             Some(PoolAction::PromoteFromDram { session_id: next_sid, kv_bytes, gdn_bytes })
@@ -1850,23 +2216,38 @@ impl SchedulerActor {
                             }
                             _ => None,
                         };
-                        self.sessions_awaiting_promote.insert(session_id.clone());
                         self.dispatch_io_job(
                             session_id,
                             IoJob::PromoteFromNvme {
                                 session_id: session_id.clone(),
                                 path: path.clone(),
                                 total_bytes: *total_bytes,
+                                binding,
                                 then_promote_dram,
                             },
                         )?;
+                        self.sessions_awaiting_promote.insert(session_id.clone());
                     } else {
-                        self.backend.restore_session_from_nvme(session_id, Path::new(path), *total_bytes)?;
+                        self.backend.restore_session_from_nvme_with_binding(
+                            session_id,
+                            Path::new(path),
+                            *total_bytes,
+                            binding.as_ref(),
+                        )?;
                     }
                 }
                 PoolAction::PromoteFromDram { session_id, kv_bytes, gdn_bytes } => {
                     self.stats.dram_promotions += 1;
-                    self.backend.promote_session_to_vram(session_id, *kv_bytes, *gdn_bytes)?;
+                    let binding = self.pool.session_binding(session_id);
+                    if let Some(ref b) = binding {
+                        self.backend.bind_session_physical(session_id, b, &[])?;
+                    }
+                    self.backend.promote_session_to_vram_with_binding(
+                        session_id,
+                        *kv_bytes,
+                        *gdn_bytes,
+                        binding.as_ref(),
+                    )?;
                 }
                 PoolAction::DropColdSession { session_id, .. } => {
                     if self.pending_io_counts.contains_key(session_id) {
@@ -1880,6 +2261,8 @@ impl SchedulerActor {
             }
             i += 1;
         }
+
+        self.flush_pending_compactions()?;
 
         if expert_changed {
             self.sync_offload_policy_if_changed()?;
@@ -1902,6 +2285,7 @@ impl SchedulerActor {
             })
             .collect();
 
+        let awaiting_prefill = self.prefill_reqs.values().filter(|r| r.awaiting_promote).count();
         PoolStatusResponse {
             model: self.backend.model_name().to_string(),
             vram_vmm: VmmStatusSnapshot {
@@ -1916,7 +2300,7 @@ impl SchedulerActor {
             b_max_offload_unrelated: self.gate.compute_b_max_offload(residency, 0.0),
             b_max_offload_shared_prefix: self.gate.compute_b_max_offload(residency, shared_corr),
             active_decode_sessions: self.decode_reqs.len(),
-            pending_prefill_jobs: self.slicer.pending_jobs().len() + self.waiting_queue.len(),
+            pending_prefill_jobs: self.slicer.pending_jobs().len() + awaiting_prefill + self.waiting_queue.len(),
             sessions,
             stats: self.stats.clone(),
         }
@@ -2062,6 +2446,8 @@ mod tests {
                 session_id: "blocker".to_string(),
                 prompt: "hello".to_string(),
                 prompt_tokens: Some(vec![1, 2, 3]),
+                prompt_prefix_keys: None,
+                media_attachments: Vec::new(),
                 max_tokens: Some(1),
                 sampling: SamplingRequest::default(),
                 starts_in_think: false,
