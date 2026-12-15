@@ -1587,4 +1587,31 @@ mod tests {
             assert!(tok < vocab);
         }
     }
+
+    #[test]
+    fn sub_byte_dtypes_fp4_i4_u4_decode_and_sample_cleanly() {
+        let mut rng = Rng::new(42);
+        let greedy = SamplingParams { temperature: 0.0, ..Default::default() };
+
+        // Fp4E2m1 nibbles (2 elems/byte): low nibble = idx 0, high nibble = idx 1.
+        // Byte 0: 0x02 => low=0x2 (1.0), high=0x0 (0.0)
+        // Byte 1: 0x76 => low=0x6 (4.0), high=0x7 (6.0 -> argmax at token 3)
+        let fp4_bytes = [0x02u8, 0x76u8];
+        assert_eq!(sample_logits(DType::Fp4E2m1, &fp4_bytes, greedy, &mut rng).expect("fp4 greedy"), 3);
+
+        // Signed I4 nibbles (two's complement [-8, 7]):
+        // Byte 0: 0x7F => low=0xF (-1), high=0x7 (+7 -> argmax at token 1)
+        // Byte 1: 0x83 => low=0x3 (+3), high=0x8 (-8)
+        let i4_bytes = [0x7Fu8, 0x83u8];
+        assert_eq!(sample_logits(DType::I4, &i4_bytes, greedy, &mut rng).expect("i4 greedy"), 1);
+
+        // Unsigned U4 nibbles ([0, 15]):
+        // Byte 0: 0x31 => low=1, high=3
+        // Byte 1: 0x2F => low=15 (-> argmax at token 2), high=2
+        let u4_bytes = [0x31u8, 0x2Fu8];
+        assert_eq!(sample_logits(DType::U4, &u4_bytes, greedy, &mut rng).expect("u4 greedy"), 2);
+
+        // Empty sub-byte slice fails closed with EmptyLogits.
+        assert_eq!(sample_logits(DType::Fp4E2m1, &[], greedy, &mut rng), Err(SamplerError::EmptyLogits));
+    }
 }

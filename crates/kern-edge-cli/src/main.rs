@@ -231,7 +231,7 @@ enum Command {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
-    /// Probe local GPU, NUMA, DRAM, PCIe, and NVMe characteristics to generate machine.toml.
+    /// Probe local GPU, NUMA, DRAM, PCIe, P2P, UMA, and NVMe characteristics to generate machine.toml.
     Calibrate {
         #[arg(long)]
         gpu: Option<u32>,
@@ -239,6 +239,9 @@ enum Command {
         nvme_dir: Option<PathBuf>,
         #[arg(long)]
         out: PathBuf,
+        /// Emit compact single-line JSON without human stderr summary.
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
     /// Materialize 4096B-aligned `.kew` local cache shards from `.safetensors` (+ overlays / post-derive).
     Pack {
@@ -449,7 +452,7 @@ enum Command {
         /// Optional concurrency cap overriding the manifest's `Protocol` max batch size.
         #[arg(long)]
         max_concurrent_offload: Option<usize>,
-        /// Optional override for `manifest.chat.tool_parser` (`none|qwen3_coder|hermes|auto`).
+        /// Optional override for `manifest.chat.tool_parser` (`none|xml_function|json_tag|json_array|auto`).
         #[arg(long)]
         tool_parser: Option<ToolParser>,
         /// Optional override for `manifest.chat.reasoning_parser` (`none|think_tags|auto`).
@@ -619,9 +622,9 @@ fn dispatch(cli: Cli) -> Result<i32, String> {
             })?;
             Ok(0)
         }
-        Command::Calibrate { gpu, nvme_dir, out } => {
+        Command::Calibrate { gpu, nvme_dir, out, json } => {
             let nvme = nvme_dir.or(target_cfg.nvme_dir);
-            cmd_calibrate::run(gpu.or(target_cfg.gpu).unwrap_or(0), nvme.as_deref(), &out)?;
+            cmd_calibrate::run(gpu.or(target_cfg.gpu).unwrap_or(0), nvme.as_deref(), &out, json)?;
             Ok(0)
         }
         Command::Pack {
@@ -1313,5 +1316,45 @@ ram_budget = "48G"
                 .expect("parse run NaN");
         let err = dispatch(run_nan).expect_err("NaN temperature must fail closed");
         assert!(err.contains("temperature"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn serve_tool_parser_accepts_declarative_grammars_and_rejects_unknown_names() {
+        for (raw, expected) in [
+            ("none", ToolParser::None),
+            ("xml_function", ToolParser::XmlFunction),
+            ("json_tag", ToolParser::JsonTag),
+            ("json_array", ToolParser::JsonArray),
+            ("auto", ToolParser::Auto),
+        ] {
+            let parsed = Cli::try_parse_from(["kern-edge", "serve", "--tool-parser", raw])
+                .unwrap_or_else(|e| panic!("expected --tool-parser {raw} to parse: {e}"));
+            match parsed.command {
+                Command::Serve { tool_parser, .. } => assert_eq!(tool_parser, Some(expected)),
+                _ => panic!("expected Serve"),
+            }
+        }
+
+        // Legacy vendor-named or misspelled parser names must fail closed.
+        for bad in ["vendor_v3_coder", "legacy_json_tag", "xml_functoin", "json_tags", ""] {
+            let err = Cli::try_parse_from(["kern-edge", "serve", "--tool-parser", bad])
+                .expect_err("non-grammar --tool-parser must be rejected")
+                .to_string();
+            assert!(
+                err.contains("none|xml_function|json_tag|json_array|auto"),
+                "expected allowed grammar list in error for `{bad}`, got: {err}"
+            );
+        }
+
+        // Verify `calibrate --json` flag parses cleanly.
+        let cal = Cli::try_parse_from(["kern-edge", "calibrate", "--out", "machine.toml", "--json"])
+            .expect("parse calibrate --json");
+        match cal.command {
+            Command::Calibrate { out, json, .. } => {
+                assert_eq!(out, Path::new("machine.toml"));
+                assert!(json);
+            }
+            _ => panic!("expected Calibrate"),
+        }
     }
 }

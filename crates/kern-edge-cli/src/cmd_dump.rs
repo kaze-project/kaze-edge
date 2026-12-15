@@ -6,7 +6,7 @@ use kern_edge_manifest::Fill;
 use kern_edge_test::{write_dump_index, write_tensor_dump, DumpIndex};
 
 use crate::common::{
-    build_engine, build_step_vars_for_program, dump_outputs_for_step, encode_prompt_tokens,
+    build_engine, build_step_vars_for_program, dtype_elems_for_bytes, dump_outputs_for_step, encode_prompt_tokens,
     find_auxiliary_draft_program, find_decode_program, find_fill_buffer, find_logits_buffer, find_prefill_program,
     is_variable_token_program, load_tokenizer_and_chat, max_context_limit, max_total_tokens, parse_after_hooks,
     parse_i64_csv, program_tokens_per_seq, program_writes_buffer, read_int_buffer, read_logits_last_row_into,
@@ -228,7 +228,7 @@ pub fn run(opts: DumpOpts) -> Result<(), String> {
         if let Some(ref lbuf) = logits_buf {
             read_logits_last_row_into(&manifest, &engine, lbuf, last_chunk_len, &mut logits_scratch)?;
             let dt = manifest.buffers[lbuf].dtype;
-            let vocab = (logits_scratch.len() as u64) / dt.bytes().max(1);
+            let vocab = dtype_elems_for_bytes(dt, logits_scratch.len() as u64) as u64;
             let entry =
                 write_tensor_dump(&opts.out, "prefill_last_logits", dt, vec![vocab], &logits_scratch, None, true)
                     .map_err(|e| e.to_string())?;
@@ -309,7 +309,7 @@ pub fn run(opts: DumpOpts) -> Result<(), String> {
                     .map_err(|e| format!("prefill-first sampling failed: {e}"))?;
                     next_tok = Some(sampled.token_id as i64);
                 }
-                let vocab = (logits_scratch.len() as u64) / dt.bytes().max(1);
+                let vocab = dtype_elems_for_bytes(dt, logits_scratch.len() as u64) as u64;
                 let entry =
                     write_tensor_dump(&opts.out, "prefill_last_logits", dt, vec![vocab], &logits_scratch, None, true)
                         .map_err(|e| e.to_string())?;
@@ -447,7 +447,7 @@ pub fn run(opts: DumpOpts) -> Result<(), String> {
                         next_tok = Some(sampled.token_id as i64);
                     }
                 }
-                let vocab = (logits_scratch.len() as u64) / dt.bytes().max(1);
+                let vocab = dtype_elems_for_bytes(dt, logits_scratch.len() as u64) as u64;
                 let entry = write_tensor_dump(
                     &opts.out,
                     &format!("step_{step}_logits"),
@@ -518,5 +518,31 @@ mod tests {
         assert!(!resolve_should_prefill_first(Some(false), "decode", Some("prefill"), 8, 2).unwrap());
         // Explicit `--prefill-first=true` fails closed when manifest has no prefill program.
         assert!(resolve_should_prefill_first(Some(true), "decode", None, 4, 0).is_err());
+    }
+
+    #[test]
+    fn sub_byte_logits_row_vocab_and_tensor_dump_round_trip() {
+        use kern_edge_manifest::DType;
+
+        let dir = std::env::temp_dir().join(format!("kern-edge-dump-subbyte-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        // 4 packed bytes hold 8 sub-byte elements for Fp4E2m1, I4, and U4.
+        let packed = [0x12u8, 0x34, 0x56, 0x78];
+        for dt in [DType::Fp4E2m1, DType::I4, DType::U4] {
+            let vocab = dtype_elems_for_bytes(dt, packed.len() as u64) as u64;
+            assert_eq!(vocab, 8, "sub-byte dtype {dt} must unpack 2 elems/byte");
+            let entry = write_tensor_dump(&dir, &format!("logits_{dt}"), dt, vec![vocab], &packed, Some(0), true)
+                .expect("write_tensor_dump must accept sub-byte shape");
+            assert_eq!(entry.shape, vec![8]);
+            assert_eq!(entry.bytes, 4);
+        }
+
+        // Byte-addressed dtypes still compute exact element counts.
+        assert_eq!(dtype_elems_for_bytes(DType::Bf16, 16), 8);
+        assert_eq!(dtype_elems_for_bytes(DType::F32, 16), 4);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

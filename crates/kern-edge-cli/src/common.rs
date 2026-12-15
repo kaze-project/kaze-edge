@@ -13,8 +13,8 @@ use clap::ValueEnum;
 use kern_edge_exec::{Engine, EngineOptions, ExecMemory, StepTelemetry};
 use kern_edge_manifest::{
     normalize_vars, program_reads_buffer_unconditional, safetensors_sources_digest, sha256_file, verify, BufferKind,
-    CalibRole, ConstValue, DType, EvalEnv, Fill, IoEngine, KewFingerprintContext, MachineConfig, Manifest, ProgramRole,
-    Protocol, StateSpec, TokensPerSeq, VarRole, Verified, KEW_ALIGN_BYTES,
+    CalibRole, ConstValue, DType, Dim, EvalEnv, Fill, GraphMode, IoEngine, KewFingerprintContext, LogitsLayout,
+    MachineConfig, Manifest, ProgramRole, Protocol, StateSpec, TokensPerSeq, VarRole, Verified, KEW_ALIGN_BYTES,
 };
 use kern_edge_mem::{
     parse_byte_size, peek_kew_derive_completed, read_proc_mem_status, restore_aligned_buf, spill_aligned_buf,
@@ -122,6 +122,17 @@ pub struct EngineLoadOpts<'a> {
     pub cpu_threads_override: Option<usize>,
     pub pin_mode: CliPinMode,
     pub pre_evict_cache: bool,
+}
+
+/// Returns the number of logical `dtype` elements fitting inside `bytes` storage bytes
+/// (handles both byte-addressed dtypes and packed sub-byte 4-bit dtypes `Fp4E2m1`/`I4`/`U4`).
+#[inline]
+pub fn dtype_elems_for_bytes(dtype: DType, bytes: u64) -> usize {
+    let elems = match dtype.byte_width_if_whole() {
+        Some(bw) => bytes / bw.max(1),
+        None => bytes.saturating_mul(dtype.packing_divisor()),
+    };
+    usize::try_from(elems).unwrap_or(usize::MAX)
 }
 
 pub fn round2(v: f64) -> f64 {
@@ -344,7 +355,7 @@ pub fn build_engine_from_verified(
 
     let cap_bytes = opts.expert_cache_mib.map(|mib| mib * 1024 * 1024);
     let mem_pin_mode = opts.pin_mode.to_mem_pin_mode();
-    let alloc_opts = AllocateOptions { pin_mode: mem_pin_mode, skip_source_buffers };
+    let alloc_opts = AllocateOptions { pin_mode: mem_pin_mode, skip_source_buffers, uma_unified_budget_bytes: None };
 
     let t_alloc = Instant::now();
     let mut mgr = MemoryManager::allocate_with_options(
@@ -561,8 +572,20 @@ pub fn encode_prompt_tokens(
     Ok(vec![1i64])
 }
 
+fn resolve_media_var_value(buckets: &[u64], graph_mode: GraphMode, max: u64, raw: u64, for_graph: bool) -> u64 {
+    let should_snap =
+        !buckets.is_empty() && (graph_mode == GraphMode::UpdateNode || (for_graph && graph_mode == GraphMode::Bucket));
+    if should_snap {
+        let clamped = raw.clamp(1, max.max(1));
+        buckets.iter().copied().filter(|&b| b >= clamped).min().map_or(max.max(1), |b| b.min(max.max(1)))
+    } else {
+        raw.min(max)
+    }
+}
+
 /// Populates runtime `vars` tailored to `prog_name` via canonical [`Protocol::build_vars_for_program`]
-/// (falling back to [`kern_edge_manifest::normalize_vars`] for non-protocol manifests).
+/// (falling back to [`kern_edge_manifest::normalize_vars`] for non-protocol manifests), including
+/// default values (`0` or snapped bucket) for any declared `VarRole::{NumMedia, MediaTokens}`.
 pub fn build_step_vars_for_program(
     manifest: &Manifest,
     protocol: Option<&Protocol>,
@@ -571,14 +594,50 @@ pub fn build_step_vars_for_program(
     num_seqs: u64,
     max_context: u64,
 ) -> BTreeMap<String, u64> {
-    if let Some(proto) = protocol {
-        if let Some(pname) = prog_name {
-            return proto.build_vars_for_program(pname, total_tokens, num_seqs, max_context);
-        }
-        return proto.build_vars_with_mode(total_tokens, num_seqs, max_context, true);
-    }
+    build_step_vars_for_program_with_media(
+        manifest,
+        protocol,
+        prog_name,
+        total_tokens,
+        num_seqs,
+        max_context,
+        None,
+        None,
+    )
+}
+
+/// Populates runtime `vars` tailored to `prog_name`, including explicit `VarRole::NumMedia` and
+/// `VarRole::MediaTokens` values for multimodal prefill and vision encoding programs.
+#[allow(clippy::too_many_arguments)]
+pub fn build_step_vars_for_program_with_media(
+    manifest: &Manifest,
+    protocol: Option<&Protocol>,
+    prog_name: Option<&str>,
+    total_tokens: u64,
+    num_seqs: u64,
+    max_context: u64,
+    num_media: Option<u64>,
+    media_tokens: Option<u64>,
+) -> BTreeMap<String, u64> {
     let for_graph = prog_name.and_then(|p| manifest.programs.get(p)).is_none_or(|p| p.graph);
+    if let Some(proto) = protocol {
+        let mut vars = if let Some(pname) = prog_name {
+            proto.build_vars_for_program(pname, total_tokens, num_seqs, max_context)
+        } else {
+            proto.build_vars_with_mode(total_tokens, num_seqs, max_context, true)
+        };
+        if let Some(ref nm) = proto.num_media {
+            let val = resolve_media_var_value(&nm.buckets, nm.graph_mode, nm.max, num_media.unwrap_or(0), for_graph);
+            vars.insert(nm.name.clone(), val);
+        }
+        if let Some(ref mt) = proto.media_tokens {
+            let val = resolve_media_var_value(&mt.buckets, mt.graph_mode, mt.max, media_tokens.unwrap_or(0), for_graph);
+            vars.insert(mt.name.clone(), val);
+        }
+        return vars;
+    }
     let mut raw = BTreeMap::new();
+    let mut media_overrides: Vec<(String, u64)> = Vec::new();
     for (vname, vspec) in &manifest.vars {
         match vspec.role {
             Some(VarRole::TotalTokens) => {
@@ -590,10 +649,56 @@ pub fn build_step_vars_for_program(
             Some(VarRole::MaxContext) => {
                 raw.insert(vname.clone(), max_context);
             }
+            Some(VarRole::NumMedia) => {
+                let val = resolve_media_var_value(
+                    &vspec.buckets,
+                    vspec.graph_mode,
+                    vspec.max,
+                    num_media.unwrap_or(0),
+                    for_graph,
+                );
+                media_overrides.push((vname.clone(), val));
+            }
+            Some(VarRole::MediaTokens) => {
+                let val = resolve_media_var_value(
+                    &vspec.buckets,
+                    vspec.graph_mode,
+                    vspec.max,
+                    media_tokens.unwrap_or(0),
+                    for_graph,
+                );
+                media_overrides.push((vname.clone(), val));
+            }
             None => {}
         }
     }
-    normalize_vars(manifest, &raw, for_graph)
+    let mut vars = normalize_vars(manifest, &raw, for_graph);
+    for (k, v) in media_overrides {
+        vars.insert(k, v);
+    }
+    vars
+}
+
+/// Populates runtime `vars` tailored to a multimodal `encode_vision` program (`NumMedia`,
+/// `MediaTokens`, plus step variables if referenced).
+pub fn build_vision_vars(
+    manifest: &Manifest,
+    protocol: Option<&Protocol>,
+    prog_name: Option<&str>,
+    num_media: u64,
+    media_tokens: u64,
+) -> BTreeMap<String, u64> {
+    let eff_tokens = media_tokens.max(1);
+    build_step_vars_for_program_with_media(
+        manifest,
+        protocol,
+        prog_name,
+        eff_tokens,
+        1,
+        eff_tokens,
+        Some(num_media),
+        Some(media_tokens),
+    )
 }
 
 /// Populates graph-safe runtime `vars` via canonical [`kern_edge_manifest::normalize_vars`].
@@ -839,6 +944,134 @@ pub fn find_device_output_tokens_buffer(
     }
 }
 
+/// Resolves the `Fill::OutputTokens` buffer for a multi-sequence (`samplings.len() >= 1`) batch
+/// when `prog_name` unconditionally writes it, its row capacity fits `samplings.len()`, and device
+/// sampling faithfully satisfies every sequence's parameters (honoring `Protocol::per_seq_sampling`
+/// when sequences have distinct non-greedy parameters).
+pub fn find_device_output_tokens_buffer_for_batch(
+    manifest: &Manifest,
+    protocol: Option<&Protocol>,
+    mem: &dyn ExecMemory,
+    prog_name: &str,
+    samplings: &[SamplingParams],
+    has_batch_logits_fallback: bool,
+) -> Result<Option<String>, String> {
+    if samplings.is_empty() {
+        return Ok(None);
+    }
+    if samplings.len() == 1 {
+        return find_device_output_tokens_buffer(
+            manifest,
+            protocol,
+            prog_name,
+            samplings[0],
+            has_batch_logits_fallback,
+        );
+    }
+    let Some(out_buf) = protocol
+        .and_then(|p| p.fills.get(&Fill::OutputTokens).map(|fb| fb.name.clone()))
+        .or_else(|| find_fill_buffer(manifest, Fill::OutputTokens))
+    else {
+        return Ok(None);
+    };
+    if !program_writes_buffer(manifest, prog_name, &out_buf) {
+        return Ok(None);
+    }
+    let bspec = manifest.buffers.get(&out_buf);
+    let stride = output_tokens_row_stride(manifest, protocol, &out_buf);
+    let cap_elems =
+        mem.buffer(&out_buf).zip(bspec).map(|(a, spec)| dtype_elems_for_bytes(spec.dtype, a.bytes)).unwrap_or(0);
+    let required_elems = (samplings.len() - 1).saturating_mul(stride).saturating_add(1);
+    if cap_elems < required_elems {
+        return if has_batch_logits_fallback {
+            Ok(None)
+        } else {
+            Err(format!(
+                "program `{prog_name}` output_tokens buffer `{out_buf}` capacity ({cap_elems}) cannot hold {} batch sequences and has no batch logits fallback",
+                samplings.len()
+            ))
+        };
+    }
+
+    let per_seq_sampling = protocol.is_some_and(|p| p.per_seq_sampling);
+    let all_greedy = samplings.iter().all(|s| s.is_greedy());
+    let first = samplings[0].sanitized();
+    let all_identical = samplings.iter().all(|s| {
+        let sc = s.sanitized();
+        sc.is_greedy() == first.is_greedy()
+            && sc.temperature.to_bits() == first.temperature.to_bits()
+            && sc.top_k == first.top_k
+            && sc.top_p.to_bits() == first.top_p.to_bits()
+            && sc.min_p.to_bits() == first.min_p.to_bits()
+            && sc.seed == first.seed
+    });
+    if !per_seq_sampling && !all_greedy && !all_identical {
+        return if has_batch_logits_fallback {
+            Ok(None)
+        } else {
+            Err(format!(
+                "program `{prog_name}` lacks per-sequence device sampling fills (`per_seq_sampling == false`) for distinct stochastic batch parameters and has no batch logits fallback"
+            ))
+        };
+    }
+
+    for &sp in samplings {
+        if !program_supports_device_sampling(manifest, protocol, prog_name, sp, has_batch_logits_fallback)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(out_buf))
+}
+
+fn output_tokens_row_stride(manifest: &Manifest, protocol: Option<&Protocol>, output_tokens_buf: &str) -> usize {
+    let Some(bspec) = manifest.buffers.get(output_tokens_buf) else {
+        return 1;
+    };
+    if bspec.shape.len() == 2 {
+        protocol
+            .and_then(|p| p.fills.get(&Fill::OutputTokens))
+            .filter(|fb| fb.name == output_tokens_buf && fb.width > 0)
+            .map(|fb| fb.width as usize)
+            .unwrap_or_else(|| {
+                let empty_vars = BTreeMap::new();
+                let calib_defaults: BTreeMap<String, ConstValue> =
+                    manifest.calib.iter().map(|(k, v)| (k.clone(), v.default)).collect();
+                let env = EvalEnv { constants: &manifest.constants, vars: &empty_vars, calib: &calib_defaults };
+                bspec.shape[1].eval(&env).unwrap_or(1).max(1) as usize
+            })
+    } else {
+        1
+    }
+}
+
+/// Reads `num_seqs` emitted token IDs from a `Fill::OutputTokens` buffer (supporting both 1D
+/// `[num_seqs]` and 2D `[num_seqs, tokens_per_seq]` layouts for `B >= 1`).
+pub fn read_device_output_tokens_batch(
+    manifest: &Manifest,
+    protocol: Option<&Protocol>,
+    mem: &dyn ExecMemory,
+    output_tokens_buf: &str,
+    num_seqs: usize,
+) -> Result<Vec<i64>, String> {
+    if num_seqs == 0 {
+        return Ok(Vec::new());
+    }
+    let stride = output_tokens_row_stride(manifest, protocol, output_tokens_buf);
+    let all = read_int_buffer(manifest, mem, output_tokens_buf)?;
+    let required = (num_seqs - 1).saturating_mul(stride).saturating_add(1);
+    if all.len() < required {
+        return Err(format!(
+            "output_tokens buffer `{output_tokens_buf}` has {} elements < required {required} for num_seqs={num_seqs} stride={stride}",
+            all.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(num_seqs);
+    for s in 0..num_seqs {
+        out.push(all[s * stride]);
+    }
+    Ok(out)
+}
+
 /// Resolves an auxiliary draft program strictly from [`Protocol::draft_program`] or `ProgramRole::Draft`.
 pub fn find_auxiliary_draft_program(manifest: &Manifest, protocol: Option<&Protocol>) -> Option<String> {
     if let Some(name) = protocol.and_then(|pr| pr.draft_program.as_ref()) {
@@ -895,6 +1128,8 @@ pub fn read_int_buffer(manifest: &Manifest, mem: &dyn ExecMemory, buf_name: &str
     let mut raw = vec![0u8; addr.bytes as usize];
     mem.copy_d2h(buf_name, &mut raw).map_err(|e| e.to_string())?;
     match bspec.dtype {
+        DType::I8 => Ok(raw.iter().map(|&b| i64::from(b as i8)).collect()),
+        DType::U8 => Ok(raw.iter().map(|&b| i64::from(b)).collect()),
         DType::I32 => Ok(raw.chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap()) as i64).collect()),
         DType::U32 => Ok(raw.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap()) as i64).collect()),
         DType::I64 => Ok(raw.chunks_exact(8).map(|c| i64::from_le_bytes(c.try_into().unwrap())).collect()),
@@ -1014,13 +1249,25 @@ impl<'a> HistoryTail<'a> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PositionLayout {
+    /// 1D `[total_tokens]`.
+    Flat,
+    /// 2D `[W, total_tokens]` (axis-major: `[t_0..t_{N-1}, h_0..h_{N-1}, w_0..w_{N-1}]`).
+    AxisMajor { axes: usize },
+    /// 2D `[total_tokens, W]` (token-major: `[t_0, h_0, w_0, t_1, h_1, w_1, ...]`).
+    TokenMajor { axes: usize },
+}
+
 #[derive(Debug, Clone)]
 struct FillTarget {
     name: String,
     fill: Fill,
     dtype: DType,
+    cap_bytes: u64,
     cap_elems: usize,
     width: usize,
+    pos_layout: PositionLayout,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1033,11 +1280,78 @@ struct CachedScalarFills {
     top_p_key: Option<(u32, usize)>,
     min_p_key: Option<(u32, usize)>,
     seed_key: Option<(u64, usize)>,
+    media_mask_zero_n: Option<usize>,
+}
+
+/// Borrowed per-sequence and per-token inputs for ragged multi-slot (`B >= 1`), 3D mRoPE,
+/// and multimodal `StepFillPlan` staging.
+#[derive(Debug, Clone, Copy)]
+pub struct RaggedBatchFills<'a> {
+    /// Flat query token IDs across all sequences (`total_tokens`).
+    pub tokens: &'a [i64],
+    /// Flat 1D position indices (`total_tokens`). Used when `positions_3d` is `None`.
+    pub positions: &'a [i32],
+    /// Optional 3D mRoPE `[t, h, w]` coordinates (`total_tokens`), staged independently per axis
+    /// for 2D `[3, T]` or `[T, 3]` `Fill::Position` buffers.
+    pub positions_3d: Option<&'a [[i32; 3]]>,
+    /// Per-sequence 1-based physical slot IDs (`num_seqs`, e.g. `[1, 2, 3, 4]`).
+    pub slots: &'a [i32],
+    /// Per-sequence total context lengths including the current step (`num_seqs`).
+    pub seq_lens: &'a [i32],
+    /// Cumulative token offsets per sequence (`num_seqs + 1`, e.g. `[0, 1, 2, 3, 4]`).
+    pub cu_seqlens: &'a [i32],
+    /// Optional per-row validity mask (`total_tokens`; empty defaults to all `1`s).
+    pub valid_mask: &'a [u8],
+    /// Per-sequence physical KV page tables (`num_seqs` slices of physical page IDs).
+    pub page_tables: &'a [&'a [u32]],
+    /// Optional per-sequence recurrent state line indices (`num_seqs`; empty falls back to `slots`).
+    pub line_tables: &'a [i32],
+    /// Optional per-token sequence index map (`total_tokens`; empty inferred from `cu_seqlens`).
+    pub token_to_seq: &'a [i32],
+    /// Per-sequence borrowed token history tails (`num_seqs`) for `Fill::NgramIds`.
+    pub histories: &'a [HistoryTail<'a>],
+    /// Per-sequence sampling parameters (`num_seqs`, or 1 broadcast to all sequences).
+    pub samplings: &'a [SamplingParams],
+    /// Optional raw multimodal pixel payload bytes for `Fill::MediaPixels`.
+    pub media_pixels: Option<&'a [u8]>,
+    /// Optional flattened multimodal grid descriptors (e.g. `[t, h, w]` per item) for `Fill::MediaGrid`.
+    pub media_grid: Option<&'a [i32]>,
+    /// Optional per-token multimodal placeholder mask (`total_tokens`, `0` = text, non-zero = media) for `Fill::MediaMask`.
+    pub media_mask: Option<&'a [u8]>,
+}
+
+fn infer_position_layout(
+    manifest: &Manifest,
+    protocol: Option<&Protocol>,
+    shape: &[Dim],
+    shape_env: &EvalEnv<'_>,
+) -> PositionLayout {
+    if shape.len() != 2 {
+        return PositionLayout::Flat;
+    }
+    let is_total_tokens_dim = |d: &Dim| -> bool {
+        if let Dim::Ident(id) = d {
+            if protocol.and_then(|p| p.total_tokens.as_ref()).is_some_and(|tt| tt.name == *id) {
+                return true;
+            }
+            if manifest.vars.get(id).is_some_and(|v| v.role == Some(VarRole::TotalTokens)) {
+                return true;
+            }
+        }
+        false
+    };
+    if is_total_tokens_dim(&shape[0]) && !is_total_tokens_dim(&shape[1]) {
+        let axes = shape[1].eval(shape_env).unwrap_or(1).max(1) as usize;
+        PositionLayout::TokenMajor { axes }
+    } else {
+        let axes = shape[0].eval(shape_env).unwrap_or(1).max(1) as usize;
+        PositionLayout::AxisMajor { axes }
+    }
 }
 
 /// Pre-projected reusable staging plan over `Protocol::fills` (zero per-step `manifest.buffers`
-/// `BTreeMap` rebuild, dirty-tracked scalar fills, and zero-alloc `Engine::stage_fill_async`
-/// staging on `lanes[0].stream`).
+/// `BTreeMap` rebuild, dirty-tracked scalar fills, ragged multi-slot `B > 1` + 3D mRoPE +
+/// multimodal `Media*` staging, and zero-alloc `Engine::stage_fill_async` on `lanes[0].stream`).
 #[derive(Debug, Clone)]
 pub struct StepFillPlan {
     targets: Vec<FillTarget>,
@@ -1054,10 +1368,12 @@ impl StepFillPlan {
         G: Fn(&str) -> Option<u64>,
     {
         let empty_vars = BTreeMap::new();
-        let empty_calib = BTreeMap::new();
-        let shape_env = EvalEnv { constants: &manifest.constants, vars: &empty_vars, calib: &empty_calib };
+        let calib_defaults: BTreeMap<String, ConstValue> =
+            manifest.calib.iter().map(|(k, v)| (k.clone(), v.default)).collect();
+        let shape_env = EvalEnv { constants: &manifest.constants, vars: &empty_vars, calib: &calib_defaults };
         let mut targets = Vec::new();
         let mut ngram_width = protocol.and_then(|p| p.ngram_width).unwrap_or(1).max(1);
+        let mut seen_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
 
         let is_staged_input = |fill: Fill| -> bool {
             matches!(
@@ -1074,6 +1390,12 @@ impl StepFillPlan {
                     | Fill::TopP
                     | Fill::MinP
                     | Fill::Seed
+                    | Fill::PageTable
+                    | Fill::LineTable
+                    | Fill::TokenToSeq
+                    | Fill::MediaPixels
+                    | Fill::MediaGrid
+                    | Fill::MediaMask
             )
         };
 
@@ -1082,24 +1404,72 @@ impl StepFillPlan {
                 if !is_staged_input(fill) {
                     continue;
                 }
-                let cap_elems =
-                    buf_bytes(&fb.name).map(|bytes| (bytes / fb.dtype.bytes().max(1)) as usize).unwrap_or(1).max(1);
+                let cap_bytes = buf_bytes(&fb.name).unwrap_or(0);
+                let cap_elems = if cap_bytes > 0 { dtype_elems_for_bytes(fb.dtype, cap_bytes).max(1) } else { 1 };
+                let pos_layout = if fill == Fill::Position {
+                    infer_position_layout(manifest, Some(proto), &fb.shape, &shape_env)
+                } else {
+                    PositionLayout::Flat
+                };
                 let width = match fill {
-                    Fill::Position => {
-                        if fb.shape.len() == 2 {
-                            (fb.width as usize).max(1)
-                        } else {
-                            1
-                        }
-                    }
+                    Fill::Position => match pos_layout {
+                        PositionLayout::Flat => 1,
+                        PositionLayout::AxisMajor { axes } | PositionLayout::TokenMajor { axes } => axes,
+                    },
                     Fill::NgramIds => {
                         let w = proto.ngram_width.unwrap_or(fb.width as usize).max(1);
                         ngram_width = ngram_width.max(w);
                         w
                     }
+                    Fill::PageTable | Fill::MediaGrid => (fb.width as usize).max(1),
                     _ => 1,
                 };
-                targets.push(FillTarget { name: fb.name.clone(), fill, dtype: fb.dtype, cap_elems, width });
+                seen_names.insert(fb.name.clone());
+                targets.push(FillTarget {
+                    name: fb.name.clone(),
+                    fill,
+                    dtype: fb.dtype,
+                    cap_bytes,
+                    cap_elems,
+                    width,
+                    pos_layout,
+                });
+            }
+            // Also target `domain.index_into` page/line tables that omit an explicit `fill` role.
+            for tbl in &proto.page_tables {
+                if seen_names.insert(tbl.name.clone()) {
+                    let cap_bytes = buf_bytes(&tbl.name).unwrap_or(0);
+                    let cap_elems = if cap_bytes > 0 { dtype_elems_for_bytes(tbl.dtype, cap_bytes).max(1) } else { 1 };
+                    let width = if tbl.shape.len() >= 2 {
+                        tbl.shape.last().and_then(|d| d.eval(&shape_env).ok()).unwrap_or(1).max(1) as usize
+                    } else {
+                        1
+                    };
+                    targets.push(FillTarget {
+                        name: tbl.name.clone(),
+                        fill: Fill::PageTable,
+                        dtype: tbl.dtype,
+                        cap_bytes,
+                        cap_elems,
+                        width,
+                        pos_layout: PositionLayout::Flat,
+                    });
+                }
+            }
+            for tbl in &proto.line_tables {
+                if seen_names.insert(tbl.name.clone()) {
+                    let cap_bytes = buf_bytes(&tbl.name).unwrap_or(0);
+                    let cap_elems = if cap_bytes > 0 { dtype_elems_for_bytes(tbl.dtype, cap_bytes).max(1) } else { 1 };
+                    targets.push(FillTarget {
+                        name: tbl.name.clone(),
+                        fill: Fill::LineTable,
+                        dtype: tbl.dtype,
+                        cap_bytes,
+                        cap_elems,
+                        width: 1,
+                        pos_layout: PositionLayout::Flat,
+                    });
+                }
             }
         } else {
             for (bname, bspec) in &manifest.buffers {
@@ -1109,24 +1479,37 @@ impl StepFillPlan {
                 if !is_staged_input(fill) {
                     continue;
                 }
-                let cap_elems =
-                    buf_bytes(bname).map(|bytes| (bytes / bspec.dtype.bytes().max(1)) as usize).unwrap_or(1).max(1);
+                let cap_bytes = buf_bytes(bname).unwrap_or(0);
+                let cap_elems = if cap_bytes > 0 { dtype_elems_for_bytes(bspec.dtype, cap_bytes).max(1) } else { 1 };
+                let pos_layout = if fill == Fill::Position {
+                    infer_position_layout(manifest, None, &bspec.shape, &shape_env)
+                } else {
+                    PositionLayout::Flat
+                };
                 let width = match fill {
-                    Fill::Position => {
-                        if bspec.shape.len() == 2 {
-                            bspec.shape[0].eval(&shape_env).unwrap_or(1).max(1) as usize
-                        } else {
-                            1
-                        }
-                    }
+                    Fill::Position => match pos_layout {
+                        PositionLayout::Flat => 1,
+                        PositionLayout::AxisMajor { axes } | PositionLayout::TokenMajor { axes } => axes,
+                    },
                     Fill::NgramIds => {
                         let w = bspec.shape.last().and_then(|d| d.eval(&shape_env).ok()).unwrap_or(1).max(1) as usize;
                         ngram_width = ngram_width.max(w);
                         w
                     }
+                    Fill::PageTable | Fill::MediaGrid if bspec.shape.len() >= 2 => {
+                        bspec.shape.last().and_then(|d| d.eval(&shape_env).ok()).unwrap_or(1).max(1) as usize
+                    }
                     _ => 1,
                 };
-                targets.push(FillTarget { name: bname.clone(), fill, dtype: bspec.dtype, cap_elems, width });
+                targets.push(FillTarget {
+                    name: bname.clone(),
+                    fill,
+                    dtype: bspec.dtype,
+                    cap_bytes,
+                    cap_elems,
+                    width,
+                    pos_layout,
+                });
             }
         }
 
@@ -1142,6 +1525,31 @@ impl StepFillPlan {
     #[inline]
     pub fn ngram_width(&self) -> usize {
         self.ngram_width
+    }
+
+    /// Returns `true` if this fill plan contains a target buffer for `fill`.
+    #[inline]
+    pub fn has_fill(&self, fill: Fill) -> bool {
+        self.targets.iter().any(|t| t.fill == fill)
+    }
+
+    /// Returns the number of positional axes declared by `Fill::Position` (`1` for 1D RoPE,
+    /// `3` for 3D mRoPE `[3, T]` or `[T, 3]`).
+    #[inline]
+    pub fn position_axes(&self) -> usize {
+        self.targets.iter().find(|t| t.fill == Fill::Position).map_or(1, |t| t.width.max(1))
+    }
+
+    /// Returns the projected byte capacity for the target buffer matching `fill`, if any.
+    #[inline]
+    pub fn fill_capacity_bytes(&self, fill: Fill) -> Option<u64> {
+        self.targets.iter().find(|t| t.fill == fill).map(|t| t.cap_bytes)
+    }
+
+    /// Returns the projected element width / inner stride for the target buffer matching `fill`.
+    #[inline]
+    pub fn fill_width(&self, fill: Fill) -> Option<usize> {
+        self.targets.iter().find(|t| t.fill == fill).map(|t| t.width)
     }
 
     /// Clears dirty-tracked cached scalar fills (MUST be called after `Engine::reset_sequence_state`,
@@ -1178,6 +1586,489 @@ impl StepFillPlan {
         )
     }
 
+    /// Stages a ragged multi-slot (`B >= 1`), 3D mRoPE, and/or multimodal batch asynchronously
+    /// onto `engine`'s `lanes[0].stream` via [`Engine::stage_fill_async`].
+    pub fn stage_ragged_batch_async(
+        &mut self,
+        engine: &mut Engine,
+        fills: &RaggedBatchFills<'_>,
+    ) -> Result<(), String> {
+        self.stage_ragged_batch_with_writer(
+            |bname, raw| engine.stage_fill_async(bname, raw).map_err(|e| e.to_string()),
+            fills,
+        )
+    }
+
+    /// Stages ONLY multimodal vision encoder inputs (`Fill::MediaPixels`, `Fill::MediaGrid`)
+    /// asynchronously onto `engine`'s `lanes[0].stream`.
+    pub fn stage_vision_async(
+        &mut self,
+        engine: &mut Engine,
+        media_pixels: Option<&[u8]>,
+        media_grid: Option<&[i32]>,
+    ) -> Result<(), String> {
+        self.stage_vision_with_writer(
+            |bname, raw| engine.stage_fill_async(bname, raw).map_err(|e| e.to_string()),
+            media_pixels,
+            media_grid,
+        )
+    }
+
+    /// Generic vision encoder input staging driver over an arbitrary writer.
+    pub fn stage_vision_with_writer<F>(
+        &mut self,
+        mut write_buf: F,
+        media_pixels: Option<&[u8]>,
+        media_grid: Option<&[i32]>,
+    ) -> Result<(), String>
+    where
+        F: FnMut(&str, &[u8]) -> Result<(), String>,
+    {
+        for t in &self.targets {
+            match t.fill {
+                Fill::MediaPixels => {
+                    if let Some(raw) = media_pixels {
+                        if t.cap_bytes > 0 && (raw.len() as u64) > t.cap_bytes {
+                            return Err(format!(
+                                "media_pixels payload ({} B) exceeds buffer `{}` capacity ({} B)",
+                                raw.len(),
+                                t.name,
+                                t.cap_bytes
+                            ));
+                        }
+                        if !raw.is_empty() {
+                            write_buf(&t.name, raw)?;
+                        }
+                    }
+                }
+                Fill::MediaGrid => {
+                    if let Some(grid) = media_grid {
+                        if grid.len() > t.cap_elems {
+                            return Err(format!(
+                                "media_grid length ({}) exceeds buffer `{}` capacity ({} elems)",
+                                grid.len(),
+                                t.name,
+                                t.cap_elems
+                            ));
+                        }
+                        if !grid.is_empty() {
+                            self.scratch.clear();
+                            reserve_dtype_bytes(t.dtype, grid.len(), &mut self.scratch);
+                            for &g in grid {
+                                push_int_le(t.dtype, i64::from(g), &mut self.scratch)?;
+                            }
+                            write_buf(&t.name, &self.scratch)?;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Generic ragged multi-slot / 3D mRoPE / multimodal staging driver over an arbitrary writer.
+    pub fn stage_ragged_batch_with_writer<F>(
+        &mut self,
+        mut write_buf: F,
+        fills: &RaggedBatchFills<'_>,
+    ) -> Result<(), String>
+    where
+        F: FnMut(&str, &[u8]) -> Result<(), String>,
+    {
+        let n = fills.tokens.len();
+        let seqs = fills
+            .seq_lens
+            .len()
+            .max(fills.slots.len())
+            .max(fills.page_tables.len())
+            .max(fills.line_tables.len())
+            .max(fills.cu_seqlens.len().saturating_sub(1))
+            .max(1);
+
+        let seq_of_row = |row_idx: usize| -> usize {
+            if let Some(&s) = fills.token_to_seq.get(row_idx) {
+                return (s.max(0) as usize).min(seqs - 1);
+            }
+            if fills.cu_seqlens.len() > seqs {
+                let r = row_idx as i32;
+                for s in 0..seqs {
+                    if r >= fills.cu_seqlens[s] && r < fills.cu_seqlens[s + 1] {
+                        return s;
+                    }
+                }
+                return seqs - 1;
+            }
+            let rps = (n / seqs).max(1);
+            (row_idx / rps).min(seqs - 1)
+        };
+
+        for t in &self.targets {
+            match t.fill {
+                Fill::InputTokens => {
+                    if !fills.tokens.is_empty() {
+                        encode_ints_into(t.dtype, fills.tokens, &mut self.scratch)?;
+                        write_buf(&t.name, &self.scratch)?;
+                    }
+                }
+                Fill::Position => {
+                    if let Some(pos3d) = fills.positions_3d {
+                        if !pos3d.is_empty() {
+                            self.scratch.clear();
+                            match t.pos_layout {
+                                PositionLayout::Flat => {
+                                    reserve_dtype_bytes(t.dtype, pos3d.len(), &mut self.scratch);
+                                    for p in pos3d {
+                                        push_int_le(t.dtype, i64::from(p[0]), &mut self.scratch)?;
+                                    }
+                                }
+                                PositionLayout::AxisMajor { axes } => {
+                                    reserve_dtype_bytes(t.dtype, pos3d.len().saturating_mul(axes), &mut self.scratch);
+                                    for axis in 0..axes {
+                                        for p in pos3d {
+                                            let v = if axis < 3 { p[axis] } else { p[0] };
+                                            push_int_le(t.dtype, i64::from(v), &mut self.scratch)?;
+                                        }
+                                    }
+                                }
+                                PositionLayout::TokenMajor { axes } => {
+                                    reserve_dtype_bytes(t.dtype, pos3d.len().saturating_mul(axes), &mut self.scratch);
+                                    for p in pos3d {
+                                        for axis in 0..axes {
+                                            let v = if axis < 3 { p[axis] } else { p[0] };
+                                            push_int_le(t.dtype, i64::from(v), &mut self.scratch)?;
+                                        }
+                                    }
+                                }
+                            }
+                            write_buf(&t.name, &self.scratch)?;
+                        }
+                    } else if !fills.positions.is_empty() {
+                        self.scratch.clear();
+                        match t.pos_layout {
+                            PositionLayout::Flat => {
+                                reserve_dtype_bytes(t.dtype, fills.positions.len(), &mut self.scratch);
+                                for &p in fills.positions {
+                                    push_int_le(t.dtype, i64::from(p), &mut self.scratch)?;
+                                }
+                            }
+                            PositionLayout::AxisMajor { axes } => {
+                                reserve_dtype_bytes(
+                                    t.dtype,
+                                    fills.positions.len().saturating_mul(axes),
+                                    &mut self.scratch,
+                                );
+                                for _ in 0..axes {
+                                    for &p in fills.positions {
+                                        push_int_le(t.dtype, i64::from(p), &mut self.scratch)?;
+                                    }
+                                }
+                            }
+                            PositionLayout::TokenMajor { axes } => {
+                                reserve_dtype_bytes(
+                                    t.dtype,
+                                    fills.positions.len().saturating_mul(axes),
+                                    &mut self.scratch,
+                                );
+                                for &p in fills.positions {
+                                    for _ in 0..axes {
+                                        push_int_le(t.dtype, i64::from(p), &mut self.scratch)?;
+                                    }
+                                }
+                            }
+                        }
+                        write_buf(&t.name, &self.scratch)?;
+                    }
+                }
+                Fill::Valid => {
+                    if !fills.valid_mask.is_empty() {
+                        let cnt = fills.valid_mask.len().min(t.cap_elems);
+                        self.scratch.clear();
+                        reserve_dtype_bytes(t.dtype, cnt, &mut self.scratch);
+                        for &v in &fills.valid_mask[..cnt] {
+                            push_int_le(t.dtype, i64::from(v), &mut self.scratch)?;
+                        }
+                        write_buf(&t.name, &self.scratch)?;
+                        self.cached.valid_n = None;
+                    } else if n > 0 {
+                        let cnt = n.min(t.cap_elems);
+                        if self.cached.valid_n != Some(cnt) {
+                            encode_int_repeat_into(t.dtype, 1, cnt, &mut self.scratch)?;
+                            write_buf(&t.name, &self.scratch)?;
+                            self.cached.valid_n = Some(cnt);
+                        }
+                    }
+                }
+                Fill::Slot => {
+                    let cnt = seqs.min(t.cap_elems);
+                    self.scratch.clear();
+                    reserve_dtype_bytes(t.dtype, cnt, &mut self.scratch);
+                    for s in 0..cnt {
+                        let slot_val = fills.slots.get(s).copied().unwrap_or((s + 1) as i32);
+                        push_int_le(t.dtype, i64::from(slot_val), &mut self.scratch)?;
+                    }
+                    write_buf(&t.name, &self.scratch)?;
+                    self.cached.slot_seqs = None;
+                }
+                Fill::SeqLen => {
+                    let cnt = seqs.min(t.cap_elems);
+                    self.scratch.clear();
+                    reserve_dtype_bytes(t.dtype, cnt, &mut self.scratch);
+                    let fallback = fills.seq_lens.last().copied().unwrap_or(1);
+                    for s in 0..cnt {
+                        let sl = fills.seq_lens.get(s).copied().unwrap_or(fallback);
+                        push_int_le(t.dtype, i64::from(sl), &mut self.scratch)?;
+                    }
+                    write_buf(&t.name, &self.scratch)?;
+                }
+                Fill::CuSeqlens => {
+                    let cnt = (seqs + 1).min(t.cap_elems);
+                    self.scratch.clear();
+                    reserve_dtype_bytes(t.dtype, cnt, &mut self.scratch);
+                    if !fills.cu_seqlens.is_empty() {
+                        let fallback = fills.cu_seqlens.last().copied().unwrap_or(n as i32);
+                        for s in 0..cnt {
+                            let v = fills.cu_seqlens.get(s).copied().unwrap_or(fallback);
+                            push_int_le(t.dtype, i64::from(v), &mut self.scratch)?;
+                        }
+                    } else {
+                        let rps = (n / seqs).max(1);
+                        for s in 0..cnt {
+                            push_int_le(t.dtype, (s * rps) as i64, &mut self.scratch)?;
+                        }
+                    }
+                    write_buf(&t.name, &self.scratch)?;
+                    self.cached.cu_seqlens_key = None;
+                }
+                Fill::PageTable => {
+                    if !fills.page_tables.is_empty() {
+                        let stride = t.width.max(1);
+                        let max_rows = (t.cap_elems / stride).max(1);
+                        let row_cnt = seqs.min(max_rows);
+                        self.scratch.clear();
+                        reserve_dtype_bytes(t.dtype, row_cnt.saturating_mul(stride), &mut self.scratch);
+                        for s in 0..row_cnt {
+                            let pt = fills.page_tables.get(s).copied().unwrap_or(&[]);
+                            if stride > 1 && pt.len() > stride {
+                                return Err(format!(
+                                    "page_table for sequence {s} has {} pages exceeding buffer `{}` stride {stride}",
+                                    pt.len(),
+                                    t.name
+                                ));
+                            }
+                            if stride == 1 {
+                                push_int_le(t.dtype, i64::from(pt.first().copied().unwrap_or(0)), &mut self.scratch)?;
+                            } else {
+                                for p_idx in 0..stride {
+                                    let pid = pt.get(p_idx).copied().unwrap_or(0);
+                                    push_int_le(t.dtype, i64::from(pid), &mut self.scratch)?;
+                                }
+                            }
+                        }
+                        write_buf(&t.name, &self.scratch)?;
+                    }
+                }
+                Fill::LineTable => {
+                    let src = if !fills.line_tables.is_empty() { fills.line_tables } else { fills.slots };
+                    let cnt = seqs.min(t.cap_elems);
+                    self.scratch.clear();
+                    reserve_dtype_bytes(t.dtype, cnt, &mut self.scratch);
+                    for s in 0..cnt {
+                        let line = src.get(s).copied().unwrap_or((s + 1) as i32);
+                        push_int_le(t.dtype, i64::from(line), &mut self.scratch)?;
+                    }
+                    write_buf(&t.name, &self.scratch)?;
+                }
+                Fill::TokenToSeq => {
+                    if n > 0 {
+                        let cnt = n.min(t.cap_elems);
+                        self.scratch.clear();
+                        reserve_dtype_bytes(t.dtype, cnt, &mut self.scratch);
+                        for i in 0..cnt {
+                            push_int_le(t.dtype, seq_of_row(i) as i64, &mut self.scratch)?;
+                        }
+                        write_buf(&t.name, &self.scratch)?;
+                    }
+                }
+                Fill::NgramIds => {
+                    if n > 0 {
+                        let w = t.width;
+                        let w_isize = w as isize;
+                        self.scratch.clear();
+                        reserve_dtype_bytes(t.dtype, n.saturating_mul(w), &mut self.scratch);
+                        for i in 0..n {
+                            let p = fills
+                                .positions
+                                .get(i)
+                                .copied()
+                                .or_else(|| fills.positions_3d.and_then(|p3| p3.get(i).map(|v| v[0])))
+                                .unwrap_or(0);
+                            let pi = p as isize;
+                            let s_idx = seq_of_row(i);
+                            let hist = fills.histories.get(s_idx).or_else(|| fills.histories.first());
+                            for k in 0..w_isize {
+                                let idx = pi + k - (w_isize - 1);
+                                let tok = hist.map_or(0, |h| h.token_at(idx));
+                                push_int_le(t.dtype, tok, &mut self.scratch)?;
+                            }
+                        }
+                        write_buf(&t.name, &self.scratch)?;
+                    }
+                }
+                Fill::Temperature => {
+                    let cnt = seqs.min(t.cap_elems);
+                    self.scratch.clear();
+                    reserve_dtype_bytes(DType::F32, cnt, &mut self.scratch);
+                    for s in 0..cnt {
+                        let sp = fills
+                            .samplings
+                            .get(s)
+                            .or_else(|| fills.samplings.first())
+                            .copied()
+                            .unwrap_or_default()
+                            .sanitized();
+                        let eff_temp = if sp.is_greedy() { 0.0_f32 } else { sp.temperature };
+                        self.scratch.extend_from_slice(&eff_temp.to_le_bytes());
+                    }
+                    write_buf(&t.name, &self.scratch)?;
+                    self.cached.eff_temp_key = None;
+                }
+                Fill::TopK => {
+                    let cnt = seqs.min(t.cap_elems);
+                    self.scratch.clear();
+                    reserve_dtype_bytes(t.dtype, cnt, &mut self.scratch);
+                    for s in 0..cnt {
+                        let sp = fills
+                            .samplings
+                            .get(s)
+                            .or_else(|| fills.samplings.first())
+                            .copied()
+                            .unwrap_or_default()
+                            .sanitized();
+                        push_int_le(t.dtype, sp.top_k as i64, &mut self.scratch)?;
+                    }
+                    write_buf(&t.name, &self.scratch)?;
+                    self.cached.top_k_key = None;
+                }
+                Fill::TopP => {
+                    let cnt = seqs.min(t.cap_elems);
+                    self.scratch.clear();
+                    reserve_dtype_bytes(DType::F32, cnt, &mut self.scratch);
+                    for s in 0..cnt {
+                        let sp = fills
+                            .samplings
+                            .get(s)
+                            .or_else(|| fills.samplings.first())
+                            .copied()
+                            .unwrap_or_default()
+                            .sanitized();
+                        self.scratch.extend_from_slice(&sp.top_p.to_le_bytes());
+                    }
+                    write_buf(&t.name, &self.scratch)?;
+                    self.cached.top_p_key = None;
+                }
+                Fill::MinP => {
+                    let cnt = seqs.min(t.cap_elems);
+                    self.scratch.clear();
+                    reserve_dtype_bytes(DType::F32, cnt, &mut self.scratch);
+                    for s in 0..cnt {
+                        let sp = fills
+                            .samplings
+                            .get(s)
+                            .or_else(|| fills.samplings.first())
+                            .copied()
+                            .unwrap_or_default()
+                            .sanitized();
+                        self.scratch.extend_from_slice(&sp.min_p.to_le_bytes());
+                    }
+                    write_buf(&t.name, &self.scratch)?;
+                    self.cached.min_p_key = None;
+                }
+                Fill::Seed => {
+                    let cnt = seqs.min(t.cap_elems);
+                    self.scratch.clear();
+                    reserve_dtype_bytes(t.dtype, cnt, &mut self.scratch);
+                    for s in 0..cnt {
+                        let sp = fills
+                            .samplings
+                            .get(s)
+                            .or_else(|| fills.samplings.first())
+                            .copied()
+                            .unwrap_or_default()
+                            .sanitized();
+                        push_int_le(t.dtype, sp.seed as i64, &mut self.scratch)?;
+                    }
+                    write_buf(&t.name, &self.scratch)?;
+                    self.cached.seed_key = None;
+                }
+                Fill::MediaPixels => {
+                    if let Some(raw) = fills.media_pixels {
+                        if t.cap_bytes > 0 && (raw.len() as u64) > t.cap_bytes {
+                            return Err(format!(
+                                "media_pixels payload ({} B) exceeds buffer `{}` capacity ({} B)",
+                                raw.len(),
+                                t.name,
+                                t.cap_bytes
+                            ));
+                        }
+                        if !raw.is_empty() {
+                            write_buf(&t.name, raw)?;
+                        }
+                    }
+                }
+                Fill::MediaGrid => {
+                    if let Some(grid) = fills.media_grid {
+                        if grid.len() > t.cap_elems {
+                            return Err(format!(
+                                "media_grid length ({}) exceeds buffer `{}` capacity ({} elems)",
+                                grid.len(),
+                                t.name,
+                                t.cap_elems
+                            ));
+                        }
+                        if !grid.is_empty() {
+                            self.scratch.clear();
+                            reserve_dtype_bytes(t.dtype, grid.len(), &mut self.scratch);
+                            for &g in grid {
+                                push_int_le(t.dtype, i64::from(g), &mut self.scratch)?;
+                            }
+                            write_buf(&t.name, &self.scratch)?;
+                        }
+                    }
+                }
+                Fill::MediaMask => {
+                    if let Some(mask) = fills.media_mask {
+                        let cnt = mask.len().min(t.cap_elems);
+                        if cnt > 0 {
+                            self.scratch.clear();
+                            reserve_dtype_bytes(t.dtype, cnt, &mut self.scratch);
+                            for &m in &mask[..cnt] {
+                                push_int_le(t.dtype, i64::from(m), &mut self.scratch)?;
+                            }
+                            write_buf(&t.name, &self.scratch)?;
+                            self.cached.media_mask_zero_n = None;
+                        }
+                    } else if n > 0 {
+                        let cnt = n.min(t.cap_elems);
+                        if self.cached.media_mask_zero_n != Some(cnt) {
+                            encode_int_repeat_into(t.dtype, 0, cnt, &mut self.scratch)?;
+                            write_buf(&t.name, &self.scratch)?;
+                            self.cached.media_mask_zero_n = Some(cnt);
+                        }
+                    }
+                }
+                Fill::StateCapacity
+                | Fill::OffloadPolicy
+                | Fill::OutputTokens
+                | Fill::AcceptedCount
+                | Fill::Logits
+                | Fill::CacheSlotOwner
+                | Fill::MediaEmbeds => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Generic staging driver over an arbitrary writer (used both by [`Self::stage_async`] and
     /// deterministic pure-CPU unit tests).
     #[allow(clippy::too_many_arguments)]
@@ -1207,11 +2098,28 @@ impl StepFillPlan {
                 }
                 Fill::Position => {
                     self.scratch.clear();
-                    let total = positions.len().saturating_mul(t.width);
-                    reserve_dtype_bytes(t.dtype, total, &mut self.scratch);
-                    for _ in 0..t.width {
-                        for &p in positions {
-                            push_int_le(t.dtype, i64::from(p), &mut self.scratch)?;
+                    match t.pos_layout {
+                        PositionLayout::Flat => {
+                            reserve_dtype_bytes(t.dtype, positions.len(), &mut self.scratch);
+                            for &p in positions {
+                                push_int_le(t.dtype, i64::from(p), &mut self.scratch)?;
+                            }
+                        }
+                        PositionLayout::AxisMajor { axes } => {
+                            reserve_dtype_bytes(t.dtype, positions.len().saturating_mul(axes), &mut self.scratch);
+                            for _ in 0..axes {
+                                for &p in positions {
+                                    push_int_le(t.dtype, i64::from(p), &mut self.scratch)?;
+                                }
+                            }
+                        }
+                        PositionLayout::TokenMajor { axes } => {
+                            reserve_dtype_bytes(t.dtype, positions.len().saturating_mul(axes), &mut self.scratch);
+                            for &p in positions {
+                                for _ in 0..axes {
+                                    push_int_le(t.dtype, i64::from(p), &mut self.scratch)?;
+                                }
+                            }
                         }
                     }
                     write_buf(&t.name, &self.scratch)?;
@@ -1236,6 +2144,25 @@ impl StepFillPlan {
                     }
                     write_buf(&t.name, &self.scratch)?;
                     self.cached.slot_seqs = Some(cnt);
+                }
+                Fill::LineTable => {
+                    let cnt = seqs.min(t.cap_elems);
+                    self.scratch.clear();
+                    reserve_dtype_bytes(t.dtype, cnt, &mut self.scratch);
+                    for s in 1..=(cnt as i64) {
+                        push_int_le(t.dtype, s, &mut self.scratch)?;
+                    }
+                    write_buf(&t.name, &self.scratch)?;
+                }
+                Fill::TokenToSeq => {
+                    let cnt = n.min(t.cap_elems);
+                    let rps = rows_per_seq.max(1);
+                    self.scratch.clear();
+                    reserve_dtype_bytes(t.dtype, cnt, &mut self.scratch);
+                    for i in 0..cnt {
+                        push_int_le(t.dtype, (i / rps).min(seqs - 1) as i64, &mut self.scratch)?;
+                    }
+                    write_buf(&t.name, &self.scratch)?;
                 }
                 Fill::SeqLen => {
                     let cnt = seqs.min(t.cap_elems);
@@ -1323,7 +2250,19 @@ impl StepFillPlan {
                     write_buf(&t.name, &self.scratch)?;
                     self.cached.seed_key = Some(key);
                 }
-                Fill::StateCapacity
+                Fill::MediaMask => {
+                    let cnt = n.min(t.cap_elems);
+                    if cnt > 0 && self.cached.media_mask_zero_n != Some(cnt) {
+                        encode_int_repeat_into(t.dtype, 0, cnt, &mut self.scratch)?;
+                        write_buf(&t.name, &self.scratch)?;
+                        self.cached.media_mask_zero_n = Some(cnt);
+                    }
+                }
+                Fill::PageTable
+                | Fill::MediaPixels
+                | Fill::MediaGrid
+                | Fill::MediaEmbeds
+                | Fill::StateCapacity
                 | Fill::OffloadPolicy
                 | Fill::OutputTokens
                 | Fill::AcceptedCount
@@ -1377,15 +2316,20 @@ pub fn populate_step_fills_batched(
 
 #[inline]
 fn reserve_dtype_bytes(dtype: DType, elems: usize, out: &mut Vec<u8>) {
-    let need = elems.saturating_mul(dtype.bytes() as usize);
-    if out.capacity() < need {
-        out.reserve(need - out.capacity());
+    let need = dtype
+        .checked_bytes_for_elems(elems as u64)
+        .unwrap_or_else(|| (elems as u64).saturating_mul(dtype.bits()).div_ceil(8));
+    let need_usize = usize::try_from(need).unwrap_or(usize::MAX);
+    if out.capacity() < need_usize {
+        out.reserve(need_usize - out.capacity());
     }
 }
 
 #[inline]
 fn push_int_le(dtype: DType, v: i64, out: &mut Vec<u8>) -> Result<(), String> {
     match dtype {
+        DType::I8 => out.push((v as i8) as u8),
+        DType::U8 => out.push(v as u8),
         DType::I64 => out.extend_from_slice(&v.to_le_bytes()),
         DType::U64 => out.extend_from_slice(&(v as u64).to_le_bytes()),
         DType::I32 => out.extend_from_slice(&(v as i32).to_le_bytes()),
@@ -1655,25 +2599,15 @@ impl SpecDecodeStep {
 // Offset-Based Last-Row Logits Readback
 // ---------------------------------------------------------------------------
 
-/// Generic offset-based last-row logits reader over an arbitrary safe offset reader closure
-/// (called by [`read_logits_last_row_from_mem_into`] and unit tests).
-#[allow(clippy::too_many_arguments)]
-pub fn read_logits_last_row_with_reader<F>(
+fn resolve_logits_row_bytes(
     manifest: &Manifest,
     protocol: Option<&Protocol>,
     resolved_calib: &BTreeMap<String, ConstValue>,
     logits_buf: &str,
     total_bytes: usize,
     live_rows: usize,
-    out: &mut Vec<u8>,
-    read_offset: F,
-) -> Result<(), String>
-where
-    F: FnOnce(usize, &mut [u8]) -> Result<(), String>,
-{
+) -> Result<(usize, usize, usize), String> {
     let spec = manifest.buffers.get(logits_buf).ok_or_else(|| format!("unknown logits buffer `{logits_buf}`"))?;
-    let elem_bytes = spec.dtype.bytes() as usize;
-
     let live_rows = live_rows.max(1);
     let (rows, vocab) = if let Some(fb) =
         protocol.and_then(|p| p.fills.get(&Fill::Logits)).filter(|fb| fb.name == logits_buf && fb.width > 0)
@@ -1699,22 +2633,45 @@ where
                 Some(VarRole::NumSeqs) => {
                     raw_vars.insert(vname.clone(), 1);
                 }
-                None => {}
+                Some(VarRole::NumMedia | VarRole::MediaTokens) | None => {}
             }
         }
         let vars = normalize_vars(manifest, &raw_vars, false);
         let env = EvalEnv { constants: &manifest.constants, vars: &vars, calib: resolved_calib };
         let dims: Vec<usize> = spec.shape.iter().map(|d| d.eval(&env).unwrap_or(1) as usize).collect();
-        let vocab = dims.last().copied().unwrap_or(total_bytes / elem_bytes.max(1)).max(1);
+        let fallback_vocab = dtype_elems_for_bytes(spec.dtype, total_bytes as u64).max(1);
+        let vocab = dims.last().copied().unwrap_or(fallback_vocab).max(1);
         let rows = if dims.len() >= 2 { dims[0].max(1) } else { 1 };
         (rows, vocab)
     };
 
-    let row_bytes = vocab
-        .checked_mul(elem_bytes)
-        .filter(|&b| b > 0)
-        .ok_or_else(|| format!("logits buffer `{logits_buf}` row byte size overflow"))?;
+    let row_bytes_u64 = spec.dtype.checked_bytes_for_elems(vocab as u64).filter(|&b| b > 0).ok_or_else(|| {
+        format!("logits buffer `{logits_buf}` row byte size invalid for dtype `{}` and vocab {vocab}", spec.dtype)
+    })?;
+    let row_bytes = usize::try_from(row_bytes_u64)
+        .map_err(|_| format!("logits buffer `{logits_buf}` row byte size {row_bytes_u64} exceeds usize"))?;
     let max_rows = (total_bytes / row_bytes).max(1);
+    Ok((rows, row_bytes, max_rows))
+}
+
+/// Generic offset-based last-row logits reader over an arbitrary safe offset reader closure
+/// (called by [`read_logits_last_row_from_mem_into`] and unit tests).
+#[allow(clippy::too_many_arguments)]
+pub fn read_logits_last_row_with_reader<F>(
+    manifest: &Manifest,
+    protocol: Option<&Protocol>,
+    resolved_calib: &BTreeMap<String, ConstValue>,
+    logits_buf: &str,
+    total_bytes: usize,
+    live_rows: usize,
+    out: &mut Vec<u8>,
+    read_offset: F,
+) -> Result<(), String>
+where
+    F: FnOnce(usize, &mut [u8]) -> Result<(), String>,
+{
+    let (rows, row_bytes, max_rows) =
+        resolve_logits_row_bytes(manifest, protocol, resolved_calib, logits_buf, total_bytes, live_rows)?;
     let eff_rows = rows.clamp(1, max_rows);
     let byte_offset = (eff_rows - 1)
         .checked_mul(row_bytes)
@@ -1723,6 +2680,117 @@ where
 
     out.resize(copy_len, 0);
     read_offset(byte_offset, out)
+}
+
+/// Generic multi-row logits reader over an arbitrary safe offset reader closure supporting
+/// `SingleRow`, `PerSeqLastToken`, and `PerToken` [`LogitsLayout`] modes for `B >= 1` batches.
+#[allow(clippy::too_many_arguments)]
+pub fn read_logits_rows_with_reader<F>(
+    manifest: &Manifest,
+    protocol: Option<&Protocol>,
+    resolved_calib: &BTreeMap<String, ConstValue>,
+    logits_buf: &str,
+    total_bytes: usize,
+    layout: LogitsLayout,
+    row_indices: &[usize],
+    out_rows: &mut [Vec<u8>],
+    mut read_offset: F,
+) -> Result<(), String>
+where
+    F: FnMut(usize, &mut [u8]) -> Result<(), String>,
+{
+    if out_rows.len() != row_indices.len() {
+        return Err(format!(
+            "read_logits_rows_into length mismatch: {} row_indices vs {} out_rows",
+            row_indices.len(),
+            out_rows.len()
+        ));
+    }
+    if row_indices.is_empty() {
+        return Ok(());
+    }
+    if layout == LogitsLayout::SingleRow && (row_indices.len() > 1 || row_indices[0] > 0) {
+        return Err(format!(
+            "logits buffer `{logits_buf}` has `SingleRow` layout and cannot read batch rows {row_indices:?}"
+        ));
+    }
+
+    let max_idx = row_indices.iter().copied().max().unwrap_or(0);
+    let (_, row_bytes, max_rows) =
+        resolve_logits_row_bytes(manifest, protocol, resolved_calib, logits_buf, total_bytes, max_idx + 1)?;
+
+    for (dst, &raw_row) in out_rows.iter_mut().zip(row_indices.iter()) {
+        let row = match layout {
+            LogitsLayout::SingleRow => 0,
+            LogitsLayout::PerSeqLastToken | LogitsLayout::PerToken => raw_row,
+        };
+        if row >= max_rows {
+            return Err(format!(
+                "logits buffer `{logits_buf}` row index {row} out of bounds (max_rows={max_rows}, total_bytes={total_bytes}, row_bytes={row_bytes})"
+            ));
+        }
+        let byte_offset = row
+            .checked_mul(row_bytes)
+            .ok_or_else(|| format!("logits buffer `{logits_buf}` row {row} offset overflow"))?;
+        if byte_offset.saturating_add(row_bytes) > total_bytes {
+            return Err(format!(
+                "logits buffer `{logits_buf}` row {row} [{byte_offset}..{}) exceeds total_bytes ({total_bytes})",
+                byte_offset.saturating_add(row_bytes)
+            ));
+        }
+        dst.resize(row_bytes, 0);
+        read_offset(byte_offset, dst)?;
+    }
+    Ok(())
+}
+
+/// Reads the requested logits rows (`row_indices`) from `mem` into reusable `out_rows` slices
+/// via [`ExecMemory::copy_d2h_offset`] according to `layout`.
+#[allow(clippy::too_many_arguments)]
+pub fn read_logits_rows_from_mem_into(
+    manifest: &Manifest,
+    protocol: Option<&Protocol>,
+    resolved_calib: &BTreeMap<String, ConstValue>,
+    mem: &dyn ExecMemory,
+    logits_buf: &str,
+    layout: LogitsLayout,
+    row_indices: &[usize],
+    out_rows: &mut [Vec<u8>],
+) -> Result<(), String> {
+    let addr = mem.buffer(logits_buf).ok_or_else(|| format!("missing logits buffer `{logits_buf}`"))?;
+    read_logits_rows_with_reader(
+        manifest,
+        protocol,
+        resolved_calib,
+        logits_buf,
+        addr.bytes as usize,
+        layout,
+        row_indices,
+        out_rows,
+        |byte_offset, dst| mem.copy_d2h_offset(logits_buf, byte_offset, dst).map_err(|e| e.to_string()),
+    )
+}
+
+/// Reads the requested logits rows (`row_indices`) from `engine` into reusable `out_rows` slices
+/// for multi-sequence (`B >= 1`) batched decode / ragged prefill.
+pub fn read_logits_rows_into(
+    manifest: &Manifest,
+    engine: &Engine,
+    logits_buf: &str,
+    layout: LogitsLayout,
+    row_indices: &[usize],
+    out_rows: &mut [Vec<u8>],
+) -> Result<(), String> {
+    read_logits_rows_from_mem_into(
+        manifest,
+        engine.protocol(),
+        &engine.resolved_calib,
+        engine.memory(),
+        logits_buf,
+        layout,
+        row_indices,
+        out_rows,
+    )
 }
 
 /// Reads ONLY the live last row (`row_bytes`) of a logits buffer (`[tokens, vocab]` or `[vocab]`)
@@ -1802,8 +2870,11 @@ pub fn dump_named_buffer_raw(
     };
     let env = EvalEnv { constants: &manifest.constants, vars, calib: resolved_calib };
     let shape: Vec<u64> = spec.shape.iter().map(|d| d.eval(&env).unwrap_or(1)).collect();
-    let elems: u64 = shape.iter().copied().product::<u64>().max(1);
-    let live_bytes = (elems * spec.dtype.bytes()).min(addr.bytes) as usize;
+    let shape_bytes = spec
+        .dtype
+        .checked_bytes_for_shape(&shape)
+        .map_err(|e| format!("dump buffer `{buf_name}` invalid shape for `{}`: {e}", spec.dtype))?;
+    let live_bytes = shape_bytes.min(addr.bytes) as usize;
     let mut raw = vec![0u8; live_bytes];
     mem.copy_d2h(buf_name, &mut raw).map_err(|e| e.to_string())?;
     let entry =
@@ -2592,5 +3663,252 @@ mod tests {
         assert_ne!(chat_ids.first().copied(), Some(0), "chat rendering must not double-emit BOS");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ragged_batch_staging_3d_mrope_vlm_fills_and_multi_row_logits_work() {
+        // Sub-byte element capacity arithmetic (`Fp4E2m1`, `I4`, `U4`).
+        assert_eq!(dtype_elems_for_bytes(DType::Fp4E2m1, 8), 16);
+        assert_eq!(dtype_elems_for_bytes(DType::I4, 5), 10);
+        assert_eq!(dtype_elems_for_bytes(DType::U4, 1), 2);
+        assert_eq!(dtype_elems_for_bytes(DType::Bf16, 10), 5);
+
+        let sha = "0".repeat(64);
+        let raw = serde_json::json!({
+            "schema_version": "edge-1",
+            "model": "ragged-vlm-test",
+            "constants": { "VOCAB": 64, "NGRAM_W": 2, "POS_AXES": 3, "MAX_PAGES": 4 },
+            "vars": {
+                "t": { "role": "total_tokens", "max": 32, "graph_mode": "dynamic" },
+                "b": { "role": "num_seqs", "max": 4, "graph_mode": "bucket", "buckets": [1, 2, 4] },
+                "ctx": { "role": "max_context", "max": 256, "graph_mode": "bucket", "buckets": [64, 256] },
+                "nm": { "role": "num_media", "max": 4, "graph_mode": "dynamic" },
+                "mt": { "role": "media_tokens", "max": 16, "graph_mode": "dynamic" }
+            },
+            "arenas": { "vram": { "tier": "vram_static" } },
+            "buffers": {
+                "in_toks": { "arena": "vram", "kind": "input", "fill": "input_tokens", "dtype": "i32", "shape": ["t"] },
+                "in_pos": { "arena": "vram", "kind": "input", "fill": "position", "dtype": "i32", "shape": ["POS_AXES", "t"] },
+                "in_valid": { "arena": "vram", "kind": "input", "fill": "valid", "dtype": "i32", "shape": ["t"] },
+                "in_slot": { "arena": "vram", "kind": "input", "fill": "slot", "dtype": "i32", "shape": ["b"] },
+                "in_seqlens": { "arena": "vram", "kind": "input", "fill": "seq_len", "dtype": "i32", "shape": ["b"] },
+                "in_cu": { "arena": "vram", "kind": "input", "fill": "cu_seqlens", "dtype": "i32", "shape": [5] },
+                "in_pt": { "arena": "vram", "kind": "input", "fill": "page_table", "dtype": "u32", "shape": ["b", "MAX_PAGES"] },
+                "in_lt": { "arena": "vram", "kind": "input", "fill": "line_table", "dtype": "i32", "shape": ["b"] },
+                "in_t2s": { "arena": "vram", "kind": "input", "fill": "token_to_seq", "dtype": "i32", "shape": ["t"] },
+                "in_ngram": { "arena": "vram", "kind": "input", "fill": "ngram_ids", "dtype": "i32", "shape": ["t", "NGRAM_W"] },
+                "in_temp": { "arena": "vram", "kind": "input", "fill": "temperature", "dtype": "f32", "shape": ["b"] },
+                "in_topk": { "arena": "vram", "kind": "input", "fill": "top_k", "dtype": "i32", "shape": ["b"] },
+                "in_topp": { "arena": "vram", "kind": "input", "fill": "top_p", "dtype": "f32", "shape": ["b"] },
+                "in_minp": { "arena": "vram", "kind": "input", "fill": "min_p", "dtype": "f32", "shape": ["b"] },
+                "in_seed": { "arena": "vram", "kind": "input", "fill": "seed", "dtype": "i64", "shape": ["b"] },
+                "in_pix": { "arena": "vram", "kind": "input", "fill": "media_pixels", "dtype": "u8", "shape": [64] },
+                "in_grid": { "arena": "vram", "kind": "input", "fill": "media_grid", "dtype": "i32", "shape": ["nm", 3] },
+                "in_mmask": { "arena": "vram", "kind": "input", "fill": "media_mask", "dtype": "u8", "shape": ["t"] },
+                "out_logits": { "arena": "vram", "kind": "output", "fill": "logits", "dtype": "f32", "shape": ["b", "VOCAB"] }
+            },
+            "modules": { "m0": { "target": "cubin", "source": "m0.cubin", "sha256": sha } },
+            "ops": {
+                "op_step": {
+                    "params": [
+                        "in buffer<i32>", "in buffer<i32>", "in buffer<i32>", "in buffer<i32>",
+                        "in buffer<i32>", "in buffer<i32>", "in buffer<u32>", "in buffer<i32>",
+                        "in buffer<i32>", "in buffer<i32>", "in buffer<f32>", "in buffer<i32>",
+                        "in buffer<f32>", "in buffer<f32>", "in buffer<i64>", "in buffer<u8>",
+                        "out buffer<f32>", "u32"
+                    ],
+                    "impl": { "launches": [{ "module": "m0", "entry": "k", "grid": [1, 1, 1], "block": [32, 1, 1] }] }
+                },
+                "op_vision": {
+                    "params": ["in buffer<u8>", "in buffer<i32>", "out buffer<f32>", "u32"],
+                    "impl": { "launches": [{ "module": "m0", "entry": "kv", "grid": [1, 1, 1], "block": [32, 1, 1] }] }
+                }
+            },
+            "programs": {
+                "decode": {
+                    "graph": true,
+                    "step": { "max_seqs": 4, "tokens_per_seq": 1 },
+                    "calls": [{
+                        "label": "c0",
+                        "op": "op_step",
+                        "args": [
+                            { "buf": "in_toks" }, { "buf": "in_pos" }, { "buf": "in_valid" }, { "buf": "in_slot" },
+                            { "buf": "in_seqlens" }, { "buf": "in_cu" }, { "buf": "in_pt" }, { "buf": "in_lt" },
+                            { "buf": "in_t2s" }, { "buf": "in_ngram" }, { "buf": "in_temp" }, { "buf": "in_topk" },
+                            { "buf": "in_topp" }, { "buf": "in_minp" }, { "buf": "in_seed" }, { "buf": "in_mmask" },
+                            { "buf": "out_logits" }, { "var": "ctx" }
+                        ]
+                    }]
+                },
+                "vision": {
+                    "graph": false,
+                    "role": "encode_vision",
+                    "calls": [{ "label": "v0", "op": "op_vision", "args": [{ "buf": "in_pix" }, { "buf": "in_grid" }, { "buf": "out_logits" }, { "var": "mt" }] }]
+                }
+            }
+        });
+        let m = Manifest::from_json_str(&serde_json::to_string(&raw).unwrap()).expect("parse manifest");
+        let verified = verify(&m, None).expect("verify manifest");
+        let proto = Protocol::check(&verified).expect("proto");
+        assert_eq!(proto.logits_layout, Some(LogitsLayout::PerSeqLastToken));
+        assert!(proto.per_seq_sampling);
+
+        let vvars = build_vision_vars(&m, Some(&proto), Some("vision"), 2, 12);
+        assert_eq!(vvars["nm"], 2);
+        assert_eq!(vvars["mt"], 12);
+
+        let mut bufs: BTreeMap<String, Vec<u8>> = [
+            ("in_toks", 128),
+            ("in_pos", 384),
+            ("in_valid", 128),
+            ("in_slot", 16),
+            ("in_seqlens", 16),
+            ("in_cu", 20),
+            ("in_pt", 64),
+            ("in_lt", 16),
+            ("in_t2s", 128),
+            ("in_ngram", 256),
+            ("in_temp", 16),
+            ("in_topk", 16),
+            ("in_topp", 16),
+            ("in_minp", 16),
+            ("in_seed", 32),
+            ("in_pix", 64),
+            ("in_grid", 48),
+            ("in_mmask", 32),
+            ("out_logits", 4 * 64 * 4),
+        ]
+        .into_iter()
+        .map(|(k, sz)| (k.to_string(), vec![0u8; sz]))
+        .collect();
+        let sizes: BTreeMap<String, u64> = bufs.iter().map(|(k, v)| (k.clone(), v.len() as u64)).collect();
+        let mut plan = StepFillPlan::from_sizes(&m, Some(&proto), |name| sizes.get(name).copied());
+        assert_eq!(plan.position_axes(), 3);
+
+        let h0 = [10i64, 11, 12];
+        let h1 = [20i64, 21];
+        let h2 = [30i64, 31, 32, 33];
+        let histories = [HistoryTail::from_full(&h0), HistoryTail::from_full(&h1), HistoryTail::from_full(&h2)];
+        let samplings = [
+            SamplingParams { temperature: 0.0, top_k: 1, top_p: 1.0, min_p: 0.0, seed: 100, ..Default::default() },
+            SamplingParams { temperature: 0.7, top_k: 20, top_p: 0.9, min_p: 0.05, seed: 200, ..Default::default() },
+            SamplingParams { temperature: 1.2, top_k: 50, top_p: 0.95, min_p: 0.1, seed: 300, ..Default::default() },
+        ];
+        let pt0 = [0u32, 1];
+        let pt1 = [0u32, 5, 6];
+        let pt2 = [7u32];
+        let pts: [&[u32]; 3] = [&pt0, &pt1, &pt2];
+        let pos3d = [[2i32, 10, 20], [1, 11, 21], [3, 12, 22]];
+        let pix = [0xAAu8, 0xBB, 0xCC, 0xDD];
+        let grid = [1i32, 2, 2, 1, 1, 3];
+        let mmask = [0u8, 1, 0];
+
+        let ragged = RaggedBatchFills {
+            tokens: &[12, 21, 33],
+            positions: &[2, 1, 3],
+            positions_3d: Some(&pos3d),
+            slots: &[1, 3, 2],
+            seq_lens: &[3, 2, 4],
+            cu_seqlens: &[0, 1, 2, 3],
+            valid_mask: &[1, 1, 0],
+            page_tables: &pts,
+            line_tables: &[1, 3, 2],
+            token_to_seq: &[0, 1, 2],
+            histories: &histories,
+            samplings: &samplings,
+            media_pixels: Some(&pix),
+            media_grid: Some(&grid),
+            media_mask: Some(&mmask),
+        };
+        plan.stage_ragged_batch_with_writer(
+            |name, data| {
+                bufs.get_mut(name).unwrap()[..data.len()].copy_from_slice(data);
+                Ok(())
+            },
+            &ragged,
+        )
+        .expect("stage ragged");
+
+        // 2D axis-major `[3, 3]` 3D mRoPE: [T0, T1, T2, H0, H1, H2, W0, W1, W2]
+        let pos_vals: Vec<i32> =
+            bufs["in_pos"][..36].chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(pos_vals, vec![2, 1, 3, 10, 11, 12, 20, 21, 22]);
+
+        let slot_vals: Vec<i32> =
+            bufs["in_slot"][..12].chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(slot_vals, vec![1, 3, 2]);
+        let pt_vals: Vec<u32> =
+            bufs["in_pt"][..48].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(pt_vals, vec![0, 1, 0, 0, 0, 5, 6, 0, 7, 0, 0, 0]);
+        let ngram_vals: Vec<i32> =
+            bufs["in_ngram"][..24].chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(ngram_vals, vec![11, 12, 20, 21, 32, 33]);
+        let temp_vals: Vec<f32> =
+            bufs["in_temp"][..12].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(temp_vals, vec![0.0, 0.7, 1.2]);
+        assert_eq!(&bufs["in_pix"][..4], &pix);
+        let grid_vals: Vec<i32> =
+            bufs["in_grid"][..24].chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(grid_vals, vec![1, 2, 2, 1, 1, 3]);
+        assert_eq!(&bufs["in_mmask"][..3], &[0, 1, 0]);
+
+        // Also verify `[T, 3]` token-major 2D Position layout stages `[T0, H0, W0, T1, H1, W1, ...]`.
+        let mut m_tm = m.clone();
+        m_tm.buffers.get_mut("in_pos").unwrap().shape = vec![Dim::Ident("t".into()), Dim::Const(3)];
+        let mut plan_tm = StepFillPlan::from_sizes(&m_tm, None, |name| sizes.get(name).copied());
+        let mut tm_pos_bytes = Vec::new();
+        plan_tm
+            .stage_ragged_batch_with_writer(
+                |name, data| {
+                    if name == "in_pos" {
+                        tm_pos_bytes = data.to_vec();
+                    }
+                    Ok(())
+                },
+                &ragged,
+            )
+            .expect("stage token-major");
+        let tm_vals: Vec<i32> =
+            tm_pos_bytes.chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(tm_vals, vec![2, 10, 20, 1, 11, 21, 3, 12, 22]);
+
+        // Multi-row logits readback across `PerSeqLastToken` and fail-closed `SingleRow`.
+        let row_bytes = 64 * 4;
+        let mut out_rows = vec![Vec::new(); 3];
+        let mut read_offsets = Vec::new();
+        read_logits_rows_with_reader(
+            &m,
+            Some(&proto),
+            &BTreeMap::new(),
+            "out_logits",
+            4 * row_bytes,
+            LogitsLayout::PerSeqLastToken,
+            &[0, 2, 3],
+            &mut out_rows,
+            |off, dst| {
+                read_offsets.push((off, dst.len()));
+                dst.fill((off / row_bytes) as u8 + 1);
+                Ok(())
+            },
+        )
+        .expect("multi-row logits");
+        assert_eq!(read_offsets, vec![(0, row_bytes), (2 * row_bytes, row_bytes), (3 * row_bytes, row_bytes)]);
+        assert!(out_rows[0].iter().all(|&b| b == 1));
+        assert!(out_rows[1].iter().all(|&b| b == 3));
+        assert!(out_rows[2].iter().all(|&b| b == 4));
+
+        // `SingleRow` rejects `row_indices.len() > 1` fail-closed.
+        assert!(read_logits_rows_with_reader(
+            &m,
+            Some(&proto),
+            &BTreeMap::new(),
+            "out_logits",
+            row_bytes,
+            LogitsLayout::SingleRow,
+            &[0, 1],
+            &mut out_rows[..2],
+            |_, _| Ok(()),
+        )
+        .is_err());
     }
 }

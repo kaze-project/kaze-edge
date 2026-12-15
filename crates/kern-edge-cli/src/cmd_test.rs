@@ -20,11 +20,11 @@ use kern_edge_test::{
 };
 
 use crate::common::{
-    build_engine, build_step_vars_for_program, encode_prompt_tokens, find_decode_program, find_logits_buffer,
-    find_prefill_program, format_json_output, is_variable_token_program, kv_page_tokens, load_tokenizer_and_chat,
-    load_verified_manifest, manifest_vocab_size, max_context_limit, max_total_tokens, populate_step_fills,
-    program_tokens_per_seq, read_logits_last_row, read_logits_last_row_into, run_standalone_spill_cost_check,
-    CliPinMode, EngineLoadOpts, HistoryTail, StepFillPlan,
+    build_engine, build_step_vars_for_program, dtype_elems_for_bytes, encode_prompt_tokens, find_decode_program,
+    find_logits_buffer, find_prefill_program, format_json_output, is_variable_token_program, kv_page_tokens,
+    load_tokenizer_and_chat, load_verified_manifest, manifest_vocab_size, max_context_limit, max_total_tokens,
+    populate_step_fills, program_tokens_per_seq, read_logits_last_row, read_logits_last_row_into,
+    run_standalone_spill_cost_check, CliPinMode, EngineLoadOpts, HistoryTail, StepFillPlan,
 };
 use crate::sampler::{sample_logits, Rng, SamplingParams};
 
@@ -1365,7 +1365,7 @@ fn capture_logits_recording(
         }
 
         read_logits_last_row_into(&manifest, engine, &logits_buf, last_chunk_len, &mut logits_scratch)?;
-        vocab_size = logits_scratch.len() / (dtype.bytes() as usize);
+        vocab_size = dtype_elems_for_bytes(dtype, logits_scratch.len() as u64);
         if forced_decode.is_empty() {
             next_tok = sample_logits(dtype, &logits_scratch, SamplingParams::default(), &mut rng)
                 .map_err(|e| format!("prefill logits sampling failed: {e}"))? as i64;
@@ -1394,7 +1394,7 @@ fn capture_logits_recording(
                 .map_err(|e| format!("decode-only prompt `{dprog}` pos {pidx} failed: {e}"))?;
         }
         read_logits_last_row_into(&manifest, engine, &logits_buf, 1, &mut logits_scratch)?;
-        vocab_size = logits_scratch.len() / (dtype.bytes() as usize);
+        vocab_size = dtype_elems_for_bytes(dtype, logits_scratch.len() as u64);
         if forced_decode.is_empty() {
             next_tok = sample_logits(dtype, &logits_scratch, SamplingParams::default(), &mut rng)
                 .map_err(|e| format!("decode-only prompt logits sampling failed: {e}"))? as i64;
@@ -1425,7 +1425,7 @@ fn capture_logits_recording(
             engine.run_program(dprog, &vars).map_err(|e| format!("decode `{dprog}` step {step} failed: {e}"))?;
 
             read_logits_last_row_into(&manifest, engine, &logits_buf, 1, &mut logits_scratch)?;
-            vocab_size = logits_scratch.len() / (dtype.bytes() as usize);
+            vocab_size = dtype_elems_for_bytes(dtype, logits_scratch.len() as u64);
             if step + 1 >= forced_decode.len() {
                 next_tok = sample_logits(dtype, &logits_scratch, SamplingParams::default(), &mut rng)
                     .map_err(|e| format!("decode step {step} logits sampling failed: {e}"))?
@@ -1595,6 +1595,34 @@ mod tests {
         std::fs::write(dir.join(LOGITS_RECORDING_META_FILE), "{ not valid json").expect("corrupt json");
         let err_json = resolve_logits_check_inputs(&dir, None, None, None).unwrap_err();
         assert!(!err_json.contains("pass `--tokens`"), "must propagate JSON corruption, got: {err_json}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sub_byte_dtype_elems_for_bytes_builds_and_checks_logits_recordings() {
+        let dir = std::env::temp_dir().join(format!("kern-edge-cli-logits-subbyte-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        // 4 packed bytes = 8 elements for 4-bit dtypes (`Fp4E2m1`, `I4`, `U4`).
+        let packed = vec![0x31u8, 0x52, 0x74, 0x60];
+        for dt in [DType::Fp4E2m1, DType::I4, DType::U4] {
+            let sub_dir = dir.join(dt.to_string());
+            std::fs::create_dir_all(&sub_dir).expect("mkdir dtype");
+            let vocab_size = dtype_elems_for_bytes(dt, packed.len() as u64);
+            assert_eq!(vocab_size, 8);
+            let mut step_bytes = BTreeMap::new();
+            step_bytes.insert("prefill_last_logits".to_string(), packed.clone());
+            step_bytes.insert("step_0_logits".to_string(), packed.clone());
+            let rec =
+                LogitsRecording::new("test-subbyte".to_string(), None, vec![1, 2], vec![3], vocab_size, dt, step_bytes)
+                    .expect("build sub-byte LogitsRecording");
+            write_logits_recording(&sub_dir, &rec).expect("write sub-byte recording");
+            let gate = evaluate_e2e_logits_gate_in_memory(&sub_dir, &rec, 0.999, 1e-4)
+                .expect("evaluate identical sub-byte recording");
+            assert!(gate.pass, "identical sub-byte recording must pass logits gate for {dt}");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

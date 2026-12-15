@@ -2,6 +2,16 @@
 //! 100% driven by [`kern_edge_manifest::Protocol`], HuggingFace [`EdgeTokenizer`],
 //! [`ChatRenderer`], and `manifest.chat` (zero hardcoded model names, token IDs, or
 //! VMM floor bypasses).
+//!
+//! Supports:
+//! - True multi-slot (`B >= 1`) concurrent resident sessions with Copy-on-Write KV page
+//!   sharing, ragged batched decode (`decode_batch` in one `Engine::run_program` launch),
+//!   and KV page / `PerSeq` slot compaction prior to elastic VMM tail shrinks.
+//! - True per-session DRAM and NVMe serialization (`supports_device_state_demote = true`)
+//!   transferring only the target session's `PagedTokens` pages and `PerSeq` slot without
+//!   disturbing sibling resident sessions or global backing pools.
+//! - Zero-leak multimodal vision encoding (`encode_vision` + `set_session_positions_3d`)
+//!   with automatic RAII reclaim of `transient_vmm_states` and 3D mRoPE staging.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -11,19 +21,22 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use kern_edge_exec::Engine;
 use kern_edge_manifest::{
-    BufferKind, CalibRole, ChatConfig, Manifest, Protocol, ReasoningParser, StateInfo, ToolParser,
+    BufferKind, CalibRole, ChatConfig, Fill, LogitsLayout, Manifest, Protocol, ReasoningParser, StateInfo, ToolParser,
 };
 use kern_edge_mem::{RamBudgetGuard, RamBudgetLedger};
-use kern_edge_pool::{FinishReason, DEFAULT_MAX_TRACKED_SESSIONS};
+use kern_edge_pool::{FinishReason, SessionPhysicalBinding, DEFAULT_MAX_TRACKED_SESSIONS};
 use kern_edge_serve::{
-    BackendCapabilities, ChatRenderer, DecodeStepOutput, EdgeTokenizer, SamplingRequest, ServeBackend, ServeError,
-    StreamDecoder, TokenLogprob, REASONING_OPEN_TAG,
+    BackendCapabilities, BatchDecodeItem, BatchDecodeResult, ChatRenderer, DecodeStepOutput, EdgeTokenizer,
+    MediaAttachment, ParserDelimiters, SamplingRequest, ServeBackend, ServeError, StreamDecoder, TokenLogprob,
+    VisionEncodeOutput,
 };
 
 use crate::common::{
-    build_step_vars_for_program, calib_name_for_role, find_decode_program, find_device_output_tokens_buffer,
-    find_logits_buffer, find_prefill_program, max_total_tokens, program_supports_device_sampling,
-    program_writes_buffer, read_int_buffer, read_logits_last_row_into, HistoryTail, SpecDecodeStep, StepFillPlan,
+    build_step_vars_for_program, build_step_vars_for_program_with_media, build_vision_vars, calib_name_for_role,
+    compute_buffer_chunked_checksum, find_decode_program, find_device_output_tokens_buffer,
+    find_device_output_tokens_buffer_for_batch, find_logits_buffer, find_prefill_program, max_total_tokens,
+    program_supports_device_sampling, program_writes_buffer, read_device_output_tokens_batch, read_int_buffer,
+    read_logits_last_row_into, read_logits_rows_into, HistoryTail, RaggedBatchFills, SpecDecodeStep, StepFillPlan,
 };
 use crate::sampler::{
     sample_logits_with_scratch, splitmix64_mix, Rng, SamplerScratch, SamplingContext, SamplingParams,
@@ -32,6 +45,9 @@ use crate::sampler::{
 /// Safety fallback checkpoint count cap ONLY when both `dram_budget_bytes == 0` and no
 /// `RamBudgetLedger` cap exists (e.g. if OS RAM probing fails).
 const UNBOUNDED_CHECKPOINT_FALLBACK_CAP: usize = 32;
+
+/// Magic header for per-session `.spill` snapshot files on NVMe.
+const SPILL_SNAPSHOT_MAGIC: [u8; 8] = *b"KESPL001";
 
 /// Compares `&[i64]` against `&[u32]` without allocating a temporary `Vec<i64>`.
 #[inline]
@@ -51,32 +67,45 @@ fn starts_with_u32_i64(prefix: &[u32], a: &[i64]) -> bool {
     prefix.len() >= a.len() && prefix.iter().zip(a.iter()).all(|(&y, &x)| i64::from(y) == x)
 }
 
-/// Computes `(byte_offset, byte_len)` for slot 1 of a `PerSeq` state (`[max_seqs + 1, bytes_per_seq]`),
-/// transferring ONLY slot 1 (`1 * bytes_per_seq`) instead of `(max_seqs + 1) * bytes_per_seq`.
-fn per_seq_slot1_slice(info: Option<&StateInfo>, active_bytes: u64) -> (u64, u64) {
+/// Computes `(byte_offset, byte_len)` for 1-based `slot_id` inside a `PerSeq` state
+/// (`[max_seqs + 1, bytes_per_seq]`), transferring ONLY that session's single slot.
+fn per_seq_slot_slice(info: Option<&StateInfo>, active_bytes: u64, slot_id: u32) -> (u64, u64) {
     if active_bytes == 0 {
         return (0, 0);
     }
     if let Some(bps) = info.and_then(|s| s.bytes_per_seq).filter(|&b| b > 0) {
-        if bps.checked_mul(2).is_some_and(|end| end <= active_bytes) {
-            return (bps, bps);
+        let slot = u64::from(slot_id.max(1));
+        if let Some(off) = slot.checked_mul(bps) {
+            if off.checked_add(bps).is_some_and(|end| end <= active_bytes) {
+                return (off, bps);
+            }
         }
         return (0, active_bytes.min(bps));
     }
     (0, active_bytes)
 }
 
-/// Drop-guarded registry of any `.spill` files tracked on disk so teardown/release never leaks
-/// SSD files.
+/// Drop-guarded registry of per-session `.spill` files tracked on disk so restore, session
+/// release, and shutdown teardown never leak SSD files.
 #[derive(Default)]
 struct SpillFileRegistry {
     paths_by_session: BTreeMap<String, BTreeSet<PathBuf>>,
 }
 
 impl SpillFileRegistry {
-    #[cfg(test)]
     fn register(&mut self, session_id: &str, path: PathBuf) {
         self.paths_by_session.entry(session_id.to_string()).or_default().insert(path);
+    }
+
+    fn unregister(&mut self, session_id: &str, path: &Path) {
+        let mut remove_entry = false;
+        if let Some(paths) = self.paths_by_session.get_mut(session_id) {
+            paths.remove(path);
+            remove_entry = paths.is_empty();
+        }
+        if remove_entry {
+            self.paths_by_session.remove(session_id);
+        }
     }
 
     fn unlink_session(&mut self, session_id: &str) {
@@ -99,25 +128,235 @@ impl Drop for SpillFileRegistry {
     }
 }
 
-struct SessionSnapshot {
+/// Per-session serialized snapshot stored in budgeted Host DRAM (and optionally persisted to NVMe
+/// via [`serialize_session_snapshot`] / [`deserialize_session_snapshot`]).
+///
+/// Captures ONLY this session's `PagedTokens` pages, `PerSeq` slot slice, and/or non-preserved
+/// `Carry` buffers so demotion/spill never touches sibling resident sessions or global backing.
+struct DramSessionSnapshot {
+    /// `state_name -> contiguous raw bytes` for this session's `kv_page_count` physical KV pages.
+    kv_pages: BTreeMap<String, Vec<u8>>,
+    /// Logical page count captured in each entry of `kv_pages`.
+    kv_page_count: usize,
+    /// `state_name -> single-slot raw bytes (bytes_per_seq)` for this session's `PerSeq` slot.
+    per_seq_slots: BTreeMap<String, Vec<u8>>,
+    /// Non-preserved `Carry` buffers (populated only for carry-only manifests without device states).
     carry_buffers: BTreeMap<String, Vec<u8>>,
     token_history: Vec<i64>,
-    /// `true` only when `carry_buffers` captures the complete mutable sequence state
-    /// (i.e. the manifest has no uncopyable device-resident `PagedTokens` / `PerSeq` states).
+    prompt_len: usize,
+    positions_3d: Option<Vec<[i32; 3]>>,
+    mrope_pos_delta: i32,
+    /// `true` when this snapshot captures the complete mutable sequence state for the session.
     covers_full_sequence_state: bool,
     bytes: u64,
     last_used_seq: u64,
     _budget_guard: Option<RamBudgetGuard>,
 }
 
-/// Lightweight host-RAM checkpoint of slot-1 mutable recurrent states (`PerSeq`) and non-preserved
-/// `Carry` buffers tied to an unbroken live GPU `kv_generation` (never duplicating multi-GiB
-/// `PagedTokens` KV pages, which remain intact in-place for positions `0..kv_valid_tokens`).
+impl DramSessionSnapshot {
+    fn kv_bytes(&self) -> u64 {
+        self.kv_pages.values().map(|v| v.len() as u64).sum()
+    }
+
+    fn gdn_bytes(&self) -> u64 {
+        self.per_seq_slots.values().map(|v| v.len() as u64).sum()
+    }
+
+    fn payload_bytes(&self) -> u64 {
+        let carry: u64 = self.carry_buffers.values().map(|v| v.len() as u64).sum();
+        self.kv_bytes().saturating_add(self.gdn_bytes()).saturating_add(carry)
+    }
+}
+
+/// Compact host-RAM metadata retained for an NVMe-spilled session so
+/// [`SessionStore::reusable_prefix_len`] reports restorable prefixes while the
+/// KV/GDN snapshot payload resides on SSD.
+struct SpilledSessionMeta {
+    token_history: Vec<i64>,
+    kv_bytes: u64,
+    gdn_bytes: u64,
+    spill_path: PathBuf,
+    covers_full_sequence_state: bool,
+}
+
+/// Serializes `snap` into a self-checking deterministic binary `.spill` image with trailing
+/// full-payload chunked checksum.
+fn serialize_session_snapshot(snap: &DramSessionSnapshot) -> Result<Vec<u8>, ServeError> {
+    let payload_est = usize::try_from(snap.payload_bytes()).unwrap_or(0);
+    let mut out = Vec::with_capacity(payload_est.saturating_add(256));
+    out.extend_from_slice(&SPILL_SNAPSHOT_MAGIC);
+    out.extend_from_slice(&(snap.kv_page_count as u64).to_le_bytes());
+    out.extend_from_slice(&(snap.prompt_len as u64).to_le_bytes());
+    out.extend_from_slice(&snap.mrope_pos_delta.to_le_bytes());
+    let mut flags = 0u32;
+    if snap.positions_3d.is_some() {
+        flags |= 1 << 0;
+    }
+    if snap.covers_full_sequence_state {
+        flags |= 1 << 1;
+    }
+    out.extend_from_slice(&flags.to_le_bytes());
+
+    out.extend_from_slice(&(snap.token_history.len() as u64).to_le_bytes());
+    for &t in &snap.token_history {
+        out.extend_from_slice(&t.to_le_bytes());
+    }
+    if let Some(ref p3) = snap.positions_3d {
+        out.extend_from_slice(&(p3.len() as u64).to_le_bytes());
+        for coords in p3 {
+            for &c in coords {
+                out.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+    }
+
+    let write_map = |map: &BTreeMap<String, Vec<u8>>, dst: &mut Vec<u8>| -> Result<(), ServeError> {
+        let count =
+            u32::try_from(map.len()).map_err(|_| ServeError::Backend("snapshot map count exceeds u32".into()))?;
+        dst.extend_from_slice(&count.to_le_bytes());
+        for (name, data) in map {
+            let nb = name.as_bytes();
+            let nlen =
+                u32::try_from(nb.len()).map_err(|_| ServeError::Backend("snapshot state name exceeds u32".into()))?;
+            dst.extend_from_slice(&nlen.to_le_bytes());
+            dst.extend_from_slice(nb);
+            dst.extend_from_slice(&(data.len() as u64).to_le_bytes());
+            dst.extend_from_slice(data);
+        }
+        Ok(())
+    };
+    write_map(&snap.kv_pages, &mut out)?;
+    write_map(&snap.per_seq_slots, &mut out)?;
+    write_map(&snap.carry_buffers, &mut out)?;
+
+    let checksum = compute_buffer_chunked_checksum(&out);
+    out.extend_from_slice(&checksum.to_le_bytes());
+    Ok(out)
+}
+
+/// Deserializes and checksum-verifies a per-session `.spill` image into [`DramSessionSnapshot`]
+/// (without `RamBudgetGuard`, which the caller attaches upon DRAM admission).
+fn deserialize_session_snapshot(raw: &[u8]) -> Result<DramSessionSnapshot, ServeError> {
+    if raw.len() < SPILL_SNAPSHOT_MAGIC.len() + 8 {
+        return Err(ServeError::Io("spill snapshot file truncated".into()));
+    }
+    let body_len = raw.len() - 8;
+    let body = &raw[..body_len];
+    let expected_csum = u64::from_le_bytes(raw[body_len..].try_into().unwrap());
+    let actual_csum = compute_buffer_chunked_checksum(body);
+    if actual_csum != expected_csum {
+        return Err(ServeError::Io(format!(
+            "spill snapshot checksum mismatch (expected {expected_csum:#018x}, got {actual_csum:#018x})"
+        )));
+    }
+    if body[..8] != SPILL_SNAPSHOT_MAGIC {
+        return Err(ServeError::Io("spill snapshot invalid magic header".into()));
+    }
+
+    let mut pos = 8usize;
+    let read_exact = |pos: &mut usize, n: usize| -> Result<&[u8], ServeError> {
+        let end = pos.checked_add(n).ok_or_else(|| ServeError::Io("spill snapshot offset overflow".into()))?;
+        if end > body.len() {
+            return Err(ServeError::Io("spill snapshot unexpected EOF".into()));
+        }
+        let s = &body[*pos..end];
+        *pos = end;
+        Ok(s)
+    };
+    let read_u32 = |pos: &mut usize| -> Result<u32, ServeError> {
+        Ok(u32::from_le_bytes(read_exact(pos, 4)?.try_into().unwrap()))
+    };
+    let read_i32 = |pos: &mut usize| -> Result<i32, ServeError> {
+        Ok(i32::from_le_bytes(read_exact(pos, 4)?.try_into().unwrap()))
+    };
+    let read_u64 = |pos: &mut usize| -> Result<u64, ServeError> {
+        Ok(u64::from_le_bytes(read_exact(pos, 8)?.try_into().unwrap()))
+    };
+    let read_i64 = |pos: &mut usize| -> Result<i64, ServeError> {
+        Ok(i64::from_le_bytes(read_exact(pos, 8)?.try_into().unwrap()))
+    };
+
+    let kv_page_count =
+        usize::try_from(read_u64(&mut pos)?).map_err(|_| ServeError::Io("kv_page_count exceeds usize".into()))?;
+    let prompt_len =
+        usize::try_from(read_u64(&mut pos)?).map_err(|_| ServeError::Io("prompt_len exceeds usize".into()))?;
+    let mrope_pos_delta = read_i32(&mut pos)?;
+    let flags = read_u32(&mut pos)?;
+    let has_pos3d = (flags & (1 << 0)) != 0;
+    let covers_full_sequence_state = (flags & (1 << 1)) != 0;
+
+    let hist_len = usize::try_from(read_u64(&mut pos)?)
+        .map_err(|_| ServeError::Io("token_history length exceeds usize".into()))?;
+    let mut token_history = Vec::with_capacity(hist_len.min(body.len() / 8));
+    for _ in 0..hist_len {
+        token_history.push(read_i64(&mut pos)?);
+    }
+
+    let positions_3d = if has_pos3d {
+        let p3_len = usize::try_from(read_u64(&mut pos)?)
+            .map_err(|_| ServeError::Io("positions_3d length exceeds usize".into()))?;
+        let mut p3 = Vec::with_capacity(p3_len.min(body.len() / 12));
+        for _ in 0..p3_len {
+            let t = read_i32(&mut pos)?;
+            let h = read_i32(&mut pos)?;
+            let w = read_i32(&mut pos)?;
+            p3.push([t, h, w]);
+        }
+        Some(p3)
+    } else {
+        None
+    };
+
+    let read_map = |pos: &mut usize| -> Result<BTreeMap<String, Vec<u8>>, ServeError> {
+        let count = read_u32(pos)? as usize;
+        let mut map = BTreeMap::new();
+        for _ in 0..count {
+            let nlen = read_u32(pos)? as usize;
+            let nbytes = read_exact(pos, nlen)?;
+            let name = std::str::from_utf8(nbytes)
+                .map_err(|e| ServeError::Io(format!("spill snapshot invalid utf8 key: {e}")))?
+                .to_string();
+            let dlen =
+                usize::try_from(read_u64(pos)?).map_err(|_| ServeError::Io("spill payload exceeds usize".into()))?;
+            let data = read_exact(pos, dlen)?.to_vec();
+            map.insert(name, data);
+        }
+        Ok(map)
+    };
+    let kv_pages = read_map(&mut pos)?;
+    let per_seq_slots = read_map(&mut pos)?;
+    let carry_buffers = read_map(&mut pos)?;
+    if pos != body.len() {
+        return Err(ServeError::Io(format!("spill snapshot has {} trailing unread bytes", body.len() - pos)));
+    }
+
+    let mut snap = DramSessionSnapshot {
+        kv_pages,
+        kv_page_count,
+        per_seq_slots,
+        carry_buffers,
+        token_history,
+        prompt_len,
+        positions_3d,
+        mrope_pos_delta,
+        covers_full_sequence_state,
+        bytes: 0,
+        last_used_seq: 0,
+        _budget_guard: None,
+    };
+    snap.bytes = snap.payload_bytes();
+    Ok(snap)
+}
+
+/// Lightweight host-RAM checkpoint of one slot's mutable recurrent states (`PerSeq`) and
+/// non-preserved `Carry` buffers tied to an unbroken live GPU `(slot_id, kv_generation)`
+/// (never duplicating multi-GiB `PagedTokens` KV pages).
 struct RecurrentCheckpoint {
+    slot_id: u32,
     kv_generation: u64,
     token_history: Vec<i64>,
-    /// `state_name -> (byte_offset, slot1_bytes)` copied via `copy_state_slice_d2h`.
-    per_seq_states: BTreeMap<String, (u64, Vec<u8>)>,
+    /// `state_name -> slot_bytes` copied via `copy_state_slice_d2h`.
+    per_seq_states: BTreeMap<String, Vec<u8>>,
     carry_buffers: BTreeMap<String, Vec<u8>>,
     bytes: u64,
     last_used_seq: u64,
@@ -125,12 +364,26 @@ struct RecurrentCheckpoint {
     _budget_guard: Option<RamBudgetGuard>,
 }
 
-struct SessionCursor {
+/// Per-session live execution cursor & physical GPU residency binding (supporting `B >= 1`
+/// concurrent slots without single-slot eviction).
+struct ActiveSlot {
+    /// 1-based physical GPU slot ID (`1..=max_resident_slots`).
+    slot_id: u32,
+    /// Ordered physical KV page IDs backing logical pages `0..page_table.len()`.
+    page_table: Vec<u32>,
+    /// `true` while this session physically owns its `slot_id` / `page_table` in VRAM.
+    resident: bool,
+    /// Number of prefix tokens currently physically valid in VRAM for this session.
+    resident_tokens: usize,
     token_history: Vec<i64>,
     /// Number of prompt tokens for the active turn (used to slice `generated_tokens` for penalties).
     prompt_len: usize,
-    /// Number of prefix tokens currently physically valid in GPU slot 1 for this session.
-    resident_tokens: usize,
+    /// Optional 3D mRoPE `[t, h, w]` positional coordinates supplied by `set_session_positions_3d`.
+    positions_3d: Option<Vec<[i32; 3]>>,
+    /// Position offset applied to 1D decode positions after a 3D mRoPE multimodal prefill.
+    mrope_pos_delta: i32,
+    /// Total visual token count produced by `encode_vision` for the active turn.
+    media_tokens: usize,
     pending_token: i64,
     pending_logprob: Option<TokenLogprob>,
     has_pending: bool,
@@ -138,44 +391,52 @@ struct SessionCursor {
     /// Per-request seed resolved once at turn start and shared across CPU `Rng` and device `Fill::Seed`.
     active_seed: u64,
     rng: Rng,
-    rng_seed: Option<i64>,
     stream_decoder: Option<StreamDecoder>,
     last_used_seq: u64,
 }
 
 struct CheckpointRestoreData {
     token_history: Vec<i64>,
-    per_seq_states: Vec<(String, u64, Vec<u8>)>,
+    per_seq_states: Vec<(String, Vec<u8>)>,
     carry_buffers: Vec<(String, Vec<u8>)>,
 }
 
 struct SnapshotRestoreData {
-    token_history: Vec<i64>,
+    kv_pages: Vec<(String, Vec<u8>)>,
+    kv_page_count: usize,
+    per_seq_slots: Vec<(String, Vec<u8>)>,
     carry_buffers: Vec<(String, Vec<u8>)>,
+    token_history: Vec<i64>,
+    prompt_len: usize,
+    positions_3d: Option<Vec<[i32; 3]>>,
+    mrope_pos_delta: i32,
 }
 
-/// Pure-CPU session residency, DRAM snapshot accounting, recurrent checkpoint rewind,
-/// byte-budgeted LRU eviction, and anonymous exact-prefix reuse ledger owned by [`CliServeBackend`].
+/// Pure-CPU multi-slot (`B >= 1`) session residency, per-session DRAM snapshot accounting,
+/// recurrent checkpoint rewind, byte-budgeted LRU eviction, and CoW prefix-reuse ledger owned
+/// by [`CliServeBackend`].
 struct SessionStore {
-    active_gpu_session: Option<String>,
-    kv_generation: u64,
-    /// Number of KV prefix positions physically intact in GPU slot 1 for `kv_generation`
-    /// (may remain `> 0` on recurrent models after truncation while `resident_tokens == 0`,
-    /// preserving earlier `RecurrentCheckpoint`s `<= kv_valid_tokens`).
-    kv_valid_tokens: usize,
-    dram_snapshots: BTreeMap<String, SessionSnapshot>,
+    active_slots: BTreeMap<String, ActiveSlot>,
+    /// 1-based physical `slot_id -> session_id` ownership map.
+    slot_owners: BTreeMap<u32, String>,
+    /// Per-slot KV generation counter (bumped when that slot is reset/evicted/invalidated).
+    slot_kv_generations: BTreeMap<u32, u64>,
+    /// Per-slot physically valid KV token count (preserved across recurrent tip truncation).
+    slot_kv_valid_tokens: BTreeMap<u32, usize>,
+    dram_snapshots: BTreeMap<String, DramSessionSnapshot>,
     dram_snapshot_bytes: u64,
+    nvme_spills: BTreeMap<String, SpilledSessionMeta>,
     checkpoints: Vec<RecurrentCheckpoint>,
     checkpoint_bytes: u64,
     dram_budget_bytes: u64,
     ram_budget: Option<Arc<RamBudgetLedger>>,
     has_device_sequence_states: bool,
     /// `true` when the manifest has only rewindable `PagedTokens` KV (no `PerSeq` recurrent states
-    /// and no non-preserved `Carry` buffers), permitting free longest-common-prefix KV truncation.
+    /// and no non-preserved `Carry` buffers), permitting free longest-common-prefix KV truncation
+    /// and Copy-on-Write prefix sharing across slots.
     is_pure_kv: bool,
     max_sessions: usize,
     lru_clock: u64,
-    sessions: BTreeMap<String, SessionCursor>,
     spill_files: SpillFileRegistry,
 }
 
@@ -187,11 +448,13 @@ impl SessionStore {
         is_pure_kv: bool,
     ) -> Self {
         Self {
-            active_gpu_session: None,
-            kv_generation: 0,
-            kv_valid_tokens: 0,
+            active_slots: BTreeMap::new(),
+            slot_owners: BTreeMap::new(),
+            slot_kv_generations: BTreeMap::new(),
+            slot_kv_valid_tokens: BTreeMap::new(),
             dram_snapshots: BTreeMap::new(),
             dram_snapshot_bytes: 0,
+            nvme_spills: BTreeMap::new(),
             checkpoints: Vec::new(),
             checkpoint_bytes: 0,
             dram_budget_bytes,
@@ -200,7 +463,6 @@ impl SessionStore {
             is_pure_kv,
             max_sessions: DEFAULT_MAX_TRACKED_SESSIONS,
             lru_clock: 0,
-            sessions: BTreeMap::new(),
             spill_files: SpillFileRegistry::default(),
         }
     }
@@ -210,15 +472,157 @@ impl SessionStore {
         self.lru_clock
     }
 
+    fn slot_generation(&self, slot_id: u32) -> u64 {
+        self.slot_kv_generations.get(&slot_id).copied().unwrap_or(0)
+    }
+
+    fn bump_slot_generation(&mut self, slot_id: u32) -> u64 {
+        let next = self.slot_generation(slot_id).wrapping_add(1);
+        self.slot_kv_generations.insert(slot_id, next);
+        self.slot_kv_valid_tokens.insert(slot_id, 0);
+        self.clear_checkpoints_for_slot(slot_id);
+        next
+    }
+
+    fn slot_valid_tokens(&self, slot_id: u32) -> usize {
+        self.slot_kv_valid_tokens.get(&slot_id).copied().unwrap_or(0)
+    }
+
+    fn set_slot_valid_tokens(&mut self, slot_id: u32, tokens: usize) {
+        self.slot_kv_valid_tokens.insert(slot_id, tokens);
+    }
+
+    fn session_slot_id(&self, session_id: &str) -> u32 {
+        self.active_slots.get(session_id).map(|s| s.slot_id).unwrap_or(1).max(1)
+    }
+
+    fn ensure_slot_entry(
+        &mut self,
+        session_id: &str,
+        default_seed: u64,
+        tokenizer: Option<&Arc<EdgeTokenizer>>,
+    ) -> &mut ActiveSlot {
+        let lru_seq = self.next_lru_seq();
+        let entry = self.active_slots.entry(session_id.to_string()).or_insert_with(|| ActiveSlot {
+            slot_id: 1,
+            page_table: Vec::new(),
+            resident: false,
+            resident_tokens: 0,
+            token_history: Vec::new(),
+            prompt_len: 0,
+            positions_3d: None,
+            mrope_pos_delta: 0,
+            media_tokens: 0,
+            pending_token: 0,
+            pending_logprob: None,
+            has_pending: false,
+            in_prefill: false,
+            active_seed: default_seed,
+            rng: Rng::new(default_seed),
+            stream_decoder: tokenizer.map(|t| StreamDecoder::new(Arc::clone(t))),
+            last_used_seq: lru_seq,
+        });
+        entry.last_used_seq = lru_seq;
+        entry
+    }
+
+    /// Binds a physical `(slot_id, page_table)` assigned by `kern-edge-pool` to `session_id`
+    /// without disturbing sibling resident sessions occupying other slots.
+    fn bind_session_physical(&mut self, session_id: &str, binding: &SessionPhysicalBinding) {
+        let lru_seq = self.next_lru_seq();
+        let target_slot = binding.slot_id.unwrap_or_else(|| self.session_slot_id(session_id)).max(1);
+
+        // If this session previously owned a different slot_id, detach that old slot mapping.
+        if let Some(prev_slot) = self.active_slots.get(session_id).map(|s| s.slot_id) {
+            if prev_slot != target_slot && self.slot_owners.get(&prev_slot).map(String::as_str) == Some(session_id) {
+                self.slot_owners.remove(&prev_slot);
+            }
+        }
+
+        // If another session previously occupied `target_slot`, mark only that displaced session non-resident.
+        if let Some(old_owner) = self.slot_owners.get(&target_slot).cloned() {
+            if old_owner != session_id {
+                if let Some(old_slot) = self.active_slots.get_mut(&old_owner) {
+                    old_slot.resident = false;
+                    old_slot.resident_tokens = 0;
+                    old_slot.has_pending = false;
+                    old_slot.pending_logprob = None;
+                }
+            }
+        }
+
+        let entry = self.active_slots.entry(session_id.to_string()).or_insert_with(|| ActiveSlot {
+            slot_id: target_slot,
+            page_table: Vec::new(),
+            resident: false,
+            resident_tokens: 0,
+            token_history: Vec::new(),
+            prompt_len: 0,
+            positions_3d: None,
+            mrope_pos_delta: 0,
+            media_tokens: 0,
+            pending_token: 0,
+            pending_logprob: None,
+            has_pending: false,
+            in_prefill: false,
+            active_seed: 42,
+            rng: Rng::new(42),
+            stream_decoder: None,
+            last_used_seq: lru_seq,
+        });
+        entry.slot_id = target_slot;
+        entry.page_table = binding.page_table.clone();
+        entry.last_used_seq = lru_seq;
+        self.slot_owners.insert(target_slot, session_id.to_string());
+    }
+
+    /// Updates all resident `ActiveSlot::page_table` entries after KV page compaction.
+    fn remap_kv_pages(&mut self, moves: &[(u32, u32)]) {
+        if moves.is_empty() {
+            return;
+        }
+        let map: BTreeMap<u32, u32> = moves.iter().copied().collect();
+        for slot in self.active_slots.values_mut() {
+            for pid in &mut slot.page_table {
+                if let Some(&new_pid) = map.get(pid) {
+                    *pid = new_pid;
+                }
+            }
+        }
+    }
+
+    /// Updates slot ownership, KV generation metadata, and checkpoints after `PerSeq` slot compaction.
+    fn remap_slot(&mut self, session_id: &str, old_slot: u32, new_slot: u32) {
+        if old_slot == new_slot {
+            return;
+        }
+        if self.slot_owners.get(&old_slot).map(String::as_str) == Some(session_id) {
+            self.slot_owners.remove(&old_slot);
+        }
+        self.slot_owners.insert(new_slot, session_id.to_string());
+        if let Some(slot) = self.active_slots.get_mut(session_id) {
+            slot.slot_id = new_slot;
+        }
+        let old_gen = self.slot_kv_generations.remove(&old_slot).unwrap_or(0);
+        let old_valid = self.slot_kv_valid_tokens.remove(&old_slot).unwrap_or(0);
+        self.slot_kv_generations.insert(new_slot, old_gen);
+        self.slot_kv_valid_tokens.insert(new_slot, old_valid);
+        for cp in &mut self.checkpoints {
+            if cp.slot_id == old_slot {
+                cp.slot_id = new_slot;
+            }
+        }
+    }
+
     fn clear_checkpoints(&mut self) {
         self.checkpoints.clear();
         self.checkpoint_bytes = 0;
     }
 
-    fn prune_checkpoints_after(&mut self, max_len: usize) {
+    fn clear_checkpoints_for_slot(&mut self, slot_id: u32) {
         let mut freed = 0u64;
         self.checkpoints.retain(|cp| {
-            let keep = cp.kv_generation == self.kv_generation && cp.token_history.len() <= max_len;
+            let keep = cp.slot_id != slot_id;
             if !keep {
                 freed = freed.saturating_add(cp.bytes);
             }
@@ -227,17 +631,95 @@ impl SessionStore {
         self.checkpoint_bytes = self.checkpoint_bytes.saturating_sub(freed);
     }
 
-    fn has_checkpoint_at(&self, token_len: usize) -> bool {
-        self.checkpoints.iter().any(|cp| cp.kv_generation == self.kv_generation && cp.token_history.len() == token_len)
+    fn prune_checkpoints_after(&mut self, slot_id: u32, max_len: usize) {
+        let kv_gen = self.slot_generation(slot_id);
+        let mut freed = 0u64;
+        self.checkpoints.retain(|cp| {
+            let keep = if cp.slot_id == slot_id {
+                cp.kv_generation == kv_gen && cp.token_history.len() <= max_len
+            } else {
+                true
+            };
+            if !keep {
+                freed = freed.saturating_add(cp.bytes);
+            }
+            keep
+        });
+        self.checkpoint_bytes = self.checkpoint_bytes.saturating_sub(freed);
     }
 
-    fn remove_snapshot(&mut self, session_id: &str) {
-        if let Some(old) = self.dram_snapshots.remove(session_id) {
-            self.dram_snapshot_bytes = self.dram_snapshot_bytes.saturating_sub(old.bytes);
+    fn has_checkpoint_at(&self, slot_id: u32, token_len: usize) -> bool {
+        let kv_gen = self.slot_generation(slot_id);
+        self.checkpoints
+            .iter()
+            .any(|cp| cp.slot_id == slot_id && cp.kv_generation == kv_gen && cp.token_history.len() == token_len)
+    }
+
+    fn remove_snapshot(&mut self, session_id: &str) -> Option<DramSessionSnapshot> {
+        let old = self.dram_snapshots.remove(session_id)?;
+        self.dram_snapshot_bytes = self.dram_snapshot_bytes.saturating_sub(old.bytes);
+        Some(old)
+    }
+
+    /// Records compact NVMe-spilled prefix/size metadata so `reusable_prefix_len` stays accurate
+    /// while the serialized snapshot lives on disk.
+    fn record_nvme_spill(&mut self, session_id: &str, snap: &DramSessionSnapshot, spill_path: PathBuf) {
+        if let Some(prev) = self.nvme_spills.insert(
+            session_id.to_string(),
+            SpilledSessionMeta {
+                token_history: snap.token_history.clone(),
+                kv_bytes: snap.kv_bytes(),
+                gdn_bytes: snap.gdn_bytes(),
+                spill_path: spill_path.clone(),
+                covers_full_sequence_state: snap.covers_full_sequence_state,
+            },
+        ) {
+            if prev.spill_path != spill_path {
+                self.spill_files.unregister(session_id, &prev.spill_path);
+                let _ = std::fs::remove_file(&prev.spill_path);
+            }
         }
     }
 
-    /// Evicts the least-recently-used DRAM snapshot (replacing lexicographical `keys().next()`).
+    fn remove_nvme_spill(&mut self, session_id: &str) -> Option<SpilledSessionMeta> {
+        self.nvme_spills.remove(session_id)
+    }
+
+    fn rollback_nvme_spill_if_path(&mut self, session_id: &str, spill_path: &Path) {
+        if self.nvme_spills.get(session_id).is_some_and(|m| m.spill_path == spill_path) {
+            self.nvme_spills.remove(session_id);
+        }
+    }
+
+    /// Unregisters `path`, removes and cross-checks tracked NVMe spill metadata (if present),
+    /// and admits the deserialized snapshot back into budgeted Host DRAM.
+    fn restore_nvme_spill_snapshot(
+        &mut self,
+        session_id: &str,
+        path: &Path,
+        snap: DramSessionSnapshot,
+    ) -> Result<(), ServeError> {
+        self.spill_files.unregister(session_id, path);
+        if let Some(meta) = self.nvme_spills.remove(session_id) {
+            if snap.kv_bytes() != meta.kv_bytes
+                || snap.gdn_bytes() != meta.gdn_bytes
+                || snap.token_history != meta.token_history
+            {
+                return Err(ServeError::Io(format!(
+                    "spill snapshot metadata mismatch for session `{session_id}` (path `{}`)",
+                    path.display()
+                )));
+            }
+        }
+        if !self.insert_dram_snapshot(session_id, snap) {
+            return Err(ServeError::Capacity(format!(
+                "restored spill snapshot for session `{session_id}` exceeds DRAM budget"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Evicts the least-recently-used DRAM snapshot.
     fn evict_lru_snapshot(&mut self) -> bool {
         let victim = self.dram_snapshots.iter().min_by_key(|(_, s)| s.last_used_seq).map(|(k, _)| k.clone());
         if let Some(vid) = victim {
@@ -262,38 +744,59 @@ impl SessionStore {
         }
     }
 
-    /// Releases backend cursor, snapshot, and tracked spill files for `session_id`.
+    /// Releases backend cursor, snapshot, slot ownership, and tracked spill files for `session_id`
+    /// without disturbing sibling resident sessions.
     fn release_session(&mut self, session_id: &str) {
         self.remove_snapshot(session_id);
-        self.spill_files.unlink_session(session_id);
-        if self.active_gpu_session.as_deref() == Some(session_id) {
-            self.active_gpu_session = None;
-            self.kv_valid_tokens = 0;
-            self.kv_generation = self.kv_generation.wrapping_add(1);
-            self.clear_checkpoints();
+        if let Some(meta) = self.remove_nvme_spill(session_id) {
+            let _ = std::fs::remove_file(&meta.spill_path);
         }
-        self.sessions.remove(session_id);
+        self.spill_files.unlink_session(session_id);
+        if let Some(removed) = self.active_slots.remove(session_id) {
+            if self.slot_owners.get(&removed.slot_id).map(String::as_str) == Some(session_id) {
+                self.slot_owners.remove(&removed.slot_id);
+                self.bump_slot_generation(removed.slot_id);
+            }
+        }
     }
 
-    /// Bounds `sessions.len()` to `max_sessions` via LRU eviction (never evicting the live GPU slot).
+    /// Marks `session_id` non-resident in VRAM (e.g. after demote to DRAM) while keeping its
+    /// `DramSessionSnapshot` and cursor metadata intact and leaving all sibling slots untouched.
+    fn detach_session_from_vram(&mut self, session_id: &str) {
+        if let Some(slot) = self.active_slots.get_mut(session_id) {
+            let sid_slot = slot.slot_id;
+            slot.resident = false;
+            slot.resident_tokens = 0;
+            slot.page_table.clear();
+            if self.slot_owners.get(&sid_slot).map(String::as_str) == Some(session_id) {
+                self.slot_owners.remove(&sid_slot);
+                self.bump_slot_generation(sid_slot);
+            }
+        }
+    }
+
+    /// Bounds `active_slots.len()` to `max_sessions` via LRU eviction (never evicting any
+    /// currently resident GPU slot or in-prefill session).
     fn enforce_session_cap(&mut self) {
         if self.max_sessions == 0 {
             return;
         }
-        while self.sessions.len() > self.max_sessions {
-            let active = self.active_gpu_session.as_deref();
+        while self.active_slots.len() > self.max_sessions {
             let victim = self
-                .sessions
+                .active_slots
                 .iter()
-                .filter(|(k, c)| Some(k.as_str()) != active && !c.in_prefill)
+                .filter(|(_, c)| !c.resident && !c.in_prefill)
                 .min_by_key(|(_, c)| c.last_used_seq)
                 .map(|(k, _)| k.clone());
             let Some(vid) = victim else {
                 break;
             };
             self.remove_snapshot(&vid);
+            if let Some(meta) = self.remove_nvme_spill(&vid) {
+                let _ = std::fs::remove_file(&meta.spill_path);
+            }
             self.spill_files.unlink_session(&vid);
-            self.sessions.remove(&vid);
+            self.active_slots.remove(&vid);
         }
     }
 
@@ -355,13 +858,13 @@ impl SessionStore {
         self.evict_lru_snapshot()
     }
 
-    /// Stores a lightweight slot-1 recurrent checkpoint (`PerSeq` + non-preserved `Carry`) for the
-    /// current unbroken GPU `kv_generation`, using byte-budgeted LRU retention (no hardcoded
-    /// `MAX_RECURRENT_CHECKPOINTS = 4` FIFO cliff).
+    /// Stores a lightweight per-slot recurrent checkpoint (`PerSeq` + non-preserved `Carry`) for
+    /// `slot_id`'s unbroken GPU `kv_generation`, using byte-budgeted LRU retention.
     fn store_checkpoint(
         &mut self,
+        slot_id: u32,
         token_history: Vec<i64>,
-        per_seq_states: BTreeMap<String, (u64, Vec<u8>)>,
+        per_seq_states: BTreeMap<String, Vec<u8>>,
         carry_buffers: BTreeMap<String, Vec<u8>>,
         bytes: u64,
         is_anchor: bool,
@@ -369,11 +872,12 @@ impl SessionStore {
         if token_history.is_empty() || (per_seq_states.is_empty() && carry_buffers.is_empty()) {
             return false;
         }
+        let kv_gen = self.slot_generation(slot_id);
         let target_len = token_history.len();
         if let Some(pos) = self
             .checkpoints
             .iter()
-            .position(|cp| cp.kv_generation == self.kv_generation && cp.token_history.len() == target_len)
+            .position(|cp| cp.slot_id == slot_id && cp.kv_generation == kv_gen && cp.token_history.len() == target_len)
         {
             let old = self.checkpoints.remove(pos);
             self.checkpoint_bytes = self.checkpoint_bytes.saturating_sub(old.bytes);
@@ -394,7 +898,8 @@ impl SessionStore {
         let lru_seq = self.next_lru_seq();
         self.checkpoint_bytes = self.checkpoint_bytes.saturating_add(bytes);
         self.checkpoints.push(RecurrentCheckpoint {
-            kv_generation: self.kv_generation,
+            slot_id,
+            kv_generation: kv_gen,
             token_history,
             per_seq_states,
             carry_buffers,
@@ -406,77 +911,29 @@ impl SessionStore {
         true
     }
 
-    fn active_slot_tokens(&self) -> Option<(&str, &[i64])> {
-        let active_sid = self.active_gpu_session.as_deref()?;
-        let cur = self.sessions.get(active_sid)?;
-        let r = cur.resident_tokens.min(cur.token_history.len());
-        (r > 0).then_some((active_sid, &cur.token_history[..r]))
-    }
-
-    /// Transfers GPU slot-1 ownership to `new_session_id` with zero full-history cloning when
-    /// adopting or truncating in place.
-    fn adopt_active_slot_len(&mut self, new_session_id: &str, adopted_len: usize) {
-        let lru_seq = self.next_lru_seq();
-        let old_sid = self.active_gpu_session.clone();
-        if let Some(ref osid) = old_sid {
-            if osid == new_session_id {
-                if let Some(cur) = self.sessions.get_mut(new_session_id) {
-                    cur.token_history.truncate(adopted_len);
-                    cur.resident_tokens = cur.token_history.len();
-                    cur.last_used_seq = lru_seq;
-                }
-            } else {
-                // Transfer ownership of the `Vec<i64>` from the outgoing anonymous slot holder
-                // without reallocating or copying 1M tokens.
-                let mut transferred = if let Some(old_cur) = self.sessions.get_mut(osid) {
-                    old_cur.resident_tokens = 0;
-                    old_cur.has_pending = false;
-                    old_cur.pending_logprob = None;
-                    std::mem::take(&mut old_cur.token_history)
-                } else {
-                    Vec::new()
-                };
-                transferred.truncate(adopted_len);
-                if let Some(cur) = self.sessions.get_mut(new_session_id) {
-                    cur.token_history = transferred;
-                    cur.resident_tokens = cur.token_history.len();
-                    cur.last_used_seq = lru_seq;
-                }
-            }
+    /// Inserts a complete per-session [`DramSessionSnapshot`] into budgeted Host DRAM with LRU eviction.
+    fn insert_dram_snapshot(&mut self, session_id: &str, mut snap: DramSessionSnapshot) -> bool {
+        self.remove_snapshot(session_id);
+        if let Some(stale_spill) = self.remove_nvme_spill(session_id) {
+            self.spill_files.unregister(session_id, &stale_spill.spill_path);
+            let _ = std::fs::remove_file(&stale_spill.spill_path);
         }
-        self.active_gpu_session = Some(new_session_id.to_string());
-        self.kv_valid_tokens = adopted_len;
-        self.prune_checkpoints_after(adopted_len);
-    }
-
-    /// Looks up a matching checkpoint whose token sequence equals `expected_prefix` (`&[u32]`),
-    /// touching its LRU timestamp and returning cloned state/carry slices for H2D restore.
-    fn find_checkpoint_for_rewind_u32(&mut self, expected_prefix: &[u32]) -> Option<CheckpointRestoreData> {
-        if expected_prefix.is_empty() || self.kv_valid_tokens < expected_prefix.len() {
-            return None;
-        }
-        let kv_gen = self.kv_generation;
-        let idx = self
-            .checkpoints
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(_, c)| c.kv_generation == kv_gen && eq_i64_u32(&c.token_history, expected_prefix))
-            .map(|(i, _)| i)?;
+        let needed = snap.payload_bytes();
+        let Some(budget_guard) = self.reserve_dram_for_allocation(needed, true) else {
+            return false;
+        };
         let lru_seq = self.next_lru_seq();
-        let cp = &mut self.checkpoints[idx];
-        cp.last_used_seq = lru_seq;
-        Some(CheckpointRestoreData {
-            token_history: cp.token_history.clone(),
-            per_seq_states: cp.per_seq_states.iter().map(|(k, (off, v))| (k.clone(), *off, v.clone())).collect(),
-            carry_buffers: cp.carry_buffers.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-        })
+        snap.bytes = needed;
+        snap.last_used_seq = lru_seq;
+        snap._budget_guard = budget_guard;
+        self.dram_snapshot_bytes = self.dram_snapshot_bytes.saturating_add(needed);
+        self.dram_snapshots.insert(session_id.to_string(), snap);
+        true
     }
 
-    /// Snapshots `session_id` into Host DRAM ONLY for carry-only manifests without uncopyable
-    /// device-resident sequence states (never takes dead `covers_full_sequence_state == false`
-    /// carry snapshots). Uses true LRU eviction.
-    fn store_active_snapshot<F>(
+    /// Snapshots `session_id`'s carry buffers into Host DRAM ONLY for carry-only manifests without
+    /// device sequence states.
+    fn store_carry_only_snapshot<F>(
         &mut self,
         session_id: &str,
         needed_bytes: u64,
@@ -486,10 +943,10 @@ impl SessionStore {
         F: FnOnce() -> Result<BTreeMap<String, Vec<u8>>, ServeError>,
     {
         if self.has_device_sequence_states {
-            // Never waste DRAM/D2H taking unreadable carry-only snapshots on device-state models.
             return Ok(false);
         }
-        if self.active_gpu_session.as_deref() != Some(session_id) {
+        let is_resident = self.active_slots.get(session_id).is_some_and(|s| s.resident);
+        if !is_resident {
             return Ok(false);
         }
         self.remove_snapshot(session_id);
@@ -498,20 +955,34 @@ impl SessionStore {
             return Ok(false);
         };
 
-        let token_history = self
-            .sessions
+        let (token_history, prompt_len, positions_3d, mrope_pos_delta) = self
+            .active_slots
             .get(session_id)
-            .map(|cur| cur.token_history[..cur.resident_tokens.min(cur.token_history.len())].to_vec())
-            .unwrap_or_default();
+            .map(|cur| {
+                let len = cur.resident_tokens.min(cur.token_history.len());
+                (
+                    cur.token_history[..len].to_vec(),
+                    cur.prompt_len.min(len),
+                    cur.positions_3d.clone(),
+                    cur.mrope_pos_delta,
+                )
+            })
+            .unwrap_or_else(|| (Vec::new(), 0, None, 0));
         let carry_buffers = read_buffers()?;
         let lru_seq = self.next_lru_seq();
 
         self.dram_snapshot_bytes = self.dram_snapshot_bytes.saturating_add(needed_bytes);
         self.dram_snapshots.insert(
             session_id.to_string(),
-            SessionSnapshot {
+            DramSessionSnapshot {
+                kv_pages: BTreeMap::new(),
+                kv_page_count: 0,
+                per_seq_slots: BTreeMap::new(),
                 carry_buffers,
                 token_history,
+                prompt_len,
+                positions_3d,
+                mrope_pos_delta,
                 covers_full_sequence_state: true,
                 bytes: needed_bytes,
                 last_used_seq: lru_seq,
@@ -521,126 +992,349 @@ impl SessionStore {
         Ok(true)
     }
 
-    /// Evicts whichever session currently occupies GPU slot 1 (snapshotting carry-only manifests
-    /// when applicable) and bumps `kv_generation`.
-    fn evict_active<F>(&mut self, needed_bytes: u64, read_buffers: F) -> Result<Option<String>, ServeError>
+    /// Returns `(session_id, resident_tokens_slice)` currently owning physical `slot_id`, if valid.
+    fn slot_resident_tokens(&self, slot_id: u32) -> Option<(&str, &[i64])> {
+        let sid = self.slot_owners.get(&slot_id)?;
+        let cur = self.active_slots.get(sid)?;
+        if !cur.resident {
+            return None;
+        }
+        let r = cur.resident_tokens.min(cur.token_history.len());
+        (r > 0).then_some((sid.as_str(), &cur.token_history[..r]))
+    }
+
+    /// Finds any live resident sibling slot whose resident history matches `expected_prefix`
+    /// (for pure-KV CoW prefix sharing or recurrent slot-to-slot prefix cloning).
+    fn find_resident_donor_for_prefix(
+        &self,
+        target_session: &str,
+        expected_prefix: &[u32],
+    ) -> Option<(u32, String, bool)> {
+        if expected_prefix.is_empty() {
+            return None;
+        }
+        for (sid, slot) in &self.active_slots {
+            if !slot.resident || sid == target_session {
+                continue;
+            }
+            let r = slot.resident_tokens.min(slot.token_history.len());
+            if r == 0 {
+                continue;
+            }
+            let resident = &slot.token_history[..r];
+            if eq_i64_u32(resident, expected_prefix) {
+                return Some((slot.slot_id, sid.clone(), true));
+            }
+            if self.is_pure_kv && starts_with_i64_u32(resident, expected_prefix) {
+                return Some((slot.slot_id, sid.clone(), false));
+            }
+        }
+        None
+    }
+
+    /// Transfers ownership of physical `slot_id` to `new_session_id` at `adopted_len` with zero
+    /// full-history cloning when adopting or truncating in place.
+    fn adopt_slot_len(&mut self, slot_id: u32, new_session_id: &str, adopted_len: usize) {
+        let lru_seq = self.next_lru_seq();
+        let old_sid = self.slot_owners.get(&slot_id).cloned();
+        if let Some(ref osid) = old_sid {
+            if osid == new_session_id {
+                if let Some(cur) = self.active_slots.get_mut(new_session_id) {
+                    cur.token_history.truncate(adopted_len);
+                    cur.resident = true;
+                    cur.resident_tokens = cur.token_history.len();
+                    cur.last_used_seq = lru_seq;
+                }
+            } else {
+                let mut transferred = if let Some(old_cur) = self.active_slots.get_mut(osid) {
+                    old_cur.resident = false;
+                    old_cur.resident_tokens = 0;
+                    old_cur.has_pending = false;
+                    old_cur.pending_logprob = None;
+                    std::mem::take(&mut old_cur.token_history)
+                } else {
+                    Vec::new()
+                };
+                transferred.truncate(adopted_len);
+                if let Some(cur) = self.active_slots.get_mut(new_session_id) {
+                    cur.slot_id = slot_id;
+                    cur.token_history = transferred;
+                    cur.resident = true;
+                    cur.resident_tokens = cur.token_history.len();
+                    cur.last_used_seq = lru_seq;
+                }
+            }
+        }
+        self.slot_owners.insert(slot_id, new_session_id.to_string());
+        self.set_slot_valid_tokens(slot_id, adopted_len);
+        self.prune_checkpoints_after(slot_id, adopted_len);
+    }
+
+    /// Looks up a matching checkpoint whose token sequence equals `expected_prefix` on `slot_id`
+    /// (or any live slot with unbroken KV pages), touching its LRU timestamp.
+    fn find_checkpoint_for_rewind_u32(
+        &mut self,
+        preferred_slot: u32,
+        expected_prefix: &[u32],
+    ) -> Option<CheckpointRestoreData> {
+        if expected_prefix.is_empty() {
+            return None;
+        }
+        let pref_gen = self.slot_generation(preferred_slot);
+        let pref_valid = self.slot_valid_tokens(preferred_slot);
+        let idx = if pref_valid >= expected_prefix.len() {
+            self.checkpoints
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, c)| {
+                    c.slot_id == preferred_slot
+                        && c.kv_generation == pref_gen
+                        && eq_i64_u32(&c.token_history, expected_prefix)
+                })
+                .map(|(i, _)| i)
+        } else {
+            None
+        }
+        .or_else(|| {
+            // In multi-slot mode, a checkpoint captured on another slot whose KV pages were shared
+            // via CoW is also valid if its generation is still live.
+            self.checkpoints
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, c)| {
+                    self.slot_generation(c.slot_id) == c.kv_generation
+                        && self.slot_valid_tokens(c.slot_id) >= expected_prefix.len()
+                        && eq_i64_u32(&c.token_history, expected_prefix)
+                })
+                .map(|(i, _)| i)
+        })?;
+        let lru_seq = self.next_lru_seq();
+        let cp = &mut self.checkpoints[idx];
+        cp.last_used_seq = lru_seq;
+        Some(CheckpointRestoreData {
+            token_history: cp.token_history.clone(),
+            per_seq_states: cp.per_seq_states.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            carry_buffers: cp.carry_buffers.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        })
+    }
+
+    /// Evicts whichever session currently occupies `slot_id` (snapshotting carry-only manifests
+    /// when applicable) and bumps ONLY `slot_id`'s `kv_generation`.
+    fn evict_slot<F>(&mut self, slot_id: u32, needed_bytes: u64, read_buffers: F) -> Result<Option<String>, ServeError>
     where
         F: FnOnce() -> Result<BTreeMap<String, Vec<u8>>, ServeError>,
     {
-        let Some(outgoing) = self.active_gpu_session.clone() else {
-            self.kv_valid_tokens = 0;
-            self.kv_generation = self.kv_generation.wrapping_add(1);
-            self.clear_checkpoints();
+        let Some(outgoing) = self.slot_owners.remove(&slot_id) else {
+            self.bump_slot_generation(slot_id);
             return Ok(None);
         };
         if !self.has_device_sequence_states {
-            let _ = self.store_active_snapshot(&outgoing, needed_bytes, read_buffers)?;
+            let _ = self.store_carry_only_snapshot(&outgoing, needed_bytes, read_buffers)?;
         }
-        if let Some(cur) = self.sessions.get_mut(&outgoing) {
+        if let Some(cur) = self.active_slots.get_mut(&outgoing) {
+            cur.resident = false;
             cur.resident_tokens = 0;
         }
-        self.active_gpu_session = None;
-        self.kv_valid_tokens = 0;
-        self.kv_generation = self.kv_generation.wrapping_add(1);
-        self.clear_checkpoints();
+        self.bump_slot_generation(slot_id);
         Ok(Some(outgoing))
     }
 
-    /// Invalidates live GPU slot-1 residency (e.g. after sequence-scoped VMM shrink or exec error).
-    fn invalidate_active_residency(&mut self) {
-        if let Some(active_sid) = self.active_gpu_session.take() {
-            if let Some(cur) = self.sessions.get_mut(&active_sid) {
+    /// Invalidates ONLY physical `slot_id` residency without touching sibling slots.
+    fn invalidate_slot(&mut self, slot_id: u32) {
+        if let Some(active_sid) = self.slot_owners.remove(&slot_id) {
+            if let Some(cur) = self.active_slots.get_mut(&active_sid) {
+                cur.resident = false;
                 cur.resident_tokens = 0;
             }
         }
-        self.kv_valid_tokens = 0;
-        self.kv_generation = self.kv_generation.wrapping_add(1);
+        self.bump_slot_generation(slot_id);
+    }
+
+    /// Invalidates all live GPU slot residencies (used on single-slot unpaged shrink or global reset).
+    fn invalidate_all_residency(&mut self) {
+        let slots: Vec<u32> = self.slot_owners.keys().copied().collect();
+        for sid_slot in slots {
+            self.invalidate_slot(sid_slot);
+        }
+        for cur in self.active_slots.values_mut() {
+            cur.resident = false;
+            cur.resident_tokens = 0;
+        }
         self.clear_checkpoints();
     }
 
+    /// Selectively invalidates ONLY sessions whose physical KV pages exceed `surviving_pages`
+    /// (preserving all sessions cleanly compacted into `0..surviving_pages`).
+    fn invalidate_kv_pages_above(&mut self, surviving_pages: u32) {
+        let doomed: Vec<(String, u32)> = self
+            .active_slots
+            .iter()
+            .filter(|(_, s)| {
+                s.resident && (s.page_table.is_empty() || s.page_table.iter().any(|&pid| pid >= surviving_pages))
+            })
+            .map(|(k, s)| (k.clone(), s.slot_id))
+            .collect();
+        for (sid, slot_id) in doomed {
+            if let Some(s) = self.active_slots.get_mut(&sid) {
+                s.resident = false;
+                s.resident_tokens = 0;
+            }
+            if self.slot_owners.get(&slot_id).map(String::as_str) == Some(sid.as_str()) {
+                self.slot_owners.remove(&slot_id);
+            }
+            self.bump_slot_generation(slot_id);
+        }
+    }
+
+    /// Selectively invalidates ONLY sessions whose `slot_id >= surviving_slots` (preserving
+    /// all sessions cleanly compacted into `1..surviving_slots`).
+    fn invalidate_slots_at_or_above(&mut self, surviving_slots: u64) {
+        let doomed: Vec<(String, u32)> = self
+            .active_slots
+            .iter()
+            .filter(|(_, s)| s.resident && u64::from(s.slot_id) >= surviving_slots)
+            .map(|(k, s)| (k.clone(), s.slot_id))
+            .collect();
+        for (sid, slot_id) in doomed {
+            if let Some(s) = self.active_slots.get_mut(&sid) {
+                s.resident = false;
+                s.resident_tokens = 0;
+            }
+            if self.slot_owners.get(&slot_id).map(String::as_str) == Some(sid.as_str()) {
+                self.slot_owners.remove(&slot_id);
+            }
+            self.bump_slot_generation(slot_id);
+        }
+    }
+
     /// Reconciles `token_history` and GPU residency after speculative burst truncation by
-    /// `discarded_tokens = total_emitted - consumed`:
-    /// - Truncates `cur.token_history` by exact `discarded_tokens` (never wiping the prompt!).
-    /// - On `is_pure_kv` models: preserves live GPU KV residency at `cur.token_history.len()`
-    ///   without calling `invalidate_active_residency()`.
-    /// - On recurrent models: marks live tip non-resident (`resident_tokens = 0`) while keeping
-    ///   `kv_valid_tokens` and retaining earlier `RecurrentCheckpoint`s `<= cur.token_history.len()`.
+    /// `discarded_tokens = total_emitted - consumed`.
     fn on_generation_truncated(&mut self, session_id: &str, discarded_tokens: usize) {
         let mut new_len = 0usize;
-        if let Some(cur) = self.sessions.get_mut(session_id) {
+        let mut slot_info: Option<(u32, bool)> = None;
+        if let Some(cur) = self.active_slots.get_mut(session_id) {
             let keep = cur.token_history.len().saturating_sub(discarded_tokens);
             cur.token_history.truncate(keep);
             cur.has_pending = false;
             cur.pending_logprob = None;
             new_len = cur.token_history.len();
-            if self.is_pure_kv && self.active_gpu_session.as_deref() == Some(session_id) {
+            let is_owner = cur.resident && self.slot_owners.get(&cur.slot_id).map(String::as_str) == Some(session_id);
+            slot_info = Some((cur.slot_id, is_owner));
+            if self.is_pure_kv && is_owner {
                 cur.resident_tokens = new_len;
             } else if !self.is_pure_kv {
                 cur.resident_tokens = 0;
             }
         }
-        if self.active_gpu_session.as_deref() == Some(session_id) {
+        if let Some((slot_id, true)) = slot_info {
             if self.is_pure_kv {
-                self.kv_valid_tokens = new_len;
+                self.set_slot_valid_tokens(slot_id, new_len);
             } else {
-                self.kv_valid_tokens = self.kv_valid_tokens.min(new_len);
-                self.prune_checkpoints_after(new_len);
+                let clamped = self.slot_valid_tokens(slot_id).min(new_len);
+                self.set_slot_valid_tokens(slot_id, clamped);
+                self.prune_checkpoints_after(slot_id, new_len);
             }
         }
     }
 
-    /// Returns restorable token history and carry buffers ONLY when a complete physical DRAM
-    /// snapshot (`covers_full_sequence_state == true`) matches `session_id` (or anonymously when
-    /// `expected_prefix` is given) with exact token-sequence equality.
+    /// Returns restorable DRAM snapshot payload when a complete physical DRAM snapshot
+    /// (`covers_full_sequence_state == true`) matches `session_id` (and anonymously for carry-only
+    /// manifests without device states).
     fn prepare_restore_snapshot_u32(
         &mut self,
         session_id: &str,
         expected_prefix: Option<&[u32]>,
+        remove_on_hit: bool,
     ) -> Option<SnapshotRestoreData> {
-        let matched_key = if let Some(snap) = self.dram_snapshots.get(session_id) {
-            if snap.covers_full_sequence_state && expected_prefix.is_none_or(|exp| eq_i64_u32(&snap.token_history, exp))
-            {
-                Some(session_id.to_string())
-            } else {
-                None
+        let matches_snap = |snap: &DramSessionSnapshot| -> bool {
+            if !snap.covers_full_sequence_state {
+                return false;
             }
+            match expected_prefix {
+                None => true,
+                Some(exp) => {
+                    eq_i64_u32(&snap.token_history, exp)
+                        || (self.is_pure_kv && starts_with_i64_u32(&snap.token_history, exp))
+                }
+            }
+        };
+
+        let matched_key = if self.dram_snapshots.get(session_id).is_some_and(matches_snap) {
+            Some(session_id.to_string())
+        } else if !self.has_device_sequence_states {
+            let _ = expected_prefix?;
+            self.dram_snapshots.iter().find(|(_, snap)| matches_snap(snap)).map(|(k, _)| k.clone())
         } else {
             None
+        }?;
+
+        if remove_on_hit {
+            let snap = self.remove_snapshot(&matched_key)?;
+            return Some(SnapshotRestoreData {
+                kv_pages: snap.kv_pages.into_iter().collect(),
+                kv_page_count: snap.kv_page_count,
+                per_seq_slots: snap.per_seq_slots.into_iter().collect(),
+                carry_buffers: snap.carry_buffers.into_iter().collect(),
+                token_history: snap.token_history,
+                prompt_len: snap.prompt_len,
+                positions_3d: snap.positions_3d,
+                mrope_pos_delta: snap.mrope_pos_delta,
+            });
         }
-        .or_else(|| {
-            let exp = expected_prefix?;
-            self.dram_snapshots
-                .iter()
-                .find(|(_, snap)| snap.covers_full_sequence_state && eq_i64_u32(&snap.token_history, exp))
-                .map(|(k, _)| k.clone())
-        })?;
 
         let lru_seq = self.next_lru_seq();
         let snap = self.dram_snapshots.get_mut(&matched_key)?;
         snap.last_used_seq = lru_seq;
-        let carry_buffers = snap.carry_buffers.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        Some(SnapshotRestoreData { token_history: snap.token_history.clone(), carry_buffers })
+        Some(SnapshotRestoreData {
+            kv_pages: snap.kv_pages.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            kv_page_count: snap.kv_page_count,
+            per_seq_slots: snap.per_seq_slots.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            carry_buffers: snap.carry_buffers.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            token_history: snap.token_history.clone(),
+            prompt_len: snap.prompt_len,
+            positions_3d: snap.positions_3d.clone(),
+            mrope_pos_delta: snap.mrope_pos_delta,
+        })
     }
 
-    /// Records that `session_id`'s snapshot was restored into GPU slot 1 at `restored_len`.
-    fn mark_restored(&mut self, session_id: &str, restored_tokens: Vec<i64>) {
+    /// Records that `session_id`'s snapshot was restored into GPU `slot_id` / `page_table`.
+    #[allow(clippy::too_many_arguments)]
+    fn mark_restored(
+        &mut self,
+        session_id: &str,
+        slot_id: u32,
+        page_table: Vec<u32>,
+        restored_tokens: Vec<i64>,
+        prompt_len: usize,
+        positions_3d: Option<Vec<[i32; 3]>>,
+        mrope_pos_delta: i32,
+    ) {
         let restored_len = restored_tokens.len();
         let lru_seq = self.next_lru_seq();
-        self.active_gpu_session = Some(session_id.to_string());
-        self.kv_valid_tokens = restored_len;
-        if let Some(cur) = self.sessions.get_mut(session_id) {
-            cur.token_history = restored_tokens;
-            cur.resident_tokens = restored_len;
-            cur.last_used_seq = lru_seq;
+        self.slot_owners.insert(slot_id, session_id.to_string());
+        self.set_slot_valid_tokens(slot_id, restored_len);
+        let cur = self.ensure_slot_entry(session_id, 42, None);
+        cur.slot_id = slot_id;
+        if !page_table.is_empty() {
+            cur.page_table = page_table;
         }
+        cur.token_history = restored_tokens;
+        cur.prompt_len = prompt_len.min(restored_len);
+        cur.positions_3d = positions_3d;
+        cur.mrope_pos_delta = mrope_pos_delta;
+        cur.resident = true;
+        cur.resident_tokens = restored_len;
+        cur.last_used_seq = lru_seq;
     }
 
     /// Exact reusable prefix length for `session_id` against `prefix_tokens`, supporting:
-    /// 1. Anonymous live GPU slot-1 adoption when `slot_tokens` is an exact prefix of `prefix_tokens`,
-    /// 2. Free longest-common-prefix KV rewind on pure-KV (`is_pure_kv`) models,
-    /// 3. Live GPU slot-1 rewind to any matching [`RecurrentCheckpoint`] in `kv_generation`
-    ///    (`<= kv_valid_tokens`, even after recurrent tip truncation),
-    /// 4. Complete DRAM snapshots (carry-only manifests without device sequence states).
+    /// 1. Live GPU residency across all active slots (own slot + pure-KV CoW LCP sharing +
+    ///    exact recurrent prefix adoption/cloning),
+    /// 2. Live GPU KV-backed [`RecurrentCheckpoint`] rewind on any unbroken slot generation,
+    /// 3. Per-session restorable [`DramSessionSnapshot`] (`supports_device_state_demote` or carry-only),
+    /// 4. Per-session restorable NVMe-spilled session metadata (`nvme_spills`).
     fn reusable_prefix_len(&self, session_id: &str, prefix_tokens: &[u32]) -> usize {
         if prefix_tokens.is_empty() {
             return 0;
@@ -656,45 +1350,254 @@ impl SessionStore {
                 0
             }
         };
+        let matches_lcp = |stored: &[i64]| -> usize {
+            stored.iter().zip(prefix_tokens.iter()).take_while(|&(&h, &t)| h == i64::from(t)).count()
+        };
 
-        // 1. Live GPU slot-1 residency (exact tail match or pure-KV LCP rewind).
         let mut best = 0usize;
-        if let Some((_, slot_toks)) = self.active_slot_tokens() {
-            best = if self.is_pure_kv {
-                slot_toks.iter().zip(prefix_tokens.iter()).take_while(|&(&h, &t)| h == i64::from(t)).count()
-            } else {
-                matches_exact(slot_toks)
-            };
+
+        // 1. Live GPU residency across active slots.
+        for slot in self.active_slots.values() {
+            if !slot.resident {
+                continue;
+            }
+            let r = slot.resident_tokens.min(slot.token_history.len());
+            if r == 0 {
+                continue;
+            }
+            let resident = &slot.token_history[..r];
+            let m = if self.is_pure_kv { matches_lcp(resident) } else { matches_exact(resident) };
+            best = best.max(m);
         }
-        // 2. Live GPU KV-backed `RecurrentCheckpoint` rewind (valid for any `cp <= kv_valid_tokens`).
-        if self.kv_valid_tokens > 0 {
-            for cp in &self.checkpoints {
-                if cp.kv_generation == self.kv_generation && cp.token_history.len() <= self.kv_valid_tokens {
-                    best = best.max(matches_exact(&cp.token_history));
-                }
+
+        // 2. Live GPU KV-backed `RecurrentCheckpoint` rewind.
+        for cp in &self.checkpoints {
+            if self.slot_generation(cp.slot_id) == cp.kv_generation
+                && cp.token_history.len() <= self.slot_valid_tokens(cp.slot_id)
+            {
+                best = best.max(matches_exact(&cp.token_history));
             }
         }
         if best > 0 {
             return best;
         }
 
-        // 3. Complete restorable DRAM snapshot (carry-only manifests only).
+        // 3. Complete restorable DRAM snapshot.
         if let Some(snap) = self.dram_snapshots.get(session_id) {
             if snap.covers_full_sequence_state {
-                let m = matches_exact(&snap.token_history);
+                let m =
+                    if self.is_pure_kv { matches_lcp(&snap.token_history) } else { matches_exact(&snap.token_history) };
                 if m > 0 {
                     return m;
                 }
             }
         }
-        let mut best_snap = 0usize;
-        for snap in self.dram_snapshots.values() {
-            if snap.covers_full_sequence_state {
-                best_snap = best_snap.max(matches_exact(&snap.token_history));
+
+        // 4. Complete restorable NVMe-spilled session metadata.
+        if let Some(spilled) = self.nvme_spills.get(session_id) {
+            if spilled.covers_full_sequence_state {
+                let m = if self.is_pure_kv {
+                    matches_lcp(&spilled.token_history)
+                } else {
+                    matches_exact(&spilled.token_history)
+                };
+                if m > 0 {
+                    return m;
+                }
             }
         }
-        best_snap
+
+        if !self.has_device_sequence_states {
+            let mut best_snap = 0usize;
+            for snap in self.dram_snapshots.values() {
+                if snap.covers_full_sequence_state {
+                    best_snap = best_snap.max(matches_exact(&snap.token_history));
+                }
+            }
+            return best_snap;
+        }
+        0
     }
+}
+
+impl Drop for SessionStore {
+    fn drop(&mut self) {
+        for meta in self.nvme_spills.values() {
+            let _ = std::fs::remove_file(&meta.spill_path);
+        }
+        self.nvme_spills.clear();
+    }
+}
+
+/// Parses image dimensions `(width, height)` from raw PNG or JPEG bytes in pure safe Rust.
+fn parse_image_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    // PNG: 8-byte signature + IHDR chunk (width @ 16..20, height @ 20..24).
+    const PNG_SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    if data.len() >= 24 && data[..8] == PNG_SIG && &data[12..16] == b"IHDR" {
+        let w = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
+        let h = u32::from_be_bytes([data[20], data[21], data[22], data[23]]);
+        if w > 0 && h > 0 {
+            return Some((w, h));
+        }
+    }
+    // JPEG: SOI (0xFF 0xD8), walk markers until SOF0/SOF1/SOF2 (0xC0..=0xC2).
+    if data.len() >= 4 && data[0] == 0xFF && data[1] == 0xD8 {
+        let mut i = 2usize;
+        while i + 4 <= data.len() {
+            if data[i] != 0xFF {
+                break;
+            }
+            while i < data.len() && data[i] == 0xFF {
+                i += 1;
+            }
+            if i >= data.len() {
+                break;
+            }
+            let marker = data[i];
+            i += 1;
+            if marker == 0xD9 || marker == 0xDA {
+                break;
+            }
+            if (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
+                continue;
+            }
+            if i + 2 > data.len() {
+                break;
+            }
+            let seg_len = u16::from_be_bytes([data[i], data[i + 1]]) as usize;
+            if seg_len < 2 || i + seg_len > data.len() {
+                break;
+            }
+            if matches!(marker, 0xC0..=0xC2) && seg_len >= 7 {
+                let h = u16::from_be_bytes([data[i + 3], data[i + 4]]) as u32;
+                let w = u16::from_be_bytes([data[i + 5], data[i + 6]]) as u32;
+                if w > 0 && h > 0 {
+                    return Some((w, h));
+                }
+            }
+            i += seg_len;
+        }
+    }
+    None
+}
+
+/// Derives model-agnostic `(pixel_payload, media_grid_flat, media_tokens, positions_3d)` from
+/// content-addressed `attachments` constrained by the manifest's `media_tokens` and `Fill::MediaGrid`
+/// geometry.
+fn build_vision_media_inputs(
+    attachments: &[MediaAttachment],
+    media_tokens_cap: usize,
+    grid_width: usize,
+    generate_3d_positions: bool,
+) -> (Vec<u8>, Vec<i32>, usize, Option<Vec<[i32; 3]>>) {
+    let cap = media_tokens_cap.max(1);
+    let mut pixel_bytes = Vec::new();
+    let mut raw_triples: Vec<[usize; 3]> = Vec::with_capacity(attachments.len());
+
+    for att in attachments {
+        pixel_bytes.extend_from_slice(&att.data);
+        let (gh, gw) = match parse_image_dimensions(&att.data) {
+            Some((w, h)) => ((h as usize).div_ceil(14).max(1), (w as usize).div_ceil(14).max(1)),
+            None => (1, 1),
+        };
+        raw_triples.push([1, gh, gw]);
+    }
+
+    // Clamp total visual tokens to `media_tokens_cap` while keeping every item >= 1 token.
+    let mut total_toks: usize = raw_triples.iter().map(|&[t, h, w]| t.saturating_mul(h).saturating_mul(w)).sum();
+    if total_toks > cap && !raw_triples.is_empty() {
+        let per_item = (cap / raw_triples.len()).max(1);
+        for triple in &mut raw_triples {
+            let mut h = triple[1];
+            let mut w = triple[2];
+            while h.saturating_mul(w) > per_item {
+                if h >= w && h > 1 {
+                    h = h.div_ceil(2);
+                } else if w > 1 {
+                    w = w.div_ceil(2);
+                } else {
+                    break;
+                }
+            }
+            triple[1] = h.max(1);
+            triple[2] = w.max(1);
+        }
+        total_toks = raw_triples.iter().map(|&[t, h, w]| t * h * w).sum::<usize>().clamp(1, cap);
+    }
+    let media_tokens = total_toks.clamp(1, cap);
+
+    let gw_dim = grid_width.max(1);
+    let mut grid_flat = Vec::with_capacity(raw_triples.len().saturating_mul(gw_dim));
+    for &[t, h, w] in &raw_triples {
+        if gw_dim == 1 {
+            grid_flat.push((t * h * w) as i32);
+        } else {
+            let vals = [t as i32, h as i32, w as i32];
+            for k in 0..gw_dim {
+                grid_flat.push(vals.get(k).copied().unwrap_or(1));
+            }
+        }
+    }
+
+    let positions_3d = if generate_3d_positions {
+        let mut p3 = Vec::with_capacity(media_tokens);
+        let mut t_cursor = 0i32;
+        for &[t_dim, h_dim, w_dim] in &raw_triples {
+            for ti in 0..t_dim {
+                for hi in 0..h_dim {
+                    for wi in 0..w_dim {
+                        if p3.len() >= media_tokens {
+                            break;
+                        }
+                        p3.push([t_cursor + ti as i32, hi as i32, wi as i32]);
+                    }
+                }
+            }
+            t_cursor = t_cursor.saturating_add(t_dim as i32);
+        }
+        Some(p3)
+    } else {
+        None
+    };
+
+    (pixel_bytes, grid_flat, media_tokens, positions_3d)
+}
+
+/// Builds per-token 3D mRoPE coordinates for prefill chunk `[abs_start .. abs_start + slice_len)`,
+/// supporting both full-prompt `positions_3d` (exact slice) and vision-span `positions_3d`
+/// aligned to `media_mask`.
+fn build_chunk_positions_3d(
+    stored_p3: &[[i32; 3]],
+    abs_start: usize,
+    slice_len: usize,
+    media_mask: Option<&[u8]>,
+    prior_media_tokens: usize,
+) -> Vec<[i32; 3]> {
+    if stored_p3.len() >= abs_start.saturating_add(slice_len) {
+        return stored_p3[abs_start..abs_start + slice_len].to_vec();
+    }
+    let mut out = Vec::with_capacity(slice_len);
+    let mut media_cursor = prior_media_tokens;
+    for i in 0..slice_len {
+        let abs_pos = (abs_start + i) as i32;
+        let is_media = media_mask.and_then(|m| m.get(i)).is_some_and(|&v| v != 0);
+        if is_media && media_cursor < stored_p3.len() {
+            let [dt, dh, dw] = stored_p3[media_cursor];
+            out.push([abs_pos.saturating_add(dt), dh, dw]);
+            media_cursor += 1;
+        } else {
+            out.push([abs_pos, abs_pos, abs_pos]);
+        }
+    }
+    out
+}
+
+/// Computes `mrope_pos_delta` so post-prefill 1D decode positions continue monotonically beyond
+/// the maximum 3D coordinate in `positions_3d`.
+fn compute_mrope_pos_delta(positions_3d: &[[i32; 3]], prompt_len: usize) -> i32 {
+    let max_coord = positions_3d.iter().flat_map(|c| c.iter().copied()).max().unwrap_or(0);
+    let expected_end = prompt_len.saturating_sub(1) as i32;
+    max_coord.saturating_sub(expected_end).max(0)
 }
 
 /// Tokenizes a string candidate both standalone and prefixed with a sentinel word so BPE
@@ -705,7 +1608,6 @@ fn encode_suffix_variants(tok: &EdgeTokenizer, text: &str, out: &mut Vec<Vec<u32
             out.push(ids);
         }
     }
-    // Capture BPE merge variants where preceding context influences tokenization.
     const SENTINEL: &str = "kern_edge_ctx";
     if let (Ok(base), Ok(combined)) = (tok.encode(SENTINEL, false), tok.encode(&format!("{SENTINEL}{text}"), false)) {
         let lcp = base.iter().zip(combined.iter()).take_while(|(a, b)| a == b).count();
@@ -788,6 +1690,7 @@ struct BackendState {
     fill_plan: StepFillPlan,
     sampler_scratch: SamplerScratch,
     logits_row_buf: Vec<u8>,
+    batch_logits_rows: Vec<Vec<u8>>,
     positions_scratch: Vec<i32>,
     chunk_i64_scratch: Vec<i64>,
 }
@@ -800,12 +1703,13 @@ enum PrefillRunOutcome {
 enum SlotResolution {
     ExactAdopt,
     PureKvTruncate(usize),
+    CowShareFromSlot { donor_slot_id: u32, exact_match: bool },
     RewindCheckpoint,
     FillGap { prev_resident: usize },
     Rebuild,
 }
 
-/// Live GPU/CPU heterogeneous serving backend for `kern-edge serve`.
+/// Live GPU/CPU heterogeneous multi-slot serving backend for `kern-edge serve`.
 pub struct CliServeBackend {
     manifest: Manifest,
     protocol: Protocol,
@@ -817,19 +1721,23 @@ pub struct CliServeBackend {
     vmm_kv_state_name: Option<String>,
     vmm_gdn_state_name: Option<String>,
     vmm_expert_state_name: Option<String>,
-    per_seq_state_names: Vec<String>,
+    kv_states: Vec<String>,
+    per_seq_states: Vec<String>,
     sequence_state_names: BTreeSet<String>,
-    /// Hard non-shrinkable floor (`initial active_bytes`) for states lacking `fill: "state_capacity"`.
+    /// Declarative minimum physical byte floor per state (projected from `StateInfo` & live engine).
     state_min_active_bytes: BTreeMap<String, u64>,
     sequence_carry_buffers: Vec<String>,
-    /// Tokenized trailing open-reasoning suffixes (including BPE-merged variants) for pre-`<think>`
-    /// checkpointing across chunk boundaries.
+    /// Projected backend capabilities (`max_resident_slots`, `supports_batched_decode`,
+    /// `supports_device_state_demote`, `supports_vision`).
+    capabilities: BackendCapabilities,
+    /// Tokenized trailing open-reasoning suffixes derived from `ParserDelimiters::from_config`.
     think_suffix_candidates: Vec<Vec<u32>>,
-    /// Open-tag prefix markers (e.g. `<think>`) checked at non-final chunk boundaries so
-    /// chunk-straddling `<think>\n` still hits a checkpoint before `<think>`.
+    /// Open-reasoning boundary prefixes for chunk-straddling splits.
     think_boundary_prefixes: Vec<Vec<u32>>,
     /// Declarative `StateInfo::anchor_tokens` sequences projected from `PerSeq` states.
     anchor_token_sequences: Vec<Vec<u32>>,
+    /// Token IDs matching `ChatConfig::media_placeholder_token` (used to populate `Fill::MediaMask`).
+    media_placeholder_token_ids: BTreeSet<i64>,
     max_prefill_chunk: usize,
     prefill_prog: Option<String>,
     prefill_emits_logits: bool,
@@ -848,6 +1756,28 @@ pub struct CliServeBackend {
 }
 
 impl CliServeBackend {
+    /// Projects [`BackendCapabilities`] purely from [`Protocol`] (used both by
+    /// [`CliServeBackend::new`] and `cmd_serve` before budget sizing).
+    pub fn capabilities_for_protocol(protocol: &Protocol) -> BackendCapabilities {
+        let mut max_slots = protocol.num_seqs.as_ref().map_or(1, |v| v.max).max(1);
+        for sname in &protocol.per_seq_states {
+            if let Some(ms) = protocol.state_info(sname).and_then(|s| s.max_seqs_resolved) {
+                max_slots = max_slots.min(ms.max(1));
+            }
+        }
+        let max_resident_slots = usize::try_from(max_slots).unwrap_or(1).max(1);
+        let supports_batched_decode =
+            max_resident_slots > 1 && protocol.decode.as_ref().is_some_and(|d| d.max_seqs > 1);
+        let supports_device_state_demote = !protocol.paged_states.is_empty() || !protocol.per_seq_states.is_empty();
+        let supports_vision = protocol.encode_vision_program().is_some();
+        BackendCapabilities {
+            max_resident_slots,
+            supports_batched_decode,
+            supports_device_state_demote,
+            supports_vision,
+        }
+    }
+
     /// Initializes the backend from a verified `Engine` and its projected `Protocol`.
     ///
     /// When `already_initialized` is `false`, executes any `derive: true` (unless
@@ -878,7 +1808,7 @@ impl CliServeBackend {
         let model_name = manifest.model.clone();
 
         // Read routed expert footprint strictly from `StateInfo::max_bytes_resolved`
-        // (`None` when omitted — NEVER fall back to `s.reserved_bytes`!).
+        // (`None` when omitted — never fall back to `s.reserved_bytes`).
         let total_routed_expert_bytes =
             protocol.byte_pool_state_info().and_then(|s| s.max_bytes_resolved).filter(|&b| b > 0);
 
@@ -914,33 +1844,37 @@ impl CliServeBackend {
             })
             .map(|s| s.name.clone());
 
-        let per_seq_state_names = protocol.per_seq_states.clone();
+        let kv_states = protocol.paged_states.clone();
+        let per_seq_states = protocol.per_seq_states.clone();
         let mut sequence_state_names = BTreeSet::new();
-        for s in &protocol.paged_states {
+        for s in &kv_states {
             sequence_state_names.insert(s.clone());
         }
-        for s in &protocol.per_seq_states {
+        for s in &per_seq_states {
             sequence_state_names.insert(s.clone());
         }
 
-        // Build comprehensive open-reasoning suffix candidates (including `\n<think>\n`,
-        // `<think>\n\n`, and BPE-merged variants) plus boundary prefixes for chunk-straddling splits.
+        let capabilities = Self::capabilities_for_protocol(&protocol);
+
+        // Build open-reasoning suffix candidates strictly from declarative `ParserDelimiters`.
+        let delims = ParserDelimiters::from_config(&chat_config);
+        let open_tag = delims.reasoning_open;
         let mut think_suffix_candidates = Vec::new();
         let mut think_boundary_prefixes = Vec::new();
         if matches!(chat_config.reasoning_parser, Some(ReasoningParser::ThinkTags | ReasoningParser::Auto)) {
             if let Some(ref tok) = tokenizer {
                 let candidates = [
-                    format!("\n{REASONING_OPEN_TAG}\n\n"),
-                    format!("\n{REASONING_OPEN_TAG}\n"),
-                    format!("{REASONING_OPEN_TAG}\n\n"),
-                    format!("{REASONING_OPEN_TAG}\n"),
-                    format!("\n{REASONING_OPEN_TAG}"),
-                    REASONING_OPEN_TAG.to_string(),
+                    format!("\n{open_tag}\n\n"),
+                    format!("\n{open_tag}\n"),
+                    format!("{open_tag}\n\n"),
+                    format!("{open_tag}\n"),
+                    format!("\n{open_tag}"),
+                    open_tag.clone(),
                 ];
                 for cand in &candidates {
                     encode_suffix_variants(tok, cand, &mut think_suffix_candidates);
                 }
-                for marker in [format!("\n{REASONING_OPEN_TAG}"), REASONING_OPEN_TAG.to_string()] {
+                for marker in [format!("\n{open_tag}"), open_tag] {
                     encode_suffix_variants(tok, &marker, &mut think_boundary_prefixes);
                 }
             }
@@ -949,7 +1883,7 @@ impl CliServeBackend {
         // Project declarative `StateInfo::anchor_tokens` from all `PerSeq` states.
         let mut anchor_token_sequences = Vec::new();
         if let Some(ref tok) = tokenizer {
-            for sname in &per_seq_state_names {
+            for sname in &per_seq_states {
                 if let Some(info) = protocol.state_info(sname) {
                     for anchor_str in &info.anchor_tokens {
                         if !anchor_str.is_empty() {
@@ -960,16 +1894,32 @@ impl CliServeBackend {
             }
         }
 
+        // Project optional media placeholder token IDs for `Fill::MediaMask` staging.
+        let mut media_placeholder_token_ids = BTreeSet::new();
+        if let (Some(ph), Some(ref tok)) =
+            (chat_config.media_placeholder_token.as_deref().filter(|s| !s.is_empty()), &tokenizer)
+        {
+            if let Some(id) = tok.inner().token_to_id(ph) {
+                media_placeholder_token_ids.insert(i64::from(id));
+            } else if let Ok(ids) = tok.encode(ph, false) {
+                for id in ids {
+                    media_placeholder_token_ids.insert(i64::from(id));
+                }
+            }
+        }
+
         let has_device_sequence_states = sequence_state_names
             .iter()
             .any(|sname| engine.memory().state(sname).is_some_and(|st| st.base_dev_ptr != 0));
 
+        // Derive state minimum byte floors strictly from declarative `StateInfo::min_bytes_resolved`
+        // intersected with live `engine.state_min_bytes()` (zero `state_capacities` heuristics).
         let mut state_min_active_bytes = BTreeMap::new();
-        for sname in protocol.states.keys() {
-            if !protocol.state_capacities.contains_key(sname) {
-                if let Some(region) = engine.memory().state(sname) {
-                    state_min_active_bytes.insert(sname.clone(), region.active_bytes);
-                }
+        for (sname, info) in &protocol.state_infos {
+            let live_min = engine.state_min_bytes(sname).unwrap_or(info.min_bytes_resolved);
+            let floor = info.min_bytes_resolved.max(live_min);
+            if floor > 0 {
+                state_min_active_bytes.insert(sname.clone(), floor);
             }
         }
 
@@ -997,14 +1947,15 @@ impl CliServeBackend {
             .zip(logits_buf.as_deref())
             .is_some_and(|(p, l)| program_writes_buffer(&manifest, p, l));
 
-        let is_pure_kv =
-            has_device_sequence_states && per_seq_state_names.is_empty() && sequence_carry_buffers.is_empty();
+        let is_pure_kv = has_device_sequence_states && per_seq_states.is_empty() && sequence_carry_buffers.is_empty();
 
         let eos_token_ids = tokenizer.as_ref().map(|t| t.eos_token_ids().to_vec()).unwrap_or_default();
         let fill_plan = StepFillPlan::new(&manifest, Some(&protocol), engine.memory());
 
         let now_nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0x5A5A_5A5A, |d| d.as_nanos() as u64);
         let seed_base = splitmix64_mix(now_nanos ^ (u64::from(std::process::id()) << 32));
+
+        let store = SessionStore::new(dram_budget_bytes, ram_budget, has_device_sequence_states, is_pure_kv);
 
         Ok(Self {
             manifest,
@@ -1016,13 +1967,16 @@ impl CliServeBackend {
             vmm_kv_state_name,
             vmm_gdn_state_name,
             vmm_expert_state_name,
-            per_seq_state_names,
+            kv_states,
+            per_seq_states,
             sequence_state_names,
             state_min_active_bytes,
             sequence_carry_buffers,
+            capabilities,
             think_suffix_candidates,
             think_boundary_prefixes,
             anchor_token_sequences,
+            media_placeholder_token_ids,
             max_prefill_chunk,
             prefill_prog,
             prefill_emits_logits,
@@ -1037,10 +1991,11 @@ impl CliServeBackend {
             next_seed_seq: AtomicU64::new(1),
             state: Mutex::new(BackendState {
                 engine,
-                store: SessionStore::new(dram_budget_bytes, ram_budget, has_device_sequence_states, is_pure_kv),
+                store,
                 fill_plan,
                 sampler_scratch: SamplerScratch::new(),
                 logits_row_buf: Vec::new(),
+                batch_logits_rows: Vec::new(),
                 positions_scratch: Vec::new(),
                 chunk_i64_scratch: Vec::new(),
             }),
@@ -1096,45 +2051,249 @@ impl CliServeBackend {
         Ok(carry_buffers)
     }
 
-    /// Snapshots carry buffers ONLY on carry-only manifests without device sequence states.
-    fn snapshot_active_session(&self, st: &mut BackendState, session_id: &str) -> Result<(), ServeError> {
-        if st.store.has_device_sequence_states {
+    /// Zeroes ONLY `slot_id` inside every `PerSeq` persistent state without touching sibling slots.
+    fn reset_per_seq_slot(&self, engine: &mut Engine, slot_id: u32) -> Result<(), ServeError> {
+        if slot_id == 0 {
             return Ok(());
         }
-        let needed_bytes = self.carry_buffers_total_bytes(&st.engine);
-        let engine = &st.engine;
-        let _ = st.store.store_active_snapshot(session_id, needed_bytes, || self.read_carry_buffers(engine))?;
+        for sname in &self.per_seq_states {
+            let Some(bps) = self.protocol.state_info(sname).and_then(|s| s.bytes_per_seq).filter(|&b| b > 0) else {
+                continue;
+            };
+            let Some(sr) = engine.memory().state(sname) else {
+                continue;
+            };
+            let end = u64::from(slot_id).saturating_add(1).saturating_mul(bps);
+            if sr.base_dev_ptr != 0 && end <= sr.active_bytes {
+                engine.reset_state_slot(sname, slot_id as usize).map_err(|e| ServeError::Backend(e.to_string()))?;
+            }
+        }
         Ok(())
     }
 
-    /// Evicts any outgoing session occupying GPU slot 1, resets per-sequence state while
-    /// preserving `preserve_on_reset` expert cache metadata, and invalidates cached scalar fills.
-    fn evict_active_and_reset(&self, st: &mut BackendState) -> Result<(), ServeError> {
-        let needed_bytes = self.carry_buffers_total_bytes(&st.engine);
-        let engine = &st.engine;
-        let _ = st.store.evict_active(needed_bytes, || self.read_carry_buffers(engine))?;
-        st.engine.reset_sequence_state(true).map_err(|e| ServeError::Backend(e.to_string()))?;
-        st.fill_plan.invalidate_cache();
+    /// Copies all `PerSeq` state slices from `src_slot` into `dst_slot` (used when cloning a
+    /// recurrent prefix onto a concurrent sibling slot).
+    fn copy_per_seq_slot_between(&self, engine: &mut Engine, src_slot: u32, dst_slot: u32) -> Result<(), ServeError> {
+        if src_slot == dst_slot {
+            return Ok(());
+        }
+        for sname in &self.per_seq_states {
+            let info = self.protocol.state_info(sname);
+            let Some(sr) = engine.memory().state(sname) else {
+                continue;
+            };
+            if sr.base_dev_ptr == 0 || sr.active_bytes == 0 {
+                continue;
+            }
+            let (src_off, src_len) = per_seq_slot_slice(info, sr.active_bytes, src_slot);
+            let (dst_off, dst_len) = per_seq_slot_slice(info, sr.active_bytes, dst_slot);
+            if src_len == 0 || src_len != dst_len {
+                continue;
+            }
+            engine
+                .copy_state_slices_d2d(sname, &[(src_off, dst_off, src_len)])
+                .map_err(|e| ServeError::Backend(e.to_string()))?;
+        }
         Ok(())
     }
 
-    /// Snapshots ONLY slot 1 (`bytes_per_seq` via `copy_state_slice_d2h`) of mutable `PerSeq`
-    /// recurrent states plus non-preserved `Carry` buffers into budgeted Host RAM.
+    /// Evicts any outgoing session occupying `slot_id` and resets sequence state:
+    /// - Single-slot (`max_resident_slots <= 1`): resets full sequence state preserving expert cache.
+    /// - Multi-slot (`max_resident_slots > 1`): resets ONLY `slot_id` via `reset_state_slot` so
+    ///   sibling resident slots remain 100% intact.
+    fn evict_slot_and_reset(&self, st: &mut BackendState, slot_id: u32) -> Result<(), ServeError> {
+        let needed_bytes = self.carry_buffers_total_bytes(&st.engine);
+        let engine = &st.engine;
+        let _ = st.store.evict_slot(slot_id, needed_bytes, || self.read_carry_buffers(engine))?;
+        if self.capabilities.max_resident_slots <= 1 {
+            st.engine.reset_sequence_state(true).map_err(|e| ServeError::Backend(e.to_string()))?;
+            st.fill_plan.invalidate_cache();
+        } else {
+            self.reset_per_seq_slot(&mut st.engine, slot_id)?;
+        }
+        Ok(())
+    }
+
+    /// Resolves the physical page IDs owned by `session_id` for `kv_state_name` from an explicit
+    /// `binding` or `ActiveSlot`, falling back to linear pages `0..num_pages` on legacy unpaged runs.
+    fn resolve_session_kv_pages(
+        &self,
+        st: &BackendState,
+        session_id: &str,
+        state_name: &str,
+        binding: Option<&SessionPhysicalBinding>,
+    ) -> Vec<u32> {
+        let explicit = binding.filter(|b| !b.page_table.is_empty()).map(|b| b.page_table.as_slice()).or_else(|| {
+            st.store.active_slots.get(session_id).filter(|s| !s.page_table.is_empty()).map(|s| s.page_table.as_slice())
+        });
+        if let Some(pages) = explicit {
+            return pages.to_vec();
+        }
+        let Some(info) = self.protocol.state_info(state_name) else {
+            return Vec::new();
+        };
+        let Some(page_bytes) = info.page_bytes().filter(|&b| b > 0) else {
+            return Vec::new();
+        };
+        let Some(sr) = st.engine.memory().state(state_name).filter(|r| r.base_dev_ptr != 0 && r.active_bytes > 0)
+        else {
+            return Vec::new();
+        };
+        let active_pages = sr.active_bytes / page_bytes;
+        let resident_toks = st.store.active_slots.get(session_id).map(|s| s.resident_tokens).unwrap_or(0) as u64;
+        if resident_toks == 0 {
+            return Vec::new();
+        }
+        let page_tokens = info.page_tokens.unwrap_or(1).max(1);
+        let needed_pages = resident_toks.div_ceil(page_tokens).min(active_pages);
+        (0..needed_pages as u32).collect()
+    }
+
+    /// Serializes ONLY `session_id`'s `PagedTokens` pages + ONLY its `PerSeq` slot into a fresh
+    /// [`DramSessionSnapshot`] (never modifying sibling sessions or global backing pools).
+    fn capture_session_snapshot_data(
+        &self,
+        st: &BackendState,
+        session_id: &str,
+        binding: Option<&SessionPhysicalBinding>,
+    ) -> Result<Option<DramSessionSnapshot>, ServeError> {
+        let slot_id = binding
+            .and_then(|b| b.slot_id)
+            .or_else(|| st.store.active_slots.get(session_id).map(|s| s.slot_id))
+            .unwrap_or(1)
+            .max(1);
+
+        let (token_history, prompt_len, positions_3d, mrope_pos_delta) = st
+            .store
+            .active_slots
+            .get(session_id)
+            .map(|cur| {
+                let len = cur.resident_tokens.min(cur.token_history.len());
+                let hist = if len > 0 { cur.token_history[..len].to_vec() } else { cur.token_history.clone() };
+                (
+                    hist,
+                    cur.prompt_len.min(len.max(cur.token_history.len())),
+                    cur.positions_3d.clone(),
+                    cur.mrope_pos_delta,
+                )
+            })
+            .unwrap_or_else(|| (Vec::new(), 0, None, 0));
+
+        if !self.capabilities.supports_device_state_demote {
+            if st.store.has_device_sequence_states {
+                return Ok(None);
+            }
+            let carry_buffers = self.read_carry_buffers(&st.engine)?;
+            let bytes: u64 = carry_buffers.values().map(|v| v.len() as u64).sum();
+            return Ok(Some(DramSessionSnapshot {
+                kv_pages: BTreeMap::new(),
+                kv_page_count: 0,
+                per_seq_slots: BTreeMap::new(),
+                carry_buffers,
+                token_history,
+                prompt_len,
+                positions_3d,
+                mrope_pos_delta,
+                covers_full_sequence_state: true,
+                bytes,
+                last_used_seq: 0,
+                _budget_guard: None,
+            }));
+        }
+
+        let mut kv_pages = BTreeMap::new();
+        let mut kv_page_count = 0usize;
+        for sname in &self.kv_states {
+            let Some(page_bytes) = self.protocol.state_info(sname).and_then(StateInfo::page_bytes).filter(|&b| b > 0)
+            else {
+                continue;
+            };
+            let Some(sr) = st.engine.memory().state(sname) else {
+                continue;
+            };
+            if sr.base_dev_ptr == 0 || sr.active_bytes == 0 {
+                continue;
+            }
+            let pages = self.resolve_session_kv_pages(st, session_id, sname, binding);
+            if pages.is_empty() {
+                continue;
+            }
+            let total_bytes = (pages.len() as u64)
+                .checked_mul(page_bytes)
+                .and_then(|b| usize::try_from(b).ok())
+                .ok_or_else(|| ServeError::Backend(format!("state `{sname}` snapshot size overflow")))?;
+            let mut buf = vec![0u8; total_bytes];
+            st.engine.copy_state_pages_d2h(sname, &pages, &mut buf).map_err(|e| ServeError::Backend(e.to_string()))?;
+            kv_page_count = pages.len();
+            kv_pages.insert(sname.clone(), buf);
+        }
+
+        let mut per_seq_slots = BTreeMap::new();
+        for sname in &self.per_seq_states {
+            let info = self.protocol.state_info(sname);
+            let Some(sr) = st.engine.memory().state(sname) else {
+                continue;
+            };
+            if sr.base_dev_ptr == 0 || sr.active_bytes == 0 {
+                continue;
+            }
+            let (off, len_u64) = per_seq_slot_slice(info, sr.active_bytes, slot_id);
+            if len_u64 == 0 {
+                continue;
+            }
+            let len = usize::try_from(len_u64)
+                .map_err(|_| ServeError::Backend(format!("state `{sname}` slot size {len_u64} exceeds usize")))?;
+            let mut buf = vec![0u8; len];
+            st.engine
+                .memory()
+                .copy_state_slice_d2h(sname, off, &mut buf)
+                .map_err(|e| ServeError::Backend(e.to_string()))?;
+            per_seq_slots.insert(sname.clone(), buf);
+        }
+
+        let carry_buffers = if self.capabilities.max_resident_slots <= 1 && !self.sequence_carry_buffers.is_empty() {
+            self.read_carry_buffers(&st.engine)?
+        } else {
+            BTreeMap::new()
+        };
+
+        let mut snap = DramSessionSnapshot {
+            kv_pages,
+            kv_page_count,
+            per_seq_slots,
+            carry_buffers,
+            token_history,
+            prompt_len,
+            positions_3d,
+            mrope_pos_delta,
+            covers_full_sequence_state: true,
+            bytes: 0,
+            last_used_seq: 0,
+            _budget_guard: None,
+        };
+        snap.bytes = snap.payload_bytes();
+        Ok(Some(snap))
+    }
+
+    /// Snapshots ONLY `slot_id`'s mutable `PerSeq` recurrent states plus non-preserved `Carry`
+    /// buffers into budgeted Host RAM.
     fn save_recurrent_checkpoint(
         &self,
         st: &mut BackendState,
+        slot_id: u32,
         token_history: Vec<i64>,
         is_anchor: bool,
     ) -> Result<bool, ServeError> {
-        if token_history.is_empty() || (self.per_seq_state_names.is_empty() && self.sequence_carry_buffers.is_empty()) {
+        if token_history.is_empty() || (self.per_seq_states.is_empty() && self.sequence_carry_buffers.is_empty()) {
             return Ok(false);
         }
-        let mut total_bytes = self.carry_buffers_total_bytes(&st.engine);
-        let mut slices: Vec<(String, u64, u64)> = Vec::with_capacity(self.per_seq_state_names.len());
-        for sname in &self.per_seq_state_names {
+        let mut total_bytes =
+            if self.capabilities.max_resident_slots <= 1 { self.carry_buffers_total_bytes(&st.engine) } else { 0 };
+        let mut slices: Vec<(String, u64, u64)> = Vec::with_capacity(self.per_seq_states.len());
+        for sname in &self.per_seq_states {
             if let Some(sr) = st.engine.memory().state(sname) {
                 if sr.base_dev_ptr != 0 && sr.active_bytes > 0 {
-                    let (off, len) = per_seq_slot1_slice(self.protocol.state_info(sname), sr.active_bytes);
+                    let (off, len) = per_seq_slot_slice(self.protocol.state_info(sname), sr.active_bytes, slot_id);
                     if len > 0 {
                         total_bytes = total_bytes.saturating_add(len);
                         slices.push((sname.clone(), off, len));
@@ -1151,82 +2310,169 @@ impl CliServeBackend {
             }
         }
 
-        let mut per_seq_states = BTreeMap::new();
+        let mut per_seq_map = BTreeMap::new();
         for (sname, off, len_u64) in slices {
-            let len = usize::try_from(len_u64)
-                .map_err(|_| ServeError::Backend(format!("state `{sname}` slot1 size {len_u64} exceeds usize")))?;
+            let len = usize::try_from(len_u64).map_err(|_| {
+                ServeError::Backend(format!("state `{sname}` slot {slot_id} size {len_u64} exceeds usize"))
+            })?;
             let mut host_buf = vec![0u8; len];
             st.engine
                 .memory()
                 .copy_state_slice_d2h(&sname, off, &mut host_buf)
                 .map_err(|e| ServeError::Backend(e.to_string()))?;
-            per_seq_states.insert(sname, (off, host_buf));
+            per_seq_map.insert(sname, host_buf);
         }
-        let carry_buffers = self.read_carry_buffers(&st.engine)?;
-        Ok(st.store.store_checkpoint(token_history, per_seq_states, carry_buffers, total_bytes, is_anchor))
+        let carry_buffers = if self.capabilities.max_resident_slots <= 1 {
+            self.read_carry_buffers(&st.engine)?
+        } else {
+            BTreeMap::new()
+        };
+        Ok(st.store.store_checkpoint(slot_id, token_history, per_seq_map, carry_buffers, total_bytes, is_anchor))
     }
 
-    /// Attempts to restore a complete physical DRAM snapshot for `session_id` into GPU slot 1.
+    /// Uploads a [`SnapshotRestoreData`] into `session_id`'s assigned `(slot_id, page_table)` on GPU.
+    fn upload_snapshot_to_vram(
+        &self,
+        st: &mut BackendState,
+        session_id: &str,
+        restored: SnapshotRestoreData,
+        binding: Option<&SessionPhysicalBinding>,
+    ) -> Result<(), ServeError> {
+        let target_slot = binding
+            .and_then(|b| b.slot_id)
+            .or_else(|| st.store.active_slots.get(session_id).map(|s| s.slot_id))
+            .unwrap_or(1)
+            .max(1);
+        let target_page_table = binding
+            .filter(|b| !b.page_table.is_empty())
+            .map(|b| b.page_table.clone())
+            .or_else(|| {
+                st.store.active_slots.get(session_id).filter(|s| !s.page_table.is_empty()).map(|s| s.page_table.clone())
+            })
+            .unwrap_or_default();
+
+        for (sname, data) in &restored.kv_pages {
+            if data.is_empty() || restored.kv_page_count == 0 {
+                continue;
+            }
+            let page_ids: Vec<u32> = if !target_page_table.is_empty() {
+                if target_page_table.len() < restored.kv_page_count {
+                    return Err(ServeError::Backend(format!(
+                        "promote session `{session_id}` state `{sname}`: target page_table ({}) < snapshot pages ({})",
+                        target_page_table.len(),
+                        restored.kv_page_count
+                    )));
+                }
+                target_page_table[..restored.kv_page_count].to_vec()
+            } else {
+                (0..restored.kv_page_count as u32).collect()
+            };
+            st.engine.copy_state_pages_h2d(sname, &page_ids, data).map_err(|e| ServeError::Backend(e.to_string()))?;
+        }
+
+        for (sname, data) in &restored.per_seq_slots {
+            if data.is_empty() {
+                continue;
+            }
+            let info = self.protocol.state_info(sname);
+            let Some(sr) = st.engine.memory().state(sname) else {
+                continue;
+            };
+            let (off, expected_len) = per_seq_slot_slice(info, sr.active_bytes, target_slot);
+            if expected_len != data.len() as u64 {
+                return Err(ServeError::Backend(format!(
+                    "promote session `{session_id}` state `{sname}` slot {target_slot}: snapshot {} B != expected {} B",
+                    data.len(),
+                    expected_len
+                )));
+            }
+            st.engine
+                .memory_mut()
+                .copy_state_slice_h2d(sname, off, data)
+                .map_err(|e| ServeError::Backend(e.to_string()))?;
+        }
+
+        for (bname, data) in &restored.carry_buffers {
+            st.engine.memory_mut().copy_h2d(bname, data).map_err(|e| ServeError::Backend(e.to_string()))?;
+        }
+
+        st.store.mark_restored(
+            session_id,
+            target_slot,
+            target_page_table,
+            restored.token_history,
+            restored.prompt_len,
+            restored.positions_3d,
+            restored.mrope_pos_delta,
+        );
+        Ok(())
+    }
+
+    /// Attempts to restore a complete physical DRAM snapshot for `session_id` into GPU.
     fn try_restore_snapshot_u32(
         &self,
         st: &mut BackendState,
         session_id: &str,
         expected_prefix: Option<&[u32]>,
+        binding: Option<&SessionPhysicalBinding>,
+        remove_on_hit: bool,
     ) -> Result<bool, ServeError> {
-        let Some(restored) = st.store.prepare_restore_snapshot_u32(session_id, expected_prefix) else {
+        let Some(restored) = st.store.prepare_restore_snapshot_u32(session_id, expected_prefix, remove_on_hit) else {
             return Ok(false);
         };
-        for (bname, data) in &restored.carry_buffers {
-            st.engine.memory_mut().copy_h2d(bname, data).map_err(|e| ServeError::Backend(e.to_string()))?;
-        }
-        st.store.mark_restored(session_id, restored.token_history);
+        self.upload_snapshot_to_vram(st, session_id, restored, binding)?;
         Ok(true)
     }
 
-    /// Evicts slot 1, resets device sequence state, and either restores a matching complete DRAM
-    /// snapshot or rebuilds `expected_prefix` cleanly from position 0 (checking `cancel` between
-    /// every sub-chunk). Returns `Ok(true)` if cancelled mid-rebuild.
+    /// Evicts `slot_id`, resets device sequence state for that slot, and either restores a matching
+    /// complete DRAM snapshot or rebuilds `expected_prefix` cleanly from position 0 (checking
+    /// `cancel` between every sub-chunk). Returns `Ok(true)` if cancelled mid-rebuild.
     fn restore_or_rebuild_prefix_u32(
         &self,
         st: &mut BackendState,
         session_id: &str,
+        slot_id: u32,
         expected_prefix: &[u32],
         sampling_params: SamplingParams,
         cancel: &AtomicBool,
     ) -> Result<bool, ServeError> {
         let token_offset = expected_prefix.len();
-        self.evict_active_and_reset(st)?;
+        self.evict_slot_and_reset(st, slot_id)?;
         if cancel.load(Ordering::Relaxed) {
             st.engine.request_cancel();
             return Ok(true);
         }
-        let restored = self.try_restore_snapshot_u32(st, session_id, Some(expected_prefix))?;
+        let restored = self.try_restore_snapshot_u32(st, session_id, Some(expected_prefix), None, false)?;
         if !restored {
             if self.prefill_prog.is_some() {
                 let prefix_i64: Vec<i64> = expected_prefix.iter().map(|&t| i64::from(t)).collect();
-                match self.run_prefill_range(st, &[], 0, &prefix_i64, sampling_params, Some(cancel))? {
+                match self.run_prefill_range(st, session_id, &[], 0, &prefix_i64, sampling_params, Some(cancel))? {
                     PrefillRunOutcome::Cancelled { completed_tokens } => {
-                        st.store.active_gpu_session = (completed_tokens > 0).then(|| session_id.to_string());
-                        st.store.kv_valid_tokens = completed_tokens;
-                        if let Some(cur) = st.store.sessions.get_mut(session_id) {
+                        if completed_tokens > 0 {
+                            st.store.slot_owners.insert(slot_id, session_id.to_string());
+                        }
+                        st.store.set_slot_valid_tokens(slot_id, completed_tokens);
+                        if let Some(cur) = st.store.active_slots.get_mut(session_id) {
                             cur.token_history.clear();
                             cur.token_history.extend_from_slice(&prefix_i64[..completed_tokens]);
+                            cur.resident = completed_tokens > 0;
                             cur.resident_tokens = completed_tokens;
                             cur.in_prefill = false;
                         }
                         return Ok(true);
                     }
                     PrefillRunOutcome::Completed { .. } => {
-                        st.store.active_gpu_session = Some(session_id.to_string());
-                        st.store.kv_valid_tokens = token_offset;
-                        if let Some(cur) = st.store.sessions.get_mut(session_id) {
+                        st.store.slot_owners.insert(slot_id, session_id.to_string());
+                        st.store.set_slot_valid_tokens(slot_id, token_offset);
+                        if let Some(cur) = st.store.active_slots.get_mut(session_id) {
                             cur.token_history = prefix_i64;
+                            cur.resident = true;
                             cur.resident_tokens = token_offset;
                         }
                     }
                 }
             } else {
-                if let Some(cur) = st.store.sessions.get_mut(session_id) {
+                if let Some(cur) = st.store.active_slots.get_mut(session_id) {
                     cur.in_prefill = false;
                 }
                 return Err(ServeError::Backend(format!(
@@ -1237,13 +2483,28 @@ impl CliServeBackend {
         Ok(false)
     }
 
+    fn requires_ragged_staging(&self, slot_id: u32, page_table: &[u32], has_pos3d: bool, has_media: bool) -> bool {
+        slot_id != 1
+            || !page_table.is_empty()
+            || has_pos3d
+            || has_media
+            || self.capabilities.max_resident_slots > 1
+            || self.protocol.fills.contains_key(&Fill::PageTable)
+            || self.protocol.fills.contains_key(&Fill::LineTable)
+            || self.protocol.fills.contains_key(&Fill::TokenToSeq)
+            || !self.protocol.page_tables.is_empty()
+            || !self.protocol.line_tables.is_empty()
+    }
+
     /// Runs `tokens` through the manifest's prefill program starting at `start_offset`,
     /// automatically chunking by `max_prefill_chunk`, passing zero-copy [`HistoryTail`] for
-    /// `Fill::NgramIds`, staging asynchronously via [`StepFillPlan::stage_async`],
+    /// `Fill::NgramIds`, staging `slot_id`/`page_table`/`positions_3d`/`media_mask` cleanly,
     /// and checking `cancel` before every sub-chunk.
+    #[allow(clippy::too_many_arguments)]
     fn run_prefill_range(
         &self,
         st: &mut BackendState,
+        session_id: &str,
         prefix_before: &[i64],
         start_offset: usize,
         tokens: &[i64],
@@ -1253,10 +2514,22 @@ impl CliServeBackend {
         let Some(ref prefill_prog) = self.prefill_prog else {
             return Ok(PrefillRunOutcome::Completed { last_chunk_len: tokens.len().max(1) });
         };
+        let (slot_id, page_table, stored_pos3d, media_tokens) = st
+            .store
+            .active_slots
+            .get(session_id)
+            .map(|c| (c.slot_id.max(1), c.page_table.clone(), c.positions_3d.clone(), c.media_tokens))
+            .unwrap_or_else(|| (1, Vec::new(), None, 0));
+
         let mut local_off = 0usize;
         let mut last_chunk_len = 1usize;
         let ngram_w = st.fill_plan.ngram_width();
         let mut carry_tail: Vec<i64> = Vec::new();
+        let mut prior_media_tokens = if !self.media_placeholder_token_ids.is_empty() {
+            prefix_before.iter().filter(|t| self.media_placeholder_token_ids.contains(t)).count()
+        } else {
+            0
+        };
 
         while local_off < tokens.len() {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -1275,8 +2548,6 @@ impl CliServeBackend {
             }
             let seq_len = (abs_start + slice.len()) as i32;
 
-            // Zero-copy rolling history tail: borrows `prefix_before` on sub-chunk 0 or a tiny
-            // `<= ngram_w` tail slice across subsequent sub-chunks (`O(ngram_w)`, never `O(N^2)`).
             let hist_tail = if local_off == 0 {
                 let take = prefix_before.len().min(ngram_w);
                 HistoryTail {
@@ -1298,19 +2569,90 @@ impl CliServeBackend {
                 HistoryTail { base_pos: abs_start.saturating_sub(carry_tail.len()), prefix: &carry_tail, extra: slice }
             };
 
-            let vars = build_step_vars_for_program(
-                &self.manifest,
-                Some(&self.protocol),
-                Some(prefill_prog),
-                slice.len() as u64,
-                1,
-                seq_len as u64,
-            );
-            st.fill_plan
-                .stage_async(&mut st.engine, slice, &st.positions_scratch, seq_len, 1, slice.len(), hist_tail, sampling)
-                .map_err(ServeError::Backend)?;
+            let media_mask_opt: Option<Vec<u8>> = if !self.media_placeholder_token_ids.is_empty()
+                && (media_tokens > 0 || st.fill_plan.has_fill(Fill::MediaMask))
+            {
+                let mask: Vec<u8> =
+                    slice.iter().map(|t| u8::from(self.media_placeholder_token_ids.contains(t))).collect();
+                if mask.iter().any(|&v| v != 0) {
+                    Some(mask)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let chunk_pos3d: Option<Vec<[i32; 3]>> = stored_pos3d.as_deref().map(|p3| {
+                build_chunk_positions_3d(p3, abs_start, slice.len(), media_mask_opt.as_deref(), prior_media_tokens)
+            });
+            if let Some(ref mm) = media_mask_opt {
+                prior_media_tokens += mm.iter().filter(|&&v| v != 0).count();
+            }
+
+            let vars = if self.protocol.num_media.is_some() || self.protocol.media_tokens.is_some() {
+                build_step_vars_for_program_with_media(
+                    &self.manifest,
+                    Some(&self.protocol),
+                    Some(prefill_prog),
+                    slice.len() as u64,
+                    1,
+                    seq_len as u64,
+                    Some(u64::from(media_tokens > 0)),
+                    Some(media_tokens as u64),
+                )
+            } else {
+                build_step_vars_for_program(
+                    &self.manifest,
+                    Some(&self.protocol),
+                    Some(prefill_prog),
+                    slice.len() as u64,
+                    1,
+                    seq_len as u64,
+                )
+            };
+
+            if self.requires_ragged_staging(slot_id, &page_table, chunk_pos3d.is_some(), media_mask_opt.is_some()) {
+                let slots = [slot_id as i32];
+                let seq_lens = [seq_len];
+                let cu_seqlens = [0i32, slice.len() as i32];
+                let pt_slices: [&[u32]; 1] = [&page_table];
+                let histories = [hist_tail];
+                let samplings = [sampling];
+                let ragged = RaggedBatchFills {
+                    tokens: slice,
+                    positions: &st.positions_scratch,
+                    positions_3d: chunk_pos3d.as_deref(),
+                    slots: &slots,
+                    seq_lens: &seq_lens,
+                    cu_seqlens: &cu_seqlens,
+                    valid_mask: &[],
+                    page_tables: &pt_slices,
+                    line_tables: &slots,
+                    token_to_seq: &[],
+                    histories: &histories,
+                    samplings: &samplings,
+                    media_pixels: None,
+                    media_grid: None,
+                    media_mask: media_mask_opt.as_deref(),
+                };
+                st.fill_plan.stage_ragged_batch_async(&mut st.engine, &ragged).map_err(ServeError::Backend)?;
+            } else {
+                st.fill_plan
+                    .stage_async(
+                        &mut st.engine,
+                        slice,
+                        &st.positions_scratch,
+                        seq_len,
+                        1,
+                        slice.len(),
+                        hist_tail,
+                        sampling,
+                    )
+                    .map_err(ServeError::Backend)?;
+            }
+
             if let Err(e) = st.engine.run_program(prefill_prog, &vars) {
-                st.store.invalidate_active_residency();
+                st.store.invalidate_slot(slot_id);
                 return Err(ServeError::Backend(e.to_string()));
             }
 
@@ -1334,10 +2676,26 @@ impl CliServeBackend {
         let Some(ref prefill_prog) = self.prefill_prog else {
             return Ok(PrefillRunOutcome::Completed { last_chunk_len: tokens.len().max(1) });
         };
+        let (slot_id, page_table, stored_pos3d, media_tokens) = st
+            .store
+            .active_slots
+            .get(session_id)
+            .map(|c| (c.slot_id.max(1), c.page_table.clone(), c.positions_3d.clone(), c.media_tokens))
+            .unwrap_or_else(|| (1, Vec::new(), None, 0));
+
         let mut local_off = 0usize;
         let mut last_chunk_len = 1usize;
         let ngram_w = st.fill_plan.ngram_width();
         let mut carry_tail: Vec<i64> = Vec::new();
+        let mut prior_media_tokens = if !self.media_placeholder_token_ids.is_empty() {
+            st.store
+                .active_slots
+                .get(session_id)
+                .map(|c| c.token_history.iter().filter(|t| self.media_placeholder_token_ids.contains(t)).count())
+                .unwrap_or(0)
+        } else {
+            0
+        };
 
         while local_off < tokens.len() {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -1356,8 +2714,28 @@ impl CliServeBackend {
             }
             let seq_len = (abs_start + slice.len()) as i32;
 
+            let media_mask_opt: Option<Vec<u8>> = if !self.media_placeholder_token_ids.is_empty()
+                && (media_tokens > 0 || st.fill_plan.has_fill(Fill::MediaMask))
+            {
+                let mask: Vec<u8> =
+                    slice.iter().map(|t| u8::from(self.media_placeholder_token_ids.contains(t))).collect();
+                if mask.iter().any(|&v| v != 0) {
+                    Some(mask)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let chunk_pos3d: Option<Vec<[i32; 3]>> = stored_pos3d.as_deref().map(|p3| {
+                build_chunk_positions_3d(p3, abs_start, slice.len(), media_mask_opt.as_deref(), prior_media_tokens)
+            });
+            if let Some(ref mm) = media_mask_opt {
+                prior_media_tokens += mm.iter().filter(|&&v| v != 0).count();
+            }
+
             let prefix_before: &[i64] =
-                st.store.sessions.get(session_id).map(|c| c.token_history.as_slice()).unwrap_or(&[]);
+                st.store.active_slots.get(session_id).map(|c| c.token_history.as_slice()).unwrap_or(&[]);
             let hist_tail = if local_off == 0 {
                 let take = prefix_before.len().min(ngram_w);
                 HistoryTail {
@@ -1379,19 +2757,70 @@ impl CliServeBackend {
                 HistoryTail { base_pos: abs_start.saturating_sub(carry_tail.len()), prefix: &carry_tail, extra: slice }
             };
 
-            let vars = build_step_vars_for_program(
-                &self.manifest,
-                Some(&self.protocol),
-                Some(prefill_prog),
-                slice.len() as u64,
-                1,
-                seq_len as u64,
-            );
-            st.fill_plan
-                .stage_async(&mut st.engine, slice, &st.positions_scratch, seq_len, 1, slice.len(), hist_tail, sampling)
-                .map_err(ServeError::Backend)?;
+            let vars = if self.protocol.num_media.is_some() || self.protocol.media_tokens.is_some() {
+                build_step_vars_for_program_with_media(
+                    &self.manifest,
+                    Some(&self.protocol),
+                    Some(prefill_prog),
+                    slice.len() as u64,
+                    1,
+                    seq_len as u64,
+                    Some(u64::from(media_tokens > 0)),
+                    Some(media_tokens as u64),
+                )
+            } else {
+                build_step_vars_for_program(
+                    &self.manifest,
+                    Some(&self.protocol),
+                    Some(prefill_prog),
+                    slice.len() as u64,
+                    1,
+                    seq_len as u64,
+                )
+            };
+
+            if self.requires_ragged_staging(slot_id, &page_table, chunk_pos3d.is_some(), media_mask_opt.is_some()) {
+                let slots = [slot_id as i32];
+                let seq_lens = [seq_len];
+                let cu_seqlens = [0i32, slice.len() as i32];
+                let pt_slices: [&[u32]; 1] = [&page_table];
+                let histories = [hist_tail];
+                let samplings = [sampling];
+                let ragged = RaggedBatchFills {
+                    tokens: slice,
+                    positions: &st.positions_scratch,
+                    positions_3d: chunk_pos3d.as_deref(),
+                    slots: &slots,
+                    seq_lens: &seq_lens,
+                    cu_seqlens: &cu_seqlens,
+                    valid_mask: &[],
+                    page_tables: &pt_slices,
+                    line_tables: &slots,
+                    token_to_seq: &[],
+                    histories: &histories,
+                    samplings: &samplings,
+                    media_pixels: None,
+                    media_grid: None,
+                    media_mask: media_mask_opt.as_deref(),
+                };
+                st.fill_plan.stage_ragged_batch_async(&mut st.engine, &ragged).map_err(ServeError::Backend)?;
+            } else {
+                st.fill_plan
+                    .stage_async(
+                        &mut st.engine,
+                        slice,
+                        &st.positions_scratch,
+                        seq_len,
+                        1,
+                        slice.len(),
+                        hist_tail,
+                        sampling,
+                    )
+                    .map_err(ServeError::Backend)?;
+            }
+
             if let Err(e) = st.engine.run_program(prefill_prog, &vars) {
-                st.store.invalidate_active_residency();
+                st.store.invalidate_slot(slot_id);
                 return Err(ServeError::Backend(e.to_string()));
             }
 
@@ -1401,8 +2830,7 @@ impl CliServeBackend {
         Ok(PrefillRunOutcome::Completed { last_chunk_len })
     }
 
-    /// Evaluates token stop condition (no `tool_call_end_token_id` early halt; honors
-    /// `ignore_eos` and `min_tokens`).
+    /// Evaluates token stop condition (honors `ignore_eos` and `min_tokens`).
     fn check_token_finish(
         &self,
         tok_u32: u32,
@@ -1421,11 +2849,12 @@ impl CliServeBackend {
         finish_reason: Option<FinishReason>,
     ) -> Result<String, ServeError> {
         if finish_reason == Some(FinishReason::Stop) {
-            match st.store.sessions.get_mut(session_id).and_then(|cur| cur.stream_decoder.as_mut()) {
+            match st.store.active_slots.get_mut(session_id).and_then(|cur| cur.stream_decoder.as_mut()) {
                 Some(dec) => dec.finish(),
                 None => Ok(String::new()),
             }
-        } else if let Some(dec) = st.store.sessions.get_mut(session_id).and_then(|cur| cur.stream_decoder.as_mut()) {
+        } else if let Some(dec) = st.store.active_slots.get_mut(session_id).and_then(|cur| cur.stream_decoder.as_mut())
+        {
             let mut piece = dec.push(tok_u32)?;
             if finish_reason.is_some() {
                 piece.push_str(&dec.finish()?);
@@ -1442,47 +2871,52 @@ impl CliServeBackend {
         session_id: &str,
         sampling_params: SamplingParams,
     ) -> Result<(), ServeError> {
-        let (pos, needs_rebuild) = {
-            let cur = st.store.sessions.get(session_id).ok_or_else(|| {
+        let (slot_id, pos, needs_rebuild) = {
+            let cur = st.store.active_slots.get(session_id).ok_or_else(|| {
                 ServeError::Backend(format!("ensure_slot_resident called for unknown session `{session_id}`"))
             })?;
             let pos = cur.token_history.len();
-            let resident = st.store.active_gpu_session.as_deref() == Some(session_id) && cur.resident_tokens == pos;
-            (pos, !resident)
+            let resident = cur.resident
+                && st.store.slot_owners.get(&cur.slot_id).map(String::as_str) == Some(session_id)
+                && cur.resident_tokens == pos;
+            (cur.slot_id.max(1), pos, !resident)
         };
         if !needs_rebuild {
             return Ok(());
         }
 
         // Only clone `token_history` on the rare cold rebuild path (never in steady-state decode).
-        let history_before = st.store.sessions.get(session_id).map(|c| c.token_history.clone()).unwrap_or_default();
-        self.evict_active_and_reset(st)?;
+        let history_before = st.store.active_slots.get(session_id).map(|c| c.token_history.clone()).unwrap_or_default();
+        self.evict_slot_and_reset(st, slot_id)?;
         let expected_u32: Vec<u32> = history_before.iter().map(|&t| t.max(0) as u32).collect();
-        let restored = self.try_restore_snapshot_u32(st, session_id, Some(&expected_u32))?;
+        let restored = self.try_restore_snapshot_u32(st, session_id, Some(&expected_u32), None, false)?;
         if !restored {
             if !history_before.is_empty() && self.prefill_prog.is_some() {
-                let _ = self.run_prefill_range(st, &[], 0, &history_before, sampling_params, None)?;
-                st.store.active_gpu_session = Some(session_id.to_string());
-                st.store.kv_valid_tokens = pos;
-                if let Some(cur) = st.store.sessions.get_mut(session_id) {
+                let _ = self.run_prefill_range(st, session_id, &[], 0, &history_before, sampling_params, None)?;
+                st.store.slot_owners.insert(slot_id, session_id.to_string());
+                st.store.set_slot_valid_tokens(slot_id, pos);
+                if let Some(cur) = st.store.active_slots.get_mut(session_id) {
+                    cur.resident = true;
                     cur.resident_tokens = pos;
                 }
             } else if pos > 0 {
                 return Err(ServeError::Backend(format!(
-                    "session `{session_id}` is not resident in GPU slot 1 and has no restorable snapshot"
+                    "session `{session_id}` is not resident in GPU slot {slot_id} and has no restorable snapshot"
                 )));
             } else {
-                st.store.active_gpu_session = Some(session_id.to_string());
-                st.store.kv_valid_tokens = 0;
+                st.store.slot_owners.insert(slot_id, session_id.to_string());
+                st.store.set_slot_valid_tokens(slot_id, 0);
+                if let Some(cur) = st.store.active_slots.get_mut(session_id) {
+                    cur.resident = true;
+                    cur.resident_tokens = 0;
+                }
             }
         }
         Ok(())
     }
 
     /// Selects the widest compatible [`SpecDecodeStep`] fitting `(pos, remaining_max_tokens,
-    /// requested_draft_tokens, sampling)`, falling back cleanly to 1-token `decode_step` whenever
-    /// `pos + block_k > max_ctx`, `remaining_max_tokens < 2`, or sampling requires CPU logits
-    ///.
+    /// requested_draft_tokens, sampling)`, falling back cleanly to 1-token `decode_step`.
     fn select_spec_decode_step(
         &self,
         pos: usize,
@@ -1593,15 +3027,26 @@ impl ServeBackend for CliServeBackend {
         self.logits_buf.is_some()
     }
 
+    fn supports_vision(&self) -> bool {
+        self.capabilities.supports_vision
+    }
+
+    fn capabilities(&self) -> BackendCapabilities {
+        self.capabilities
+    }
+
     fn release_session(&self, session_id: &str) {
         if let Ok(mut st) = self.state.lock() {
+            if let Some(slot_id) = st.store.active_slots.get(session_id).filter(|s| s.resident).map(|s| s.slot_id) {
+                let _ = self.reset_per_seq_slot(&mut st.engine, slot_id);
+            }
             st.store.release_session(session_id);
         }
     }
 
     fn abort_prefill(&self, session_id: &str) {
         if let Ok(mut st) = self.state.lock() {
-            if let Some(cur) = st.store.sessions.get_mut(session_id) {
+            if let Some(cur) = st.store.active_slots.get_mut(session_id) {
                 cur.in_prefill = false;
                 cur.has_pending = false;
                 cur.pending_logprob = None;
@@ -1664,9 +3109,23 @@ impl ServeBackend for CliServeBackend {
         }
         let actual =
             st.engine.set_state_active_bytes(state_name, clamped).map_err(|e| ServeError::Backend(e.to_string()))?;
-        // Unmapping sequence-scoped VRAM invalidates any live slot-1 residency.
+
+        // Selectively invalidate ONLY sessions whose pages or slot were unmapped by the tail
+        // shrink (preserving sessions cleanly compacted into surviving low pages / low slots!).
         if self.sequence_state_names.contains(state_name) && actual < prev_active {
-            st.store.invalidate_active_residency();
+            if let Some(info) = self.protocol.state_info(state_name) {
+                if let Some(page_bytes) = info.page_bytes().filter(|&b| b > 0) {
+                    let surviving_pages = u32::try_from(actual / page_bytes).unwrap_or(u32::MAX);
+                    st.store.invalidate_kv_pages_above(surviving_pages);
+                } else if let Some(bps) = info.bytes_per_seq.filter(|&b| b > 0) {
+                    let surviving_slots = actual / bps;
+                    st.store.invalidate_slots_at_or_above(surviving_slots);
+                } else {
+                    st.store.invalidate_all_residency();
+                }
+            } else {
+                st.store.invalidate_all_residency();
+            }
         }
         Ok(actual)
     }
@@ -1677,38 +3136,334 @@ impl ServeBackend for CliServeBackend {
         Ok(())
     }
 
-    fn schedule_dram_write_through(&self, session_id: &str, _kv_bytes: u64, _gdn_bytes: u64) -> Result<(), ServeError> {
+    fn bind_session_physical(
+        &self,
+        session_id: &str,
+        binding: &SessionPhysicalBinding,
+        cow_copies: &[(u32, u32)],
+    ) -> Result<(), ServeError> {
         let mut st = self.lock_state()?;
-        self.snapshot_active_session(&mut st, session_id)
+        if !cow_copies.is_empty() {
+            for sname in &self.kv_states {
+                if !self.protocol.state_info(sname).and_then(StateInfo::page_bytes).is_some_and(|b| b > 0) {
+                    continue;
+                }
+                let Some(sr) = st.engine.memory().state(sname) else {
+                    continue;
+                };
+                if sr.base_dev_ptr == 0 || sr.active_bytes == 0 {
+                    continue;
+                }
+                st.engine.copy_state_pages_d2d(sname, cow_copies).map_err(|e| ServeError::Backend(e.to_string()))?;
+            }
+        }
+        st.store.bind_session_physical(session_id, binding);
+        Ok(())
+    }
+
+    fn apply_kv_compaction(&self, moves: &[(u32, u32)]) -> Result<(), ServeError> {
+        if moves.is_empty() {
+            return Ok(());
+        }
+        let mut st = self.lock_state()?;
+        for sname in &self.kv_states {
+            if !self.protocol.state_info(sname).and_then(StateInfo::page_bytes).is_some_and(|b| b > 0) {
+                continue;
+            }
+            let Some(sr) = st.engine.memory().state(sname) else {
+                continue;
+            };
+            if sr.base_dev_ptr == 0 || sr.active_bytes == 0 {
+                continue;
+            }
+            st.engine.copy_state_pages_d2d(sname, moves).map_err(|e| ServeError::Backend(e.to_string()))?;
+        }
+        st.store.remap_kv_pages(moves);
+        Ok(())
+    }
+
+    fn apply_slot_compaction(&self, moves: &[(String, u32, u32)]) -> Result<(), ServeError> {
+        if moves.is_empty() {
+            return Ok(());
+        }
+        let mut st = self.lock_state()?;
+        for (session_id, old_slot, new_slot) in moves {
+            if old_slot == new_slot {
+                continue;
+            }
+            for sname in &self.per_seq_states {
+                let info = self.protocol.state_info(sname);
+                let Some(sr) = st.engine.memory().state(sname) else {
+                    continue;
+                };
+                if sr.base_dev_ptr == 0 || sr.active_bytes == 0 {
+                    continue;
+                }
+                let (old_off, old_len) = per_seq_slot_slice(info, sr.active_bytes, *old_slot);
+                let (new_off, new_len) = per_seq_slot_slice(info, sr.active_bytes, *new_slot);
+                if old_len == 0 || old_len != new_len {
+                    continue;
+                }
+                st.engine
+                    .copy_state_slices_d2d(sname, &[(old_off, new_off, old_len)])
+                    .map_err(|e| ServeError::Backend(e.to_string()))?;
+                st.engine
+                    .reset_state_slot(sname, *old_slot as usize)
+                    .map_err(|e| ServeError::Backend(e.to_string()))?;
+            }
+            st.store.remap_slot(session_id, *old_slot, *new_slot);
+        }
+        Ok(())
+    }
+
+    fn schedule_dram_write_through(&self, session_id: &str, kv_bytes: u64, gdn_bytes: u64) -> Result<(), ServeError> {
+        self.schedule_dram_write_through_with_binding(session_id, kv_bytes, gdn_bytes, None)
+    }
+
+    fn schedule_dram_write_through_with_binding(
+        &self,
+        session_id: &str,
+        _kv_bytes: u64,
+        _gdn_bytes: u64,
+        binding: Option<&SessionPhysicalBinding>,
+    ) -> Result<(), ServeError> {
+        let mut st = self.lock_state()?;
+        if let Some(snap) = self.capture_session_snapshot_data(&st, session_id, binding)? {
+            let _ = st.store.insert_dram_snapshot(session_id, snap);
+        }
+        Ok(())
     }
 
     fn demote_session_to_dram(
         &self,
         session_id: &str,
+        kv_bytes: u64,
+        gdn_bytes: u64,
+        already_written_through: bool,
+    ) -> Result<(), ServeError> {
+        self.demote_session_to_dram_with_binding(session_id, kv_bytes, gdn_bytes, already_written_through, None)
+    }
+
+    fn demote_session_to_dram_with_binding(
+        &self,
+        session_id: &str,
         _kv_bytes: u64,
         _gdn_bytes: u64,
         already_written_through: bool,
+        binding: Option<&SessionPhysicalBinding>,
     ) -> Result<(), ServeError> {
         let mut st = self.lock_state()?;
-        if !st.store.has_device_sequence_states
-            && st.store.active_gpu_session.as_deref() == Some(session_id)
-            && (!already_written_through || !st.store.dram_snapshots.contains_key(session_id))
-        {
-            self.snapshot_active_session(&mut st, session_id)?;
+        let has_cached = already_written_through && st.store.dram_snapshots.contains_key(session_id);
+        if !has_cached {
+            if let Some(snap) = self.capture_session_snapshot_data(&st, session_id, binding)? {
+                let _ = st.store.insert_dram_snapshot(session_id, snap);
+            }
         }
-        // Lazy keep-warm: retain GPU slot 1 intact until an incompatible prompt evicts it or
-        // elastic VMM unmaps sequence pages (which calls `invalidate_active_residency`).
+        if self.capabilities.supports_device_state_demote {
+            let released_slot =
+                binding.and_then(|b| b.slot_id).or_else(|| st.store.active_slots.get(session_id).map(|s| s.slot_id));
+            if let Some(slot_id) = released_slot {
+                self.reset_per_seq_slot(&mut st.engine, slot_id)?;
+            }
+            st.store.detach_session_from_vram(session_id);
+        }
         Ok(())
     }
 
-    fn capabilities(&self) -> BackendCapabilities {
-        BackendCapabilities {
-            max_resident_slots: 1,
-            supports_batched_decode: false,
-            // Single-slot v1 backend preserves warm VRAM (`VramIdle`) rather than
-            // serializing full device KV/GDN states to DRAM.
-            supports_device_state_demote: false,
+    fn promote_session_to_vram(&self, session_id: &str, kv_bytes: u64, gdn_bytes: u64) -> Result<(), ServeError> {
+        self.promote_session_to_vram_with_binding(session_id, kv_bytes, gdn_bytes, None)
+    }
+
+    fn promote_session_to_vram_with_binding(
+        &self,
+        session_id: &str,
+        _kv_bytes: u64,
+        _gdn_bytes: u64,
+        binding: Option<&SessionPhysicalBinding>,
+    ) -> Result<(), ServeError> {
+        let mut st = self.lock_state()?;
+        if st.store.active_slots.get(session_id).is_some_and(|s| s.resident) && binding.is_none() {
+            return Ok(());
         }
+        if let Some(b) = binding {
+            st.store.bind_session_physical(session_id, b);
+        }
+        let target_slot = binding
+            .and_then(|b| b.slot_id)
+            .or_else(|| st.store.active_slots.get(session_id).map(|s| s.slot_id))
+            .unwrap_or(1)
+            .max(1);
+        if !self.capabilities.supports_device_state_demote {
+            if st.store.prepare_restore_snapshot_u32(session_id, None, false).is_some() {
+                self.evict_slot_and_reset(&mut st, target_slot)?;
+                let _ = self.try_restore_snapshot_u32(&mut st, session_id, None, binding, false)?;
+            }
+            return Ok(());
+        }
+        let _ = self.try_restore_snapshot_u32(&mut st, session_id, None, binding, true)?;
+        Ok(())
+    }
+
+    fn spill_session_to_nvme(&self, session_id: &str, path: &Path, total_bytes: u64) -> Result<u64, ServeError> {
+        self.spill_session_to_nvme_with_binding(session_id, path, total_bytes, None)
+    }
+
+    fn spill_session_to_nvme_with_binding(
+        &self,
+        session_id: &str,
+        path: &Path,
+        _total_bytes: u64,
+        binding: Option<&SessionPhysicalBinding>,
+    ) -> Result<u64, ServeError> {
+        // Extract or capture the session snapshot under lock (and atomically record its compact
+        // `nvme_spills` metadata so `reusable_prefix_len` never observes a zero-prefix gap while
+        // disk I/O runs), then release the GPU mutex BEFORE atomic temp-file write + rename!
+        let snap = {
+            let mut st = self.lock_state()?;
+            let extracted = if let Some(existing) = st.store.remove_snapshot(session_id) {
+                existing
+            } else if let Some(captured) = self.capture_session_snapshot_data(&st, session_id, binding)? {
+                if self.capabilities.supports_device_state_demote {
+                    let released_slot = binding
+                        .and_then(|b| b.slot_id)
+                        .or_else(|| st.store.active_slots.get(session_id).map(|s| s.slot_id));
+                    if let Some(slot_id) = released_slot {
+                        self.reset_per_seq_slot(&mut st.engine, slot_id)?;
+                    }
+                    st.store.detach_session_from_vram(session_id);
+                }
+                captured
+            } else {
+                return Err(ServeError::Backend(format!(
+                    "no serializable per-session state found to spill for session `{session_id}`"
+                )));
+            };
+            st.store.record_nvme_spill(session_id, &extracted, path.to_path_buf());
+            extracted
+        };
+
+        let wire_bytes = match serialize_session_snapshot(&snap) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                if let Ok(mut st) = self.state.lock() {
+                    st.store.rollback_nvme_spill_if_path(session_id, path);
+                }
+                return Err(e);
+            }
+        };
+        let written = match kern_edge_mem::write_bytes_odirect_atomic(path, &wire_bytes) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                if let Ok(mut st) = self.state.lock() {
+                    st.store.rollback_nvme_spill_if_path(session_id, path);
+                }
+                return Err(ServeError::Io(format!("write spill snapshot `{}`: {e}", path.display())));
+            }
+        };
+
+        if let Ok(mut st) = self.state.lock() {
+            st.store.spill_files.register(session_id, path.to_path_buf());
+        }
+        Ok(written)
+    }
+
+    fn restore_session_from_nvme(&self, session_id: &str, path: &Path, total_bytes: u64) -> Result<u64, ServeError> {
+        self.restore_session_from_nvme_with_binding(session_id, path, total_bytes, None)
+    }
+
+    fn restore_session_from_nvme_with_binding(
+        &self,
+        session_id: &str,
+        path: &Path,
+        _total_bytes: u64,
+        _binding: Option<&SessionPhysicalBinding>,
+    ) -> Result<u64, ServeError> {
+        // Read and checksum-verify the per-session spill file WITHOUT holding the GPU mutex.
+        let raw = kern_edge_mem::read_bytes_odirect(path)
+            .map_err(|e| ServeError::Io(format!("read spill snapshot `{}`: {e}", path.display())))?;
+        let restored_bytes = raw.len() as u64;
+        let snap = deserialize_session_snapshot(&raw)?;
+        let _ = std::fs::remove_file(path);
+
+        let mut st = self.lock_state()?;
+        st.store.restore_nvme_spill_snapshot(session_id, path, snap)?;
+        Ok(restored_bytes)
+    }
+
+    fn encode_vision(
+        &self,
+        session_id: &str,
+        attachments: &[MediaAttachment],
+    ) -> Result<VisionEncodeOutput, ServeError> {
+        let Some(vision_prog) = self.protocol.encode_vision_program() else {
+            return Err(ServeError::Http("vision encoding unsupported by active manifest".into()));
+        };
+        if attachments.is_empty() {
+            return Ok(VisionEncodeOutput { media_tokens: 0, positions_3d: None });
+        }
+
+        let mut st_guard = self.lock_state()?;
+        let st: &mut BackendState = &mut st_guard;
+        let num_media_cap = self.protocol.num_media.as_ref().map_or(attachments.len(), |v| v.max as usize).max(1);
+        if attachments.len() > num_media_cap {
+            return Err(ServeError::Http(format!(
+                "request attached {} media items exceeding manifest num_media max ({num_media_cap})",
+                attachments.len()
+            )));
+        }
+        let media_tokens_cap = self.protocol.media_tokens.as_ref().map_or(attachments.len(), |v| v.max as usize).max(1);
+        let grid_width = st.fill_plan.fill_width(Fill::MediaGrid).unwrap_or(3);
+        let generate_3d = st.fill_plan.position_axes() >= 3;
+
+        let (pixel_bytes, grid_flat, media_tokens, positions_3d) =
+            build_vision_media_inputs(attachments, media_tokens_cap, grid_width, generate_3d);
+
+        let pixel_opt = if !pixel_bytes.is_empty() && st.fill_plan.has_fill(Fill::MediaPixels) {
+            if let Some(cap) = st.fill_plan.fill_capacity_bytes(Fill::MediaPixels).filter(|&c| c > 0) {
+                if (pixel_bytes.len() as u64) > cap {
+                    return Err(ServeError::Http(format!(
+                        "media payload ({} B) exceeds Fill::MediaPixels buffer capacity ({cap} B)",
+                        pixel_bytes.len()
+                    )));
+                }
+            }
+            Some(pixel_bytes.as_slice())
+        } else {
+            None
+        };
+        let grid_opt =
+            (!grid_flat.is_empty() && st.fill_plan.has_fill(Fill::MediaGrid)).then_some(grid_flat.as_slice());
+
+        st.fill_plan.stage_vision_async(&mut st.engine, pixel_opt, grid_opt).map_err(ServeError::Backend)?;
+
+        let vision_vars = build_vision_vars(
+            &self.manifest,
+            Some(&self.protocol),
+            Some(vision_prog),
+            attachments.len() as u64,
+            media_tokens as u64,
+        );
+        st.engine.reset_cancel();
+        // `Engine::run_program` automatically grows and RAII-reclaims `transient_vmm_states` to 0.
+        st.engine.run_program(vision_prog, &vision_vars).map_err(|e| ServeError::Backend(e.to_string()))?;
+
+        let cur = st.store.ensure_slot_entry(session_id, self.seed_base, self.tokenizer.as_ref());
+        cur.media_tokens = media_tokens;
+        cur.positions_3d = positions_3d.clone();
+
+        Ok(VisionEncodeOutput { media_tokens, positions_3d })
+    }
+
+    fn set_session_positions_3d(
+        &self,
+        session_id: &str,
+        positions_3d: Option<Vec<[i32; 3]>>,
+    ) -> Result<(), ServeError> {
+        let mut st = self.lock_state()?;
+        let cur = st.store.ensure_slot_entry(session_id, self.seed_base, self.tokenizer.as_ref());
+        cur.positions_3d = positions_3d;
+        cur.mrope_pos_delta = 0;
+        Ok(())
     }
 
     fn max_context_tokens(&self) -> Option<usize> {
@@ -1719,32 +3474,6 @@ impl ServeBackend for CliServeBackend {
         if let Ok(mut st) = self.state.lock() {
             st.store.on_generation_truncated(session_id, discarded_tokens);
         }
-    }
-
-    fn promote_session_to_vram(&self, session_id: &str, _kv_bytes: u64, _gdn_bytes: u64) -> Result<(), ServeError> {
-        let mut st = self.lock_state()?;
-        if st.store.active_gpu_session.as_deref() == Some(session_id) {
-            return Ok(());
-        }
-        if st.store.prepare_restore_snapshot_u32(session_id, None).is_some() {
-            self.evict_active_and_reset(&mut st)?;
-            let _ = self.try_restore_snapshot_u32(&mut st, session_id, None)?;
-        }
-        Ok(())
-    }
-
-    fn spill_session_to_nvme(&self, _session_id: &str, _path: &Path, _total_bytes: u64) -> Result<u64, ServeError> {
-        // Never overwrite or dump the shared global `kv_state.backing_host_ptr` slice.
-        Err(ServeError::Backend(
-            "per-session NVMe state spill is unsupported until per-session backing slices are implemented".into(),
-        ))
-    }
-
-    fn restore_session_from_nvme(&self, _session_id: &str, _path: &Path, _total_bytes: u64) -> Result<u64, ServeError> {
-        // Never blindly overwrite the shared global `kv_state.backing_host_ptr` pool.
-        Err(ServeError::Backend(
-            "per-session NVMe state restore is unsupported until per-session backing slices are implemented".into(),
-        ))
     }
 
     fn reusable_prefix_len(&self, session_id: &str, prefix_tokens: &[u32]) -> usize {
@@ -1782,14 +3511,15 @@ impl ServeBackend for CliServeBackend {
         let mut st = self.lock_state()?;
 
         // Initialize or resume cursor; resolve a fresh per-request seed at turn start.
-        let (sampling_params, prev_resident) = {
+        let (sampling_params, slot_id, prev_resident) = {
             let lru_seq = st.store.next_lru_seq();
-            let needs_new_turn = st.store.sessions.get(session_id).is_none_or(|c| !c.in_prefill || token_offset == 0);
+            let needs_new_turn =
+                st.store.active_slots.get(session_id).is_none_or(|c| !c.in_prefill || token_offset == 0);
             let turn_seed = if needs_new_turn {
                 self.resolve_request_seed(sampling.seed)
             } else {
                 st.store
-                    .sessions
+                    .active_slots
                     .get(session_id)
                     .map(|c| c.active_seed)
                     .unwrap_or_else(|| self.resolve_request_seed(sampling.seed))
@@ -1797,17 +3527,22 @@ impl ServeBackend for CliServeBackend {
             let validated_params = SamplingParams::try_from_serve_request(sampling, turn_seed)
                 .map_err(|e| ServeError::Http(e.to_string()))?;
 
-            let cur = st.store.sessions.entry(session_id.to_string()).or_insert_with(|| SessionCursor {
+            let cur = st.store.active_slots.entry(session_id.to_string()).or_insert_with(|| ActiveSlot {
+                slot_id: 1,
+                page_table: Vec::new(),
+                resident: false,
+                resident_tokens: 0,
                 token_history: Vec::new(),
                 prompt_len: 0,
-                resident_tokens: 0,
+                positions_3d: None,
+                mrope_pos_delta: 0,
+                media_tokens: 0,
                 pending_token: 0,
                 pending_logprob: None,
                 has_pending: false,
                 in_prefill: false,
                 active_seed: validated_params.seed,
                 rng: Rng::new(validated_params.seed),
-                rng_seed: sampling.seed,
                 stream_decoder: self.tokenizer.as_ref().map(|t| StreamDecoder::new(Arc::clone(t))),
                 last_used_seq: lru_seq,
             });
@@ -1818,10 +3553,9 @@ impl ServeBackend for CliServeBackend {
                 cur.pending_logprob = None;
                 cur.active_seed = validated_params.seed;
                 cur.rng = Rng::new(validated_params.seed);
-                cur.rng_seed = sampling.seed;
                 cur.stream_decoder = self.tokenizer.as_ref().map(|t| StreamDecoder::new(Arc::clone(t)));
             }
-            (validated_params, cur.resident_tokens)
+            (validated_params, cur.slot_id.max(1), cur.resident_tokens)
         };
         st.store.enforce_session_cap();
 
@@ -1842,65 +3576,124 @@ impl ServeBackend for CliServeBackend {
             None
         };
 
-        // Guarantee single-slot GPU isolation and exact token-verified residency at `token_offset`
-        // WITHOUT cloning `expected_prefix` or `slot_toks`.
+        // Guarantee per-slot isolation and exact token-verified residency at `token_offset`
+        // without touching sibling resident slots in multi-slot mode.
         if token_offset == 0 {
-            self.evict_active_and_reset(&mut st)?;
+            self.evict_slot_and_reset(&mut st, slot_id)?;
             st.store.remove_snapshot(session_id);
-            st.store.active_gpu_session = Some(session_id.to_string());
-            st.store.kv_valid_tokens = 0;
-            if let Some(cur) = st.store.sessions.get_mut(session_id) {
+            st.store.slot_owners.insert(slot_id, session_id.to_string());
+            st.store.set_slot_valid_tokens(slot_id, 0);
+            if let Some(cur) = st.store.active_slots.get_mut(session_id) {
                 cur.token_history.clear();
+                cur.resident = true;
                 cur.resident_tokens = 0;
             }
         } else {
-            let resolution =
-                if let Some((active_sid, slot_toks)) = st.store.active_slot_tokens() {
-                    if eq_i64_u32(slot_toks, expected_prefix) {
-                        SlotResolution::ExactAdopt
-                    } else if st.store.is_pure_kv
-                        && slot_toks.len() > expected_prefix.len()
-                        && starts_with_i64_u32(slot_toks, expected_prefix)
-                    {
-                        SlotResolution::PureKvTruncate(expected_prefix.len())
-                    } else if st.store.kv_valid_tokens >= expected_prefix.len()
-                        && st.store.checkpoints.iter().any(|c| {
-                            c.kv_generation == st.store.kv_generation && eq_i64_u32(&c.token_history, expected_prefix)
-                        })
-                    {
-                        SlotResolution::RewindCheckpoint
-                    } else if active_sid == session_id
-                        && prev_resident < token_offset
-                        && starts_with_u32_i64(expected_prefix, slot_toks)
-                    {
-                        SlotResolution::FillGap { prev_resident }
-                    } else {
-                        SlotResolution::Rebuild
-                    }
-                } else if st.store.kv_valid_tokens >= expected_prefix.len()
+            let resolution = if let Some((active_sid, slot_toks)) = st.store.slot_resident_tokens(slot_id) {
+                if eq_i64_u32(slot_toks, expected_prefix) {
+                    SlotResolution::ExactAdopt
+                } else if st.store.is_pure_kv
+                    && slot_toks.len() > expected_prefix.len()
+                    && starts_with_i64_u32(slot_toks, expected_prefix)
+                {
+                    SlotResolution::PureKvTruncate(expected_prefix.len())
+                } else if st.store.slot_valid_tokens(slot_id) >= expected_prefix.len()
                     && st.store.checkpoints.iter().any(|c| {
-                        c.kv_generation == st.store.kv_generation && eq_i64_u32(&c.token_history, expected_prefix)
+                        c.slot_id == slot_id
+                            && c.kv_generation == st.store.slot_generation(slot_id)
+                            && eq_i64_u32(&c.token_history, expected_prefix)
                     })
                 {
-                    // Recurrent model whose tip was invalidated by truncation (`resident_tokens == 0`)
-                    // still holds valid KV `[0..kv_valid_tokens)` and a matching checkpoint!
                     SlotResolution::RewindCheckpoint
+                } else if active_sid == session_id
+                    && prev_resident < token_offset
+                    && starts_with_u32_i64(expected_prefix, slot_toks)
+                {
+                    SlotResolution::FillGap { prev_resident }
+                } else if let Some((donor_slot_id, _, exact_match)) =
+                    st.store.find_resident_donor_for_prefix(session_id, expected_prefix)
+                {
+                    SlotResolution::CowShareFromSlot { donor_slot_id, exact_match }
                 } else {
                     SlotResolution::Rebuild
-                };
+                }
+            } else if st.store.slot_valid_tokens(slot_id) >= expected_prefix.len()
+                && st.store.checkpoints.iter().any(|c| {
+                    c.slot_id == slot_id
+                        && c.kv_generation == st.store.slot_generation(slot_id)
+                        && eq_i64_u32(&c.token_history, expected_prefix)
+                })
+            {
+                SlotResolution::RewindCheckpoint
+            } else if let Some((donor_slot_id, _, exact_match)) =
+                st.store.find_resident_donor_for_prefix(session_id, expected_prefix)
+            {
+                SlotResolution::CowShareFromSlot { donor_slot_id, exact_match }
+            } else if st.store.checkpoints.iter().any(|c| {
+                st.store.slot_generation(c.slot_id) == c.kv_generation
+                    && st.store.slot_valid_tokens(c.slot_id) >= expected_prefix.len()
+                    && eq_i64_u32(&c.token_history, expected_prefix)
+            }) {
+                SlotResolution::RewindCheckpoint
+            } else {
+                SlotResolution::Rebuild
+            };
 
             match resolution {
                 SlotResolution::ExactAdopt => {
-                    st.store.adopt_active_slot_len(session_id, token_offset);
+                    st.store.adopt_slot_len(slot_id, session_id, token_offset);
                 }
                 SlotResolution::PureKvTruncate(len) => {
-                    st.store.adopt_active_slot_len(session_id, len);
+                    st.store.adopt_slot_len(slot_id, session_id, len);
+                }
+                SlotResolution::CowShareFromSlot { donor_slot_id, exact_match } => {
+                    // Shared KV pages are already mapped in `binding.page_table` (and any partial
+                    // tail CoW copy already ran in `bind_session_physical`). For recurrent states
+                    // with an exact prefix match on a donor slot, copy the donor's `PerSeq` slot.
+                    if !st.store.is_pure_kv {
+                        if exact_match {
+                            self.copy_per_seq_slot_between(&mut st.engine, donor_slot_id, slot_id)?;
+                        } else {
+                            let cancelled = self.restore_or_rebuild_prefix_u32(
+                                &mut st,
+                                session_id,
+                                slot_id,
+                                expected_prefix,
+                                sampling_params,
+                                cancel,
+                            )?;
+                            if cancelled {
+                                return Ok(());
+                            }
+                            return self.finish_prefill_chunk_body(
+                                &mut st,
+                                session_id,
+                                slot_id,
+                                expected_prefix,
+                                tokens,
+                                token_offset,
+                                is_final_chunk,
+                                sampling_params,
+                                prefill_dev_out,
+                                cancel,
+                            );
+                        }
+                    }
+                    st.store.slot_owners.insert(slot_id, session_id.to_string());
+                    st.store.set_slot_valid_tokens(slot_id, token_offset);
+                    if let Some(cur) = st.store.active_slots.get_mut(session_id) {
+                        cur.token_history.clear();
+                        cur.token_history.extend(expected_prefix.iter().map(|&t| i64::from(t)));
+                        cur.resident = true;
+                        cur.resident_tokens = token_offset;
+                    }
                 }
                 SlotResolution::RewindCheckpoint => {
-                    let Some(cp) = st.store.find_checkpoint_for_rewind_u32(expected_prefix) else {
+                    let Some(cp) = st.store.find_checkpoint_for_rewind_u32(slot_id, expected_prefix) else {
                         let cancelled = self.restore_or_rebuild_prefix_u32(
                             &mut st,
                             session_id,
+                            slot_id,
                             expected_prefix,
                             sampling_params,
                             cancel,
@@ -1908,10 +3701,10 @@ impl ServeBackend for CliServeBackend {
                         if cancelled {
                             return Ok(());
                         }
-                        // Proceed with chunk below.
                         return self.finish_prefill_chunk_body(
                             &mut st,
                             session_id,
+                            slot_id,
                             expected_prefix,
                             tokens,
                             token_offset,
@@ -1921,31 +3714,37 @@ impl ServeBackend for CliServeBackend {
                             cancel,
                         );
                     };
-                    for (sname, off, data) in &cp.per_seq_states {
-                        st.engine
-                            .memory_mut()
-                            .copy_state_slice_h2d(sname, *off, data)
-                            .map_err(|e| ServeError::Backend(e.to_string()))?;
+                    for (sname, data) in &cp.per_seq_states {
+                        let info = self.protocol.state_info(sname);
+                        if let Some(sr) = st.engine.memory().state(sname) {
+                            let (off, _) = per_seq_slot_slice(info, sr.active_bytes, slot_id);
+                            st.engine
+                                .memory_mut()
+                                .copy_state_slice_h2d(sname, off, data)
+                                .map_err(|e| ServeError::Backend(e.to_string()))?;
+                        }
                     }
                     for (bname, data) in &cp.carry_buffers {
                         st.engine.memory_mut().copy_h2d(bname, data).map_err(|e| ServeError::Backend(e.to_string()))?;
                     }
                     let cp_len = cp.token_history.len();
-                    if let Some(old_sid) = st.store.active_gpu_session.clone() {
+                    if let Some(old_sid) = st.store.slot_owners.get(&slot_id).cloned() {
                         if old_sid != session_id {
-                            if let Some(old_cur) = st.store.sessions.get_mut(&old_sid) {
+                            if let Some(old_cur) = st.store.active_slots.get_mut(&old_sid) {
+                                old_cur.resident = false;
                                 old_cur.resident_tokens = 0;
                                 old_cur.has_pending = false;
                             }
                         }
                     }
-                    st.store.active_gpu_session = Some(session_id.to_string());
-                    st.store.kv_valid_tokens = cp_len;
-                    if let Some(cur) = st.store.sessions.get_mut(session_id) {
+                    st.store.slot_owners.insert(slot_id, session_id.to_string());
+                    st.store.set_slot_valid_tokens(slot_id, cp_len);
+                    if let Some(cur) = st.store.active_slots.get_mut(session_id) {
                         cur.token_history = cp.token_history;
+                        cur.resident = true;
                         cur.resident_tokens = cp_len;
                     }
-                    st.store.prune_checkpoints_after(cp_len);
+                    st.store.prune_checkpoints_after(slot_id, cp_len);
                 }
                 SlotResolution::FillGap { prev_resident } => {
                     let gap_i64: Vec<i64> =
@@ -1960,8 +3759,8 @@ impl ServeBackend for CliServeBackend {
                     )? {
                         PrefillRunOutcome::Cancelled { completed_tokens } => {
                             let res_len = prev_resident + completed_tokens;
-                            st.store.kv_valid_tokens = res_len;
-                            if let Some(cur) = st.store.sessions.get_mut(session_id) {
+                            st.store.set_slot_valid_tokens(slot_id, res_len);
+                            if let Some(cur) = st.store.active_slots.get_mut(session_id) {
                                 cur.token_history.extend_from_slice(&gap_i64[..completed_tokens]);
                                 cur.resident_tokens = res_len;
                                 cur.in_prefill = false;
@@ -1969,12 +3768,13 @@ impl ServeBackend for CliServeBackend {
                             return Ok(());
                         }
                         PrefillRunOutcome::Completed { .. } => {
-                            st.store.kv_valid_tokens = token_offset;
-                            if let Some(cur) = st.store.sessions.get_mut(session_id) {
+                            st.store.set_slot_valid_tokens(slot_id, token_offset);
+                            if let Some(cur) = st.store.active_slots.get_mut(session_id) {
                                 cur.token_history.extend_from_slice(&gap_i64);
+                                cur.resident = true;
                                 cur.resident_tokens = token_offset;
                             }
-                            st.store.prune_checkpoints_after(token_offset);
+                            st.store.prune_checkpoints_after(slot_id, token_offset);
                         }
                     }
                 }
@@ -1982,6 +3782,7 @@ impl ServeBackend for CliServeBackend {
                     let cancelled = self.restore_or_rebuild_prefix_u32(
                         &mut st,
                         session_id,
+                        slot_id,
                         expected_prefix,
                         sampling_params,
                         cancel,
@@ -1996,6 +3797,7 @@ impl ServeBackend for CliServeBackend {
         self.finish_prefill_chunk_body(
             &mut st,
             session_id,
+            slot_id,
             expected_prefix,
             tokens,
             token_offset,
@@ -2010,6 +3812,311 @@ impl ServeBackend for CliServeBackend {
         self.spec_decode_steps.last().map_or(1, |s| s.block_k)
     }
 
+    fn decode_batch(&self, items: &[BatchDecodeItem]) -> Result<Vec<BatchDecodeResult>, ServeError> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Fast single-sequence path (automatically supports speculative decode!).
+        if items.len() == 1 {
+            let item = &items[0];
+            let step_idx = {
+                let mut st = self.lock_state()?;
+                if item.slot_id.is_some() || !item.page_table.is_empty() {
+                    let b = SessionPhysicalBinding { slot_id: item.slot_id, page_table: item.page_table.clone() };
+                    st.store.bind_session_physical(&item.session_id, &b);
+                }
+                st.store
+                    .active_slots
+                    .get(&item.session_id)
+                    .map(|c| c.token_history.len().saturating_sub(c.prompt_len))
+                    .unwrap_or(0)
+            };
+            let outputs =
+                self.decode_step_batch(&item.session_id, step_idx, usize::MAX, item.sampling, item.max_burst)?;
+            return Ok(vec![BatchDecodeResult { session_id: item.session_id.clone(), outputs }]);
+        }
+
+        let mut st_guard = self.lock_state()?;
+        let st: &mut BackendState = &mut st_guard;
+
+        struct ActiveBatchEntry {
+            orig_idx: usize,
+            session_id: String,
+            slot_id: u32,
+            page_table: Vec<u32>,
+            emit_tok: i64,
+            emit_logprob: Option<TokenLogprob>,
+            pos: usize,
+            emitted_idx: usize,
+            active_seed: u64,
+            mrope_pos_delta: i32,
+            sampling_params: SamplingParams,
+            step_fill_sampling: SamplingParams,
+        }
+
+        let mut results: Vec<Option<BatchDecodeResult>> = vec![None; items.len()];
+        let mut active: Vec<ActiveBatchEntry> = Vec::with_capacity(items.len());
+
+        for (orig_idx, item) in items.iter().enumerate() {
+            if item.slot_id.is_some() || !item.page_table.is_empty() {
+                let b = SessionPhysicalBinding { slot_id: item.slot_id, page_table: item.page_table.clone() };
+                st.store.bind_session_physical(&item.session_id, &b);
+            }
+            let (slot_id, page_table, emit_tok, emit_logprob, pos, emitted_idx, active_seed, mrope_pos_delta) = {
+                let cur = st.store.active_slots.get_mut(&item.session_id).ok_or_else(|| {
+                    ServeError::Backend(format!("decode_batch called for unknown session `{}`", item.session_id))
+                })?;
+                if !cur.has_pending {
+                    return Err(ServeError::Backend(format!(
+                        "decode_batch called for session `{}` without a pending token from prefill",
+                        item.session_id
+                    )));
+                }
+                let pos = cur.token_history.len();
+                let emitted_idx = pos.saturating_sub(cur.prompt_len);
+                (
+                    cur.slot_id.max(1),
+                    cur.page_table.clone(),
+                    cur.pending_token,
+                    cur.pending_logprob.take(),
+                    pos,
+                    emitted_idx,
+                    cur.active_seed,
+                    cur.mrope_pos_delta,
+                )
+            };
+
+            let sampling_params = SamplingParams::try_from_serve_request(item.sampling, active_seed)
+                .map_err(|e| ServeError::Http(e.to_string()))?;
+            let tok_u32 = emit_tok.max(0) as u32;
+            let finish_reason = self.check_token_finish(tok_u32, emitted_idx, usize::MAX, sampling_params);
+
+            if finish_reason.is_some() && self.prefill_prog.is_some() {
+                if let Some(cur) = st.store.active_slots.get_mut(&item.session_id) {
+                    cur.token_history.push(emit_tok);
+                    cur.has_pending = false;
+                }
+                let text = self.decode_token_text(st, &item.session_id, tok_u32, finish_reason)?;
+                results[orig_idx] = Some(BatchDecodeResult {
+                    session_id: item.session_id.clone(),
+                    outputs: vec![DecodeStepOutput { token_id: tok_u32, text, finish_reason, logprob: emit_logprob }],
+                });
+                continue;
+            }
+
+            let step_fill_sampling =
+                SamplingParams { seed: active_seed.wrapping_add((emitted_idx + 1) as u64), ..sampling_params };
+            active.push(ActiveBatchEntry {
+                orig_idx,
+                session_id: item.session_id.clone(),
+                slot_id,
+                page_table,
+                emit_tok,
+                emit_logprob,
+                pos,
+                emitted_idx,
+                active_seed,
+                mrope_pos_delta,
+                sampling_params,
+                step_fill_sampling,
+            });
+        }
+
+        if !active.is_empty() {
+            let batch_b = active.len();
+            for entry in &active {
+                self.ensure_slot_resident(st, &entry.session_id, entry.sampling_params)?;
+            }
+
+            let logits_layout = self.protocol.logits_layout.unwrap_or(LogitsLayout::PerToken);
+            let has_batch_logits_fallback = self.decode_emits_logits
+                && self.logits_buf.is_some()
+                && (batch_b == 1 || logits_layout != LogitsLayout::SingleRow);
+
+            let step_samplings: Vec<SamplingParams> = active.iter().map(|e| e.step_fill_sampling).collect();
+            let dev_out = match self.decode_prog.as_deref() {
+                Some(p) => find_device_output_tokens_buffer_for_batch(
+                    &self.manifest,
+                    Some(&self.protocol),
+                    st.engine.memory(),
+                    p,
+                    &step_samplings,
+                    has_batch_logits_fallback,
+                )
+                .map_err(ServeError::Http)?,
+                None => None,
+            };
+
+            let tokens: Vec<i64> = active.iter().map(|e| e.emit_tok).collect();
+            let positions: Vec<i32> = active.iter().map(|e| (e.pos as i32).saturating_add(e.mrope_pos_delta)).collect();
+            let any_mrope = active.iter().any(|e| e.mrope_pos_delta != 0);
+            let positions_3d: Option<Vec<[i32; 3]>> = any_mrope.then(|| positions.iter().map(|&p| [p, p, p]).collect());
+            let slots: Vec<i32> = active.iter().map(|e| e.slot_id as i32).collect();
+            let seq_lens: Vec<i32> = active.iter().map(|e| (e.pos + 1) as i32).collect();
+            let cu_seqlens: Vec<i32> = (0..=batch_b as i32).collect();
+            let valid_mask: Vec<u8> = vec![1u8; batch_b];
+            let token_to_seq: Vec<i32> = (0..batch_b as i32).collect();
+            let page_table_refs: Vec<&[u32]> = active.iter().map(|e| e.page_table.as_slice()).collect();
+            let max_ctx_needed = seq_lens.iter().copied().max().unwrap_or(1) as u64;
+
+            let vars = build_step_vars_for_program(
+                &self.manifest,
+                Some(&self.protocol),
+                self.decode_prog.as_deref(),
+                batch_b as u64,
+                batch_b as u64,
+                max_ctx_needed,
+            );
+
+            {
+                let ngram_w = st.fill_plan.ngram_width();
+                let mut histories: Vec<HistoryTail<'_>> = Vec::with_capacity(batch_b);
+                for (i, entry) in active.iter().enumerate() {
+                    let hist_slice: &[i64] =
+                        st.store.active_slots.get(&entry.session_id).map(|c| c.token_history.as_slice()).unwrap_or(&[]);
+                    histories.push(HistoryTail::tail_with_extra(hist_slice, &tokens[i..i + 1], ngram_w));
+                }
+                let ragged = RaggedBatchFills {
+                    tokens: &tokens,
+                    positions: &positions,
+                    positions_3d: positions_3d.as_deref(),
+                    slots: &slots,
+                    seq_lens: &seq_lens,
+                    cu_seqlens: &cu_seqlens,
+                    valid_mask: &valid_mask,
+                    page_tables: &page_table_refs,
+                    line_tables: &slots,
+                    token_to_seq: &token_to_seq,
+                    histories: &histories,
+                    samplings: &step_samplings,
+                    media_pixels: None,
+                    media_grid: None,
+                    media_mask: None,
+                };
+                st.fill_plan.stage_ragged_batch_async(&mut st.engine, &ragged).map_err(ServeError::Backend)?;
+            }
+
+            if let Some(ref decode_prog) = self.decode_prog {
+                st.engine.reset_cancel();
+                if let Err(e) = st.engine.run_program(decode_prog, &vars) {
+                    for entry in &active {
+                        st.store.invalidate_slot(entry.slot_id);
+                    }
+                    return Err(ServeError::Backend(e.to_string()));
+                }
+            }
+
+            // Commit each sequence's emitted token BEFORE sampling its next token.
+            for entry in &active {
+                if let Some(cur) = st.store.active_slots.get_mut(&entry.session_id) {
+                    cur.token_history.push(entry.emit_tok);
+                    cur.resident = true;
+                    cur.resident_tokens = entry.pos + 1;
+                }
+                st.store.set_slot_valid_tokens(entry.slot_id, entry.pos + 1);
+            }
+
+            // Read back next tokens for ALL B sequences from the single GPU launch.
+            if let Some(ref obuf) = dev_out {
+                let next_toks = read_device_output_tokens_batch(
+                    &self.manifest,
+                    Some(&self.protocol),
+                    st.engine.memory(),
+                    obuf,
+                    batch_b,
+                )
+                .map_err(ServeError::Backend)?;
+                for (entry, next_tok) in active.iter().zip(next_toks) {
+                    if let Some(cur) = st.store.active_slots.get_mut(&entry.session_id) {
+                        cur.pending_token = next_tok;
+                        cur.pending_logprob = None;
+                        cur.has_pending = true;
+                    }
+                }
+            } else if let Some(ref lbuf) = self.logits_buf {
+                if st.batch_logits_rows.len() < batch_b {
+                    st.batch_logits_rows.resize_with(batch_b, Vec::new);
+                }
+                let row_indices: Vec<usize> = (0..batch_b).collect();
+                read_logits_rows_into(
+                    &self.manifest,
+                    &st.engine,
+                    lbuf,
+                    logits_layout,
+                    &row_indices,
+                    &mut st.batch_logits_rows[..batch_b],
+                )
+                .map_err(ServeError::Backend)?;
+                let dtype = self.manifest.buffers[lbuf].dtype;
+
+                for (i, entry) in active.iter().enumerate() {
+                    let (mut rng, prompt_len, hist_len) = st
+                        .store
+                        .active_slots
+                        .get(&entry.session_id)
+                        .map(|c| (c.rng, c.prompt_len, c.token_history.len()))
+                        .unwrap_or_else(|| (Rng::new(entry.active_seed), 0, 0));
+                    let p_split = prompt_len.min(hist_len);
+                    let sampled = {
+                        let hist: &[i64] = st
+                            .store
+                            .active_slots
+                            .get(&entry.session_id)
+                            .map(|c| c.token_history.as_slice())
+                            .unwrap_or(&[]);
+                        let ctx = SamplingContext {
+                            prompt_tokens: &hist[..p_split],
+                            generated_tokens: &hist[p_split..],
+                            eos_token_ids: &self.eos_token_ids,
+                        };
+                        sample_logits_with_scratch(
+                            dtype,
+                            &st.batch_logits_rows[i],
+                            entry.sampling_params,
+                            ctx,
+                            &mut rng,
+                            &mut st.sampler_scratch,
+                        )
+                        .map_err(|e| ServeError::Backend(e.to_string()))?
+                    };
+                    let lp = sampled.to_token_logprob(|tid| self.detokenize(tid));
+                    if let Some(cur) = st.store.active_slots.get_mut(&entry.session_id) {
+                        cur.rng = rng;
+                        cur.pending_token = sampled.token_id as i64;
+                        cur.pending_logprob = lp;
+                        cur.has_pending = true;
+                    }
+                }
+            } else {
+                for entry in &active {
+                    if let Some(cur) = st.store.active_slots.get_mut(&entry.session_id) {
+                        cur.pending_token = 0;
+                        cur.pending_logprob = None;
+                        cur.has_pending = true;
+                    }
+                }
+            }
+
+            for entry in active {
+                let tok_u32 = entry.emit_tok.max(0) as u32;
+                let finish_reason =
+                    self.check_token_finish(tok_u32, entry.emitted_idx, usize::MAX, entry.sampling_params);
+                let text = self.decode_token_text(st, &entry.session_id, tok_u32, finish_reason)?;
+                results[entry.orig_idx] = Some(BatchDecodeResult {
+                    session_id: entry.session_id,
+                    outputs: vec![DecodeStepOutput {
+                        token_id: tok_u32,
+                        text,
+                        finish_reason,
+                        logprob: entry.emit_logprob,
+                    }],
+                });
+            }
+        }
+
+        Ok(results.into_iter().flatten().collect())
+    }
+
     fn decode_step_batch(
         &self,
         session_id: &str,
@@ -2019,8 +4126,8 @@ impl ServeBackend for CliServeBackend {
         speculative_draft_tokens: usize,
     ) -> Result<Vec<DecodeStepOutput>, ServeError> {
         let mut st = self.lock_state()?;
-        let (emit_tok, emit_logprob, pos, active_seed) = {
-            let cur = st.store.sessions.get_mut(session_id).ok_or_else(|| {
+        let (slot_id, emit_tok, emit_logprob, pos, active_seed) = {
+            let cur = st.store.active_slots.get_mut(session_id).ok_or_else(|| {
                 ServeError::Backend(format!("decode_step_batch called for unknown session `{session_id}`"))
             })?;
             if !cur.has_pending {
@@ -2028,17 +4135,25 @@ impl ServeBackend for CliServeBackend {
                     "decode_step_batch called for session `{session_id}` without a pending token from prefill"
                 )));
             }
-            (cur.pending_token, cur.pending_logprob.take(), cur.token_history.len(), cur.active_seed)
+            (
+                cur.slot_id.max(1),
+                cur.pending_token,
+                cur.pending_logprob.take(),
+                cur.token_history.len(),
+                cur.active_seed,
+            )
         };
         let sampling_params = SamplingParams::try_from_serve_request(sampling, active_seed)
             .map_err(|e| ServeError::Http(e.to_string()))?;
 
         let remaining_max_tokens = max_tokens.saturating_sub(step_idx);
-        let selected_spec =
-            self.select_spec_decode_step(pos, remaining_max_tokens, speculative_draft_tokens, sampling_params)?;
+        let selected_spec = if slot_id == 1 {
+            self.select_spec_decode_step(pos, remaining_max_tokens, speculative_draft_tokens, sampling_params)?
+        } else {
+            None
+        };
         let Some(spec_step) = selected_spec else {
-            // Restore `pending_logprob` before delegating to 1-token `decode_step`.
-            if let Some(cur) = st.store.sessions.get_mut(session_id) {
+            if let Some(cur) = st.store.active_slots.get_mut(session_id) {
                 cur.pending_logprob = emit_logprob;
             }
             drop(st);
@@ -2048,7 +4163,7 @@ impl ServeBackend for CliServeBackend {
         let tok0_u32 = emit_tok.max(0) as u32;
         let finish0 = self.check_token_finish(tok0_u32, step_idx, max_tokens, sampling_params);
         if finish0.is_some() {
-            if let Some(cur) = st.store.sessions.get_mut(session_id) {
+            if let Some(cur) = st.store.active_slots.get_mut(session_id) {
                 cur.token_history.push(emit_tok);
                 cur.has_pending = false;
             }
@@ -2068,7 +4183,7 @@ impl ServeBackend for CliServeBackend {
         let spec_res = {
             let st_ref: &mut BackendState = &mut st;
             let hist_slice: &[i64] =
-                st_ref.store.sessions.get(session_id).map(|c| c.token_history.as_slice()).unwrap_or(&[]);
+                st_ref.store.active_slots.get(session_id).map(|c| c.token_history.as_slice()).unwrap_or(&[]);
             match spec_step.execute_round(
                 &mut st_ref.engine,
                 &self.manifest,
@@ -2081,7 +4196,7 @@ impl ServeBackend for CliServeBackend {
             ) {
                 Ok(r) => r,
                 Err(e) => {
-                    st_ref.store.invalidate_active_residency();
+                    st_ref.store.invalidate_slot(slot_id);
                     return Err(ServeError::Backend(e));
                 }
             }
@@ -2108,15 +4223,10 @@ impl ServeBackend for CliServeBackend {
             }
         }
 
-        // Record only emitted tokens (`emit_tok` + `accepted[0..emitted_accepted]`).
-        // On `device_overshot`:
-        // - `is_pure_kv`: keep GPU slot-1 residency at `cur.token_history.len()` (NO invalidate!).
-        // - recurrent (`!is_pure_kv`): mark tip non-resident (`resident_tokens = 0`) while keeping
-        //   KV pages valid and retaining earlier `RecurrentCheckpoint`s `<= cur.token_history.len()`.
         let device_overshot = hit_terminal && emitted_accepted < n_acc.saturating_sub(1);
         let final_hist_len = pos + 1 + emitted_accepted;
         let is_pure_kv = st.store.is_pure_kv;
-        if let Some(cur) = st.store.sessions.get_mut(session_id) {
+        if let Some(cur) = st.store.active_slots.get_mut(session_id) {
             cur.token_history.push(emit_tok);
             for &tok in accepted.iter().take(emitted_accepted) {
                 cur.token_history.push(tok);
@@ -2131,12 +4241,12 @@ impl ServeBackend for CliServeBackend {
             }
         }
         if !hit_terminal {
-            st.store.kv_valid_tokens = pos + n_acc;
+            st.store.set_slot_valid_tokens(slot_id, pos + n_acc);
         } else if device_overshot && !is_pure_kv {
-            st.store.kv_valid_tokens = final_hist_len;
-            st.store.prune_checkpoints_after(final_hist_len);
+            st.store.set_slot_valid_tokens(slot_id, final_hist_len);
+            st.store.prune_checkpoints_after(slot_id, final_hist_len);
         } else {
-            st.store.kv_valid_tokens = final_hist_len;
+            st.store.set_slot_valid_tokens(slot_id, final_hist_len);
         }
 
         Ok(outputs)
@@ -2152,9 +4262,9 @@ impl ServeBackend for CliServeBackend {
         let mut st_guard = self.lock_state()?;
         let st: &mut BackendState = &mut st_guard;
 
-        let (emit_tok, emit_logprob, pos, active_seed) = {
+        let (slot_id, page_table, emit_tok, emit_logprob, pos, active_seed, mrope_pos_delta) = {
             let cur =
-                st.store.sessions.get_mut(session_id).ok_or_else(|| {
+                st.store.active_slots.get_mut(session_id).ok_or_else(|| {
                     ServeError::Backend(format!("decode_step called for unknown session `{session_id}`"))
                 })?;
             if !cur.has_pending {
@@ -2162,7 +4272,15 @@ impl ServeBackend for CliServeBackend {
                     "decode_step called for session `{session_id}` without a pending token from prefill"
                 )));
             }
-            (cur.pending_token, cur.pending_logprob.take(), cur.token_history.len(), cur.active_seed)
+            (
+                cur.slot_id.max(1),
+                cur.page_table.clone(),
+                cur.pending_token,
+                cur.pending_logprob.take(),
+                cur.token_history.len(),
+                cur.active_seed,
+                cur.mrope_pos_delta,
+            )
         };
 
         let sampling_params = SamplingParams::try_from_serve_request(sampling, active_seed)
@@ -2174,7 +4292,6 @@ impl ServeBackend for CliServeBackend {
         let finish_reason = self.check_token_finish(tok_u32, step_idx, max_tokens, sampling_params);
 
         if finish_reason.is_none() || self.prefill_prog.is_none() {
-            // Fail closed BEFORE executing decode if sampling cannot be satisfied.
             let dev_out = match self.decode_prog.as_deref() {
                 Some(p) => find_device_output_tokens_buffer(
                     &self.manifest,
@@ -2189,9 +4306,8 @@ impl ServeBackend for CliServeBackend {
 
             self.ensure_slot_resident(st, session_id, sampling_params)?;
 
-            // Zero-copy `HistoryTail` borrowing `&cur.token_history` + `&[emit_tok]` (eliminates
-            // `16 MiB/tok` `token_history.clone()+push` churn) + async fill staging.
             let seq_len = (pos + 1) as i32;
+            let eff_pos = (pos as i32).saturating_add(mrope_pos_delta);
             let vars = build_step_vars_for_program(
                 &self.manifest,
                 Some(&self.protocol),
@@ -2201,31 +4317,58 @@ impl ServeBackend for CliServeBackend {
                 seq_len as u64,
             );
             let tok_arr = [emit_tok];
-            let pos_arr = [pos as i32];
+            let pos_arr = [eff_pos];
             {
                 let hist_slice: &[i64] =
-                    st.store.sessions.get(session_id).map(|c| c.token_history.as_slice()).unwrap_or(&[]);
+                    st.store.active_slots.get(session_id).map(|c| c.token_history.as_slice()).unwrap_or(&[]);
                 let hist_tail = HistoryTail::tail_with_extra(hist_slice, &tok_arr, st.fill_plan.ngram_width());
-                st.fill_plan
-                    .stage_async(&mut st.engine, &tok_arr, &pos_arr, seq_len, 1, 1, hist_tail, step_fill_sampling)
-                    .map_err(ServeError::Backend)?;
+                if self.requires_ragged_staging(slot_id, &page_table, mrope_pos_delta != 0, false) {
+                    let pos3d = (mrope_pos_delta != 0).then_some([[eff_pos, eff_pos, eff_pos]]);
+                    let slots = [slot_id as i32];
+                    let seq_lens = [seq_len];
+                    let cu_seqlens = [0i32, 1];
+                    let pt_slices: [&[u32]; 1] = [&page_table];
+                    let histories = [hist_tail];
+                    let samplings = [step_fill_sampling];
+                    let ragged = RaggedBatchFills {
+                        tokens: &tok_arr,
+                        positions: &pos_arr,
+                        positions_3d: pos3d.as_ref().map(|a| a.as_slice()),
+                        slots: &slots,
+                        seq_lens: &seq_lens,
+                        cu_seqlens: &cu_seqlens,
+                        valid_mask: &[],
+                        page_tables: &pt_slices,
+                        line_tables: &slots,
+                        token_to_seq: &[],
+                        histories: &histories,
+                        samplings: &samplings,
+                        media_pixels: None,
+                        media_grid: None,
+                        media_mask: None,
+                    };
+                    st.fill_plan.stage_ragged_batch_async(&mut st.engine, &ragged).map_err(ServeError::Backend)?;
+                } else {
+                    st.fill_plan
+                        .stage_async(&mut st.engine, &tok_arr, &pos_arr, seq_len, 1, 1, hist_tail, step_fill_sampling)
+                        .map_err(ServeError::Backend)?;
+                }
             }
 
             if let Some(ref decode_prog) = self.decode_prog {
                 st.engine.reset_cancel();
                 if let Err(e) = st.engine.run_program(decode_prog, &vars) {
-                    st.store.invalidate_active_residency();
+                    st.store.invalidate_slot(slot_id);
                     return Err(ServeError::Backend(e.to_string()));
                 }
             }
 
-            // Commit `emit_tok` to history BEFORE sampling token `step_idx + 1` so penalties and
-            // `min_tokens` see exact `generated_tokens` (length == `step_idx + 1`).
-            if let Some(cur) = st.store.sessions.get_mut(session_id) {
+            if let Some(cur) = st.store.active_slots.get_mut(session_id) {
                 cur.token_history.push(emit_tok);
+                cur.resident = true;
                 cur.resident_tokens = pos + 1;
             }
-            st.store.kv_valid_tokens = pos + 1;
+            st.store.set_slot_valid_tokens(slot_id, pos + 1);
 
             let (next_tok, next_lp) = if let Some(ref obuf) = dev_out {
                 let tok = read_int_buffer(&self.manifest, st.engine.memory(), obuf)
@@ -2240,14 +4383,14 @@ impl ServeBackend for CliServeBackend {
                 let dtype = self.manifest.buffers[lbuf].dtype;
                 let (mut rng, prompt_len, hist_len) = st
                     .store
-                    .sessions
+                    .active_slots
                     .get(session_id)
                     .map(|c| (c.rng, c.prompt_len, c.token_history.len()))
                     .unwrap_or_else(|| (Rng::new(active_seed), 0, 0));
                 let p_split = prompt_len.min(hist_len);
                 let sampled = {
                     let hist: &[i64] =
-                        st.store.sessions.get(session_id).map(|c| c.token_history.as_slice()).unwrap_or(&[]);
+                        st.store.active_slots.get(session_id).map(|c| c.token_history.as_slice()).unwrap_or(&[]);
                     let ctx = SamplingContext {
                         prompt_tokens: &hist[..p_split],
                         generated_tokens: &hist[p_split..],
@@ -2263,7 +4406,7 @@ impl ServeBackend for CliServeBackend {
                     )
                     .map_err(|e| ServeError::Backend(e.to_string()))?
                 };
-                if let Some(cur) = st.store.sessions.get_mut(session_id) {
+                if let Some(cur) = st.store.active_slots.get_mut(session_id) {
                     cur.rng = rng;
                 }
                 let lp = sampled.to_token_logprob(|tid| self.detokenize(tid));
@@ -2272,12 +4415,12 @@ impl ServeBackend for CliServeBackend {
                 (0i64, None)
             };
 
-            if let Some(cur) = st.store.sessions.get_mut(session_id) {
+            if let Some(cur) = st.store.active_slots.get_mut(session_id) {
                 cur.pending_token = next_tok;
                 cur.pending_logprob = next_lp;
                 cur.has_pending = true;
             }
-        } else if let Some(cur) = st.store.sessions.get_mut(session_id) {
+        } else if let Some(cur) = st.store.active_slots.get_mut(session_id) {
             cur.token_history.push(emit_tok);
             cur.has_pending = false;
         }
@@ -2290,16 +4433,15 @@ impl ServeBackend for CliServeBackend {
 impl CliServeBackend {
     /// Executes the current prefill chunk body, splitting cleanly at:
     /// 1. Declarative `StateInfo::anchor_tokens` boundaries,
-    /// 2. Full-prompt `<think>` / open-reasoning suffixes (including chunk-straddling suffixes
-    ///    and BPE merges),
+    /// 2. Declarative open-reasoning suffixes (`ParserDelimiters::from_config`),
     ///
-    /// while skipping the redundant `+2`-token post-`<think>` checkpoint and checking `cancel`
-    /// before every sub-chunk.
+    /// while checking `cancel` before every sub-chunk.
     #[allow(clippy::too_many_arguments)]
     fn finish_prefill_chunk_body(
         &self,
         st: &mut BackendState,
         session_id: &str,
+        slot_id: u32,
         expected_prefix: &[u32],
         tokens: &[u32],
         token_offset: usize,
@@ -2317,6 +4459,7 @@ impl CliServeBackend {
         let result = self.finish_prefill_chunk_inner(
             st,
             session_id,
+            slot_id,
             expected_prefix,
             tokens,
             &chunk_i64,
@@ -2335,6 +4478,7 @@ impl CliServeBackend {
         &self,
         st: &mut BackendState,
         session_id: &str,
+        slot_id: u32,
         expected_prefix: &[u32],
         tokens: &[u32],
         chunk_i64: &[i64],
@@ -2344,21 +4488,18 @@ impl CliServeBackend {
         prefill_dev_out: Option<String>,
         cancel: &AtomicBool,
     ) -> Result<(), ServeError> {
-        let has_recurrent = !self.per_seq_state_names.is_empty();
+        let has_recurrent = !self.per_seq_states.is_empty();
         let total_end = token_offset + chunk_i64.len();
 
-        // Collect all checkpoint split offsets `(abs_offset, is_anchor)` inside this chunk.
         let mut splits: BTreeMap<usize, bool> = BTreeMap::new();
         let mut has_pre_think_checkpoint = false;
 
         if has_recurrent {
-            // 1. Declarative `StateInfo::anchor_tokens` boundaries.
             for end_abs in find_anchor_end_offsets(expected_prefix, tokens, &self.anchor_token_sequences) {
                 if end_abs > token_offset && end_abs <= total_end {
                     splits.insert(end_abs, true);
                 }
             }
-            // 2. Full-prompt `<think>` suffix splitting (handles BPE merges & chunk boundaries).
             if is_final_chunk {
                 if let Some(split_abs) =
                     find_full_prompt_suffix_split(expected_prefix, tokens, &self.think_suffix_candidates)
@@ -2366,24 +4507,19 @@ impl CliServeBackend {
                     if split_abs >= token_offset && split_abs < total_end {
                         splits.entry(split_abs).or_insert(false);
                         has_pre_think_checkpoint = true;
-                    } else if split_abs < token_offset && st.store.has_checkpoint_at(split_abs) {
-                        // Already checkpointed right before `<think>` in the preceding chunk!
+                    } else if split_abs < token_offset && st.store.has_checkpoint_at(slot_id, split_abs) {
                         has_pre_think_checkpoint = true;
                     }
                 }
             } else if let Some(split_abs) =
                 find_full_prompt_suffix_split(expected_prefix, tokens, &self.think_boundary_prefixes)
             {
-                // Chunk ends with `<think>` (may straddle `<think>\n` across chunks):
-                // checkpoint right BEFORE `<think>` so the next chunk's `\n` still hits exact reuse!
                 if split_abs >= token_offset && split_abs < total_end {
                     splits.entry(split_abs).or_insert(false);
                 }
             }
         }
 
-        // Execute sub-ranges separated by checkpoint split offsets, updating `cur.token_history`
-        // incrementally so we NEVER clone full history except inside `save_recurrent_checkpoint`.
         let mut cursor_rel = 0usize;
         let mut last_chunk_len = 1usize;
 
@@ -2401,8 +4537,8 @@ impl CliServeBackend {
                     PrefillRunOutcome::Cancelled { completed_tokens } => {
                         let done_end = cursor_rel + completed_tokens;
                         let new_res = token_offset + done_end;
-                        st.store.kv_valid_tokens = new_res;
-                        if let Some(cur) = st.store.sessions.get_mut(session_id) {
+                        st.store.set_slot_valid_tokens(slot_id, new_res);
+                        if let Some(cur) = st.store.active_slots.get_mut(session_id) {
                             cur.token_history.extend_from_slice(&chunk_i64[cursor_rel..done_end]);
                             cur.resident_tokens = new_res;
                             cur.in_prefill = false;
@@ -2412,9 +4548,10 @@ impl CliServeBackend {
                     PrefillRunOutcome::Completed { last_chunk_len: lcl } => {
                         last_chunk_len = lcl;
                         let new_res = token_offset + split_rel;
-                        st.store.kv_valid_tokens = new_res;
-                        if let Some(cur) = st.store.sessions.get_mut(session_id) {
+                        st.store.set_slot_valid_tokens(slot_id, new_res);
+                        if let Some(cur) = st.store.active_slots.get_mut(session_id) {
                             cur.token_history.extend_from_slice(&chunk_i64[cursor_rel..split_rel]);
+                            cur.resident = true;
                             cur.resident_tokens = new_res;
                         }
                         cursor_rel = split_rel;
@@ -2422,8 +4559,9 @@ impl CliServeBackend {
                 }
             }
             if split_abs > 0 {
-                let hist_snap = st.store.sessions.get(session_id).map(|c| c.token_history.clone()).unwrap_or_default();
-                let _ = self.save_recurrent_checkpoint(st, hist_snap, is_anchor)?;
+                let hist_snap =
+                    st.store.active_slots.get(session_id).map(|c| c.token_history.clone()).unwrap_or_default();
+                let _ = self.save_recurrent_checkpoint(st, slot_id, hist_snap, is_anchor)?;
             }
         }
 
@@ -2439,8 +4577,8 @@ impl CliServeBackend {
                 PrefillRunOutcome::Cancelled { completed_tokens } => {
                     let done_end = cursor_rel + completed_tokens;
                     let new_res = token_offset + done_end;
-                    st.store.kv_valid_tokens = new_res;
-                    if let Some(cur) = st.store.sessions.get_mut(session_id) {
+                    st.store.set_slot_valid_tokens(slot_id, new_res);
+                    if let Some(cur) = st.store.active_slots.get_mut(session_id) {
                         cur.token_history.extend_from_slice(&chunk_i64[cursor_rel..done_end]);
                         cur.resident_tokens = new_res;
                         cur.in_prefill = false;
@@ -2449,9 +4587,10 @@ impl CliServeBackend {
                 }
                 PrefillRunOutcome::Completed { last_chunk_len: lcl } => {
                     last_chunk_len = lcl;
-                    st.store.kv_valid_tokens = total_end;
-                    if let Some(cur) = st.store.sessions.get_mut(session_id) {
+                    st.store.set_slot_valid_tokens(slot_id, total_end);
+                    if let Some(cur) = st.store.active_slots.get_mut(session_id) {
                         cur.token_history.extend_from_slice(&chunk_i64[cursor_rel..]);
+                        cur.resident = true;
                         cur.resident_tokens = total_end;
                     }
                 }
@@ -2459,15 +4598,17 @@ impl CliServeBackend {
         }
 
         if is_final_chunk {
-            // Drop the redundant `+2`-token post-`<think>` checkpoint when a pre-`<think>`
-            // checkpoint was already captured for this turn!
-            if has_recurrent && !has_pre_think_checkpoint && !st.store.has_checkpoint_at(total_end) {
-                let hist_snap = st.store.sessions.get(session_id).map(|c| c.token_history.clone()).unwrap_or_default();
-                let _ = self.save_recurrent_checkpoint(st, hist_snap, false)?;
+            if has_recurrent && !has_pre_think_checkpoint && !st.store.has_checkpoint_at(slot_id, total_end) {
+                let hist_snap =
+                    st.store.active_slots.get(session_id).map(|c| c.token_history.clone()).unwrap_or_default();
+                let _ = self.save_recurrent_checkpoint(st, slot_id, hist_snap, false)?;
             }
 
-            if let Some(cur) = st.store.sessions.get_mut(session_id) {
+            if let Some(cur) = st.store.active_slots.get_mut(session_id) {
                 cur.prompt_len = cur.token_history.len();
+                if let Some(ref p3) = cur.positions_3d {
+                    cur.mrope_pos_delta = compute_mrope_pos_delta(p3, cur.prompt_len);
+                }
             }
 
             let (predicted, pending_lp) = if let Some(ref obuf) = prefill_dev_out {
@@ -2481,11 +4622,15 @@ impl CliServeBackend {
                 read_logits_last_row_into(&self.manifest, &st.engine, lbuf, last_chunk_len, &mut st.logits_row_buf)
                     .map_err(ServeError::Backend)?;
                 let dtype = self.manifest.buffers[lbuf].dtype;
-                let mut rng =
-                    st.store.sessions.get(session_id).map(|c| c.rng).unwrap_or_else(|| Rng::new(sampling_params.seed));
+                let mut rng = st
+                    .store
+                    .active_slots
+                    .get(session_id)
+                    .map(|c| c.rng)
+                    .unwrap_or_else(|| Rng::new(sampling_params.seed));
                 let sampled = {
                     let prompt_hist: &[i64] =
-                        st.store.sessions.get(session_id).map(|c| c.token_history.as_slice()).unwrap_or(&[]);
+                        st.store.active_slots.get(session_id).map(|c| c.token_history.as_slice()).unwrap_or(&[]);
                     let ctx = SamplingContext {
                         prompt_tokens: prompt_hist,
                         generated_tokens: &[],
@@ -2501,7 +4646,7 @@ impl CliServeBackend {
                     )
                     .map_err(|e| ServeError::Backend(e.to_string()))?
                 };
-                if let Some(cur) = st.store.sessions.get_mut(session_id) {
+                if let Some(cur) = st.store.active_slots.get_mut(session_id) {
                     cur.rng = rng;
                 }
                 let lp = sampled.to_token_logprob(|tid| self.detokenize(tid));
@@ -2510,7 +4655,7 @@ impl CliServeBackend {
                 (0i64, None)
             };
 
-            if let Some(cur) = st.store.sessions.get_mut(session_id) {
+            if let Some(cur) = st.store.active_slots.get_mut(session_id) {
                 cur.pending_token = predicted;
                 cur.pending_logprob = pending_lp;
                 cur.has_pending = true;
@@ -2526,18 +4671,29 @@ mod tests {
     use super::*;
     use kern_edge_manifest::{verify, ArenaTier, StateKind};
 
-    fn make_cursor(tokens: &[i64], resident_tokens: usize, lru_seq: u64) -> SessionCursor {
-        SessionCursor {
+    fn make_slot(
+        slot_id: u32,
+        page_table: Vec<u32>,
+        tokens: &[i64],
+        resident_tokens: usize,
+        lru_seq: u64,
+    ) -> ActiveSlot {
+        ActiveSlot {
+            slot_id,
+            page_table,
+            resident: resident_tokens > 0,
+            resident_tokens,
             token_history: tokens.to_vec(),
             prompt_len: tokens.len(),
-            resident_tokens,
+            positions_3d: None,
+            mrope_pos_delta: 0,
+            media_tokens: 0,
             pending_token: 0,
             pending_logprob: None,
             has_pending: false,
             in_prefill: false,
             active_seed: 42,
             rng: Rng::new(42),
-            rng_seed: None,
             stream_decoder: None,
             last_used_seq: lru_seq,
         }
@@ -2547,152 +4703,289 @@ mod tests {
     fn session_store_enforces_lru_dram_eviction_oversized_rejection_and_bounded_sessions() {
         let mut store = SessionStore::new(200, None, false, false);
 
-        // Session "sess_10" inserted FIRST (oldest LRU), "sess_2" SECOND (newer LRU).
-        // Under lexicographical BTreeMap eviction "sess_10" < "sess_2"; touch "sess_10" to verify true LRU!
-        store.sessions.insert("sess_10".into(), make_cursor(&[1, 2, 3], 3, 1));
-        store.active_gpu_session = Some("sess_10".into());
+        store.active_slots.insert("sess_10".into(), make_slot(1, vec![], &[1, 2, 3], 3, 1));
+        store.slot_owners.insert(1, "sess_10".into());
         assert!(store
-            .store_active_snapshot("sess_10", 100, || Ok(BTreeMap::from([("carry0".into(), vec![1u8; 100])])))
+            .store_carry_only_snapshot("sess_10", 100, || Ok(BTreeMap::from([("carry0".into(), vec![1u8; 100])])))
             .expect("store sess_10"));
 
-        store.sessions.insert("sess_2".into(), make_cursor(&[4, 5], 2, 2));
-        store.active_gpu_session = Some("sess_2".into());
+        store.active_slots.insert("sess_2".into(), make_slot(1, vec![], &[4, 5], 2, 2));
+        store.slot_owners.insert(1, "sess_2".into());
         assert!(store
-            .store_active_snapshot("sess_2", 100, || Ok(BTreeMap::from([("carry0".into(), vec![2u8; 100])])))
+            .store_carry_only_snapshot("sess_2", 100, || Ok(BTreeMap::from([("carry0".into(), vec![2u8; 100])])))
             .expect("store sess_2"));
         assert_eq!(store.dram_snapshot_bytes, 200);
 
-        // Touch "sess_10" via prepare_restore_snapshot_u32 so "sess_2" is now the LRU victim!
-        assert!(store.prepare_restore_snapshot_u32("sess_10", Some(&[1, 2, 3])).is_some());
+        // Touch "sess_10" so "sess_2" becomes the LRU victim.
+        assert!(store.prepare_restore_snapshot_u32("sess_10", Some(&[1, 2, 3]), false).is_some());
 
-        // Session "sess_3" needs 100 bytes -> MUST evict LRU "sess_2" and KEEP fresher "sess_10"!
-        store.sessions.insert("sess_3".into(), make_cursor(&[9], 1, 3));
-        store.active_gpu_session = Some("sess_3".into());
+        store.active_slots.insert("sess_3".into(), make_slot(1, vec![], &[9], 1, 3));
+        store.slot_owners.insert(1, "sess_3".into());
         assert!(store
-            .store_active_snapshot("sess_3", 100, || Ok(BTreeMap::from([("carry0".into(), vec![3u8; 100])])))
+            .store_carry_only_snapshot("sess_3", 100, || Ok(BTreeMap::from([("carry0".into(), vec![3u8; 100])])))
             .expect("store sess_3"));
         assert_eq!(store.dram_snapshot_bytes, 200);
         assert!(store.dram_snapshots.contains_key("sess_10"), "recently used sess_10 must survive LRU eviction");
         assert!(!store.dram_snapshots.contains_key("sess_2"), "LRU sess_2 must be evicted first");
         assert!(store.dram_snapshots.contains_key("sess_3"));
 
-        // Session "sess_big" exceeds total DRAM budget (250 > 200) -> rejected fail-closed without evicting.
-        store.sessions.insert("sess_big".into(), make_cursor(&[7, 8], 2, 4));
-        store.active_gpu_session = Some("sess_big".into());
+        // Over-budget snapshot rejected fail-closed without evicting.
+        store.active_slots.insert("sess_big".into(), make_slot(1, vec![], &[7, 8], 2, 4));
+        store.slot_owners.insert(1, "sess_big".into());
         let stored_d = store
-            .store_active_snapshot("sess_big", 250, || panic!("reader must not run when snapshot exceeds total budget"))
+            .store_carry_only_snapshot("sess_big", 250, || {
+                panic!("reader must not run when snapshot exceeds total budget")
+            })
             .expect("over-budget skip");
         assert!(!stored_d);
         assert_eq!(store.dram_snapshot_bytes, 200);
 
-        // `release_session` removes cursor + snapshot cleanly.
         store.release_session("sess_10");
-        assert!(!store.sessions.contains_key("sess_10"));
+        assert!(!store.active_slots.contains_key("sess_10"));
         assert!(!store.dram_snapshots.contains_key("sess_10"));
         assert_eq!(store.dram_snapshot_bytes, 100);
     }
 
     #[test]
     fn device_state_store_skips_dead_carry_snapshots_and_uses_ram_budget_lru_checkpoints() {
-        // On device-state models, carry-only snapshots are never taken;
-        // checkpoints use byte-budgeted LRU (NO `MAX_RECURRENT_CHECKPOINTS = 4` FIFO cliff!).
         let ledger = RamBudgetLedger::new(100);
         let mut store = SessionStore::new(100, Some(Arc::clone(&ledger)), true, false);
-        store.sessions.insert("s1".into(), make_cursor(&[1, 2, 3, 4, 5, 6, 7], 7, 1));
-        store.active_gpu_session = Some("s1".into());
-        store.kv_valid_tokens = 7;
+        store.active_slots.insert("s1".into(), make_slot(1, vec![0], &[1, 2, 3, 4, 5, 6, 7], 7, 1));
+        store.slot_owners.insert(1, "s1".into());
+        store.set_slot_valid_tokens(1, 7);
 
-        // Carry snapshot MUST be skipped on device-state models (0 bytes wasted).
         let snap_stored = store
-            .store_active_snapshot("s1", 16, || panic!("must not snapshot dead carry on device-state model"))
+            .store_carry_only_snapshot("s1", 16, || panic!("must not snapshot dead carry on device-state model"))
             .expect("skip dead carry");
         assert!(!snap_stored);
         assert_eq!(store.dram_snapshot_bytes, 0);
 
-        // Store 6 checkpoints of 15 bytes each (= 90 <= 100): ALL 6 survive (no 4-entry FIFO cap!).
         for len in 1..=6 {
             let hist: Vec<i64> = (1..=len as i64).collect();
             assert!(store.store_checkpoint(
+                1,
                 hist,
-                BTreeMap::from([("gdn".into(), (15, vec![len as u8; 15]))]),
+                BTreeMap::from([("gdn".into(), vec![len as u8; 15])]),
                 BTreeMap::new(),
                 15,
                 false,
             ));
         }
-        assert_eq!(store.checkpoints.len(), 6, "byte-budgeted LRU must retain > 4 checkpoints when budget allows");
-        assert_eq!(ledger.used_bytes(), 90, "RamBudgetLedger must track checkpoint bytes atomically");
+        assert_eq!(store.checkpoints.len(), 6);
+        assert_eq!(ledger.used_bytes(), 90);
 
-        // Touch checkpoint len=1 so len=2 becomes the LRU victim.
-        assert!(store.find_checkpoint_for_rewind_u32(&[1]).is_some());
+        assert!(store.find_checkpoint_for_rewind_u32(1, &[1]).is_some());
 
-        // Adding checkpoint len=7 (15 bytes -> 105 > 100) MUST evict LRU len=2 and KEEP touched len=1!
         assert!(store.store_checkpoint(
+            1,
             vec![1, 2, 3, 4, 5, 6, 7],
-            BTreeMap::from([("gdn".into(), (15, vec![7u8; 15]))]),
+            BTreeMap::from([("gdn".into(), vec![7u8; 15])]),
             BTreeMap::new(),
             15,
             false,
         ));
         assert_eq!(ledger.used_bytes(), 90);
-        assert!(store.find_checkpoint_for_rewind_u32(&[1]).is_some(), "touched checkpoint len=1 must survive LRU");
-        assert!(store.find_checkpoint_for_rewind_u32(&[1, 2]).is_none(), "LRU checkpoint len=2 must be evicted");
+        assert!(store.find_checkpoint_for_rewind_u32(1, &[1]).is_some(), "touched checkpoint len=1 must survive LRU");
+        assert!(store.find_checkpoint_for_rewind_u32(1, &[1, 2]).is_none(), "LRU checkpoint len=2 must be evicted");
 
-        // Clearing checkpoints refunds `RamBudgetLedger` automatically via `RamBudgetGuard::drop`.
         store.clear_checkpoints();
         assert_eq!(ledger.used_bytes(), 0);
     }
 
     #[test]
+    fn multi_slot_state_isolation_compaction_and_selective_vmm_shrink() {
+        let mut store = SessionStore::new(1024, None, true, true);
+
+        // Bind 3 concurrent sessions to distinct slots (1, 2, 3) sharing prefix pages [0, 1].
+        store.bind_session_physical("A", &SessionPhysicalBinding { slot_id: Some(1), page_table: vec![0, 1, 2] });
+        store.bind_session_physical("B", &SessionPhysicalBinding { slot_id: Some(2), page_table: vec![0, 1, 5] });
+        store.bind_session_physical("C", &SessionPhysicalBinding { slot_id: Some(3), page_table: vec![0, 1, 6] });
+
+        for (sid, suffix) in [("A", 100i64), ("B", 200), ("C", 300)] {
+            let s = store.active_slots.get_mut(sid).unwrap();
+            s.token_history = vec![10, 20, 30, suffix];
+            s.resident = true;
+            s.resident_tokens = 4;
+        }
+        assert_eq!(store.slot_owners.len(), 3);
+
+        // Detaching session A leaves B and C 100% resident and untouched!
+        store.detach_session_from_vram("A");
+        assert!(!store.active_slots["A"].resident);
+        assert!(store.active_slots["B"].resident && store.active_slots["B"].resident_tokens == 4);
+        assert!(store.active_slots["C"].resident && store.active_slots["C"].resident_tokens == 4);
+
+        // Compact high pages (5 -> 2, 6 -> 3) and high slot (3 -> 1), then shrink tail above page 4 / slot 3!
+        store.remap_kv_pages(&[(5, 2), (6, 3)]);
+        store.remap_slot("C", 3, 1);
+        assert_eq!(store.active_slots["B"].page_table, vec![0, 1, 2]);
+        assert_eq!(store.active_slots["C"].page_table, vec![0, 1, 3]);
+        assert_eq!(store.active_slots["C"].slot_id, 1);
+
+        // Shrink KV tail to 4 surviving pages (`0..4`) and GDN tail to 3 surviving slots (`0..3`):
+        // BOTH compacted sessions B and C MUST survive intact!
+        store.invalidate_kv_pages_above(4);
+        store.invalidate_slots_at_or_above(3);
+        assert!(store.active_slots["B"].resident, "compacted session B must survive KV/GDN tail shrink");
+        assert!(store.active_slots["C"].resident, "compacted session C must survive KV/GDN tail shrink");
+
+        // Shrinking below page 3 invalidates ONLY session C (page 3), leaving B (pages 0, 1, 2) alive!
+        store.invalidate_kv_pages_above(3);
+        assert!(store.active_slots["B"].resident, "session B within surviving pages 0..3 must remain alive");
+        assert!(!store.active_slots["C"].resident, "session C with unmapped page 3 must be invalidated");
+    }
+
+    #[test]
+    fn per_session_snapshot_serialization_checksum_atomic_spill_and_lru_eviction() {
+        let ledger = RamBudgetLedger::new(2048);
+        let mut store = SessionStore::new(1024, Some(Arc::clone(&ledger)), true, false);
+
+        let snap_a = DramSessionSnapshot {
+            kv_pages: BTreeMap::from([("kv_cache".into(), vec![0x11u8; 256])]),
+            kv_page_count: 2,
+            per_seq_slots: BTreeMap::from([("gdn_rec".into(), vec![0x22u8; 128])]),
+            carry_buffers: BTreeMap::new(),
+            token_history: vec![1, 2, 3, 4],
+            prompt_len: 3,
+            positions_3d: Some(vec![[0, 0, 0], [1, 0, 1], [1, 1, 0], [2, 2, 2]]),
+            mrope_pos_delta: 0,
+            covers_full_sequence_state: true,
+            bytes: 384,
+            last_used_seq: 0,
+            _budget_guard: None,
+        };
+
+        // Roundtrip binary serialization + atomic write + checksum validation.
+        let mut wire = serialize_session_snapshot(&snap_a).expect("serialize");
+        let dir = std::env::temp_dir();
+        let spill_path = dir.join(format!("kern-edge-snap-roundtrip-{}.spill", std::process::id()));
+        kern_edge_mem::write_bytes_odirect_atomic(&spill_path, &wire).expect("atomic O_DIRECT write");
+        assert!(spill_path.exists());
+        let disk_bytes = kern_edge_mem::read_bytes_odirect(&spill_path).expect("read spill");
+        let _ = std::fs::remove_file(&spill_path);
+
+        let decoded = deserialize_session_snapshot(&disk_bytes).expect("deserialize");
+        assert_eq!(decoded.kv_page_count, 2);
+        assert_eq!(decoded.kv_pages["kv_cache"], vec![0x11u8; 256]);
+        assert_eq!(decoded.per_seq_slots["gdn_rec"], vec![0x22u8; 128]);
+        assert_eq!(decoded.token_history, vec![1, 2, 3, 4]);
+        assert_eq!(decoded.prompt_len, 3);
+        assert_eq!(decoded.positions_3d, snap_a.positions_3d);
+        assert!(decoded.covers_full_sequence_state);
+
+        // Single-bit interior corruption MUST fail closed on checksum!
+        let mid = wire.len() / 2;
+        wire[mid] ^= 0x01;
+        assert!(deserialize_session_snapshot(&wire).is_err(), "corrupted spill snapshot must fail checksum");
+
+        // Verify budgeted LRU eviction across per-session device snapshots (`dram_budget_bytes = 1024`).
+        assert!(store.insert_dram_snapshot("A", decoded));
+        assert_eq!(store.dram_snapshot_bytes, 384);
+        assert_eq!(ledger.used_bytes(), 384);
+        assert_eq!(store.reusable_prefix_len("A", &[1, 2, 3, 4, 5]), 4);
+        // Device-state snapshot of "A" is scoped to "A", never leaked to unrelated session "Z".
+        assert_eq!(store.reusable_prefix_len("Z", &[1, 2, 3, 4, 5]), 0);
+
+        let make_snap = |fill: u8, sz: usize| DramSessionSnapshot {
+            kv_pages: BTreeMap::from([("kv_cache".into(), vec![fill; sz])]),
+            kv_page_count: 1,
+            per_seq_slots: BTreeMap::new(),
+            carry_buffers: BTreeMap::new(),
+            token_history: vec![10, 20],
+            prompt_len: 2,
+            positions_3d: None,
+            mrope_pos_delta: 0,
+            covers_full_sequence_state: true,
+            bytes: sz as u64,
+            last_used_seq: 0,
+            _budget_guard: None,
+        };
+        assert!(store.insert_dram_snapshot("B", make_snap(0x33, 512)));
+        assert_eq!(store.dram_snapshot_bytes, 896);
+        // Touch "A" via prepare_restore_snapshot_u32 so "B" is now LRU!
+        assert!(store.prepare_restore_snapshot_u32("A", Some(&[1, 2, 3, 4]), false).is_some());
+        // Inserting "C" (512 B) -> 896 + 512 > 1024 -> MUST evict LRU "B" and KEEP "A"!
+        assert!(store.insert_dram_snapshot("C", make_snap(0x44, 512)));
+        assert!(store.dram_snapshots.contains_key("A"), "recently touched A must survive LRU");
+        assert!(!store.dram_snapshots.contains_key("B"), "LRU B must be evicted");
+        assert!(store.dram_snapshots.contains_key("C"));
+        assert_eq!(store.dram_snapshot_bytes, 896);
+        assert_eq!(ledger.used_bytes(), 896);
+    }
+
+    #[test]
+    fn vlm_media_grid_3d_mrope_positions_and_png_header_probe_work() {
+        // Minimal 28x42 PNG header (IHDR: width=28 -> gw=2, height=42 -> gh=3 => 6 visual tokens).
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R'];
+        png.extend_from_slice(&28u32.to_be_bytes());
+        png.extend_from_slice(&42u32.to_be_bytes());
+        assert_eq!(parse_image_dimensions(&png), Some((28, 42)));
+
+        let att = MediaAttachment { content_hash: 0xABCD, mime_type: "image/png".into(), data: png.clone() };
+        let (pix, grid, mtoks, pos3d_opt) = build_vision_media_inputs(&[att], 64, 3, true);
+        assert_eq!(pix, png);
+        assert_eq!(grid, vec![1, 3, 2]);
+        assert_eq!(mtoks, 6);
+        let pos3d = pos3d_opt.expect("3D mRoPE coordinates generated");
+        assert_eq!(pos3d, vec![[0, 0, 0], [0, 0, 1], [0, 1, 0], [0, 1, 1], [0, 2, 0], [0, 2, 1]]);
+
+        // Align 2 visual coords inside a 4-token chunk (`text, media, media, text`).
+        let aligned = build_chunk_positions_3d(&[[0, 0, 0], [0, 0, 1]], 10, 4, Some(&[0, 1, 1, 0]), 0);
+        assert_eq!(aligned, vec![[10, 10, 10], [11, 0, 0], [12, 0, 1], [13, 13, 13]]);
+
+        // Full-prompt explicit `positions_3d` slices directly by `[abs_start..abs_start + slice_len]`.
+        let full_p3 = vec![[0, 0, 0], [1, 2, 3], [4, 5, 6], [7, 7, 7]];
+        assert_eq!(build_chunk_positions_3d(&full_p3, 1, 2, None, 0), vec![[1, 2, 3], [4, 5, 6]]);
+        assert_eq!(compute_mrope_pos_delta(&full_p3, 4), 4);
+    }
+
+    #[test]
     fn generation_truncation_fixes_history_and_preserves_pure_kv_and_recurrent_checkpoints() {
-        // Case 1: Pure-KV model (`P=1000`, burst=4 -> `len=1004`, `consumed=2` -> `discarded=2`).
         let mut kv_store = SessionStore::new(1024, None, true, true);
         let hist: Vec<i64> = (0..1004).collect();
-        kv_store.sessions.insert("s1".into(), make_cursor(&hist, 1004, 1));
-        kv_store.active_gpu_session = Some("s1".into());
-        kv_store.kv_valid_tokens = 1004;
+        kv_store.active_slots.insert("s1".into(), make_slot(1, vec![0], &hist, 1004, 1));
+        kv_store.slot_owners.insert(1, "s1".into());
+        kv_store.set_slot_valid_tokens(1, 1004);
 
         kv_store.on_generation_truncated("s1", 2);
-        assert_eq!(kv_store.sessions["s1"].token_history.len(), 1002, "must keep 1002 tokens, NOT truncate to 2!");
-        assert_eq!(kv_store.sessions["s1"].resident_tokens, 1002, "pure-KV must keep resident_tokens == 1002");
-        assert_eq!(kv_store.active_gpu_session.as_deref(), Some("s1"));
+        assert_eq!(kv_store.active_slots["s1"].token_history.len(), 1002);
+        assert_eq!(kv_store.active_slots["s1"].resident_tokens, 1002);
         let probe: Vec<u32> = (0..1002).map(|i| i as u32).collect();
-        assert_eq!(kv_store.reusable_prefix_len("anon_t2", &probe), 1002, "pure-KV must preserve 100% prefix reuse");
+        assert_eq!(kv_store.reusable_prefix_len("anon_t2", &probe), 1002);
 
-        // Case 2: Recurrent model (`P=1000`, checkpoint at 998, burst=4 -> 1004, `discarded=2`).
         let mut rec_store = SessionStore::new(1024, None, true, false);
-        rec_store.sessions.insert("r1".into(), make_cursor(&hist, 1004, 1));
-        rec_store.active_gpu_session = Some("r1".into());
-        rec_store.kv_valid_tokens = 1004;
+        rec_store.active_slots.insert("r1".into(), make_slot(1, vec![0], &hist, 1004, 1));
+        rec_store.slot_owners.insert(1, "r1".into());
+        rec_store.set_slot_valid_tokens(1, 1004);
         assert!(rec_store.store_checkpoint(
+            1,
             (0..998).collect(),
-            BTreeMap::from([("gdn".into(), (64, vec![0xCC; 64]))]),
+            BTreeMap::from([("gdn".into(), vec![0xCC; 64])]),
             BTreeMap::new(),
             64,
             false,
         ));
         assert!(rec_store.store_checkpoint(
+            1,
             (0..1003).collect(),
-            BTreeMap::from([("gdn".into(), (64, vec![0xDD; 64]))]),
+            BTreeMap::from([("gdn".into(), vec![0xDD; 64])]),
             BTreeMap::new(),
             64,
             false,
         ));
 
         rec_store.on_generation_truncated("r1", 2);
-        assert_eq!(rec_store.sessions["r1"].token_history.len(), 1002);
-        assert_eq!(rec_store.sessions["r1"].resident_tokens, 0, "recurrent tip must be invalidated");
-        assert_eq!(rec_store.kv_valid_tokens, 1002, "underlying KV pages remain valid to 1002");
-        // Checkpoint at 1003 (> 1002) pruned; checkpoint at 998 (<= 1002) RETAINED and reusable!
+        assert_eq!(rec_store.active_slots["r1"].token_history.len(), 1002);
+        assert_eq!(rec_store.active_slots["r1"].resident_tokens, 0);
+        assert_eq!(rec_store.slot_valid_tokens(1), 1002);
         assert_eq!(rec_store.checkpoints.len(), 1);
         let probe_998: Vec<u32> = (0..998).map(|i| i as u32).collect();
         assert_eq!(rec_store.reusable_prefix_len("anon_r2", &probe_998), 998);
-        assert!(rec_store.find_checkpoint_for_rewind_u32(&probe_998).is_some());
+        assert!(rec_store.find_checkpoint_for_rewind_u32(1, &probe_998).is_some());
     }
 
     #[test]
     fn check_token_finish_never_stops_on_tool_call_end_and_honors_ignore_eos_and_min_tokens() {
-        // Only EOS (when allowed) and `max_tokens` terminate generation.
         let eos = [2u32];
         let tool_end = 99u32;
         let default_p = SamplingParams::default();
@@ -2711,48 +5004,51 @@ mod tests {
     }
 
     #[test]
-    fn chunk_straddling_think_suffix_anchor_offsets_and_slot1_slice_work() {
-        // Prompt `[10, 20, 30, 100, 101]` where `<think>\n` = `[100, 101]` straddles
-        // Chunk 1 `[10, 20, 30, 100]` and Chunk 2 `[101]`.
+    fn chunk_straddling_think_suffix_anchor_offsets_and_slot_slice_work() {
         let think_full = vec![vec![100u32, 101]];
         let think_prefix = vec![vec![100u32]];
 
-        // Chunk 1 (`expected_prefix = []`, `chunk = [10, 20, 30, 100]`): prefix marker fires at abs offset 3!
         assert_eq!(find_full_prompt_suffix_split(&[], &[10, 20, 30, 100], &think_prefix), Some(3));
-        // Chunk 2 (`expected_prefix = [10, 20, 30, 100]`, `chunk = [101]`): full prompt suffix fires at abs offset 3!
         assert_eq!(find_full_prompt_suffix_split(&[10, 20, 30, 100], &[101], &think_full), Some(3));
 
-        // Anchor token sequence `[50, 51]` straddling boundary completes at abs offset 5.
         let anchors = vec![vec![50u32, 51]];
         assert_eq!(find_anchor_end_offsets(&[1, 2, 3, 50], &[51, 9, 50, 51], &anchors), vec![5, 8]);
 
-        // `per_seq_slot1_slice` copies ONLY slot 1 (`bytes_per_seq` at offset `bytes_per_seq`).
+        let bps = 64 * 1024 * 1024u64;
         let info = StateInfo {
             name: "gdn".into(),
             kind: StateKind::PerSeq,
             arena: "elastic".into(),
             arena_tier: ArenaTier::VramVmm,
+            device: 0,
+            uma_fold: false,
             vmm_chunk_mib: Some(64),
             bytes_per_token: None,
             page_tokens: None,
+            min_pages_resolved: None,
             initial_pages_resolved: None,
+            max_pages_resolved: None,
             backing_pages_resolved: None,
-            bytes_per_seq: Some(64 * 1024 * 1024),
+            bytes_per_seq: Some(bps),
+            initial_seqs_resolved: Some(4),
+            max_seqs_resolved: Some(8),
             min_bytes: None,
             max_bytes_resolved: None,
+            min_bytes_resolved: 0,
+            initial_bytes_resolved: 5 * bps,
+            max_reserved_bytes_resolved: Some(9 * bps),
             shrink_tail_first: false,
             backing_arena: None,
             spill_arena: None,
             spill_policy: None,
             anchor_tokens: Vec::new(),
         };
-        // 9 slots total (`max_seqs = 8`, `active_bytes = 9 * 64 MiB`): slot 1 is `[64 MiB .. 128 MiB)`.
-        assert_eq!(per_seq_slot1_slice(Some(&info), 9 * 64 * 1024 * 1024), (64 * 1024 * 1024, 64 * 1024 * 1024));
+        assert_eq!(per_seq_slot_slice(Some(&info), 9 * bps, 1), (bps, bps));
+        assert_eq!(per_seq_slot_slice(Some(&info), 9 * bps, 3), (3 * bps, bps));
     }
 
     #[test]
     fn resolve_seed_generates_distinct_unseeded_and_identical_seeded_values() {
-        // Unseeded requests must draw distinct seeds; explicit seeds stay bit-identical.
         let counter = AtomicU64::new(1);
         let s1 = resolve_seed_with_counter(0x1234_5678, &counter, None);
         let s2 = resolve_seed_with_counter(0x1234_5678, &counter, None);
@@ -2767,8 +5063,6 @@ mod tests {
 
     #[test]
     fn spec_decode_selection_respects_max_context_width_and_remaining_tokens() {
-        // Select widest compatible spec program fitting `pos + block_k <= max_ctx`
-        // and `remaining_max_tokens >= 2`, falling back to `None` (1-token decode) cleanly.
         let sha = "0".repeat(64);
         let raw = serde_json::json!({
             "schema_version": "edge-1",
@@ -2822,23 +5116,82 @@ mod tests {
         assert_eq!(steps[1].block_k, 4);
 
         let greedy = SamplingParams { temperature: 0.0, ..Default::default() };
-        // `pos = 10`, `max_ctx = 16` -> `spec4` fits (`10 + 4 <= 16`).
         assert_eq!(
             select_compatible_spec_step(&m, Some(&proto), &steps, true, 10, 8, 4, greedy).unwrap().map(|s| s.block_k),
             Some(4)
         );
-        // `pos = 13`, `max_ctx = 16` -> `spec4` overflows (`17 > 16`), falls down cleanly to `spec2` (`15 <= 16`)!
         assert_eq!(
             select_compatible_spec_step(&m, Some(&proto), &steps, true, 13, 8, 4, greedy).unwrap().map(|s| s.block_k),
             Some(2)
         );
-        // `pos = 15`, `max_ctx = 16` -> even `spec2` overflows (`17 > 16`), falls back cleanly to 1-token decode!
         assert!(select_compatible_spec_step(&m, Some(&proto), &steps, true, 15, 8, 4, greedy).unwrap().is_none());
-        // `remaining_max_tokens == 1` -> falls back cleanly to 1-token decode!
         assert!(select_compatible_spec_step(&m, Some(&proto), &steps, true, 4, 1, 4, greedy).unwrap().is_none());
-        // Stochastic on greedy-only `spec` program falls back cleanly to 1-token decode!
         let stoch = SamplingParams { temperature: 0.8, ..Default::default() };
         assert!(select_compatible_spec_step(&m, Some(&proto), &steps, true, 4, 8, 4, stoch).unwrap().is_none());
+    }
+
+    #[test]
+    fn capabilities_project_multi_slot_batched_decode_demote_and_vision_from_protocol() {
+        let sha = "0".repeat(64);
+        let raw = serde_json::json!({
+            "schema_version": "edge-1",
+            "model": "multi-slot-vlm-cap-test",
+            "constants": { "VOCAB": 64 },
+            "vars": {
+                "t": { "role": "total_tokens", "max": 32, "graph_mode": "dynamic" },
+                "b": { "role": "num_seqs", "max": 8, "graph_mode": "bucket", "buckets": [1, 4, 8] },
+                "ctx": { "role": "max_context", "max": 128, "graph_mode": "bucket", "buckets": [128] },
+                "nm": { "role": "num_media", "max": 2, "graph_mode": "dynamic" },
+                "mt": { "role": "media_tokens", "max": 16, "graph_mode": "dynamic" }
+            },
+            "arenas": {
+                "vram": { "tier": "vram_static" },
+                "elastic": { "tier": "vram_vmm", "chunk_mib": 64, "min_mib": 0 }
+            },
+            "states": {
+                "kv": { "kind": "paged_tokens", "arena": "elastic", "bytes_per_token": 64, "page_tokens": 16, "min_pages": 0, "initial_pages": 16, "max_pages": 64 },
+                "rec": { "kind": "per_seq", "arena": "elastic", "bytes_per_seq": 65536, "initial_seqs": 2, "max_seqs": 4 }
+            },
+            "buffers": {
+                "in_toks": { "arena": "vram", "kind": "input", "fill": "input_tokens", "dtype": "i32", "shape": ["t"] },
+                "in_pos": { "arena": "vram", "kind": "input", "fill": "position", "dtype": "i32", "shape": [3, "t"] },
+                "in_seqlens": { "arena": "vram", "kind": "input", "fill": "seq_len", "dtype": "i32", "shape": ["b"] },
+                "in_pix": { "arena": "vram", "kind": "input", "fill": "media_pixels", "dtype": "u8", "shape": [64] },
+                "in_grid": { "arena": "vram", "kind": "input", "fill": "media_grid", "dtype": "i32", "shape": ["nm", 3] },
+                "out_logits": { "arena": "vram", "kind": "output", "fill": "logits", "dtype": "f32", "shape": ["b", "VOCAB"] }
+            },
+            "modules": { "m0": { "target": "cubin", "source": "m0.cubin", "sha256": sha } },
+            "ops": {
+                "op_step": {
+                    "params": ["in buffer<i32>", "in buffer<i32>", "in buffer<i32>", "out buffer<f32>", "inout state", "inout state", "u32"],
+                    "impl": { "launches": [{ "module": "m0", "entry": "k", "grid": [1, 1, 1], "block": [32, 1, 1] }] }
+                },
+                "op_vision": {
+                    "params": ["in buffer<u8>", "in buffer<i32>", "out buffer<f32>", "u32"],
+                    "impl": { "launches": [{ "module": "m0", "entry": "kv", "grid": [1, 1, 1], "block": [32, 1, 1] }] }
+                }
+            },
+            "programs": {
+                "decode": {
+                    "graph": true,
+                    "step": { "max_seqs": 4, "tokens_per_seq": 1 },
+                    "calls": [{ "label": "c0", "op": "op_step", "args": [{ "buf": "in_toks" }, { "buf": "in_pos" }, { "buf": "in_seqlens" }, { "buf": "out_logits" }, { "state": "kv" }, { "state": "rec" }, { "var": "ctx" }] }]
+                },
+                "vision": {
+                    "graph": false,
+                    "role": "encode_vision",
+                    "calls": [{ "label": "v0", "op": "op_vision", "args": [{ "buf": "in_pix" }, { "buf": "in_grid" }, { "buf": "out_logits" }, { "var": "mt" }] }]
+                }
+            }
+        });
+        let m = Manifest::from_json_str(&serde_json::to_string(&raw).unwrap()).expect("parse");
+        let ver = verify(&m, None).expect("verify");
+        let proto = Protocol::check(&ver).expect("proto");
+        let caps = CliServeBackend::capabilities_for_protocol(&proto);
+        assert_eq!(caps.max_resident_slots, 4, "per_seq.max_seqs_resolved=4 must clamp num_seqs.max=8");
+        assert!(caps.supports_batched_decode);
+        assert!(caps.supports_device_state_demote);
+        assert!(caps.supports_vision);
     }
 
     #[test]
@@ -2857,5 +5210,100 @@ mod tests {
             assert!(f2.exists());
         }
         assert!(!f2.exists(), "Drop must delete all remaining tracked spill files");
+    }
+
+    #[test]
+    fn nvme_spill_metadata_reusable_prefix_restore_release_and_drop() {
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let make_snap = |toks: &[i64], kv_len: usize, gdn_len: usize| DramSessionSnapshot {
+            kv_pages: BTreeMap::from([("kv_cache".into(), vec![0x5Au8; kv_len])]),
+            kv_page_count: 1,
+            per_seq_slots: if gdn_len > 0 {
+                BTreeMap::from([("gdn_rec".into(), vec![0xA5u8; gdn_len])])
+            } else {
+                BTreeMap::new()
+            },
+            carry_buffers: BTreeMap::new(),
+            token_history: toks.to_vec(),
+            prompt_len: toks.len(),
+            positions_3d: None,
+            mrope_pos_delta: 0,
+            covers_full_sequence_state: true,
+            bytes: (kv_len + gdn_len) as u64,
+            last_used_seq: 0,
+            _budget_guard: None,
+        };
+
+        // 1. Hybrid recurrent store (`is_pure_kv = false`): exact prefix match while NVMe-spilled.
+        let spill_a = dir.join(format!("kern-edge-nvme-meta-a-{pid}.spill"));
+        let mut hybrid = SessionStore::new(1024, None, true, false);
+        assert!(hybrid.insert_dram_snapshot("sess_a", make_snap(&[10, 20, 30, 40], 256, 128)));
+        assert_eq!(hybrid.reusable_prefix_len("sess_a", &[10, 20, 30, 40, 50]), 4);
+
+        // Spill removes from DRAM and records compact `nvme_spills` metadata.
+        let extracted = hybrid.remove_snapshot("sess_a").expect("dram snapshot");
+        hybrid.record_nvme_spill("sess_a", &extracted, spill_a.clone());
+        let wire = serialize_session_snapshot(&extracted).expect("serialize");
+        kern_edge_mem::write_bytes_odirect_atomic(&spill_a, &wire).expect("write spill_a");
+        hybrid.spill_files.register("sess_a", spill_a.clone());
+
+        assert!(hybrid.dram_snapshots.is_empty(), "DRAM snapshot must be cleared on spill");
+        assert_eq!(hybrid.dram_snapshot_bytes, 0);
+        assert_eq!(hybrid.nvme_spills["sess_a"].kv_bytes, 256);
+        assert_eq!(hybrid.nvme_spills["sess_a"].gdn_bytes, 128);
+        assert_eq!(hybrid.nvme_spills["sess_a"].spill_path, spill_a);
+        assert_eq!(
+            hybrid.reusable_prefix_len("sess_a", &[10, 20, 30, 40, 50]),
+            4,
+            "NvmeSpilled session must report exact reusable prefix length instead of 0"
+        );
+        assert_eq!(
+            hybrid.reusable_prefix_len("sess_a", &[10, 20]),
+            0,
+            "hybrid recurrent session must require exact full stored prefix"
+        );
+        assert_eq!(
+            hybrid.reusable_prefix_len("other_sess", &[10, 20, 30, 40, 50]),
+            0,
+            "NVMe spill metadata must stay scoped to owning session"
+        );
+
+        // Restore with corrupted/mismatched metadata fails closed; exact restore moves metadata -> DRAM.
+        let bad_snap = make_snap(&[10, 20, 30, 40], 128, 128);
+        assert!(hybrid.restore_nvme_spill_snapshot("sess_a", &spill_a, bad_snap).is_err());
+
+        // Re-record and restore cleanly from serialized disk bytes.
+        hybrid.record_nvme_spill("sess_a", &extracted, spill_a.clone());
+        hybrid.spill_files.register("sess_a", spill_a.clone());
+        let raw = kern_edge_mem::read_bytes_odirect(&spill_a).expect("read spill_a");
+        let decoded = deserialize_session_snapshot(&raw).expect("deserialize spill_a");
+        let _ = std::fs::remove_file(&spill_a);
+        hybrid.restore_nvme_spill_snapshot("sess_a", &spill_a, decoded).expect("restore spill_a");
+        assert!(!hybrid.nvme_spills.contains_key("sess_a"), "restore must clear nvme_spills metadata");
+        assert!(hybrid.dram_snapshots.contains_key("sess_a"));
+        assert_eq!(hybrid.reusable_prefix_len("sess_a", &[10, 20, 30, 40, 50]), 4);
+
+        // 2. Pure-KV store (`is_pure_kv = true`): supports LCP prefix match while NVMe-spilled,
+        //    plus cleanup on `release_session` and `Drop`.
+        let spill_rel = dir.join(format!("kern-edge-nvme-meta-rel-{pid}.spill"));
+        let spill_drop = dir.join(format!("kern-edge-nvme-meta-drop-{pid}.spill"));
+        {
+            let mut pure_kv = SessionStore::new(1024, None, true, true);
+            let snap_rel = make_snap(&[1, 2, 3, 4], 128, 0);
+            let snap_drop = make_snap(&[5, 6, 7, 8], 128, 0);
+            std::fs::write(&spill_rel, b"rel").expect("write spill_rel");
+            std::fs::write(&spill_drop, b"drop").expect("write spill_drop");
+            pure_kv.record_nvme_spill("sess_rel", &snap_rel, spill_rel.clone());
+            pure_kv.record_nvme_spill("sess_drop", &snap_drop, spill_drop.clone());
+
+            assert_eq!(pure_kv.reusable_prefix_len("sess_rel", &[1, 2, 99, 100]), 2);
+            pure_kv.release_session("sess_rel");
+            assert!(!pure_kv.nvme_spills.contains_key("sess_rel"));
+            assert_eq!(pure_kv.reusable_prefix_len("sess_rel", &[1, 2, 3, 4]), 0);
+            assert!(!spill_rel.exists(), "release_session must unlink nvme_spills file");
+            assert!(spill_drop.exists());
+        }
+        assert!(!spill_drop.exists(), "Drop of SessionStore must unlink remaining nvme_spills files");
     }
 }

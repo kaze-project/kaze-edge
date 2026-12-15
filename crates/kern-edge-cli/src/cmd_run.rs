@@ -12,12 +12,12 @@ use kern_edge_test::{compute_median, write_dump_index, write_tensor_dump, DumpIn
 
 use crate::batch::{load_prompts_jsonl, load_resume_state, BatchResultRecord, ResumeState};
 use crate::common::{
-    build_engine, build_step_vars_for_program, dump_outputs_for_step, encode_prompt_tokens, find_decode_program,
-    find_device_output_tokens_buffer, find_logits_buffer, find_prefill_program, find_slot_owner_buffer, is_eos_token,
-    load_tokenizer_and_chat, max_context_limit, max_total_tokens, parse_after_hooks, parse_i64_csv,
-    program_supports_device_sampling, program_tokens_per_seq, read_int_buffer, read_logits_last_row_into,
-    read_proc_rss_hwm_mib, round2, round3, run_engine_spill_cost_check, run_program_with_after_hooks, CliPinMode,
-    EngineLoadOpts, HistoryTail, LoadTelemetry, SpecDecodeStep, StepFillPlan,
+    build_engine, build_step_vars_for_program, dtype_elems_for_bytes, dump_outputs_for_step, encode_prompt_tokens,
+    find_decode_program, find_device_output_tokens_buffer, find_logits_buffer, find_prefill_program,
+    find_slot_owner_buffer, is_eos_token, load_tokenizer_and_chat, max_context_limit, max_total_tokens,
+    parse_after_hooks, parse_i64_csv, program_supports_device_sampling, program_tokens_per_seq, read_int_buffer,
+    read_logits_last_row_into, read_proc_rss_hwm_mib, round2, round3, run_engine_spill_cost_check,
+    run_program_with_after_hooks, CliPinMode, EngineLoadOpts, HistoryTail, LoadTelemetry, SpecDecodeStep, StepFillPlan,
 };
 use crate::sampler::{sample_logits_with_scratch, Rng, SamplerScratch, SamplingContext, SamplingParams};
 
@@ -325,7 +325,7 @@ fn run_chunked_prefill(
             }
             if let (Some(dump_dir), Some(ref mut idx)) = (dump_ctx.dump_dir, dump_ctx.dump_index.as_mut()) {
                 let dt = manifest.buffers[lbuf].dtype;
-                let vocab = (logits_scratch.len() as u64) / dt.bytes().max(1);
+                let vocab = dtype_elems_for_bytes(dt, logits_scratch.len() as u64) as u64;
                 let entry =
                     write_tensor_dump(dump_dir, "prefill_last_logits", dt, vec![vocab], logits_scratch, None, true)
                         .map_err(|e| e.to_string())?;
@@ -422,7 +422,7 @@ fn run_decode_only_prefill(
             }
             if let (Some(dump_dir), Some(ref mut idx)) = (dump_ctx.dump_dir, dump_ctx.dump_index.as_mut()) {
                 let dt = manifest.buffers[lbuf].dtype;
-                let vocab = (logits_scratch.len() as u64) / dt.bytes().max(1);
+                let vocab = dtype_elems_for_bytes(dt, logits_scratch.len() as u64) as u64;
                 let entry =
                     write_tensor_dump(dump_dir, "prefill_last_logits", dt, vec![vocab], logits_scratch, None, true)
                         .map_err(|e| e.to_string())?;
@@ -784,7 +784,7 @@ fn run_standard_decode(
                 }
                 if let (Some(dump_dir), Some(ref mut idx)) = (dump_ctx.dump_dir, dump_ctx.dump_index.as_mut()) {
                     let dt = manifest.buffers[lbuf].dtype;
-                    let vocab = (logits_scratch.len() as u64) / dt.bytes().max(1);
+                    let vocab = dtype_elems_for_bytes(dt, logits_scratch.len() as u64) as u64;
                     let entry = write_tensor_dump(
                         dump_dir,
                         &format!("step_{step}_logits"),

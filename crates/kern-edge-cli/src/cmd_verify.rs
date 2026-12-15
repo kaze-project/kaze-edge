@@ -1,14 +1,15 @@
 //! `kern-edge verify`: pure-CPU Fail-Closed static manifest, artifact, weight, `.so` ABI, and `Protocol` verifier.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use kern_edge_exec::module::LoadedCpuSo;
 use kern_edge_manifest::{
-    safetensors_sources_digest, sha256_hex, verify, verify_artifacts_with_context, ArtifactCheckOptions, ConstValue,
-    Fill, KewFingerprintContext, Launch, LaunchArg, MachineConfig, Manifest, ModuleAbiHook, ModuleLaunch, ModuleSpec,
-    ModuleTarget, OpSpec, PackPlan, Protocol,
+    safetensors_sources_digest, sha256_hex, verify, verify_artifacts_with_context, Arena, ArtifactCheckOptions,
+    ConstValue, Fill, KewFingerprintContext, Launch, LaunchArg, LogitsLayout, MachineConfig, Manifest, ModuleAbiHook,
+    ModuleLaunch, ModuleSpec, ModuleTarget, OpSpec, PackPlan, Protocol, ProtocolError,
 };
+use kern_edge_mem::os::probe_cpu_isa;
 
 use crate::common::format_json_output;
 
@@ -57,19 +58,54 @@ fn expected_cpu_args_pack_size(
     }
 }
 
+fn logits_layout_str(layout: LogitsLayout) -> &'static str {
+    match layout {
+        LogitsLayout::SingleRow => "single_row",
+        LogitsLayout::PerSeqLastToken => "per_seq_last_token",
+        LogitsLayout::PerToken => "per_token",
+    }
+}
+
+/// Selects the CPU architecture/ISA key passed to [`ModuleSpec::resolve_for_arch`] when verifying
+/// `cpu_cabi` `.so` ABI offline. Prefers a matching `machine.host.isa`, then the live host SIMD
+/// ISA (`probe_cpu_isa`), then `std::env::consts::ARCH`, falling back to the primary module source.
+fn select_cpu_abi_arch<'a>(
+    mspec: &ModuleSpec,
+    machine: Option<&'a MachineConfig>,
+    live_isa: &'a str,
+) -> Option<&'a str> {
+    if let Some(cfg) = machine {
+        let isa = cfg.host.isa.trim();
+        if !isa.is_empty() && mspec.arch_sources.contains_key(isa) {
+            return Some(isa);
+        }
+    }
+    if !live_isa.is_empty() && mspec.arch_sources.contains_key(live_isa) {
+        return Some(live_isa);
+    }
+    if mspec.arch_sources.contains_key(std::env::consts::ARCH) {
+        return Some(std::env::consts::ARCH);
+    }
+    (!live_isa.is_empty()).then_some(live_isa)
+}
+
 /// Pure-CPU `cpu_cabi` `.so` ABI verifier hook (zero GPU required, zero `unsafe` in `kern-edge-cli`):
-/// validates `kern_edge_cpu_abi_version() == 1`, resolves every manifest op entry symbol via
-/// [`LoadedCpuSo`], and checks optional `<entry>__abi_args_size` against the manifest pack plan.
+/// resolves `arch_sources` via [`ModuleSpec::resolve_for_arch`], validates
+/// `kern_edge_cpu_abi_version() == 1`, resolves every manifest op entry symbol via [`LoadedCpuSo`],
+/// and checks optional `<entry>__abi_args_size` against the manifest pack plan.
 fn verify_cpu_cabi_module_abi(
     manifest: &Manifest,
     kernels_dir: &Path,
+    machine: Option<&MachineConfig>,
     mname: &str,
     mspec: &ModuleSpec,
 ) -> Result<(), String> {
     if mspec.target != ModuleTarget::CpuCabi {
         return Ok(());
     }
-    let mut loaded = LoadedCpuSo::load(mname, mspec, kernels_dir).map_err(|e| e.to_string())?;
+    let live_isa = probe_cpu_isa();
+    let selected_arch = select_cpu_abi_arch(mspec, machine, &live_isa);
+    let mut loaded = LoadedCpuSo::load_for_arch(mname, mspec, kernels_dir, selected_arch).map_err(|e| e.to_string())?;
     for (op_name, op) in &manifest.ops {
         for launch in &op.implementation.launches {
             let Launch::Module(ml) = launch else { continue };
@@ -89,6 +125,72 @@ fn verify_cpu_cabi_module_abi(
         }
     }
     Ok(())
+}
+
+fn build_verify_summary(
+    m: &Manifest,
+    manifest_sha256: &str,
+    proto_res: &Result<Protocol, ProtocolError>,
+    opts: &VerifyOpts<'_>,
+    has_artifacts: bool,
+) -> serde_json::Value {
+    let arena_devices: BTreeSet<u32> = m.arenas.values().filter_map(Arena::device).collect();
+    let manifest_transient_states: BTreeSet<&str> =
+        m.programs.values().flat_map(|p| p.transient_vmm_states.iter().map(String::as_str)).collect();
+
+    let protocol_json = match proto_res {
+        Ok(p) => serde_json::json!({
+            "valid": true,
+            "devices": p.devices,
+            "prefill": p.prefill.as_ref().map(|x| &x.name),
+            "decode": p.decode.as_ref().map(|x| &x.name),
+            "spec_decode": p.spec_decode.iter().map(|x| &x.name).collect::<Vec<_>>(),
+            "draft": p.draft_program,
+            "encode_vision": p.encode_vision_program,
+            "auxiliary": p.auxiliary_programs,
+            "transient_vmm_states": p.transient_vmm_states,
+            "program_transient_vmm_states": p.program_transient_vmm_states,
+            "logits": p.fills.get(&Fill::Logits).map(|x| &x.name),
+            "logits_layout": p.logits_layout.map(logits_layout_str),
+            "has_device_sampling": p.has_device_sampling,
+            "per_seq_sampling": p.per_seq_sampling,
+            "total_tokens_var": p.total_tokens.as_ref().map(|v| &v.name),
+            "num_seqs_var": p.num_seqs.as_ref().map(|v| &v.name),
+            "max_context_var": p.max_context.as_ref().map(|v| &v.name),
+            "num_media_var": p.num_media.as_ref().map(|v| &v.name),
+            "media_tokens_var": p.media_tokens.as_ref().map(|v| &v.name),
+            "kv_state": p.kv_state,
+            "per_seq_state": p.per_seq_state,
+            "byte_pool_state": p.byte_pool_state,
+            "moe": p.moe,
+            "chat": p.chat,
+        }),
+        Err(e) => serde_json::json!({
+            "valid": false,
+            "skipped": opts.no_protocol,
+            "notes": e.errors,
+        }),
+    };
+
+    serde_json::json!({
+        "status": "ok",
+        "schema_version": m.schema_version,
+        "model": m.model,
+        "manifest_sha256": manifest_sha256,
+        "devices": arena_devices,
+        "transient_vmm_states": manifest_transient_states,
+        "arenas": m.arenas.len(),
+        "states": m.states.len(),
+        "buffers": m.buffers.len(),
+        "modules": m.modules.len(),
+        "artifacts_verified": has_artifacts,
+        "kew_cache_verified": opts.kew_cache.is_some(),
+        "draft_weights_verified": opts.draft_weights.is_some(),
+        "ops": m.ops.len(),
+        "workers": m.workers.len(),
+        "programs": m.programs.len(),
+        "protocol": protocol_json,
+    })
 }
 
 pub fn run(opts: VerifyOpts<'_>) -> Result<(), String> {
@@ -118,11 +220,12 @@ pub fn run(opts: VerifyOpts<'_>) -> Result<(), String> {
             KewFingerprintContext { resolved_calib: Some(&resolved_calib), source_digest: source_digest.as_deref() };
 
         let manifest_ref = verified.manifest();
+        let cfg_ref = cfg.as_ref();
         let cpu_abi_hook = |mname: &str, mspec: &ModuleSpec, _path: &Path| -> Result<(), String> {
             let Some(kdir) = opts.kernels else {
                 return Ok(());
             };
-            verify_cpu_cabi_module_abi(manifest_ref, kdir, mname, mspec)
+            verify_cpu_cabi_module_abi(manifest_ref, kdir, cfg_ref, mname, mspec)
         };
         let module_abi_hook: Option<&ModuleAbiHook<'_>> = opts.kernels.map(|_| &cpu_abi_hook as &ModuleAbiHook<'_>);
 
@@ -151,50 +254,7 @@ pub fn run(opts: VerifyOpts<'_>) -> Result<(), String> {
         }
     }
 
-    let protocol_json = match &proto_res {
-        Ok(p) => serde_json::json!({
-            "valid": true,
-            "prefill": p.prefill.as_ref().map(|x| &x.name),
-            "decode": p.decode.as_ref().map(|x| &x.name),
-            "spec_decode": p.spec_decode.iter().map(|x| &x.name).collect::<Vec<_>>(),
-            "draft": p.draft_program,
-            "encode_vision": p.encode_vision_program,
-            "auxiliary": p.auxiliary_programs,
-            "logits": p.fills.get(&Fill::Logits).map(|x| &x.name),
-            "total_tokens_var": p.total_tokens.as_ref().map(|v| &v.name),
-            "num_seqs_var": p.num_seqs.as_ref().map(|v| &v.name),
-            "max_context_var": p.max_context.as_ref().map(|v| &v.name),
-            "kv_state": p.kv_state,
-            "per_seq_state": p.per_seq_state,
-            "byte_pool_state": p.byte_pool_state,
-            "moe": p.moe,
-            "chat": p.chat,
-        }),
-        Err(e) => serde_json::json!({
-            "valid": false,
-            "skipped": opts.no_protocol,
-            "notes": e.errors,
-        }),
-    };
-
-    let summary = serde_json::json!({
-        "status": "ok",
-        "schema_version": m.schema_version,
-        "model": m.model,
-        "manifest_sha256": manifest_sha256,
-        "arenas": m.arenas.len(),
-        "states": m.states.len(),
-        "buffers": m.buffers.len(),
-        "modules": m.modules.len(),
-        "artifacts_verified": has_artifacts,
-        "kew_cache_verified": opts.kew_cache.is_some(),
-        "draft_weights_verified": opts.draft_weights.is_some(),
-        "ops": m.ops.len(),
-        "workers": m.workers.len(),
-        "programs": m.programs.len(),
-        "protocol": protocol_json,
-    });
-
+    let summary = build_verify_summary(&m, &manifest_sha256, &proto_res, &opts, has_artifacts);
     println!("{}", format_json_output(&summary, opts.json)?);
     Ok(())
 }
@@ -400,5 +460,263 @@ mod tests {
         assert!(err_bs.contains("ABI pack size mismatch"), "expected pack size error, got: {err_bs}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_cpu_cabi_abi_hook_resolves_arch_sources_for_host_isa() {
+        let seq = VERIFY_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("kern-edge-verify-arch-{}-{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        // Primary `.so` has valid ELF + SHA-256 but wrong ABI version (99).
+        let Some((_, primary_sha)) = compile_test_so(
+            &dir,
+            "primary_fallback",
+            r#"
+            #include <stdint.h>
+            uint32_t kern_edge_cpu_abi_version(void) { return 99u; }
+            int32_t cpu_copy_op(const void* ctx, const void* args) { (void)ctx; (void)args; return 0; }
+            "#,
+        ) else {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        // Native arch_sources override `.so` has valid ABI v1 + matching 16B args size.
+        let (_, native_good_sha) = compile_test_so(
+            &dir,
+            "native_good",
+            r#"
+            #include <stdint.h>
+            uint32_t kern_edge_cpu_abi_version(void) { return 1u; }
+            uint32_t cpu_copy_op__abi_args_size(void) { return 16u; }
+            int32_t cpu_copy_op(const void* ctx, const void* args) { (void)ctx; (void)args; return 0; }
+            "#,
+        )
+        .expect("compile native_good");
+        // Broken native arch_sources override `.so` has wrong pack size (32B != 16B).
+        let (_, native_bad_sha) = compile_test_so(
+            &dir,
+            "native_bad",
+            r#"
+            #include <stdint.h>
+            uint32_t kern_edge_cpu_abi_version(void) { return 1u; }
+            uint32_t cpu_copy_op__abi_args_size(void) { return 32u; }
+            int32_t cpu_copy_op(const void* ctx, const void* args) { (void)ctx; (void)args; return 0; }
+            "#,
+        )
+        .expect("compile native_bad");
+
+        let live_isa = probe_cpu_isa();
+        let write_arch_manifest = |override_file: &str, override_sha: &str| {
+            let raw = serde_json::json!({
+                "schema_version": "edge-1",
+                "model": "verify-arch-sources-test",
+                "arenas": {
+                    "host": {
+                        "tier": "host_pinned",
+                        "numa": "gpu_local",
+                        "pin_strategy": "pin_after_fill",
+                        "respect_ram_budget": false
+                    }
+                },
+                "buffers": {
+                    "buf_in": { "arena": "host", "kind": "input", "dtype": "f32", "shape": [4] },
+                    "buf_out": { "arena": "host", "kind": "output", "dtype": "f32", "shape": [4] }
+                },
+                "modules": {
+                    "cpu_mod": {
+                        "target": "cpu_cabi",
+                        "source": "primary_fallback.so",
+                        "sha256": primary_sha,
+                        "arch_sources": {
+                            live_isa.clone(): { "source": override_file, "sha256": override_sha }
+                        }
+                    }
+                },
+                "ops": {
+                    "cpu_copy": {
+                        "params": ["in buffer<f32>", "out buffer<f32>"],
+                        "impl": {
+                            "launches": [{ "module": "cpu_mod", "entry": "cpu_copy_op" }]
+                        }
+                    }
+                },
+                "programs": {
+                    "run_cpu": {
+                        "graph": false,
+                        "calls": [{
+                            "label": "c0",
+                            "op": "cpu_copy",
+                            "args": [{ "buf": "buf_in" }, { "buf": "buf_out" }]
+                        }]
+                    }
+                }
+            });
+            let path = dir.join(format!("manifest_{override_file}.json"));
+            std::fs::write(&path, serde_json::to_string_pretty(&raw).unwrap()).expect("write manifest");
+            path
+        };
+
+        // 1. Valid native `arch_sources[live_isa]` passes ABI check (resolved via `resolve_for_arch`).
+        let good_m = write_arch_manifest("native_good.so", &native_good_sha);
+        run(VerifyOpts {
+            manifest: &good_m,
+            machine: None,
+            kernels: Some(&dir),
+            weights: None,
+            draft_weights: None,
+            kew_cache: None,
+            no_protocol: true,
+            json: true,
+        })
+        .expect("arch_sources native .so must pass verify");
+
+        // 2. Broken native `arch_sources[live_isa]` fails ABI pack size check.
+        let bad_m = write_arch_manifest("native_bad.so", &native_bad_sha);
+        let err = run(VerifyOpts {
+            manifest: &bad_m,
+            machine: None,
+            kernels: Some(&dir),
+            weights: None,
+            draft_weights: None,
+            kew_cache: None,
+            no_protocol: true,
+            json: true,
+        })
+        .unwrap_err();
+        assert!(err.contains("ABI pack size mismatch"), "expected pack mismatch on arch_sources .so, got: {err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_summary_includes_devices_logits_layout_per_seq_sampling_vision_and_transient_vmm() {
+        let raw = serde_json::json!({
+            "schema_version": "edge-1",
+            "model": "verify-summary-test",
+            "chat": {
+                "tool_parser": "json_array",
+                "reasoning_parser": "think_tags",
+                "media_placeholder_token": "<|vision_pad|>"
+            },
+            "arenas": {
+                "vram0": { "tier": "vram_static", "device": 0 },
+                "vram1": { "tier": "vram_static", "device": 1 },
+                "elastic0": { "tier": "vram_vmm", "chunk_mib": 64, "min_mib": 0, "device": 0 }
+            },
+            "vars": {
+                "tokens": { "max": 16, "role": "total_tokens", "graph_mode": "dynamic" },
+                "seqs": { "max": 4, "role": "num_seqs", "graph_mode": "bucket", "buckets": [1, 2, 4] },
+                "max_ctx": { "max": 1024, "role": "max_context", "graph_mode": "dynamic" },
+                "n_media": { "max": 4, "role": "num_media", "graph_mode": "dynamic" },
+                "m_tokens": { "max": 16, "role": "media_tokens", "graph_mode": "dynamic" }
+            },
+            "states": {
+                "vision_ws": { "kind": "byte_pool", "arena": "elastic0", "min_bytes": 0, "max_bytes": 67_108_864 }
+            },
+            "buffers": {
+                "in_toks": { "arena": "vram0", "kind": "input", "dtype": "i32", "shape": ["tokens"], "fill": "input_tokens" },
+                "in_pos": { "arena": "vram0", "kind": "input", "dtype": "i32", "shape": ["tokens"], "fill": "position" },
+                "in_seq": { "arena": "vram0", "kind": "input", "dtype": "i32", "shape": ["seqs"], "fill": "seq_len" },
+                "in_temp": { "arena": "vram0", "kind": "input", "dtype": "f32", "shape": ["seqs"], "fill": "temperature" },
+                "in_topp": { "arena": "vram0", "kind": "input", "dtype": "f32", "shape": ["seqs"], "fill": "top_p" },
+                "in_topk": { "arena": "vram0", "kind": "input", "dtype": "i32", "shape": ["seqs"], "fill": "top_k" },
+                "in_minp": { "arena": "vram0", "kind": "input", "dtype": "f32", "shape": ["seqs"], "fill": "min_p" },
+                "in_seed": { "arena": "vram0", "kind": "input", "dtype": "i64", "shape": ["seqs"], "fill": "seed" },
+                "media_px": { "arena": "vram0", "kind": "input", "dtype": "u8", "shape": [64], "fill": "media_pixels" },
+                "media_emb": { "arena": "vram0", "kind": "workspace", "dtype": "f16", "shape": ["m_tokens", 16], "fill": "media_embeds" },
+                "dev1_buf": { "arena": "vram1", "kind": "workspace", "dtype": "f16", "shape": ["seqs", 16] },
+                "out_logits": { "arena": "vram0", "kind": "output", "dtype": "f32", "shape": ["seqs", 32], "fill": "logits" },
+                "out_toks": { "arena": "vram0", "kind": "output", "dtype": "i32", "shape": ["seqs"], "fill": "output_tokens" }
+            },
+            "modules": {
+                "gpu0": { "target": "cubin", "source": "g0.cubin", "sha256": "0000000000000000000000000000000000000000000000000000000000000000" }
+            },
+            "ops": {
+                "vis_op": {
+                    "params": ["in buffer<u8>@vram0", "inout state@elastic0", "out buffer<f16>@vram0", "u32"],
+                    "impl": { "launches": [{ "module": "gpu0", "entry": "vis_k", "grid": [1, 1, 1], "block": [32, 1, 1] }] }
+                },
+                "dec_op": {
+                    "params": [
+                        "in buffer<i32>@vram0",
+                        "in buffer<i32>@vram0",
+                        "in buffer<i32>@vram0",
+                        "in buffer<f32>@vram0",
+                        "in buffer<f32>@vram0",
+                        "in buffer<i32>@vram0",
+                        "in buffer<f32>@vram0",
+                        "in buffer<i64>@vram0",
+                        "out buffer<f32>@vram0",
+                        "out buffer<i32>@vram0",
+                        "u32"
+                    ],
+                    "impl": { "launches": [{ "module": "gpu0", "entry": "dec_k", "grid": [1, 1, 1], "block": [32, 1, 1] }] }
+                },
+                "peer_op": {
+                    "params": ["in buffer<f16>@vram0", "out buffer<f16>@vram1", "u64"],
+                    "impl": { "launches": [{ "entry": "extern:peer_copy" }] }
+                }
+            },
+            "programs": {
+                "encode_vision": {
+                    "role": "encode_vision",
+                    "graph": false,
+                    "transient_vmm_states": ["vision_ws"],
+                    "calls": [{
+                        "op": "vis_op",
+                        "args": [{ "buf": "media_px" }, { "state": "vision_ws" }, { "buf": "media_emb" }, { "var": "n_media" }]
+                    }]
+                },
+                "decode": {
+                    "graph": false,
+                    "step": { "max_seqs": 4, "tokens_per_seq": 1 },
+                    "calls": [
+                        { "op": "peer_op", "args": [{ "buf": "media_emb" }, { "buf": "dev1_buf" }, { "u64": 32 }] },
+                        {
+                            "op": "dec_op",
+                            "args": [
+                                { "buf": "in_toks" },
+                                { "buf": "in_pos" },
+                                { "buf": "in_seq" },
+                                { "buf": "in_temp" },
+                                { "buf": "in_topp" },
+                                { "buf": "in_topk" },
+                                { "buf": "in_minp" },
+                                { "buf": "in_seed" },
+                                { "buf": "out_logits" },
+                                { "buf": "out_toks" },
+                                { "var": "max_ctx" }
+                            ]
+                        }
+                    ]
+                }
+            }
+        });
+        let m = Manifest::from_json_str(&raw.to_string()).expect("parse manifest");
+        let verified = verify(&m, None).expect("verify manifest");
+        let proto_res = Protocol::check(&verified);
+        let opts = VerifyOpts {
+            manifest: Path::new("manifest.json"),
+            machine: None,
+            kernels: None,
+            weights: None,
+            draft_weights: None,
+            kew_cache: None,
+            no_protocol: false,
+            json: true,
+        };
+        let summary = build_verify_summary(&m, "deadbeef", &proto_res, &opts, false);
+        assert_eq!(summary["devices"], serde_json::json!([0, 1]));
+        assert_eq!(summary["transient_vmm_states"], serde_json::json!(["vision_ws"]));
+        assert_eq!(summary["protocol"]["valid"], serde_json::json!(true));
+        assert_eq!(summary["protocol"]["devices"], serde_json::json!([0, 1]));
+        assert_eq!(summary["protocol"]["logits_layout"], serde_json::json!("per_seq_last_token"));
+        assert_eq!(summary["protocol"]["per_seq_sampling"], serde_json::json!(true));
+        assert_eq!(summary["protocol"]["encode_vision"], serde_json::json!("encode_vision"));
+        assert_eq!(summary["protocol"]["transient_vmm_states"], serde_json::json!(["vision_ws"]));
+        assert_eq!(summary["protocol"]["num_media_var"], serde_json::json!("n_media"));
+        assert_eq!(summary["protocol"]["media_tokens_var"], serde_json::json!("m_tokens"));
     }
 }
