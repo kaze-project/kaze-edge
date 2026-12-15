@@ -35,6 +35,24 @@ impl Default for SamplingRequest {
     }
 }
 
+/// Execution capabilities advertised by a [`ServeBackend`] implementation so the scheduler
+/// actor enforces physical slot/batching constraints without thrashing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackendCapabilities {
+    /// Maximum number of concurrent sequence slots physically resident in GPU state (`1` = single-slot).
+    pub max_resident_slots: usize,
+    /// Whether the backend supports batched multi-session decode without slot eviction.
+    pub supports_batched_decode: bool,
+    /// Whether `demote_session_to_dram` / `promote_session_to_vram` serialize full device sequence state.
+    pub supports_device_state_demote: bool,
+}
+
+impl Default for BackendCapabilities {
+    fn default() -> Self {
+        Self { max_resident_slots: usize::MAX, supports_batched_decode: true, supports_device_state_demote: true }
+    }
+}
+
 /// Output produced by a single decode step for one active session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodeStepOutput {
@@ -87,15 +105,34 @@ pub trait ServeBackend: Send + Sync {
     fn restore_session_from_nvme(&self, session_id: &str, path: &Path, total_bytes: u64) -> Result<u64, ServeError>;
 
     /// Executes one bounded 2K-4K prefill chunk for `session_id` starting at `token_offset`.
+    /// `expected_prefix` contains the exact prompt tokens `[0..token_offset]` so single-slot
+    /// backends can verify token equality before reusing resident/checkpointed state and fall
+    /// back to clean re-prefill on mismatch.
     /// When `is_final_chunk` is `true`, `sampling` controls sampling of generated token 0.
     fn prefill_chunk(
         &self,
         session_id: &str,
+        expected_prefix: &[u32],
         tokens: &[u32],
         token_offset: usize,
         is_final_chunk: bool,
         sampling: SamplingRequest,
     ) -> Result<(), ServeError>;
+
+    /// Execution capabilities advertised by this backend (defaults to multi-slot simulation).
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities::default()
+    }
+
+    /// Maximum supported total sequence length (`prompt + completion`), if enforced by the manifest.
+    fn max_context_tokens(&self) -> Option<usize> {
+        None
+    }
+
+    /// Notifies the backend when a multi-token [`Self::decode_step_batch`] burst was truncated
+    /// early by a client `stop_sequence`, `max_tokens`, or cancellation after `accepted_tokens`
+    /// of the returned burst, so resident token history / GPU slot state can be reconciled.
+    fn on_generation_truncated(&self, _session_id: &str, _accepted_tokens: usize) {}
 
     /// Return how many tokens of `prefix_tokens` (`0..=prefix_tokens.len()`) are physically
     /// resident or restorable for `session_id` without re-prefilling from token 0.
@@ -114,6 +151,25 @@ pub trait ServeBackend: Send + Sync {
         max_tokens: usize,
         sampling: SamplingRequest,
     ) -> Result<DecodeStepOutput, ServeError>;
+
+    /// Executes one decode step that may emit `1..=K` accepted tokens (e.g. lossless speculative
+    /// `spec_decode` rounds). Defaults to delegating to [`Self::decode_step`].
+    fn decode_step_batch(
+        &self,
+        session_id: &str,
+        step_idx: usize,
+        max_tokens: usize,
+        sampling: SamplingRequest,
+        _speculative_draft_tokens: usize,
+    ) -> Result<Vec<DecodeStepOutput>, ServeError> {
+        Ok(vec![self.decode_step(session_id, step_idx, max_tokens, sampling)?])
+    }
+
+    /// Default speculative block width advertised by the loaded manifest (`1` = standard
+    /// single-token decode, `> 1` = multi-token `spec_decode` step width).
+    fn default_speculative_draft_tokens(&self) -> usize {
+        1
+    }
 
     /// Updates dynamic offload policy (`[frac_q16, promote_min_k]`) outside CUDA Graph on VMM resize.
     fn set_offload_policy(&self, _frac_q16: u32, _promote_min_k: u32) -> Result<(), ServeError> {
@@ -399,6 +455,7 @@ impl ServeBackend for SimBackend {
     fn prefill_chunk(
         &self,
         session_id: &str,
+        _expected_prefix: &[u32],
         tokens: &[u32],
         _token_offset: usize,
         _is_final_chunk: bool,

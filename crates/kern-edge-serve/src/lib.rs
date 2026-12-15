@@ -21,17 +21,17 @@ pub mod protocol;
 pub mod tokenizer;
 
 pub use actor::{GenerateCommand, SchedulerHandle, StreamEvent, ACTOR_COMMAND_QUEUE_CAPACITY, MAX_TOKENS_LIMIT};
-pub use backend::{DecodeStepOutput, SamplingRequest, ServeBackend, SimBackend, SimTrace};
+pub use backend::{BackendCapabilities, DecodeStepOutput, SamplingRequest, ServeBackend, SimBackend, SimTrace};
 pub use chat::{ChatRenderOptions, ChatRenderer};
 pub use http::{build_router, run_server, start_server, AppState, CancelOnDropStream, ServeHandle};
 pub use parsers::{
     parse_assistant_output, parse_assistant_output_with_options, ParsedAssistantOutput, ParsedToolCall,
-    ReasoningParserKind, StreamDelta, StreamOutputParser, ToolParserKind,
+    ReasoningParserKind, StreamDelta, StreamOutputParser, ToolParserKind, REASONING_CLOSE_TAG, REASONING_OPEN_TAG,
 };
 pub use protocol::{
     AnthropicMessagesRequest, ChatMessage, ContentBlock, KvControlRequest, MessageContent, OpenAiChatRequest,
-    PoolStatusResponse, ServeStatsSnapshot, SessionStatusEntry, StopCondition, VmmStatusSnapshot, VramControlRequest,
-    VramControlResponse,
+    PoolStatusResponse, ServeStatsSnapshot, SessionStatusEntry, StopCondition, StreamOptions, VmmStatusSnapshot,
+    VramControlRequest, VramControlResponse,
 };
 pub use tokenizer::{EdgeTokenizer, StreamDecoder};
 
@@ -931,9 +931,11 @@ mod tests {
         assert_eq!(st, 409);
 
         let trace = backend.trace_snapshot();
-        assert_eq!(trace.offload_policies.len(), 3);
-        assert_eq!(trace.offload_policies[0], (16_384, 0));
-        assert_eq!(trace.offload_policies[2], (65_536, 2));
+        // 1 initial startup sync (100% residency) + 3 `/v1/vram` transitions.
+        assert_eq!(trace.offload_policies.len(), 4);
+        assert_eq!(trace.offload_policies[0], (65_536, 2));
+        assert_eq!(trace.offload_policies[1], (16_384, 0));
+        assert_eq!(trace.offload_policies[3], (65_536, 2));
 
         server.shutdown();
     }
@@ -1835,6 +1837,7 @@ mod tests {
             fn prefill_chunk(
                 &self,
                 session_id: &str,
+                expected_prefix: &[u32],
                 tokens: &[u32],
                 token_offset: usize,
                 is_final_chunk: bool,
@@ -1844,7 +1847,7 @@ mod tests {
                 if token_offset == 0 {
                     slot.0 = Some(session_id.to_string());
                     slot.1 = tokens.to_vec();
-                } else if slot.0.as_deref() == Some(session_id) && slot.1.len() == token_offset {
+                } else if slot.0.as_deref() == Some(session_id) && slot.1.as_slice() == expected_prefix {
                     slot.1.extend_from_slice(tokens);
                 } else {
                     return Err(ServeError::Backend(format!(
@@ -1857,7 +1860,7 @@ mod tests {
                     token_offset,
                     tokens.len(),
                 ));
-                self.inner.prefill_chunk(session_id, tokens, token_offset, is_final_chunk, sampling)
+                self.inner.prefill_chunk(session_id, expected_prefix, tokens, token_offset, is_final_chunk, sampling)
             }
             fn decode_step(
                 &self,
@@ -2067,12 +2070,13 @@ mod tests {
             fn prefill_chunk(
                 &self,
                 session_id: &str,
+                expected_prefix: &[u32],
                 tokens: &[u32],
                 token_offset: usize,
                 is_final_chunk: bool,
                 sampling: SamplingRequest,
             ) -> Result<(), ServeError> {
-                self.inner.prefill_chunk(session_id, tokens, token_offset, is_final_chunk, sampling)
+                self.inner.prefill_chunk(session_id, expected_prefix, tokens, token_offset, is_final_chunk, sampling)
             }
             fn decode_step(
                 &self,
@@ -2185,12 +2189,13 @@ mod tests {
             fn prefill_chunk(
                 &self,
                 session_id: &str,
+                expected_prefix: &[u32],
                 tokens: &[u32],
                 token_offset: usize,
                 is_final_chunk: bool,
                 sampling: SamplingRequest,
             ) -> Result<(), ServeError> {
-                self.inner.prefill_chunk(session_id, tokens, token_offset, is_final_chunk, sampling)
+                self.inner.prefill_chunk(session_id, expected_prefix, tokens, token_offset, is_final_chunk, sampling)
             }
             fn decode_step(
                 &self,
@@ -2345,5 +2350,303 @@ mod tests {
         assert_eq!(st_anth, 503, "interrupted non-streaming Anthropic must return 503: {anth_body}");
         assert_eq!(anth_body["type"], "error");
         assert_eq!(anth_body["error"]["type"], "api_error");
+    }
+
+    #[test]
+    fn http_openai_sse_stream_options_include_usage_and_multi_token_spec_decode() {
+        struct BurstSpecBackend {
+            inner: SimBackend,
+            rounds: std::sync::atomic::AtomicUsize,
+        }
+        impl ServeBackend for BurstSpecBackend {
+            fn model_name(&self) -> &str {
+                self.inner.model_name()
+            }
+            fn total_routed_expert_bytes(&self) -> u64 {
+                self.inner.total_routed_expert_bytes()
+            }
+            fn tokenize(&self, text: &str) -> Result<Vec<u32>, ServeError> {
+                self.inner.tokenize(text)
+            }
+            fn detokenize(&self, token_id: u32) -> String {
+                self.inner.detokenize(token_id)
+            }
+            fn resize_vmm_state(&self, s: &str, t: u64, stf: bool) -> Result<u64, ServeError> {
+                self.inner.resize_vmm_state(s, t, stf)
+            }
+            fn sync_state_capacity_scalar(&self, s: &str, a: u64) -> Result<(), ServeError> {
+                self.inner.sync_state_capacity_scalar(s, a)
+            }
+            fn schedule_dram_write_through(&self, sid: &str, k: u64, g: u64) -> Result<(), ServeError> {
+                self.inner.schedule_dram_write_through(sid, k, g)
+            }
+            fn demote_session_to_dram(&self, sid: &str, k: u64, g: u64, awt: bool) -> Result<(), ServeError> {
+                self.inner.demote_session_to_dram(sid, k, g, awt)
+            }
+            fn promote_session_to_vram(&self, sid: &str, k: u64, g: u64) -> Result<(), ServeError> {
+                self.inner.promote_session_to_vram(sid, k, g)
+            }
+            fn spill_session_to_nvme(&self, sid: &str, p: &std::path::Path, b: u64) -> Result<u64, ServeError> {
+                self.inner.spill_session_to_nvme(sid, p, b)
+            }
+            fn restore_session_from_nvme(&self, sid: &str, p: &std::path::Path, b: u64) -> Result<u64, ServeError> {
+                self.inner.restore_session_from_nvme(sid, p, b)
+            }
+            fn prefill_chunk(
+                &self,
+                sid: &str,
+                expected_prefix: &[u32],
+                toks: &[u32],
+                off: usize,
+                fin: bool,
+                s: SamplingRequest,
+            ) -> Result<(), ServeError> {
+                self.inner.prefill_chunk(sid, expected_prefix, toks, off, fin, s)
+            }
+            fn default_speculative_draft_tokens(&self) -> usize {
+                4
+            }
+            fn decode_step(
+                &self,
+                sid: &str,
+                step_idx: usize,
+                max_tokens: usize,
+                s: SamplingRequest,
+            ) -> Result<DecodeStepOutput, ServeError> {
+                self.inner.decode_step(sid, step_idx, max_tokens, s)
+            }
+            fn decode_step_batch(
+                &self,
+                _sid: &str,
+                step_idx: usize,
+                max_tokens: usize,
+                _s: SamplingRequest,
+                spec_draft: usize,
+            ) -> Result<Vec<DecodeStepOutput>, ServeError> {
+                assert_eq!(spec_draft, 4, "OpenAI request should inherit default_speculative_draft_tokens=4");
+                self.rounds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let pieces = ["Alpha ", "Beta ", "Gamma", " STOP ", "Ignored"];
+                let mut out = Vec::new();
+                for offset in 0..3 {
+                    let idx = step_idx + offset;
+                    if idx >= pieces.len() || idx >= max_tokens {
+                        break;
+                    }
+                    let fr = if idx + 1 >= pieces.len() {
+                        Some(kern_edge_pool::FinishReason::Stop)
+                    } else if idx + 1 >= max_tokens {
+                        Some(kern_edge_pool::FinishReason::Length)
+                    } else {
+                        None
+                    };
+                    out.push(DecodeStepOutput {
+                        token_id: 500 + idx as u32,
+                        text: pieces[idx].into(),
+                        finish_reason: fr,
+                    });
+                    if fr.is_some() {
+                        break;
+                    }
+                }
+                Ok(out)
+            }
+        }
+
+        let backend = Arc::new(BurstSpecBackend {
+            inner: SimBackend::new(TEST_MODEL).with_total_experts_bytes(16 * GIB),
+            rounds: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let server = ServeHandle::start(test_cfg(), Arc::clone(&backend) as Arc<dyn ServeBackend>).expect("start");
+        let addr = server.local_addr();
+
+        // 1. SSE with `stream_options.include_usage: true` and mid-burst stop sequence `" STOP "`.
+        let body1 = json!({
+            "messages": [{"role": "user", "content": "[tokens:10]"}],
+            "max_tokens": 16,
+            "stop": [" STOP "],
+            "stream": true,
+            "stream_options": { "include_usage": true }
+        })
+        .to_string();
+        let (st, raw) = http_request_raw(addr, "POST", "/v1/chat/completions", &[], Some(&body1));
+        assert_eq!(st, 200, "SSE failed: {raw}");
+        let mut combined = String::new();
+        let mut usage_chunk: Option<Value> = None;
+        let mut saw_done_marker = false;
+        for line in raw.lines() {
+            if let Some(data) = line.strip_prefix("data: ") {
+                if data == "[DONE]" {
+                    saw_done_marker = true;
+                    continue;
+                }
+                let v: Value = serde_json::from_str(data).expect("valid SSE json");
+                if let Some(c) = v["choices"][0]["delta"]["content"].as_str() {
+                    combined.push_str(c);
+                }
+                if v["choices"].as_array().is_some_and(Vec::is_empty) && v["usage"].is_object() {
+                    usage_chunk = Some(v);
+                }
+            }
+        }
+        assert!(saw_done_marker);
+        assert_eq!(combined, "Alpha Beta Gamma");
+        let usage = usage_chunk.expect("include_usage=true must emit final usage chunk before [DONE]");
+        assert_eq!(usage["usage"]["prompt_tokens"].as_u64(), Some(10));
+        assert_eq!(usage["usage"]["completion_tokens"].as_u64(), Some(4));
+        assert_eq!(usage["usage"]["total_tokens"].as_u64(), Some(14));
+        // 4 tokens emitted across only 2 speculative rounds (3 + 1)!
+        assert_eq!(backend.rounds.load(std::sync::atomic::Ordering::Relaxed), 2);
+
+        // 2. Without `stream_options.include_usage` (or with explicit JSON `null`), no usage chunk is emitted.
+        let body2 = json!({
+            "messages": [{"role": "user", "content": "[tokens:6]"}],
+            "max_tokens": 2,
+            "stream": true,
+            "stream_options": { "include_usage": null },
+            "speculative_draft_tokens": 100_000_000
+        })
+        .to_string();
+        let (st2, raw2) = http_request_raw(addr, "POST", "/v1/chat/completions", &[], Some(&body2));
+        assert_eq!(st2, 200, "null include_usage and huge speculative_draft_tokens must be normalized cleanly: {raw2}");
+        for line in raw2.lines() {
+            if let Some(data) = line.strip_prefix("data: ") {
+                if data == "[DONE]" {
+                    continue;
+                }
+                let v: Value = serde_json::from_str(data).expect("valid SSE json");
+                assert!(v.get("usage").is_none(), "usage chunk must be omitted unless include_usage=true");
+            }
+        }
+
+        // Verify `usage.prompt_tokens_details.cached_tokens` is emitted in OpenAI SSE usage chunk.
+        assert!(usage["usage"]["prompt_tokens_details"]["cached_tokens"].is_u64());
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn http_max_context_rejection_and_single_slot_run_to_completion_and_truncated_callback() {
+        struct BoundedSingleSlotBackend {
+            inner: SimBackend,
+            truncated_calls: std::sync::atomic::AtomicUsize,
+        }
+        impl ServeBackend for BoundedSingleSlotBackend {
+            fn model_name(&self) -> &str {
+                self.inner.model_name()
+            }
+            fn total_routed_expert_bytes(&self) -> u64 {
+                self.inner.total_routed_expert_bytes()
+            }
+            fn capabilities(&self) -> BackendCapabilities {
+                BackendCapabilities {
+                    max_resident_slots: 1,
+                    supports_batched_decode: false,
+                    supports_device_state_demote: false,
+                }
+            }
+            fn max_context_tokens(&self) -> Option<usize> {
+                Some(32)
+            }
+            fn default_speculative_draft_tokens(&self) -> usize {
+                4
+            }
+            fn tokenize(&self, text: &str) -> Result<Vec<u32>, ServeError> {
+                self.inner.tokenize(text)
+            }
+            fn detokenize(&self, id: u32) -> String {
+                self.inner.detokenize(id)
+            }
+            fn resize_vmm_state(&self, s: &str, t: u64, f: bool) -> Result<u64, ServeError> {
+                self.inner.resize_vmm_state(s, t, f)
+            }
+            fn sync_state_capacity_scalar(&self, s: &str, a: u64) -> Result<(), ServeError> {
+                self.inner.sync_state_capacity_scalar(s, a)
+            }
+            fn schedule_dram_write_through(&self, sid: &str, k: u64, g: u64) -> Result<(), ServeError> {
+                self.inner.schedule_dram_write_through(sid, k, g)
+            }
+            fn demote_session_to_dram(&self, sid: &str, k: u64, g: u64, wt: bool) -> Result<(), ServeError> {
+                self.inner.demote_session_to_dram(sid, k, g, wt)
+            }
+            fn promote_session_to_vram(&self, sid: &str, k: u64, g: u64) -> Result<(), ServeError> {
+                self.inner.promote_session_to_vram(sid, k, g)
+            }
+            fn spill_session_to_nvme(&self, sid: &str, p: &std::path::Path, b: u64) -> Result<u64, ServeError> {
+                self.inner.spill_session_to_nvme(sid, p, b)
+            }
+            fn restore_session_from_nvme(&self, sid: &str, p: &std::path::Path, b: u64) -> Result<u64, ServeError> {
+                self.inner.restore_session_from_nvme(sid, p, b)
+            }
+            fn prefill_chunk(
+                &self,
+                sid: &str,
+                ep: &[u32],
+                toks: &[u32],
+                off: usize,
+                fin: bool,
+                s: SamplingRequest,
+            ) -> Result<(), ServeError> {
+                self.inner.prefill_chunk(sid, ep, toks, off, fin, s)
+            }
+            fn decode_step(
+                &self,
+                sid: &str,
+                step: usize,
+                max_t: usize,
+                s: SamplingRequest,
+            ) -> Result<DecodeStepOutput, ServeError> {
+                self.inner.decode_step(sid, step, max_t, s)
+            }
+            fn decode_step_batch(
+                &self,
+                _sid: &str,
+                _step: usize,
+                _max_t: usize,
+                _s: SamplingRequest,
+                _spec: usize,
+            ) -> Result<Vec<DecodeStepOutput>, ServeError> {
+                Ok(vec![
+                    DecodeStepOutput { token_id: 10, text: "A".into(), finish_reason: None },
+                    DecodeStepOutput { token_id: 11, text: "B".into(), finish_reason: None },
+                    DecodeStepOutput { token_id: 12, text: "C".into(), finish_reason: None },
+                ])
+            }
+            fn on_generation_truncated(&self, _sid: &str, _accepted: usize) {
+                self.truncated_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+
+        let backend = Arc::new(BoundedSingleSlotBackend {
+            inner: SimBackend::new("single-slot-test"),
+            truncated_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let server = ServeHandle::start(test_cfg(), Arc::clone(&backend) as Arc<dyn ServeBackend>).expect("start");
+        let addr = server.local_addr();
+
+        // 1. Prompt >= max_context (32) must fail closed with HTTP 400.
+        let too_long = json!({
+            "messages": [{"role": "user", "content": "[tokens:32]"}],
+            "max_tokens": 4,
+            "stream": false
+        })
+        .to_string();
+        let (st_long, _) = http_request_raw(addr, "POST", "/v1/chat/completions", &[], Some(&too_long));
+        assert_eq!(st_long, 400);
+
+        // 2. Burst of 3 tokens cut at `max_tokens: 2` must fire `on_generation_truncated`.
+        let trunc_req = json!({
+            "messages": [{"role": "user", "content": "[tokens:8]"}],
+            "max_tokens": 2,
+            "stream": false
+        })
+        .to_string();
+        let (st_tr, body_tr) = http_request_raw(addr, "POST", "/v1/chat/completions", &[], Some(&trunc_req));
+        assert_eq!(st_tr, 200, "trunc_req failed: {body_tr}");
+        let v: Value = serde_json::from_str(&body_tr).expect("json");
+        assert_eq!(v["choices"][0]["message"]["content"], "AB");
+        assert_eq!(v["usage"]["completion_tokens"], 2);
+        assert_eq!(backend.truncated_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        server.shutdown();
     }
 }

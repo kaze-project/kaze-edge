@@ -10,8 +10,13 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const THINK_OPEN: &str = "<think>";
-const THINK_CLOSE: &str = "</think>";
+/// Opening tag recognized by `ReasoningParser::ThinkTags` / `Auto`.
+pub const REASONING_OPEN_TAG: &str = "<think>";
+/// Closing tag recognized by `ReasoningParser::ThinkTags` / `Auto`.
+pub const REASONING_CLOSE_TAG: &str = "</think>";
+
+const THINK_OPEN: &str = REASONING_OPEN_TAG;
+const THINK_CLOSE: &str = REASONING_CLOSE_TAG;
 const TOOL_CALL_OPEN: &str = "<tool_call>";
 const TOOL_CALL_CLOSE: &str = "</tool_call>";
 const FUNC_PREFIX: &str = "<function=";

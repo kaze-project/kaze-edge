@@ -109,6 +109,13 @@ pub struct ChatMessage {
     pub reasoning_content: Option<String>,
 }
 
+/// OpenAI SSE streaming options (`stream_options`).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct StreamOptions {
+    #[serde(default)]
+    pub include_usage: Option<bool>,
+}
+
 /// Request payload for `POST /v1/chat/completions` (OpenAI-compatible).
 #[derive(Debug, Clone, Deserialize)]
 pub struct OpenAiChatRequest {
@@ -133,6 +140,8 @@ pub struct OpenAiChatRequest {
     pub stop: Option<StopCondition>,
     #[serde(default)]
     pub stream: bool,
+    #[serde(default)]
+    pub stream_options: Option<StreamOptions>,
     #[serde(default)]
     pub tools: Vec<Value>,
     #[serde(default)]
@@ -212,7 +221,7 @@ pub struct VramControlResponse {
 }
 
 fn default_max_tokens() -> usize {
-    256
+    4096
 }
 
 /// Extracts `enable_thinking` from Anthropic's `thinking` object (`{"type": "enabled"|"disabled"}`).
@@ -616,8 +625,39 @@ pub fn format_openai_sse_done_payload(
     })
 }
 
+/// Formats the final OpenAI SSE `chat.completion.chunk` usage payload emitted before `[DONE]`
+/// when `stream_options.include_usage` is `true`.
+#[allow(clippy::too_many_arguments)]
+pub fn format_openai_sse_usage_payload(
+    req_id: &str,
+    created: u64,
+    model: &str,
+    session_id: &str,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    cached_tokens: usize,
+) -> Value {
+    json!({
+        "id": req_id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model,
+        "session_id": session_id,
+        "choices": [],
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens.saturating_add(completion_tokens),
+            "prompt_tokens_details": {
+                "cached_tokens": cached_tokens
+            }
+        }
+    })
+}
+
 /// Formats a non-streaming OpenAI `chat.completion` JSON response with optional
 /// `reasoning_content` and structured `tool_calls`.
+#[allow(clippy::too_many_arguments)]
 pub fn format_openai_parsed_json_response(
     req_id: &str,
     created: u64,
@@ -627,6 +667,7 @@ pub fn format_openai_parsed_json_response(
     finish_reason: FinishReason,
     prompt_tokens: usize,
     completion_tokens: usize,
+    cached_tokens: usize,
 ) -> Value {
     let mut msg = Map::new();
     msg.insert("role".to_string(), Value::String("assistant".to_string()));
@@ -670,13 +711,21 @@ pub fn format_openai_parsed_json_response(
         "usage": {
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
-            "total_tokens": prompt_tokens + completion_tokens
+            "total_tokens": prompt_tokens + completion_tokens,
+            "prompt_tokens_details": {
+                "cached_tokens": cached_tokens
+            }
         }
     })
 }
 
 /// Builds the Anthropic SSE `message_start` payload.
-pub fn format_anthropic_message_start_payload(req_id: &str, model: &str, prompt_tokens: usize) -> Value {
+pub fn format_anthropic_message_start_payload(
+    req_id: &str,
+    model: &str,
+    prompt_tokens: usize,
+    cached_tokens: usize,
+) -> Value {
     json!({
         "type": "message_start",
         "message": {
@@ -689,6 +738,7 @@ pub fn format_anthropic_message_start_payload(req_id: &str, model: &str, prompt_
             "stop_sequence": Value::Null,
             "usage": {
                 "input_tokens": prompt_tokens,
+                "cache_read_input_tokens": cached_tokens,
                 "output_tokens": 0
             }
         }
@@ -760,6 +810,7 @@ pub fn format_anthropic_parsed_json_response(
     stop_sequence: Option<&str>,
     prompt_tokens: usize,
     completion_tokens: usize,
+    cached_tokens: usize,
 ) -> Value {
     let mut blocks = Vec::new();
     if let Some(ref thinking) = parsed.reasoning {
@@ -807,6 +858,7 @@ pub fn format_anthropic_parsed_json_response(
         "stop_sequence": stop_seq_val,
         "usage": {
             "input_tokens": prompt_tokens,
+            "cache_read_input_tokens": cached_tokens,
             "output_tokens": completion_tokens
         }
     })
@@ -1072,8 +1124,10 @@ mod tests {
             Some("END_SEQ"),
             10,
             3,
+            4,
         );
         assert_eq!(resp["stop_reason"], "stop_sequence");
         assert_eq!(resp["stop_sequence"], "END_SEQ");
+        assert_eq!(resp["usage"]["cache_read_input_tokens"], 4);
     }
 }

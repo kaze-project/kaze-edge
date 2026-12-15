@@ -193,6 +193,7 @@ struct SchedulerActor {
     started_at: Instant,
     prefill_reqs: BTreeMap<String, InFlightRequest>,
     decode_reqs: BTreeMap<String, InFlightRequest>,
+    pinned_active_session: Option<String>,
     stats: ServeStatsSnapshot,
     shutdown_flag: Arc<AtomicBool>,
     shutdown: bool,
@@ -208,6 +209,9 @@ pub fn spawn_scheduler_actor(
     if cfg.max_concurrent_offload > 0 {
         gate_cfg.hard_max_batch = gate_cfg.hard_max_batch.min(cfg.max_concurrent_offload);
     }
+    if backend.capabilities().max_resident_slots <= 1 {
+        gate_cfg.hard_max_batch = 1;
+    }
     let gate = ConcurrencyGate::new(gate_cfg);
     let slicer = PrefillTimeSlicer::new(cfg.prefill_slicer_config);
     let model_name = backend.model_name().to_string();
@@ -215,6 +219,7 @@ pub fn spawn_scheduler_actor(
 
     let total_experts = backend.total_routed_expert_bytes();
     let initial_policy = pool.vmm().recommended_offload_policy(backend.base_frac_q16(), total_experts);
+    backend.set_offload_policy(initial_policy.frac_q16, initial_policy.promote_min_k)?;
     let shutdown_flag = Arc::new(AtomicBool::new(false));
 
     let (tx, rx) = mpsc::sync_channel::<ActorCommand>(ACTOR_COMMAND_QUEUE_CAPACITY);
@@ -228,6 +233,7 @@ pub fn spawn_scheduler_actor(
         started_at: Instant::now(),
         prefill_reqs: BTreeMap::new(),
         decode_reqs: BTreeMap::new(),
+        pinned_active_session: None,
         stats: ServeStatsSnapshot::default(),
         shutdown_flag: Arc::clone(&shutdown_flag),
         shutdown: false,
@@ -416,6 +422,17 @@ impl SchedulerActor {
             ActorCommand::Warm { session_id, reply_tx } => {
                 let t0 = Instant::now();
                 self.stats.kv_warm_calls += 1;
+                self.sweep_cancelled_requests();
+                if self.backend.capabilities().max_resident_slots <= 1 {
+                    let other_active =
+                        self.prefill_reqs.keys().chain(self.decode_reqs.keys()).any(|k| k != &session_id);
+                    if other_active {
+                        let _ = reply_tx.send(Err(ServeError::Conflict(format!(
+                            "cannot warm session `{session_id}` while single-slot backend has another active request"
+                        ))));
+                        return;
+                    }
+                }
                 let res = self.handle_kv_control(&session_id, now, t0, true);
                 let _ = reply_tx.send(res);
             }
@@ -512,7 +529,22 @@ impl SchedulerActor {
             return Err(ServeError::Http("prompt tokenized to 0 tokens".into()));
         }
 
-        let clamped_max_tokens = cmd.max_tokens.clamp(1, MAX_TOKENS_LIMIT);
+        let mut clamped_max_tokens = cmd.max_tokens.clamp(1, MAX_TOKENS_LIMIT);
+        if let Some(max_ctx) = self.backend.max_context_tokens() {
+            if tokens.len() >= max_ctx {
+                return Err(ServeError::Http(format!(
+                    "prompt length {} exceeds or fills model max_context {}",
+                    tokens.len(),
+                    max_ctx
+                )));
+            }
+            let remaining = max_ctx.saturating_sub(tokens.len()).max(1);
+            clamped_max_tokens = clamped_max_tokens.min(remaining);
+        }
+
+        let default_spec = self.backend.default_speculative_draft_tokens().max(1);
+        let eff_spec_draft = if cmd.speculative_draft_tokens <= 1 || default_spec <= 1 { 1 } else { default_spec };
+
         let decode_headroom = clamped_max_tokens.saturating_add(1);
         let act = self.pool.activate_session_for_prefill(&cmd.session_id, &tokens, decode_headroom, now)?;
 
@@ -566,7 +598,7 @@ impl SchedulerActor {
             stop_sequences,
             stop_pending: String::new(),
             priority: cmd.priority,
-            speculative_draft_tokens: cmd.speculative_draft_tokens.max(1),
+            speculative_draft_tokens: eff_spec_draft,
             decode_steps_done: 0,
             generated_text: String::new(),
             ready_at: Instant::now(),
@@ -589,8 +621,39 @@ impl SchedulerActor {
         Ok(())
     }
 
+    fn select_single_slot_session(&self) -> Option<String> {
+        let best_from = |map: &BTreeMap<String, InFlightRequest>| -> Option<String> {
+            map.values()
+                .filter(|r| !r.cancel.load(Ordering::Relaxed))
+                .min_by_key(|r| (!r.priority.is_foreground(), r.ready_at, r.session_id.as_str()))
+                .map(|r| r.session_id.clone())
+        };
+        best_from(&self.decode_reqs).or_else(|| best_from(&self.prefill_reqs))
+    }
+
     fn step_once(&mut self) {
         let now = self.now_ms();
+        if self.backend.capabilities().max_resident_slots <= 1 {
+            if let Some(ref sid) = self.pinned_active_session {
+                if !self.prefill_reqs.contains_key(sid) && !self.decode_reqs.contains_key(sid) {
+                    self.pinned_active_session = None;
+                }
+            }
+            if self.pinned_active_session.is_none() {
+                self.pinned_active_session = self.select_single_slot_session();
+            }
+            let Some(sid) = self.pinned_active_session.clone() else {
+                return;
+            };
+            if self.decode_reqs.contains_key(&sid) {
+                self.execute_decode_step(vec![sid], now);
+                return;
+            }
+            if let Some(chunk) = self.slicer.next_chunk_for_session(&sid) {
+                self.execute_prefill_step(chunk, now);
+            }
+            return;
+        }
         let residency = self.live_expert_residency();
 
         // Anti-expert-union-avalanche concurrency gate (unlocks full concurrency at >= 0.95):
@@ -640,6 +703,7 @@ impl SchedulerActor {
             let req = &self.prefill_reqs[&chunk.session_id];
             self.backend.prefill_chunk(
                 &chunk.session_id,
+                &req.tokens[..abs_start],
                 &req.tokens[abs_start..abs_end],
                 abs_start,
                 chunk.is_final_chunk,
@@ -702,8 +766,14 @@ impl SchedulerActor {
                 continue;
             }
 
-            let needed_tokens = match self.decode_reqs.get(&sid) {
-                Some(r) => r.tokens.len().saturating_add(2),
+            let (needed_tokens, step_idx, max_tokens, sampling, spec_draft) = match self.decode_reqs.get(&sid) {
+                Some(r) => (
+                    r.tokens.len().saturating_add(r.speculative_draft_tokens.max(2)),
+                    r.decode_steps_done,
+                    r.max_tokens,
+                    r.sampling,
+                    r.speculative_draft_tokens,
+                ),
                 None => continue,
             };
             match self.pool.ensure_session_kv_capacity(&sid, needed_tokens, now) {
@@ -721,83 +791,98 @@ impl SchedulerActor {
                 }
             }
 
-            let (step_idx, max_tokens, sampling) = match self.decode_reqs.get(&sid) {
-                Some(r) => (r.decode_steps_done, r.max_tokens, r.sampling),
-                None => continue,
-            };
-            let out = self.backend.decode_step(&sid, step_idx, max_tokens, sampling);
-            self.stats.decode_steps_executed += 1;
-
-            let (token_id, text, mut finish_reason) = match out {
-                Ok(o) => (o.token_id, o.text, o.finish_reason),
+            let outputs = match self.backend.decode_step_batch(&sid, step_idx, max_tokens, sampling, spec_draft) {
+                Ok(v) if !v.is_empty() => v,
+                Ok(_) => {
+                    self.abort_decode_with_error(&sid, "decode_step_batch returned zero tokens".into(), now);
+                    continue;
+                }
                 Err(e) => {
                     self.abort_decode_with_error(&sid, e.to_string(), now);
                     continue;
                 }
             };
+            self.stats.decode_steps_executed += 1;
 
-            let Some(req) = self.decode_reqs.get_mut(&sid) else {
-                continue;
-            };
-            req.decode_steps_done += 1;
-            req.tokens.push(token_id);
+            let total_emitted = outputs.len();
+            let mut consumed = 0usize;
+            let mut finish_outcome: Option<(FinishReason, Option<String>, bool)> = None;
 
-            let mut emit_text = String::new();
-            let mut matched_stop: Option<String> = None;
-            if !text.is_empty() {
-                req.stop_pending.push_str(&text);
-            }
-            if let Some((cut_at, matched_seq)) = find_earliest_stop_match(&req.stop_pending, &req.stop_sequences) {
-                emit_text = req.stop_pending[..cut_at].to_string();
-                matched_stop = Some(matched_seq.to_string());
-                req.stop_pending.clear();
-                req.generated_text.push_str(&emit_text);
-                finish_reason = Some(FinishReason::Stop);
-            } else if !req.stop_pending.is_empty() {
-                let keep = longest_suffix_matching_prefix(&req.stop_pending, &req.stop_sequences);
-                let safe_len = req.stop_pending.len().saturating_sub(keep);
-                if safe_len > 0 {
-                    emit_text = req.stop_pending.drain(..safe_len).collect();
+            for out in outputs {
+                consumed += 1;
+                let (token_id, text, mut finish_reason) = (out.token_id, out.text, out.finish_reason);
+
+                let Some(req) = self.decode_reqs.get_mut(&sid) else {
+                    break;
+                };
+                req.decode_steps_done += 1;
+                req.tokens.push(token_id);
+
+                let mut emit_text = String::new();
+                let mut matched_stop: Option<String> = None;
+                if !text.is_empty() {
+                    req.stop_pending.push_str(&text);
+                }
+                if let Some((cut_at, matched_seq)) = find_earliest_stop_match(&req.stop_pending, &req.stop_sequences) {
+                    emit_text = req.stop_pending[..cut_at].to_string();
+                    matched_stop = Some(matched_seq.to_string());
+                    req.stop_pending.clear();
                     req.generated_text.push_str(&emit_text);
+                    finish_reason = Some(FinishReason::Stop);
+                } else if !req.stop_pending.is_empty() {
+                    let keep = longest_suffix_matching_prefix(&req.stop_pending, &req.stop_sequences);
+                    let safe_len = req.stop_pending.len().saturating_sub(keep);
+                    if safe_len > 0 {
+                        emit_text = req.stop_pending.drain(..safe_len).collect();
+                        req.generated_text.push_str(&emit_text);
+                    }
+                }
+
+                let mut client_disconnected = req.cancel.load(Ordering::Relaxed);
+                let mut final_reason = if client_disconnected {
+                    Some(FinishReason::Cancelled)
+                } else if let Some(r) = finish_reason {
+                    Some(r)
+                } else if req.decode_steps_done >= req.max_tokens {
+                    Some(FinishReason::Length)
+                } else {
+                    None
+                };
+
+                // On non-stop completion, flush any buffered suffix that could no longer form a stop sequence.
+                if final_reason.is_some()
+                    && final_reason != Some(FinishReason::Cancelled)
+                    && matched_stop.is_none()
+                    && !req.stop_pending.is_empty()
+                {
+                    let tail = std::mem::take(&mut req.stop_pending);
+                    req.generated_text.push_str(&tail);
+                    emit_text.push_str(&tail);
+                }
+
+                if !client_disconnected
+                    && !emit_text.is_empty()
+                    && !send_stream_event(
+                        &req.stream_tx,
+                        &req.cancel,
+                        &self.shutdown_flag,
+                        StreamEvent::Token { token_id, text: emit_text },
+                    )
+                {
+                    client_disconnected = true;
+                    final_reason = Some(FinishReason::Cancelled);
+                }
+
+                if let Some(reason) = final_reason {
+                    finish_outcome = Some((reason, matched_stop, client_disconnected));
+                    break;
                 }
             }
 
-            let mut client_disconnected = req.cancel.load(Ordering::Relaxed);
-            let mut final_reason = if client_disconnected {
-                Some(FinishReason::Cancelled)
-            } else if let Some(r) = finish_reason {
-                Some(r)
-            } else if req.decode_steps_done >= req.max_tokens {
-                Some(FinishReason::Length)
-            } else {
-                None
-            };
-
-            // On non-stop completion, flush any buffered suffix that could no longer form a stop sequence.
-            if final_reason.is_some()
-                && final_reason != Some(FinishReason::Cancelled)
-                && matched_stop.is_none()
-                && !req.stop_pending.is_empty()
-            {
-                let tail = std::mem::take(&mut req.stop_pending);
-                req.generated_text.push_str(&tail);
-                emit_text.push_str(&tail);
-            }
-
-            if !client_disconnected
-                && !emit_text.is_empty()
-                && !send_stream_event(
-                    &req.stream_tx,
-                    &req.cancel,
-                    &self.shutdown_flag,
-                    StreamEvent::Token { token_id, text: emit_text },
-                )
-            {
-                client_disconnected = true;
-                final_reason = Some(FinishReason::Cancelled);
-            }
-
-            if let Some(mut reason) = final_reason.take() {
+            if let Some((mut reason, matched_stop, client_disconnected)) = finish_outcome {
+                if consumed < total_emitted {
+                    self.backend.on_generation_truncated(&sid, consumed);
+                }
                 let done_req = self.decode_reqs.remove(&sid).expect("req exists");
                 // Upgrade Stop -> ToolCalls when declarative parser detects structured tool calls
                 // (using exact `starts_in_think` hint) so `kern-edge-pool` pins KV for tool-wait TTL.
@@ -1033,6 +1118,7 @@ mod tests {
         fn prefill_chunk(
             &self,
             session_id: &str,
+            expected_prefix: &[u32],
             tokens: &[u32],
             token_offset: usize,
             is_final_chunk: bool,
@@ -1040,7 +1126,7 @@ mod tests {
         ) -> Result<(), ServeError> {
             self.entered_prefill.wait();
             self.release_prefill.wait();
-            self.inner.prefill_chunk(session_id, tokens, token_offset, is_final_chunk, sampling)
+            self.inner.prefill_chunk(session_id, expected_prefix, tokens, token_offset, is_final_chunk, sampling)
         }
         fn decode_step(
             &self,

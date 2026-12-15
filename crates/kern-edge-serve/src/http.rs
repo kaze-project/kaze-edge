@@ -30,8 +30,8 @@ use crate::protocol::{
     format_anthropic_message_delta_payload, format_anthropic_message_start_payload,
     format_anthropic_parsed_json_response, format_openai_parsed_json_response, format_openai_sse_delta_payload,
     format_openai_sse_done_payload, format_openai_sse_reasoning_payload, format_openai_sse_tool_call_payload,
-    parse_request_priority, render_chat_prompt, AnthropicMessagesRequest, KvControlRequest, OpenAiChatRequest,
-    VramControlRequest,
+    format_openai_sse_usage_payload, parse_request_priority, render_chat_prompt, AnthropicMessagesRequest,
+    KvControlRequest, OpenAiChatRequest, VramControlRequest,
 };
 use crate::{ServeConfig, ServeError};
 use axum::body::Bytes;
@@ -41,7 +41,7 @@ use axum::http::header::{
 };
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::{self, Next};
-use axum::response::sse::{Event, Sse};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -675,7 +675,10 @@ async fn handle_openai_chat(State(state): State<AppState>, headers: HeaderMap, b
         starts_in_think: prepared.starts_in_think,
         stop_sequences,
         priority,
-        speculative_draft_tokens: parsed.speculative_draft_tokens.unwrap_or(1),
+        speculative_draft_tokens: parsed
+            .speculative_draft_tokens
+            .unwrap_or_else(|| state.backend.default_speculative_draft_tokens())
+            .max(1),
         cancel: Arc::clone(&cancel),
         stream_tx: tx,
     };
@@ -686,6 +689,7 @@ async fn handle_openai_chat(State(state): State<AppState>, headers: HeaderMap, b
 
     if parsed.stream {
         cancel_guard.disarm();
+        let include_usage = parsed.stream_options.as_ref().and_then(|opts| opts.include_usage).unwrap_or(false);
         let stream = OpenAiSseStream::new(
             ReceiverStream::new(rx),
             chat_cfg,
@@ -694,12 +698,16 @@ async fn handle_openai_chat(State(state): State<AppState>, headers: HeaderMap, b
             created,
             model,
             session_id,
+            include_usage,
         );
-        return Sse::new(CancelOnDropStream::new(stream, cancel)).into_response();
+        return Sse::new(CancelOnDropStream::new(stream, cancel))
+            .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keepalive"))
+            .into_response();
     }
 
     let mut full_text = String::new();
     let mut prompt_tokens = 0usize;
+    let mut cached_tokens = 0usize;
     let mut completion_tokens = 0usize;
     let mut finish_reason = FinishReason::Stop;
     let mut matched_stop: Option<String> = None;
@@ -707,7 +715,10 @@ async fn handle_openai_chat(State(state): State<AppState>, headers: HeaderMap, b
 
     while let Some(ev) = rx.recv().await {
         match ev {
-            StreamEvent::Started { prompt_tokens: pt, .. } => prompt_tokens = pt,
+            StreamEvent::Started { prompt_tokens: pt, cached_tokens: ct } => {
+                prompt_tokens = pt;
+                cached_tokens = ct;
+            }
             StreamEvent::Token { text, .. } => full_text.push_str(&text),
             StreamEvent::Done { finish_reason: fr, stop_sequence, prompt_tokens: pt, completion_tokens: ct } => {
                 finish_reason = fr;
@@ -745,6 +756,7 @@ async fn handle_openai_chat(State(state): State<AppState>, headers: HeaderMap, b
         finish_reason,
         prompt_tokens,
         completion_tokens,
+        cached_tokens,
     );
     Json(payload).into_response()
 }
@@ -828,7 +840,10 @@ async fn handle_anthropic_messages(State(state): State<AppState>, headers: Heade
         starts_in_think: prepared.starts_in_think,
         stop_sequences: parsed.stop_sequences,
         priority,
-        speculative_draft_tokens: parsed.speculative_draft_tokens.unwrap_or(1),
+        speculative_draft_tokens: parsed
+            .speculative_draft_tokens
+            .unwrap_or_else(|| state.backend.default_speculative_draft_tokens())
+            .max(1),
         cancel: Arc::clone(&cancel),
         stream_tx: tx,
     };
@@ -841,11 +856,18 @@ async fn handle_anthropic_messages(State(state): State<AppState>, headers: Heade
         cancel_guard.disarm();
         let stream =
             AnthropicSseStream::new(ReceiverStream::new(rx), chat_cfg, prepared.starts_in_think, req_id, model);
-        return Sse::new(CancelOnDropStream::new(stream, cancel)).into_response();
+        return Sse::new(CancelOnDropStream::new(stream, cancel))
+            .keep_alive(
+                KeepAlive::new()
+                    .interval(Duration::from_secs(15))
+                    .event(Event::default().event("ping").data(r#"{"type":"ping"}"#)),
+            )
+            .into_response();
     }
 
     let mut full_text = String::new();
     let mut prompt_tokens = 0usize;
+    let mut cached_tokens = 0usize;
     let mut completion_tokens = 0usize;
     let mut finish_reason = FinishReason::Stop;
     let mut stop_sequence: Option<String> = None;
@@ -853,7 +875,10 @@ async fn handle_anthropic_messages(State(state): State<AppState>, headers: Heade
 
     while let Some(ev) = rx.recv().await {
         match ev {
-            StreamEvent::Started { prompt_tokens: pt, .. } => prompt_tokens = pt,
+            StreamEvent::Started { prompt_tokens: pt, cached_tokens: ct } => {
+                prompt_tokens = pt;
+                cached_tokens = ct;
+            }
             StreamEvent::Token { text, .. } => full_text.push_str(&text),
             StreamEvent::Done { finish_reason: fr, stop_sequence: ss, prompt_tokens: pt, completion_tokens: ct } => {
                 finish_reason = fr;
@@ -891,6 +916,7 @@ async fn handle_anthropic_messages(State(state): State<AppState>, headers: Heade
         stop_sequence.as_deref(),
         prompt_tokens,
         completion_tokens,
+        cached_tokens,
     );
     Json(payload).into_response()
 }
@@ -907,12 +933,15 @@ struct OpenAiSseStream {
     created: u64,
     model: String,
     session_id: String,
+    cached_tokens: usize,
+    include_usage: bool,
     include_role: bool,
     tool_index: usize,
     finished: bool,
 }
 
 impl OpenAiSseStream {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         inner: ReceiverStream<StreamEvent>,
         chat_cfg: ChatConfig,
@@ -921,6 +950,7 @@ impl OpenAiSseStream {
         created: u64,
         model: String,
         session_id: String,
+        include_usage: bool,
     ) -> Self {
         Self {
             inner,
@@ -930,6 +960,8 @@ impl OpenAiSseStream {
             created,
             model,
             session_id,
+            cached_tokens: 0,
+            include_usage,
             include_role: true,
             tool_index: 0,
             finished: false,
@@ -981,12 +1013,20 @@ impl Stream for OpenAiSseStream {
                     self.finished = true;
                     return Poll::Ready(None);
                 }
-                Poll::Ready(Some(StreamEvent::Started { .. })) => continue,
+                Poll::Ready(Some(StreamEvent::Started { cached_tokens, .. })) => {
+                    self.cached_tokens = cached_tokens;
+                    continue;
+                }
                 Poll::Ready(Some(StreamEvent::Token { text, .. })) => {
                     let deltas = self.parser.push(&text);
                     self.enqueue_deltas(deltas);
                 }
-                Poll::Ready(Some(StreamEvent::Done { finish_reason, stop_sequence, .. })) => {
+                Poll::Ready(Some(StreamEvent::Done {
+                    finish_reason,
+                    stop_sequence,
+                    prompt_tokens,
+                    completion_tokens,
+                })) => {
                     let tail = self.parser.finish();
                     self.enqueue_deltas(tail);
                     let eff_reason = if finish_reason == FinishReason::Stop
@@ -1005,6 +1045,18 @@ impl Stream for OpenAiSseStream {
                         &self.session_id,
                     );
                     self.pending.push_back(Event::default().data(done_payload.to_string()));
+                    if self.include_usage {
+                        let usage_payload = format_openai_sse_usage_payload(
+                            &self.req_id,
+                            self.created,
+                            &self.model,
+                            &self.session_id,
+                            prompt_tokens,
+                            completion_tokens,
+                            self.cached_tokens,
+                        );
+                        self.pending.push_back(Event::default().data(usage_payload.to_string()));
+                    }
                     self.pending.push_back(Event::default().data("[DONE]"));
                     self.finished = true;
                 }
@@ -1060,9 +1112,10 @@ impl AnthropicSseStream {
         }
     }
 
-    fn ensure_started(&mut self, prompt_tokens: usize) {
+    fn ensure_started(&mut self, prompt_tokens: usize, cached_tokens: usize) {
         if !self.started_sent {
-            let msg_start = format_anthropic_message_start_payload(&self.req_id, &self.model, prompt_tokens);
+            let msg_start =
+                format_anthropic_message_start_payload(&self.req_id, &self.model, prompt_tokens, cached_tokens);
             self.pending.push_back(Event::default().event("message_start").data(msg_start.to_string()));
             self.started_sent = true;
         }
@@ -1154,16 +1207,16 @@ impl Stream for AnthropicSseStream {
                     self.finished = true;
                     return Poll::Ready(None);
                 }
-                Poll::Ready(Some(StreamEvent::Started { prompt_tokens, .. })) => {
-                    self.ensure_started(prompt_tokens);
+                Poll::Ready(Some(StreamEvent::Started { prompt_tokens, cached_tokens })) => {
+                    self.ensure_started(prompt_tokens, cached_tokens);
                 }
                 Poll::Ready(Some(StreamEvent::Token { text, .. })) => {
-                    self.ensure_started(0);
+                    self.ensure_started(0, 0);
                     let deltas = self.parser.push(&text);
                     self.enqueue_deltas(deltas);
                 }
                 Poll::Ready(Some(StreamEvent::Done { finish_reason, stop_sequence, completion_tokens, .. })) => {
-                    self.ensure_started(0);
+                    self.ensure_started(0, 0);
                     let tail = self.parser.finish();
                     self.enqueue_deltas(tail);
                     if !self.any_block_emitted {
