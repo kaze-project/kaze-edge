@@ -40,16 +40,28 @@ impl LoadedCubin {
         spec: &ModuleSpec,
         kernels_dir: &Path,
     ) -> Result<Self, ExecError> {
-        let path = resolve_module_path(name, kernels_dir, &spec.source)?;
+        Self::load_for_arch(drv, name, spec, kernels_dir, None)
+    }
+
+    /// Loads a `.cubin` module resolving `spec.resolve_for_arch(arch)` (falling back to the
+    /// primary `(source, sha256)` when `arch` is `None` or absent from `spec.arch_sources`).
+    pub fn load_for_arch(
+        drv: &'static CudaDriver,
+        name: &str,
+        spec: &ModuleSpec,
+        kernels_dir: &Path,
+        arch: Option<&str>,
+    ) -> Result<Self, ExecError> {
+        let (source, expected_sha) = spec.resolve_for_arch(arch);
+        let path = resolve_module_path(name, kernels_dir, source)?;
         let bytes = std::fs::read(&path).map_err(|e| {
             ExecError::Module(format!("module `{name}`: failed to read cubin `{}`: {e}", path.display()))
         })?;
         let actual_sha = sha256_hex(&bytes);
-        if !spec.sha256.eq_ignore_ascii_case(&actual_sha) {
+        if !expected_sha.eq_ignore_ascii_case(&actual_sha) {
             return Err(ExecError::Module(format!(
-                "module `{name}` ({}): SHA-256 mismatch: manifest declares {}, file is {actual_sha}",
+                "module `{name}` ({}): SHA-256 mismatch: manifest declares {expected_sha}, file is {actual_sha}",
                 path.display(),
-                spec.sha256
             )));
         }
 
@@ -148,16 +160,26 @@ pub struct LoadedCpuSo {
 
 impl LoadedCpuSo {
     pub fn load(name: &str, spec: &ModuleSpec, kernels_dir: &Path) -> Result<Self, ExecError> {
-        let path = resolve_module_path(name, kernels_dir, &spec.source)?;
+        Self::load_for_arch(name, spec, kernels_dir, None)
+    }
+
+    /// Loads a `cpu_cabi` `.so` module resolving `spec.resolve_for_arch(arch)`.
+    pub fn load_for_arch(
+        name: &str,
+        spec: &ModuleSpec,
+        kernels_dir: &Path,
+        arch: Option<&str>,
+    ) -> Result<Self, ExecError> {
+        let (source, expected_sha) = spec.resolve_for_arch(arch);
+        let path = resolve_module_path(name, kernels_dir, source)?;
         let bytes = std::fs::read(&path).map_err(|e| {
             ExecError::Module(format!("module `{name}`: failed to read cpu_cabi .so `{}`: {e}", path.display()))
         })?;
         let actual_sha = sha256_hex(&bytes);
-        if !spec.sha256.eq_ignore_ascii_case(&actual_sha) {
+        if !expected_sha.eq_ignore_ascii_case(&actual_sha) {
             return Err(ExecError::Module(format!(
-                "module `{name}` ({}): SHA-256 mismatch: manifest declares {}, file is {actual_sha}",
+                "module `{name}` ({}): SHA-256 mismatch: manifest declares {expected_sha}, file is {actual_sha}",
                 path.display(),
-                spec.sha256
             )));
         }
 
@@ -222,25 +244,61 @@ pub struct ModuleRegistry {
 impl ModuleRegistry {
     /// Loads every module declared in `verified.manifest().modules` (verifying SHA-256 and
     /// mandatory `cpu_cabi` ABI version) and validates every `.cubin` kernel launch's parameter
-    /// count & byte sizes via `cuFuncGetParamInfo`!
+    /// count & byte sizes via `cuFuncGetParamInfo`.
     pub fn load_and_verify(
         drv: &'static CudaDriver,
         verified: &Verified,
         kernels_dir: &Path,
     ) -> Result<Self, ExecError> {
+        Self::load_and_verify_for_arch(drv, verified, kernels_dir, None)
+    }
+
+    /// Loads and ABI-verifies all modules declared in `verified.manifest().modules`, selecting
+    /// matching `arch_sources` entries for `.cubin` modules (via `gpu_arch`, e.g. `Some("sm_89")`)
+    /// and `cpu_cabi` modules (via probed host CPU ISA).
+    pub fn load_and_verify_for_arch(
+        drv: &'static CudaDriver,
+        verified: &Verified,
+        kernels_dir: &Path,
+        gpu_arch: Option<&str>,
+    ) -> Result<Self, ExecError> {
+        Self::load_internal(drv, verified, kernels_dir, gpu_arch, true)
+    }
+
+    /// Loads and ABI-verifies only `.cubin` modules for a secondary GPU context matching
+    /// `gpu_arch` (skipping host `cpu_cabi` `.so` libraries already loaded on the primary engine).
+    pub fn load_cubins_for_arch(
+        drv: &'static CudaDriver,
+        verified: &Verified,
+        kernels_dir: &Path,
+        gpu_arch: Option<&str>,
+    ) -> Result<Self, ExecError> {
+        Self::load_internal(drv, verified, kernels_dir, gpu_arch, false)
+    }
+
+    fn load_internal(
+        drv: &'static CudaDriver,
+        verified: &Verified,
+        kernels_dir: &Path,
+        gpu_arch: Option<&str>,
+        load_cpu_libs: bool,
+    ) -> Result<Self, ExecError> {
         let manifest = verified.manifest();
         let mut cubins = BTreeMap::new();
         let mut cpu_libs = BTreeMap::new();
+        let cpu_isa = load_cpu_libs.then(kern_edge_mem::os::probe_cpu_isa);
 
         for (name, spec) in &manifest.modules {
             match spec.target {
                 ModuleTarget::Cubin => {
-                    let loaded = LoadedCubin::load(drv, name, spec, kernels_dir)?;
+                    let loaded = LoadedCubin::load_for_arch(drv, name, spec, kernels_dir, gpu_arch)?;
                     cubins.insert(name.clone(), loaded);
                 }
                 ModuleTarget::CpuCabi => {
-                    let loaded = LoadedCpuSo::load(name, spec, kernels_dir)?;
-                    cpu_libs.insert(name.clone(), loaded);
+                    if load_cpu_libs {
+                        let loaded = LoadedCpuSo::load_for_arch(name, spec, kernels_dir, cpu_isa.as_deref())?;
+                        cpu_libs.insert(name.clone(), loaded);
+                    }
                 }
                 other => {
                     return Err(ExecError::Module(format!(
@@ -252,11 +310,16 @@ impl ModuleRegistry {
         }
 
         let mut reg = Self { cubins, cpu_libs };
-        reg.verify_all_op_abis(drv, manifest)?;
+        reg.verify_all_op_abis(drv, manifest, load_cpu_libs)?;
         Ok(reg)
     }
 
-    fn verify_all_op_abis(&mut self, drv: &'static CudaDriver, manifest: &Manifest) -> Result<(), ExecError> {
+    fn verify_all_op_abis(
+        &mut self,
+        drv: &'static CudaDriver,
+        manifest: &Manifest,
+        verify_cpu_libs: bool,
+    ) -> Result<(), ExecError> {
         for (op_name, op) in &manifest.ops {
             for (launch_idx, launch) in op.implementation.launches.iter().enumerate() {
                 let Launch::Module(ml) = launch else {
@@ -288,7 +351,7 @@ impl ModuleRegistry {
                             });
                         }
                     }
-                    ModuleTarget::CpuCabi => {
+                    ModuleTarget::CpuCabi if verify_cpu_libs => {
                         let lib = self
                             .cpu_libs
                             .get_mut(&ml.module)
@@ -423,7 +486,12 @@ mod tests {
                 .expect("invoke gcc");
             assert!(status.success(), "gcc failed compiling {c_name}");
             let sha = sha256_hex(&std::fs::read(&so_path).expect("read .so"));
-            let spec = ModuleSpec { target: ModuleTarget::CpuCabi, source: so_name.to_string(), sha256: sha };
+            let spec = ModuleSpec {
+                target: ModuleTarget::CpuCabi,
+                source: so_name.to_string(),
+                sha256: sha,
+                arch_sources: BTreeMap::new(),
+            };
             let err = LoadedCpuSo::load("test_mod", &spec, &dir).err().expect("must fail closed");
             assert!(err.to_string().contains(expected_substr), "unexpected error for {so_name}: {err}");
         }
@@ -457,8 +525,12 @@ int32_t my_op(const uint8_t* args, uint32_t sz, const void* ctx) {
         let sha = sha256_hex(&std::fs::read(&so_path).expect("read sized_op.so"));
 
         // Path traversal must fail closed before opening any file.
-        let bad_path_spec =
-            ModuleSpec { target: ModuleTarget::CpuCabi, source: "../sized_op.so".to_string(), sha256: sha.clone() };
+        let bad_path_spec = ModuleSpec {
+            target: ModuleTarget::CpuCabi,
+            source: "../sized_op.so".to_string(),
+            sha256: sha.clone(),
+            arch_sources: BTreeMap::new(),
+        };
         assert!(LoadedCpuSo::load("bad_path", &bad_path_spec, &dir).is_err());
 
         // Matching args_size (24B pack) passes; mismatched (16B pack) fails closed with AbiMismatch.

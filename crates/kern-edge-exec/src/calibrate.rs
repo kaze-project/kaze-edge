@@ -19,7 +19,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use kern_edge_manifest::{
-    BandwidthInfo, CalibRole, ConstValue, GpuInfo, HostInfo, IoEngine, MachineConfig, MACHINE_SCHEMA_VERSION,
+    BandwidthInfo, CalibRole, ConstValue, GpuInfo, HostInfo, IoEngine, MachineConfig, P2pLinkInfo,
+    MACHINE_SCHEMA_VERSION,
 };
 use kern_edge_mem::cuda_driver::{
     CUdeviceptr, CUevent, CUgraph, CUgraphExec, CUstream, CudaContext, CudaDriver,
@@ -110,6 +111,34 @@ impl Drop for CudaVramGuard {
             // SAFETY: Frees device allocation owned by `self` once.
             unsafe {
                 let _ = (self.drv.cuMemFree_v2)(self.ptr);
+            }
+        }
+    }
+}
+
+struct CtxVramGuard<'a> {
+    ctx: &'a CudaContext,
+    ptr: CUdeviceptr,
+}
+
+impl<'a> CtxVramGuard<'a> {
+    fn alloc(ctx: &'a CudaContext, bytes: usize, label: &str) -> Result<Self, ExecError> {
+        let _g = ctx.make_current_guard()?;
+        let drv = ctx.driver();
+        let mut ptr: CUdeviceptr = 0;
+        // SAFETY: `ctx` is current on this thread and `&mut ptr` is valid writable storage.
+        drv.check(unsafe { (drv.cuMemAlloc_v2)(&mut ptr, bytes) }, label)?;
+        Ok(Self { ctx, ptr })
+    }
+}
+
+impl Drop for CtxVramGuard<'_> {
+    fn drop(&mut self) {
+        if self.ptr != 0 {
+            let _g = self.ctx.make_current_guard().ok();
+            // SAFETY: Frees device allocation owned by `self` on its owning `self.ctx`.
+            unsafe {
+                let _ = (self.ctx.driver().cuMemFree_v2)(self.ptr);
             }
         }
     }
@@ -300,9 +329,11 @@ pub fn calibrate_machine(gpu_index: u32, nvme_dir: Option<&Path>) -> Result<Mach
         drv.device_attribute(dev, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED).unwrap_or(0) != 0;
     let supports_tma = major >= 9;
     let supports_pdl = major >= 9;
+    let integrated = ctx.is_integrated();
 
     // 2. Host RAM, NUMA topology, physical cores, and CPU ISA (via kern_edge_mem::os)
     let total_ram_mib = os::probe_host_ram().map_or(0, |r| r.total_bytes / (1024 * 1024));
+    let available_ram_mib = os::probe_mem_available_bytes().map_or(0, |b| b / (1024 * 1024));
     // NVIDIA driver pinning bypasses RLIMIT_MEMLOCK; budget ~75% of total RAM as safe pinned cap.
     let pinned_limit_mib = (total_ram_mib * 3) / 4;
     let topo = os::cached_numa_topology();
@@ -365,23 +396,38 @@ pub fn calibrate_machine(gpu_index: u32, nvme_dir: Option<&Path>) -> Result<Mach
     calib_roles.insert(CalibRole::CpuWorkers, ConstValue::Uint(cpu_workers));
     calib_roles.insert(CalibRole::PrefillCpuThreshold, ConstValue::Uint(prefill_cpu_threshold));
 
+    let primary_gpu = GpuInfo {
+        index: gpu_index,
+        name,
+        sm,
+        vram_mib,
+        max_shared_mem_bytes,
+        pcie_gen,
+        pcie_lanes,
+        numa_node,
+        supports_memop_u64,
+        supports_vmm,
+        supports_tma,
+        supports_pdl,
+        integrated,
+    };
+
+    // 6. Multi-GPU inventory (`gpus`) and pairwise P2P connectivity/bandwidth (`p2p_links`).
+    let (gpus, p2p_links) = probe_multi_gpu_inventory_and_p2p(&ctx, &primary_gpu)?;
+    ctx.set_current()?;
+
     Ok(MachineConfig {
         schema_version: MACHINE_SCHEMA_VERSION,
-        gpu: GpuInfo {
-            index: gpu_index,
-            name,
-            sm,
-            vram_mib,
-            max_shared_mem_bytes,
-            pcie_gen,
-            pcie_lanes,
-            numa_node,
-            supports_memop_u64,
-            supports_vmm,
-            supports_tma,
-            supports_pdl,
+        gpu: primary_gpu,
+        host: HostInfo {
+            total_ram_mib,
+            available_ram_mib,
+            pinned_limit_mib,
+            numa_nodes,
+            gpu_local_cores,
+            isa,
+            ram_budget_mib: 0,
         },
-        host: HostInfo { total_ram_mib, pinned_limit_mib, numa_nodes, gpu_local_cores, isa, ram_budget_mib: 0 },
         bandwidth: BandwidthInfo {
             vram_gbps: round1(vram_gbps),
             dram_gpu_local_gbps: round1(dram_gpu_local_gbps),
@@ -394,7 +440,162 @@ pub fn calibrate_machine(gpu_index: u32, nvme_dir: Option<&Path>) -> Result<Mach
         },
         calib,
         calib_roles,
+        gpus,
+        p2p_links,
     })
+}
+
+fn probe_secondary_gpu_info(sec_ctx: &CudaContext) -> Result<GpuInfo, ExecError> {
+    let _guard = sec_ctx.make_current_guard()?;
+    let drv = sec_ctx.driver();
+    let dev = sec_ctx.device();
+    let name = drv.device_name(dev)?;
+    let (major, _minor) = sec_ctx.compute_capability();
+    let sm = sec_ctx.arch_sm();
+    let vram_mib = sec_ctx.total_mem()? / (1024 * 1024);
+    let max_shared_mem_bytes = drv
+        .device_attribute(dev, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)
+        .ok()
+        .filter(|&v| v > 0)
+        .map(|v| v as u64);
+    let bdf = sec_ctx.pci_bus_id();
+    let pcie = if !bdf.is_empty() { os::probe_pcie_link(bdf) } else { os::PcieLinkInfo::default() };
+    let gpu_numa_opt = detect_gpu_numa_node(drv, dev);
+    let numa_node = gpu_numa_opt.map_or(-1, |n| n as i32);
+    let attr_memop64 = drv.device_attribute(dev, CU_DEVICE_ATTRIBUTE_CAN_USE_64_BIT_STREAM_MEM_OPS).unwrap_or(0) != 0;
+    let live_memop_ok =
+        if attr_memop64 { self_check_memop_v2_graph(drv, gpu_numa_opt).unwrap_or(false) } else { false };
+    let supports_memop_u64 = attr_memop64 && live_memop_ok;
+    let supports_vmm =
+        drv.device_attribute(dev, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED).unwrap_or(0) != 0;
+    Ok(GpuInfo {
+        index: sec_ctx.device_ordinal(),
+        name,
+        sm,
+        vram_mib,
+        max_shared_mem_bytes,
+        pcie_gen: pcie.gen,
+        pcie_lanes: pcie.width,
+        numa_node,
+        supports_memop_u64,
+        supports_vmm,
+        supports_tma: major >= 9,
+        supports_pdl: major >= 9,
+        integrated: sec_ctx.is_integrated(),
+    })
+}
+
+fn bench_p2p_copy_gbps(
+    drv: &'static CudaDriver,
+    src_ctx: &CudaContext,
+    dst_ctx: &CudaContext,
+) -> Result<f64, ExecError> {
+    let _ = drv.enable_peer_access(src_ctx, dst_ctx);
+    let _ = drv.enable_peer_access(dst_ctx, src_ctx);
+
+    let bytes: usize = 64 * 1024 * 1024;
+    let seed_chunk: usize = 8 * 1024 * 1024;
+    let src_buf = CtxVramGuard::alloc(src_ctx, bytes, "p2p bench alloc src")?;
+    let dst_buf = CtxVramGuard::alloc(dst_ctx, bytes, "p2p bench alloc dst")?;
+
+    let mut seed_host = vec![0u8; seed_chunk];
+    fill_incompressible_bytes(&mut seed_host, 0x5032_5043_4F50_5901);
+    {
+        let _g_src = src_ctx.make_current_guard()?;
+        let src_stream = CudaStreamGuard::new(drv, "p2p bench src fill stream")?;
+        let mut off = 0usize;
+        while off < bytes {
+            let take = (bytes - off).min(seed_chunk);
+            // SAFETY: `src_buf` owns `bytes` bytes on `src_ctx` (current) and `seed_host` has `>= take` bytes.
+            let rc_fill = unsafe {
+                (drv.cuMemcpyHtoDAsync_v2)(
+                    src_buf.ptr + (off as u64),
+                    seed_host.as_ptr() as *const c_void,
+                    take,
+                    src_stream.stream,
+                )
+            };
+            drv.check(rc_fill, "p2p bench src fill")?;
+            off += take;
+        }
+        // SAFETY: `src_stream` is live on `src_ctx`.
+        drv.check(unsafe { (drv.cuStreamSynchronize)(src_stream.stream) }, "p2p bench src fill sync")?;
+    }
+
+    let iters = 8usize;
+    let ms = {
+        let _g_dst = dst_ctx.make_current_guard()?;
+        let stream = CudaStreamGuard::new(drv, "p2p bench dst stream")?;
+        let ev0 = CudaEventGuard::new(drv, "p2p bench ev0")?;
+        let ev1 = CudaEventGuard::new(drv, "p2p bench ev1")?;
+
+        // SAFETY: `src_buf` and `dst_buf` each own `bytes` device bytes on their respective retained contexts.
+        unsafe {
+            for _ in 0..2 {
+                drv.memcpy_peer_async(dst_buf.ptr, dst_ctx, src_buf.ptr, src_ctx, bytes, stream.stream)?;
+            }
+            drv.check((drv.cuStreamSynchronize)(stream.stream), "p2p warmup sync")?;
+            drv.check((drv.cuEventRecord)(ev0.ev, stream.stream), "p2p ev0 rec")?;
+            for _ in 0..iters {
+                drv.memcpy_peer_async(dst_buf.ptr, dst_ctx, src_buf.ptr, src_ctx, bytes, stream.stream)?;
+            }
+            drv.check((drv.cuEventRecord)(ev1.ev, stream.stream), "p2p ev1 rec")?;
+            drv.check((drv.cuEventSynchronize)(ev1.ev), "p2p ev1 sync")?;
+            let mut ms = 0.0f32;
+            drv.check((drv.cuEventElapsedTime_v2)(&mut ms, ev0.ev, ev1.ev), "p2p elapsed")?;
+            ms
+        }
+    };
+    let total_gb = ((bytes as f64) * (iters as f64)) / 1e9;
+    let secs = (ms as f64) / 1e3;
+    Ok(if secs > 0.0 { total_gb / secs } else { 0.0 })
+}
+
+pub(crate) fn probe_multi_gpu_inventory_and_p2p(
+    primary_ctx: &CudaContext,
+    primary_gpu: &GpuInfo,
+) -> Result<(Vec<GpuInfo>, Vec<P2pLinkInfo>), ExecError> {
+    let drv = primary_ctx.driver();
+    let dev_count = drv.device_count()?;
+    let primary_idx = primary_gpu.index;
+    let mut gpus = Vec::with_capacity(dev_count as usize);
+    let mut secondary_ctxs: BTreeMap<u32, CudaContext> = BTreeMap::new();
+
+    for idx in 0..dev_count {
+        if idx == primary_idx {
+            gpus.push(primary_gpu.clone());
+        } else {
+            let sec_ctx = CudaContext::retain(idx)?;
+            let info = probe_secondary_gpu_info(&sec_ctx)?;
+            gpus.push(info);
+            secondary_ctxs.insert(idx, sec_ctx);
+        }
+    }
+
+    let mut p2p_links = Vec::new();
+    for src_dev in 0..dev_count {
+        for dst_dev in 0..dev_count {
+            if src_dev == dst_dev {
+                continue;
+            }
+            let p2p_accessible = drv.can_access_peer(src_dev, dst_dev).unwrap_or(false);
+            let bandwidth_gbps = if p2p_accessible {
+                let src_c = if src_dev == primary_idx { primary_ctx } else { &secondary_ctxs[&src_dev] };
+                let dst_c = if dst_dev == primary_idx { primary_ctx } else { &secondary_ctxs[&dst_dev] };
+                bench_p2p_copy_gbps(drv, src_c, dst_c).unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            p2p_links.push(P2pLinkInfo {
+                src_device: src_dev,
+                dst_device: dst_dev,
+                p2p_accessible,
+                bandwidth_gbps: round1(bandwidth_gbps),
+            });
+        }
+    }
+
+    Ok((gpus, p2p_links))
 }
 
 fn round1(v: f64) -> f64 {
@@ -1069,5 +1270,46 @@ mod tests {
         let leftover = std::fs::read_dir(&nvme_dir).map(|it| it.count()).unwrap_or(0);
         let _ = std::fs::remove_dir_all(&nvme_dir);
         assert_eq!(leftover, 0, "NVMe calibration probe file must be unlinked on exit");
+    }
+
+    #[test]
+    fn calibrate_machine_populates_uma_available_ram_gpus_and_p2p_links() {
+        let gpu: u32 = std::env::var("KERN_EDGE_TEST_GPU").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let ctx = CudaContext::retain(gpu).expect("retain CUDA context");
+        let drv = ctx.driver();
+        let dev_count = drv.device_count().expect("device_count");
+        let expected_integrated = ctx.is_integrated();
+        drop(ctx);
+
+        let cfg = calibrate_machine(gpu, None).expect("calibrate_machine");
+        assert_eq!(cfg.gpu.index, gpu);
+        assert_eq!(cfg.gpu.integrated, expected_integrated);
+        assert!(cfg.host.total_ram_mib > 0, "total_ram_mib must be positive");
+        assert!(
+            cfg.host.available_ram_mib > 0 && cfg.host.available_ram_mib <= cfg.host.total_ram_mib,
+            "available_ram_mib ({}) must be in (0, total_ram_mib ({})]",
+            cfg.host.available_ram_mib,
+            cfg.host.total_ram_mib
+        );
+        assert_eq!(cfg.gpus.len(), dev_count as usize, "gpus inventory must cover all visible CUDA devices");
+        assert_eq!(cfg.gpu_by_index(gpu), Some(&cfg.gpu));
+        let expected_links = (dev_count as usize).saturating_mul((dev_count as usize).saturating_sub(1));
+        assert_eq!(cfg.p2p_links.len(), expected_links, "p2p_links must cover all ordered distinct GPU pairs");
+        for link in &cfg.p2p_links {
+            assert_ne!(link.src_device, link.dst_device);
+            if link.p2p_accessible {
+                assert!(
+                    link.bandwidth_gbps > 0.0,
+                    "accessible P2P link {}->{} must report positive bandwidth",
+                    link.src_device,
+                    link.dst_device
+                );
+            } else {
+                assert_eq!(link.bandwidth_gbps, 0.0);
+            }
+        }
+        let toml = cfg.to_toml_string().expect("serialize MachineConfig");
+        let parsed = MachineConfig::from_toml_str(&toml).expect("round-trip MachineConfig");
+        assert_eq!(parsed, cfg);
     }
 }

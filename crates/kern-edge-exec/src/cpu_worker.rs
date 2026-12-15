@@ -46,7 +46,7 @@ pub type KernCpuTaskFn = unsafe extern "C" fn(worker_idx: u32, chunk_id: u32, us
 pub type KernCpuOpFn = unsafe extern "C" fn(args_pack: *const u8, args_size: u32, ctx: *const KernCpuCtx) -> i32;
 
 /// Exact C-ABI `struct KernCpuCtx` matching `include/kern_edge_cpu_abi.h` byte-for-byte
-/// (`sizeof == 96`, zero implicit padding).
+/// (`sizeof == 112`, `offsetof(worker_numa_node) == 96`, zero implicit padding).
 #[repr(C)]
 pub struct KernCpuCtx {
     pub abi_version: u32,
@@ -68,6 +68,16 @@ pub struct KernCpuCtx {
     >,
     pub thread_scratch:
         Option<unsafe extern "C" fn(pool_handle: *mut c_void, worker_idx: u32, out_bytes: *mut usize) -> *mut c_void>,
+    pub worker_numa_node: Option<unsafe extern "C" fn(pool_handle: *mut c_void, worker_idx: u32) -> u32>,
+    pub parallel_for_numa: Option<
+        unsafe extern "C" fn(
+            pool_handle: *mut c_void,
+            numa_node: u32,
+            total_chunks: u32,
+            fn_ptr: KernCpuTaskFn,
+            user_ctx: *mut c_void,
+        ),
+    >,
 }
 
 /// 8-byte-aligned byte buffer backed by `Vec<u64>`, guaranteeing `as_ptr()` meets the
@@ -394,6 +404,7 @@ impl Drop for AlignedScratch {
 enum DispatchMode {
     StaticFor,
     DynamicSteal,
+    StaticForNuma(u32),
 }
 
 struct ActiveJob {
@@ -405,6 +416,11 @@ struct ActiveJob {
 
 pub(crate) struct PoolShared {
     num_workers: u32,
+    primary_numa_node: u32,
+    worker_numa_nodes: Vec<u32>,
+    worker_numa_rank: Vec<u32>,
+    worker_numa_group_size: Vec<u32>,
+    numa_group_counts: BTreeMap<u32, u32>,
     spin_budget: u64,
     scratches: Vec<AlignedScratch>,
 
@@ -469,15 +485,44 @@ impl CpuThreadPool {
         let n = num_workers.max(1);
         let (core_ids, core_numa_nodes, numa_node, num_numa_nodes) =
             select_worker_cores_excluding(policy, gpu_numa_node, n, excluded_cores);
+        Self::from_selected_topology(
+            n,
+            core_ids,
+            core_numa_nodes,
+            numa_node,
+            num_numa_nodes,
+            spin_budget,
+            scratch_bytes,
+            cancel_flag,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_selected_topology(
+        n: usize,
+        core_ids: Vec<u32>,
+        core_numa_nodes: Vec<u32>,
+        numa_node: u32,
+        num_numa_nodes: u32,
+        spin_budget: u64,
+        scratch_bytes: usize,
+        cancel_flag: Option<Arc<AtomicU32>>,
+    ) -> Result<Self, ExecError> {
+        let (worker_numa_nodes, worker_numa_rank, worker_numa_group_size, numa_group_counts) =
+            build_worker_numa_tables(n, &core_numa_nodes, numa_node);
 
         let mut scratches = Vec::with_capacity(n);
-        for widx in 0..n {
-            let node_opt = core_numa_nodes.get(widx).copied().or(Some(numa_node));
-            scratches.push(AlignedScratch::new(scratch_bytes, node_opt)?);
+        for &node in &worker_numa_nodes {
+            scratches.push(AlignedScratch::new(scratch_bytes, Some(node))?);
         }
 
         let shared = Arc::new(PoolShared {
             num_workers: n as u32,
+            primary_numa_node: numa_node,
+            worker_numa_nodes,
+            worker_numa_rank,
+            worker_numa_group_size,
+            numa_group_counts,
             spin_budget: spin_budget.max(1024),
             scratches,
             job_epoch: AtomicU64::new(0),
@@ -578,6 +623,8 @@ impl CpuThreadPool {
             parallel_for: Some(c_parallel_for),
             parallel_steal: Some(c_parallel_steal),
             thread_scratch: Some(c_thread_scratch),
+            worker_numa_node: Some(c_worker_numa_node),
+            parallel_for_numa: Some(c_parallel_for_numa),
         }
     }
 
@@ -706,7 +753,46 @@ unsafe fn execute_worker_slice(shared: &PoolShared, worker_idx: u32) {
             // SAFETY: `fetch_add` assigns each `chunk < total` uniquely across workers.
             unsafe { task_fn(worker_idx, chunk as u32, user_ctx) };
         },
+        DispatchMode::StaticForNuma(target_node) => {
+            if shared.worker_numa_nodes.get(worker_idx as usize).copied() != Some(target_node) {
+                return;
+            }
+            let rank = shared.worker_numa_rank[worker_idx as usize];
+            let nw = shared.worker_numa_group_size[worker_idx as usize].max(1);
+            let base = total / nw;
+            let rem = total % nw;
+            let start = rank * base + rank.min(rem);
+            let count = base + u32::from(rank < rem);
+            for chunk in start..(start + count) {
+                // SAFETY: Caller guarantees `task_fn` and `user_ctx` are thread-safe for disjoint chunks.
+                unsafe { task_fn(worker_idx, chunk, user_ctx) };
+            }
+        }
     }
+}
+
+fn build_worker_numa_tables(
+    n: usize,
+    core_numa_nodes: &[u32],
+    primary_numa_node: u32,
+) -> (Vec<u32>, Vec<u32>, Vec<u32>, BTreeMap<u32, u32>) {
+    let mut worker_numa_nodes = Vec::with_capacity(n);
+    let mut numa_group_counts: BTreeMap<u32, u32> = BTreeMap::new();
+    for widx in 0..n {
+        let node = core_numa_nodes.get(widx).copied().unwrap_or(primary_numa_node);
+        worker_numa_nodes.push(node);
+        *numa_group_counts.entry(node).or_insert(0) += 1;
+    }
+    let mut seen_per_node: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut worker_numa_rank = Vec::with_capacity(n);
+    let mut worker_numa_group_size = Vec::with_capacity(n);
+    for &node in &worker_numa_nodes {
+        let rank = seen_per_node.entry(node).or_insert(0);
+        worker_numa_rank.push(*rank);
+        *rank += 1;
+        worker_numa_group_size.push(numa_group_counts[&node]);
+    }
+    (worker_numa_nodes, worker_numa_rank, worker_numa_group_size, numa_group_counts)
 }
 
 unsafe fn dispatch_job(
@@ -722,8 +808,8 @@ unsafe fn dispatch_job(
     // SAFETY: `pool_handle` comes from `CpuThreadPool::make_ctx` and outlives the `KernCpuOpFn` call.
     let shared = unsafe { &*(pool_handle as *const PoolShared) };
 
-    // Fast path: single-worker pool executes inline with zero synchronization overhead.
-    if shared.num_workers <= 1 || total_chunks == 1 {
+    // Fast path: single-worker pool (or 1-chunk non-NUMA-targeted job) executes inline with zero sync overhead.
+    if shared.num_workers <= 1 || (total_chunks == 1 && !matches!(mode, DispatchMode::StaticForNuma(_))) {
         for chunk in 0..total_chunks {
             // SAFETY: Caller guarantees `fn_ptr` and `user_ctx` are valid for `0..total_chunks`.
             unsafe { fn_ptr(0, chunk, user_ctx) };
@@ -805,6 +891,47 @@ unsafe extern "C" fn c_thread_scratch(pool_handle: *mut c_void, worker_idx: u32,
         unsafe { *out_bytes = buf.logical_bytes };
     }
     buf.ptr as *mut c_void
+}
+
+unsafe extern "C" fn c_worker_numa_node(pool_handle: *mut c_void, worker_idx: u32) -> u32 {
+    if pool_handle.is_null() {
+        return 0;
+    }
+    // SAFETY: `pool_handle` comes from `CpuThreadPool::make_ctx` and outlives the op call.
+    let shared = unsafe { &*(pool_handle as *const PoolShared) };
+    shared.worker_numa_nodes.get(worker_idx as usize).copied().unwrap_or(shared.primary_numa_node)
+}
+
+unsafe extern "C" fn c_parallel_for_numa(
+    pool_handle: *mut c_void,
+    numa_node: u32,
+    total_chunks: u32,
+    fn_ptr: KernCpuTaskFn,
+    user_ctx: *mut c_void,
+) {
+    if pool_handle.is_null() || total_chunks == 0 {
+        return;
+    }
+    // SAFETY: `pool_handle` comes from `CpuThreadPool::make_ctx` and outlives the op call.
+    let shared = unsafe { &*(pool_handle as *const PoolShared) };
+    let group_size = shared.numa_group_counts.get(&numa_node).copied().unwrap_or(0);
+    if group_size == 0 {
+        // Clean fallback when `numa_node` has no dedicated threads in this pool.
+        // SAFETY: Forwards C-ABI callback arguments to `dispatch_job` per the C-ABI contract.
+        unsafe { dispatch_job(pool_handle, DispatchMode::StaticFor, total_chunks, fn_ptr, user_ctx) };
+        return;
+    }
+    // Inline fast path ONLY when worker 0 belongs to `numa_node` and owns every chunk.
+    let w0_on_target = shared.worker_numa_nodes.first().copied() == Some(numa_node);
+    if w0_on_target && (group_size == 1 || total_chunks == 1) {
+        for chunk in 0..total_chunks {
+            // SAFETY: Caller guarantees `fn_ptr` and `user_ctx` are valid for `0..total_chunks`.
+            unsafe { fn_ptr(0, chunk, user_ctx) };
+        }
+        return;
+    }
+    // SAFETY: Forwards C-ABI callback arguments to `dispatch_job` per the C-ABI contract.
+    unsafe { dispatch_job(pool_handle, DispatchMode::StaticForNuma(numa_node), total_chunks, fn_ptr, user_ctx) };
 }
 
 // ---------------------------------------------------------------------------
@@ -1427,7 +1554,7 @@ mod tests {
 
     #[test]
     fn kern_cpu_ctx_layout_matches_c_header() {
-        assert_eq!(size_of::<KernCpuCtx>(), 96);
+        assert_eq!(size_of::<KernCpuCtx>(), 112);
         assert_eq!(align_of::<KernCpuCtx>(), 8);
         assert_eq!(offset_of!(KernCpuCtx, abi_version), 0);
         assert_eq!(offset_of!(KernCpuCtx, struct_size), 4);
@@ -1443,6 +1570,8 @@ mod tests {
         assert_eq!(offset_of!(KernCpuCtx, parallel_for), 72);
         assert_eq!(offset_of!(KernCpuCtx, parallel_steal), 80);
         assert_eq!(offset_of!(KernCpuCtx, thread_scratch), 88);
+        assert_eq!(offset_of!(KernCpuCtx, worker_numa_node), 96);
+        assert_eq!(offset_of!(KernCpuCtx, parallel_for_numa), 104);
     }
 
     #[test]
@@ -1949,5 +2078,96 @@ mod tests {
             }
         }
         assert_eq!(reactor.dispatch_count(), 2);
+    }
+
+    #[test]
+    fn cpu_pool_worker_numa_node_and_parallel_for_numa_dispatch_and_fallback() {
+        let topo = os::cached_numa_topology();
+        let avail_cores: Vec<u32> = topo.node_physical_cores.values().flat_map(|v| v.iter().copied()).collect();
+        let cores = if avail_cores.len() >= 4 { avail_cores[..4].to_vec() } else { vec![0, 0, 0, 0] };
+        // Assign workers 0,1 -> synthetic NUMA node 2, workers 2,3 -> synthetic NUMA node 7.
+        let pool =
+            CpuThreadPool::from_selected_topology(4, cores, vec![2, 2, 7, 7], 2, 2, 2048, THREAD_SCRATCH_BYTES, None)
+                .expect("create multi-NUMA test pool");
+        pool.arm_helpers();
+        let ctx = pool.make_ctx(11, 0xCAFE);
+        assert_eq!(ctx.abi_version, KERN_EDGE_CPU_ABI_VERSION);
+        assert_eq!(ctx.struct_size, 112);
+
+        let wnode_fn = ctx.worker_numa_node.expect("worker_numa_node callback present");
+        let pfor_numa_fn = ctx.parallel_for_numa.expect("parallel_for_numa callback present");
+        // SAFETY: `ctx.pool_handle` is valid for the lifetime of `pool`.
+        let nodes: Vec<u32> = (0..4).map(|w| unsafe { wnode_fn(ctx.pool_handle, w) }).collect();
+        assert_eq!(nodes, vec![2, 2, 7, 7]);
+        // Null handle returns 0 safely; out-of-range worker_idx falls back to primary node 2.
+        // SAFETY: Null handle and OOB worker_idx are explicitly handled safely by `c_worker_numa_node`.
+        assert_eq!(unsafe { wnode_fn(std::ptr::null_mut(), 0) }, 0);
+        // SAFETY: `ctx.pool_handle` is live; OOB index 99 falls back cleanly.
+        assert_eq!(unsafe { wnode_fn(ctx.pool_handle, 99) }, 2);
+
+        struct RecordState {
+            chunk_worker: Vec<AtomicU32>,
+            chunk_hits: Vec<AtomicU32>,
+        }
+        unsafe extern "C" fn record_task(widx: u32, chunk: u32, uctx: *mut c_void) {
+            // SAFETY: `uctx` points to live `RecordState` until `parallel_for_numa` returns.
+            let st = unsafe { &*(uctx as *const RecordState) };
+            st.chunk_worker[chunk as usize].store(widx, Ordering::Release);
+            st.chunk_hits[chunk as usize].fetch_add(1, Ordering::AcqRel);
+        }
+
+        // 1. Target node 7 (workers 2, 3 ONLY — worker 0 is on node 2 and must NOT execute any chunk!).
+        let st7 = RecordState {
+            chunk_worker: (0..17).map(|_| AtomicU32::new(u32::MAX)).collect(),
+            chunk_hits: (0..17).map(|_| AtomicU32::new(0)).collect(),
+        };
+        // SAFETY: `ctx.pool_handle` and `&st7` remain valid for the synchronous dispatch.
+        unsafe {
+            pfor_numa_fn(ctx.pool_handle, 7, 17, record_task, (&st7 as *const RecordState) as *mut c_void);
+        }
+        for c in 0..17 {
+            assert_eq!(st7.chunk_hits[c].load(Ordering::Acquire), 1, "chunk {c} must run exactly once");
+            let w = st7.chunk_worker[c].load(Ordering::Acquire);
+            assert!(w == 2 || w == 3, "node 7 chunk {c} ran on wrong worker {w} (expected 2 or 3)");
+        }
+
+        // 2. Single chunk on non-worker-0 node 7 must still run strictly on a node-7 worker (worker 2).
+        let st7_one = RecordState { chunk_worker: vec![AtomicU32::new(u32::MAX)], chunk_hits: vec![AtomicU32::new(0)] };
+        // SAFETY: `ctx.pool_handle` and `&st7_one` remain valid for the synchronous dispatch.
+        unsafe {
+            pfor_numa_fn(ctx.pool_handle, 7, 1, record_task, (&st7_one as *const RecordState) as *mut c_void);
+        }
+        assert_eq!(st7_one.chunk_hits[0].load(Ordering::Acquire), 1);
+        assert_eq!(st7_one.chunk_worker[0].load(Ordering::Acquire), 2);
+
+        // 3. Target node 2 (workers 0, 1 ONLY).
+        let st2 = RecordState {
+            chunk_worker: (0..12).map(|_| AtomicU32::new(u32::MAX)).collect(),
+            chunk_hits: (0..12).map(|_| AtomicU32::new(0)).collect(),
+        };
+        // SAFETY: `ctx.pool_handle` and `&st2` remain valid for the synchronous dispatch.
+        unsafe {
+            pfor_numa_fn(ctx.pool_handle, 2, 12, record_task, (&st2 as *const RecordState) as *mut c_void);
+        }
+        for c in 0..12 {
+            assert_eq!(st2.chunk_hits[c].load(Ordering::Acquire), 1);
+            let w = st2.chunk_worker[c].load(Ordering::Acquire);
+            assert!(w == 0 || w == 1, "node 2 chunk {c} ran on wrong worker {w} (expected 0 or 1)");
+        }
+
+        // 4. Unknown NUMA node 99 falls back cleanly across the pool and executes every chunk once.
+        let st_fb = RecordState {
+            chunk_worker: (0..12).map(|_| AtomicU32::new(u32::MAX)).collect(),
+            chunk_hits: (0..12).map(|_| AtomicU32::new(0)).collect(),
+        };
+        // SAFETY: `ctx.pool_handle` and `&st_fb` remain valid for the synchronous dispatch.
+        unsafe {
+            pfor_numa_fn(ctx.pool_handle, 99, 12, record_task, (&st_fb as *const RecordState) as *mut c_void);
+        }
+        for c in 0..12 {
+            assert_eq!(st_fb.chunk_hits[c].load(Ordering::Acquire), 1);
+            assert!(st_fb.chunk_worker[c].load(Ordering::Acquire) < 4);
+        }
+        pool.quiesce_helpers();
     }
 }

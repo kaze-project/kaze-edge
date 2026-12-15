@@ -9,16 +9,17 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use kern_edge_manifest::{
-    arena_matches_constraint, normalize_vars, parse_memop, validate_graph_bucket_vars, Arena, BufferKind,
-    BuiltinLaunch, CalibRole, Call, CallArg, ConstValue, DType, EvalEnv, Fill, GraphMode, Launch, LaunchArg,
-    MachineConfig, Manifest, MemOpInfo, ModuleLaunch, ModuleTarget, NumaPolicy, OpSpec, Pack, PackFieldSrc, PackPlan,
-    ParamType, ProgramSpec, Protocol, ScalarType, StateSpec, VarRole, Verified, WorkerArg, WorkerDevice, WorkerSpec,
+    arena_matches_constraint, normalize_vars, parse_memop, resolve_scratch_bytes, resolve_shape_bytes,
+    validate_graph_bucket_vars, Arena, BufferKind, BuiltinLaunch, CalibRole, Call, CallArg, ConstValue, DType, EvalEnv,
+    Fill, GraphMode, Launch, LaunchArg, MachineConfig, Manifest, MemOpInfo, ModuleLaunch, ModuleTarget, NumaPolicy,
+    OpSpec, Pack, PackFieldSrc, PackPlan, ParamType, ProgramSpec, Protocol, ScalarType, StateSpec, VarRole, Verified,
+    WorkerArg, WorkerDevice, WorkerSpec,
 };
 use kern_edge_mem::cuda_driver::{
-    CUevent, CUfunction, CUgraph, CUgraphExec, CUgraphNode, CUstream, CudaContext, CudaDriver, CUDA_KERNEL_NODE_PARAMS,
-    CUDA_MEMCPY2D, CUDA_SUCCESS, CU_EVENT_DEFAULT, CU_EVENT_DISABLE_TIMING, CU_GRAPH_NODE_TYPE_KERNEL,
-    CU_MEMHOSTREGISTER_DEVICEMAP, CU_MEMHOSTREGISTER_PORTABLE, CU_MEMORYTYPE_DEVICE, CU_MEMORYTYPE_HOST,
-    CU_STREAM_CAPTURE_MODE_THREAD_LOCAL, CU_STREAM_CAPTURE_STATUS_ACTIVE, CU_STREAM_NON_BLOCKING,
+    CUdeviceptr, CUevent, CUfunction, CUgraph, CUgraphExec, CUgraphNode, CUstream, CudaContext, CudaContextGuard,
+    CudaDriver, CUDA_KERNEL_NODE_PARAMS, CUDA_MEMCPY2D, CUDA_SUCCESS, CU_EVENT_DEFAULT, CU_EVENT_DISABLE_TIMING,
+    CU_GRAPH_NODE_TYPE_KERNEL, CU_MEMHOSTREGISTER_DEVICEMAP, CU_MEMHOSTREGISTER_PORTABLE, CU_MEMORYTYPE_DEVICE,
+    CU_MEMORYTYPE_HOST, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL, CU_STREAM_CAPTURE_STATUS_ACTIVE, CU_STREAM_NON_BLOCKING,
     CU_STREAM_WAIT_VALUE_EQ, CU_STREAM_WAIT_VALUE_GEQ, CU_STREAM_WRITE_VALUE_DEFAULT,
 };
 use serde::Serialize;
@@ -500,9 +501,26 @@ impl Drop for CapturedGraph {
     }
 }
 
+/// Per-secondary-GPU execution context, streams, cuBLASLt contexts, and arch-matched `.cubin` modules.
+struct DeviceExecState {
+    ctx: Arc<CudaContext>,
+    lanes: Vec<LaneCtx>,
+    modules: ModuleRegistry,
+}
+
+impl Drop for DeviceExecState {
+    fn drop(&mut self) {
+        let _guard = self.ctx.make_current_guard().ok();
+        let _ = self.ctx.synchronize();
+        self.lanes.clear();
+        self.modules.cubins.clear();
+    }
+}
+
 /// Scratch allocation owned by the engine for op-private `op.scratch` declarations.
 struct OwnedScratch {
     drv: &'static CudaDriver,
+    dev_ctx: Option<Arc<CudaContext>>,
     dev_ptr: u64,
     host_ptr: Option<*mut u8>,
     mapped_len: usize,
@@ -511,6 +529,7 @@ struct OwnedScratch {
 
 impl Drop for OwnedScratch {
     fn drop(&mut self) {
+        let _ctx_guard = self.dev_ctx.as_ref().and_then(|c| c.make_current_guard().ok());
         if let Some(hp) = self.host_ptr {
             // SAFETY: `hp` was registered with `cuMemHostRegister_v2` and allocated by `alloc_numa_anon_pages`.
             unsafe {
@@ -526,11 +545,41 @@ impl Drop for OwnedScratch {
     }
 }
 
+/// RAII guard guaranteeing every transient VMM state borrowed for a program shrinks back to its
+/// `min_bytes` (`0`) on normal return, error, or panic unwind.
+struct TransientVmmGuard {
+    memory: SharedExecMemory,
+    borrowed: Vec<(String, u64, Option<Arc<AtomicU64>>)>,
+    reclaimed: bool,
+}
+
+impl TransientVmmGuard {
+    fn new(memory: SharedExecMemory) -> Self {
+        Self { memory, borrowed: Vec::new(), reclaimed: false }
+    }
+}
+
+impl Drop for TransientVmmGuard {
+    fn drop(&mut self) {
+        if self.reclaimed {
+            return;
+        }
+        for (st_name, shrink_target, atom) in self.borrowed.drain(..).rev() {
+            if let Ok(actual) = self.memory.set_state_active_bytes(&st_name, shrink_target) {
+                if let Some(a) = atom {
+                    a.store(actual, Ordering::Release);
+                }
+            }
+        }
+    }
+}
+
 /// RAII guard guaranteeing every armed worker is quiesced and `direct_cpu_pool` is disarmed
 /// even on early `?` error or panic unwind. Zero heap allocations for `<= 8` workers.
 struct ArmedWorkersGuard {
     drv: &'static CudaDriver,
     stream0: CUstream,
+    secondary_ctxs: Vec<Arc<CudaContext>>,
     inline: [Option<Arc<WorkerReactor>>; 8],
     inline_len: usize,
     overflow: Vec<Arc<WorkerReactor>>,
@@ -544,6 +593,7 @@ impl ArmedWorkersGuard {
         Self {
             drv,
             stream0,
+            secondary_ctxs: Vec::new(),
             inline: [None, None, None, None, None, None, None, None],
             inline_len: 0,
             overflow: Vec::new(),
@@ -551,6 +601,10 @@ impl ArmedWorkersGuard {
             stream_launched_unsynced: false,
             finished: false,
         }
+    }
+
+    fn push_secondary_ctx(&mut self, ctx: Arc<CudaContext>) {
+        self.secondary_ctxs.push(ctx);
     }
 
     fn push_worker(&mut self, w: Arc<WorkerReactor>) {
@@ -608,7 +662,11 @@ impl Drop for ArmedWorkersGuard {
             return;
         }
         if self.stream_launched_unsynced && !self.stream0.is_null() {
-            // Drain GPU work before disarming workers so in-flight `memop:wait` cannot deadlock.
+            // Drain GPU work across all touched devices before disarming workers so in-flight
+            // `memop:wait` or VMM unmaps cannot deadlock or fault.
+            for sec_ctx in &self.secondary_ctxs {
+                let _ = sec_ctx.synchronize();
+            }
             // SAFETY: `self.stream0` is a live CUDA stream on the bound context.
             unsafe {
                 let _ = (self.drv.cuStreamSynchronize)(self.stream0);
@@ -679,18 +737,24 @@ impl Drop for StreamCaptureGuard {
     }
 }
 
-/// RAII guard owning `ProgramEvents` for an eager launch, ensuring all active streams are
-/// synchronized before `cuEventDestroy_v2` runs even on early error or panic unwind.
+/// RAII guard owning `ProgramEvents` for an eager launch, ensuring all active streams across
+/// primary and secondary devices are synchronized before `cuEventDestroy_v2` runs even on early
+/// error or panic unwind.
 struct EagerEventsGuard {
     drv: &'static CudaDriver,
     stream0: CUstream,
-    side_streams: Vec<CUstream>,
+    side_streams: Vec<(Option<Arc<CudaContext>>, CUstream)>,
     events: Option<ProgramEvents>,
     synced: bool,
 }
 
 impl EagerEventsGuard {
-    fn new(drv: &'static CudaDriver, stream0: CUstream, side_streams: Vec<CUstream>, events: ProgramEvents) -> Self {
+    fn new(
+        drv: &'static CudaDriver,
+        stream0: CUstream,
+        side_streams: Vec<(Option<Arc<CudaContext>>, CUstream)>,
+        events: ProgramEvents,
+    ) -> Self {
         Self { drv, stream0, side_streams, events: Some(events), synced: false }
     }
 
@@ -705,8 +769,9 @@ impl Drop for EagerEventsGuard {
             // SAFETY: Synchronize all streams that may still reference `ProgramEvents` before destroying them.
             unsafe {
                 let _ = (self.drv.cuStreamSynchronize)(self.stream0);
-                for &s in &self.side_streams {
-                    let _ = (self.drv.cuStreamSynchronize)(s);
+                for (ctx_opt, s) in &self.side_streams {
+                    let _g = ctx_opt.as_ref().and_then(|c| c.make_current_guard().ok());
+                    let _ = (self.drv.cuStreamSynchronize)(*s);
                 }
             }
         }
@@ -746,21 +811,23 @@ pub struct EngineOptions {
 /// Pure-Rust heterogeneous execution engine (CUDA Graph + MemOp v2 + NUMA CPU/DMA/NVMe workers).
 ///
 /// Field declaration order defines Rust's exact `Drop` order (after `Drop::drop` sets `cancel_flag`,
-/// binds `ctx`, and calls `cuCtxSynchronize`):
+/// synchronizes secondary/primary contexts, and binds `ctx`):
 /// 1. `workers` & `worker_list` & `direct_cpu_pool` (join all CPU/DMA/NVMe threads before unmapping any memory),
 /// 2. `graphs` (destroy `CUgraphExec`/`CUgraph` while modules and context are alive),
 /// 3. `step_timer` & `wait_timer_pool` (destroy CUDA timing events while context is alive),
-/// 4. `lanes` (destroy streams & cuBLASLt handles while context is alive),
-/// 5. `fill_staging` & `op_scratches` (unregister pinned staging & free device/host scratch buffers),
-/// 6. `modules` (unload `.cubin` modules and close `.so` libraries),
-/// 7. `memory` (free VRAM/VMM/pinned/mapped allocations),
-/// 8. `ctx` (release CUDA primary context LAST!).
+/// 4. `lanes` (destroy primary streams & cuBLASLt handles while context is alive),
+/// 5. `secondary_devices` (synchronize & destroy secondary device streams/modules on each owning context),
+/// 6. `fill_staging` & `op_scratches` (unregister pinned staging & free device/host scratch buffers),
+/// 7. `modules` (unload primary `.cubin` modules and close `.so` libraries),
+/// 8. `memory` (free VRAM/VMM/pinned/mapped allocations),
+/// 9. `ctx` (release primary CUDA context LAST!).
 pub struct Engine {
     verified: Verified,
     protocol: Option<Protocol>,
     pub machine: Option<MachineConfig>,
     pub resolved_calib: BTreeMap<String, ConstValue>,
     pub gpu_index: u32,
+    primary_device: u32,
     pub gpu_numa_node: i32,
     pub force_eager: bool,
     profile_gpu_waits: bool,
@@ -796,6 +863,7 @@ pub struct Engine {
     step_timer: StepTimerEvents,
     wait_timer_pool: WaitTimerPool,
     lanes: Vec<LaneCtx>,
+    secondary_devices: BTreeMap<u32, DeviceExecState>,
     fill_staging: Option<PinnedStagingSlab>,
     op_scratches: BTreeMap<(String, String), OwnedScratch>,
     modules: ModuleRegistry,
@@ -813,7 +881,11 @@ unsafe impl Send for Engine {}
 impl Drop for Engine {
     fn drop(&mut self) {
         self.cancel_flag.store(1, Ordering::Release);
+        for sec in self.secondary_devices.values() {
+            let _ = sec.ctx.synchronize();
+        }
         let _ = self.ctx.synchronize();
+        let _ = self.ctx.set_current();
     }
 }
 
@@ -956,8 +1028,9 @@ impl Engine {
             }
         }
 
-        // Load & SHA-256 + ABI verify all kernel modules from the verified manifest.
-        let mut modules = ModuleRegistry::load_and_verify(drv, &verified, kernels_dir)?;
+        // Load & SHA-256 + ABI verify all kernel modules for primary device architecture.
+        let primary_arch = ctx.arch_sm();
+        let mut modules = ModuleRegistry::load_and_verify_for_arch(drv, &verified, kernels_dir, Some(&primary_arch))?;
 
         // Determine maximum lane index across all programs.
         let max_lane =
@@ -969,10 +1042,42 @@ impl Engine {
         let step_timer = StepTimerEvents::new(drv)?;
         let wait_timer_pool = WaitTimerPool::new(drv);
 
-        // Allocate op-private scratch buffers routed by their declared arena tier.
-        let op_scratches = allocate_op_scratches(drv, manifest, &resolved_calib, gpu_numa_node)?;
-
         let shared_mem = SharedExecMemory::new(memory);
+
+        // Provision per-device execution state ONLY when secondary GPUs are declared in arenas
+        // (zero extra contexts, streams, or modules on single-GPU manifests).
+        let requested_devices: BTreeSet<u32> = manifest.arenas.values().filter_map(Arena::device).collect();
+        let is_multi_gpu_manifest = requested_devices.iter().any(|&d| d > 0);
+        let primary_device = if is_multi_gpu_manifest { gpu_index } else { 0 };
+        let mut secondary_devices: BTreeMap<u32, DeviceExecState> = BTreeMap::new();
+        if is_multi_gpu_manifest {
+            let mem_contexts = shared_mem.device_contexts();
+            let mut all_dev_ids: BTreeSet<u32> = requested_devices;
+            all_dev_ids.extend(mem_contexts.keys().copied());
+            for dev_id in all_dev_ids {
+                if dev_id == primary_device {
+                    continue;
+                }
+                let dev_ctx = match mem_contexts.get(&dev_id) {
+                    Some(c) => Arc::clone(c),
+                    None => Arc::new(CudaContext::retain(dev_id)?),
+                };
+                let _dev_guard = dev_ctx.make_current_guard()?;
+                let dev_arch = dev_ctx.arch_sm();
+                let dev_modules = ModuleRegistry::load_cubins_for_arch(drv, &verified, kernels_dir, Some(&dev_arch))?;
+                let mut dev_lanes = Vec::with_capacity(max_lane + 1);
+                for _ in 0..=max_lane {
+                    dev_lanes.push(LaneCtx::new(drv)?);
+                }
+                secondary_devices
+                    .insert(dev_id, DeviceExecState { ctx: dev_ctx, lanes: dev_lanes, modules: dev_modules });
+            }
+            ctx.set_current()?;
+        }
+
+        // Allocate op-private scratch buffers routed by their declared arena tier and device.
+        let op_scratches =
+            allocate_op_scratches(drv, manifest, &resolved_calib, gpu_numa_node, primary_device, &secondary_devices)?;
 
         // Build lock-free per-state `AtomicU64` active-byte snapshots shared with DMA workers.
         let mut state_active_bytes = BTreeMap::new();
@@ -996,6 +1101,8 @@ impl Engine {
             &cancel_flag,
             &state_active_bytes,
             &ctx,
+            primary_device,
+            &secondary_devices,
             &shared_mem,
             &mut modules,
         )?;
@@ -1008,6 +1115,7 @@ impl Engine {
             machine,
             resolved_calib,
             gpu_index,
+            primary_device,
             gpu_numa_node,
             force_eager: false,
             profile_gpu_waits: false,
@@ -1040,6 +1148,7 @@ impl Engine {
             step_timer,
             wait_timer_pool,
             lanes,
+            secondary_devices,
             fill_staging: None,
             op_scratches,
             modules,
@@ -1140,7 +1249,8 @@ impl Engine {
         if data.is_empty() {
             return Ok(());
         }
-        if addr.host_ptr.is_some() {
+        if addr.host_ptr.is_some() || self.memory.buffer_device(buf_name).is_some_and(|dev| dev != self.primary_device)
+        {
             return self.memory.copy_h2d(buf_name, data);
         }
         self.ctx.bind()?;
@@ -1221,6 +1331,80 @@ impl Engine {
         self.cached_vram_vmm_bytes = self.memory.vram_vmm_active_bytes();
         self.cached_rss_hwm_bytes = kern_edge_mem::read_proc_mem_status().peak_rss_bytes;
         Ok(actual)
+    }
+
+    /// Zeroes a single sequence slot inside a `PerSeq` persistent state (and its host backing if present).
+    pub fn reset_state_slot(&mut self, state_name: &str, slot: usize) -> Result<(), ExecError> {
+        if self.fill_staging.as_ref().is_some_and(|s| s.cursor > 0) {
+            self.flush_staged_fills()?;
+        }
+        self.memory.reset_state_slot(state_name, slot)
+    }
+
+    /// Copies discontiguous physical pages `page_ids` from a `PagedTokens` state into contiguous `out`.
+    pub fn copy_state_pages_d2h(&self, state_name: &str, page_ids: &[u32], out: &mut [u8]) -> Result<(), ExecError> {
+        self.memory.copy_state_pages_d2h(state_name, page_ids, out)
+    }
+
+    /// Copies contiguous host slice `data` into discontiguous physical pages `page_ids` of a `PagedTokens` state.
+    pub fn copy_state_pages_h2d(&mut self, state_name: &str, page_ids: &[u32], data: &[u8]) -> Result<(), ExecError> {
+        if self.fill_staging.as_ref().is_some_and(|s| s.cursor > 0) {
+            self.flush_staged_fills()?;
+        }
+        self.memory.copy_state_pages_h2d(state_name, page_ids, data)
+    }
+
+    /// Copies `(src_offset, dst_offset, len_bytes)` byte slices inside persistent state
+    /// `state_name` directly on GPU via `cuMemcpyDtoDAsync_v2` (zero host bounce allocations or
+    /// PCIe transfers).
+    pub fn copy_state_slices_d2d(&mut self, state_name: &str, copies: &[(u64, u64, u64)]) -> Result<(), ExecError> {
+        if self.fill_staging.as_ref().is_some_and(|s| s.cursor > 0) {
+            self.flush_staged_fills()?;
+        }
+        self.memory.copy_state_slices_d2d(state_name, copies)
+    }
+
+    /// Copies `(src_page, dst_page)` physical pages inside a `PagedTokens` state directly on GPU
+    /// via `cuMemcpyDtoDAsync_v2` (zero host bounce allocations or PCIe transfers).
+    pub fn copy_state_pages_d2d(&mut self, state_name: &str, page_moves: &[(u32, u32)]) -> Result<(), ExecError> {
+        if self.fill_staging.as_ref().is_some_and(|s| s.cursor > 0) {
+            self.flush_staged_fills()?;
+        }
+        self.memory.copy_state_pages_d2d(state_name, page_moves)
+    }
+
+    /// Returns the resolved minimum physical byte floor for persistent state `state_name`.
+    pub fn state_min_bytes(&self, state_name: &str) -> Option<u64> {
+        self.memory.state_min_bytes(state_name)
+    }
+
+    /// Returns the logical GPU device index owning VRAM buffer `name` (`None` for host/NVMe or unknown).
+    pub fn buffer_device(&self, name: &str) -> Option<u32> {
+        self.memory.buffer_device(name)
+    }
+
+    /// Returns the logical GPU device index owning persistent state `name` (`None` if unknown).
+    pub fn state_device(&self, name: &str) -> Option<u32> {
+        self.memory.state_device(name)
+    }
+
+    /// Issues an asynchronous cross-GPU peer copy of `bytes` from `(src_dev, src_ptr)` to
+    /// `(dst_dev, dst_ptr)` on `stream`.
+    ///
+    /// # Safety
+    /// `src_ptr` and `dst_ptr` must be valid device allocations for `bytes` on `src_dev` and
+    /// `dst_dev` respectively, and `stream` must be a valid `CUstream` (or null).
+    pub unsafe fn peer_copy_async(
+        &self,
+        dst_dev: u32,
+        dst_ptr: CUdeviceptr,
+        src_dev: u32,
+        src_ptr: CUdeviceptr,
+        bytes: usize,
+        stream: CUstream,
+    ) -> Result<(), ExecError> {
+        // SAFETY: Caller upholds `ExecMemory::peer_copy_async` safety invariants.
+        unsafe { self.memory.peer_copy_async(dst_dev, dst_ptr, src_dev, src_ptr, bytes, stream) }
     }
 
     fn refresh_state_active_bytes_from_memory(&mut self) {
@@ -1374,11 +1558,19 @@ impl Engine {
         let drv = self.ctx.driver();
         let stream0 = self.lanes[0].stream;
 
-        // Wait for all prior GPU work on every lane to complete before clearing VRAM/host memory.
+        // Wait for all prior GPU work on every lane (across primary and secondary GPUs) before clearing memory.
         for (idx, lane) in self.lanes.iter().enumerate() {
             // SAFETY: `lane.stream` is a valid CUDA stream on the bound context.
             let rc = unsafe { (drv.cuStreamSynchronize)(lane.stream) };
             drv.check(rc, &format!("cuStreamSynchronize(lane {idx} before reset_sequence_state)"))?;
+        }
+        for (&dev_id, sec) in &self.secondary_devices {
+            let _g = sec.ctx.make_current_guard()?;
+            for (idx, lane) in sec.lanes.iter().enumerate() {
+                // SAFETY: `lane.stream` is a valid CUDA stream on `sec.ctx`.
+                let rc = unsafe { (drv.cuStreamSynchronize)(lane.stream) };
+                drv.check(rc, &format!("cuStreamSynchronize(dev {dev_id} lane {idx} before reset_sequence_state)"))?;
+            }
         }
 
         let preserved_carry_bufs: BTreeSet<String> = if preserve_expert_cache {
@@ -1407,9 +1599,22 @@ impl Engine {
                     let dev_len = usize::try_from(st.active_bytes).map_err(|_| {
                         ExecError::InvalidArg(format!("state `{sname}` active_bytes {} exceeds usize", st.active_bytes))
                     })?;
-                    // SAFETY: `st.base_dev_ptr` is mapped for at least `dev_len` bytes on `stream0`.
-                    let rc = unsafe { (drv.cuMemsetD8Async)(st.base_dev_ptr, 0, dev_len, stream0) };
-                    drv.check(rc, &format!("cuMemsetD8Async(state {sname})"))?;
+                    let st_dev = self
+                        .memory
+                        .state_device(sname)
+                        .or_else(|| self.verified.manifest().arenas.get(sspec.arena()).and_then(Arena::device))
+                        .unwrap_or(self.primary_device);
+                    if let Some(sec) = self.secondary_devices.get(&st_dev) {
+                        let _g = sec.ctx.make_current_guard()?;
+                        let sec_stream = sec.lanes[0].stream;
+                        // SAFETY: `st.base_dev_ptr` is mapped for at least `dev_len` bytes on `sec.ctx`.
+                        let rc = unsafe { (drv.cuMemsetD8Async)(st.base_dev_ptr, 0, dev_len, sec_stream) };
+                        drv.check(rc, &format!("cuMemsetD8Async(state {sname} dev {st_dev})"))?;
+                    } else {
+                        // SAFETY: `st.base_dev_ptr` is mapped for at least `dev_len` bytes on `stream0`.
+                        let rc = unsafe { (drv.cuMemsetD8Async)(st.base_dev_ptr, 0, dev_len, stream0) };
+                        drv.check(rc, &format!("cuMemsetD8Async(state {sname})"))?;
+                    }
                 }
                 if st.backing_host_ptr.is_some() && st.backing_bytes > 0 {
                     self.memory.zero_state_backing(sname)?;
@@ -1441,9 +1646,22 @@ impl Engine {
                     let len = usize::try_from(addr.bytes).map_err(|_| {
                         ExecError::InvalidArg(format!("buffer `{bname}` byte size {} exceeds usize", addr.bytes))
                     })?;
-                    // SAFETY: `addr.dev_ptr` is valid for `len` bytes on `stream0`.
-                    let rc = unsafe { (drv.cuMemsetD8Async)(addr.dev_ptr, 0, len, stream0) };
-                    drv.check(rc, &format!("cuMemsetD8Async(buf {bname})"))?;
+                    let buf_dev = self
+                        .memory
+                        .buffer_device(bname)
+                        .or_else(|| self.verified.manifest().arenas.get(&bspec.arena).and_then(Arena::device))
+                        .unwrap_or(self.primary_device);
+                    if let Some(sec) = self.secondary_devices.get(&buf_dev) {
+                        let _g = sec.ctx.make_current_guard()?;
+                        let sec_stream = sec.lanes[0].stream;
+                        // SAFETY: `addr.dev_ptr` is valid for `len` bytes on `sec.ctx`.
+                        let rc = unsafe { (drv.cuMemsetD8Async)(addr.dev_ptr, 0, len, sec_stream) };
+                        drv.check(rc, &format!("cuMemsetD8Async(buf {bname} dev {buf_dev})"))?;
+                    } else {
+                        // SAFETY: `addr.dev_ptr` is valid for `len` bytes on `stream0`.
+                        let rc = unsafe { (drv.cuMemsetD8Async)(addr.dev_ptr, 0, len, stream0) };
+                        drv.check(rc, &format!("cuMemsetD8Async(buf {bname})"))?;
+                    }
                 }
             }
         }
@@ -1464,16 +1682,32 @@ impl Engine {
                     }
                 }
             } else if sc.dev_ptr != 0 {
-                // SAFETY: `sc.dev_ptr` was allocated with size `len` by `allocate_op_scratches`.
-                let rc = unsafe { (drv.cuMemsetD8Async)(sc.dev_ptr, 0, len, stream0) };
-                drv.check(rc, &format!("cuMemsetD8Async(scratch {op_name}.{sc_name})"))?;
+                if let Some(ref sec_ctx) = sc.dev_ctx {
+                    let _g = sec_ctx.make_current_guard()?;
+                    // SAFETY: `sc.dev_ptr` was allocated with size `len` on `sec_ctx`.
+                    let rc = unsafe { (drv.cuMemsetD8_v2)(sc.dev_ptr, 0, len) };
+                    drv.check(rc, &format!("cuMemsetD8_v2(scratch {op_name}.{sc_name})"))?;
+                    // SAFETY: Synchronize legacy stream 0 on `sec_ctx`.
+                    let rc_s = unsafe { (drv.cuStreamSynchronize)(std::ptr::null_mut()) };
+                    drv.check(rc_s, "cuStreamSynchronize(secondary scratch reset)")?;
+                } else {
+                    // SAFETY: `sc.dev_ptr` was allocated with size `len` by `allocate_op_scratches`.
+                    let rc = unsafe { (drv.cuMemsetD8Async)(sc.dev_ptr, 0, len, stream0) };
+                    drv.check(rc, &format!("cuMemsetD8Async(scratch {op_name}.{sc_name})"))?;
+                }
             }
         }
 
-        // Synchronize async memsets and publish host writes before re-running `init` kernels.
+        // Synchronize async memsets across all devices and publish host writes before re-running `init` kernels.
         // SAFETY: `stream0` is a valid stream on the bound CUDA context.
         let rc = unsafe { (drv.cuStreamSynchronize)(stream0) };
         drv.check(rc, "cuStreamSynchronize(after reset_sequence_state memset)")?;
+        for (&dev_id, sec) in &self.secondary_devices {
+            let _g = sec.ctx.make_current_guard()?;
+            // SAFETY: `sec.lanes[0].stream` is a valid stream on `sec.ctx`.
+            let rc_sec = unsafe { (drv.cuStreamSynchronize)(sec.lanes[0].stream) };
+            drv.check(rc_sec, &format!("cuStreamSynchronize(dev {dev_id} after reset_sequence_state memset)"))?;
+        }
         if let Some(ref mut slab) = self.fill_staging {
             slab.reset_after_sync();
         }
@@ -1534,6 +1768,9 @@ impl Engine {
         let drv = self.ctx.driver();
         let stream0 = self.lanes[0].stream;
         let mut guard = ArmedWorkersGuard::new(drv, stream0);
+        for sec in self.secondary_devices.values() {
+            guard.push_secondary_ctx(Arc::clone(&sec.ctx));
+        }
         for wname in &prog.active_workers {
             let w = self
                 .workers
@@ -1579,7 +1816,7 @@ impl Engine {
         &mut self,
         program_name: &str,
         vars: &BTreeMap<String, u64>,
-        mut eager_hook: Option<EagerHook<'_>>,
+        eager_hook: Option<EagerHook<'_>>,
     ) -> Result<(), ExecError> {
         // Bracket `t0` around the FULL step so `bench` never hides host setup/sync/teardown tax.
         let t0 = Instant::now();
@@ -1592,13 +1829,87 @@ impl Engine {
             .ok_or_else(|| ExecError::InvalidArg(format!("unknown program `{program_name}`")))?;
 
         let want_wait_timing = self.profile_gpu_waits && program_has_memop_wait(self.verified.manifest(), &prog);
-        let use_graph = prog.graph && !self.force_eager && eager_hook.is_none() && !want_wait_timing;
+        let uses_secondary = !self.secondary_devices.is_empty() && self.program_uses_secondary_device(&prog);
+        let use_graph = prog.graph && !self.force_eager && eager_hook.is_none() && !want_wait_timing && !uses_secondary;
 
         if use_graph {
             // Fail closed on unsnapped `GraphMode::Bucket` vars to prevent unbounded graph explosion.
             validate_graph_bucket_vars(self.verified.manifest(), vars).map_err(ExecError::InvalidArg)?;
         }
 
+        if prog.transient_vmm_states.is_empty() {
+            return self.run_program_with_hook_inner(t0, program_name, prog_id, &prog, vars, eager_hook, use_graph);
+        }
+
+        let mut transient_guard = TransientVmmGuard::new(self.memory.clone());
+        let borrow_res = self.borrow_transient_vmm_states(&prog.transient_vmm_states, &mut transient_guard);
+        let body_res = match borrow_res {
+            Ok(()) => self.run_program_with_hook_inner(t0, program_name, prog_id, &prog, vars, eager_hook, use_graph),
+            Err(e) => Err(e),
+        };
+        let reclaim_res = self.reclaim_transient_vmm_states(&mut transient_guard);
+        body_res?;
+        reclaim_res
+    }
+
+    fn borrow_transient_vmm_states(
+        &mut self,
+        state_names: &[String],
+        guard: &mut TransientVmmGuard,
+    ) -> Result<(), ExecError> {
+        for st_name in state_names {
+            let st = self
+                .memory
+                .state(st_name)
+                .ok_or_else(|| ExecError::InvalidArg(format!("transient VMM state `{st_name}` not found in memory")))?;
+            let shrink_target = self.memory.state_min_bytes(st_name).unwrap_or(0);
+            let atom = self.state_active_bytes.get(st_name).cloned();
+            guard.borrowed.push((st_name.clone(), shrink_target, atom));
+            if st.active_bytes == 0 && st.reserved_bytes > 0 {
+                let _ = self.set_state_active_bytes(st_name, st.reserved_bytes)?;
+            }
+        }
+        if self.state_capacity_dirty && !self.state_capacity_targets.is_empty() {
+            self.sync_state_capacity_buffers()?;
+        }
+        Ok(())
+    }
+
+    fn reclaim_transient_vmm_states(&mut self, guard: &mut TransientVmmGuard) -> Result<(), ExecError> {
+        guard.reclaimed = true;
+        let mut first_err: Option<ExecError> = None;
+        for (st_name, shrink_target, _atom) in guard.borrowed.drain(..).rev() {
+            if let Err(e) = self.set_state_active_bytes(&st_name, shrink_target) {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+        if self.state_capacity_dirty && !self.state_capacity_targets.is_empty() {
+            if let Err(e) = self.sync_state_capacity_buffers().and_then(|()| self.flush_staged_fills()) {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+        self.stats.last_telemetry.vram_vmm_mib = self.cached_vram_vmm_bytes as f64 / (1024.0 * 1024.0);
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_program_with_hook_inner(
+        &mut self,
+        t0: Instant,
+        program_name: &str,
+        prog_id: usize,
+        prog: &ProgramSpec,
+        vars: &BTreeMap<String, u64>,
+        mut eager_hook: Option<EagerHook<'_>>,
+        use_graph: bool,
+    ) -> Result<(), ExecError> {
         let graph_key = self.make_graph_key(prog_id, vars);
         let update_vals = self.extract_update_vals(vars);
         let mut cached_effective_vars: Option<BTreeMap<String, u64>> = None;
@@ -1611,9 +1922,9 @@ impl Engine {
                 self.flush_staged_fills()?;
             }
             let eff = normalize_vars(self.verified.manifest(), vars, use_graph);
-            self.prewarm_program_cuda_state(Some(prog_id), &prog, &eff)?;
+            self.prewarm_program_cuda_state(Some(prog_id), prog, &eff)?;
             if graph_missing {
-                let captured = self.capture_graph(&prog, &eff, &update_vals)?;
+                let captured = self.capture_graph(prog, &eff, &update_vals)?;
                 self.graphs.insert(graph_key.clone(), captured);
                 self.stats.graph_captures += 1;
                 self.cached_rss_hwm_bytes = kern_edge_mem::read_proc_mem_status().peak_rss_bytes;
@@ -1654,7 +1965,7 @@ impl Engine {
         // - Perform single-lookup `update_on` partial node updates strictly before arming workers.
         self.sync_dirty_control_buffers_before_arm()?;
         let graph_exec = if use_graph {
-            Some(self.update_graph_nodes_if_needed(&graph_key, &prog, vars, &update_vals)?)
+            Some(self.update_graph_nodes_if_needed(&graph_key, prog, vars, &update_vals)?)
         } else {
             None
         };
@@ -1662,6 +1973,9 @@ impl Engine {
         let drv = self.ctx.driver();
         let stream0 = self.lanes[0].stream;
         let mut guard = ArmedWorkersGuard::new(drv, stream0);
+        for sec in self.secondary_devices.values() {
+            guard.push_secondary_ctx(Arc::clone(&sec.ctx));
+        }
         let exec_res = (|| -> Result<(), ExecError> {
             // STEP 2: Arm `active_workers` (ONLY during real launch/exec, NEVER during capture!).
             for wname in &prog.active_workers {
@@ -1692,7 +2006,7 @@ impl Engine {
                 self.stats.graph_launches += 1;
             } else {
                 let eff = cached_effective_vars.as_ref().expect("eager path initialized cached_effective_vars");
-                let eg = self.issue_program_eager(&prog, eff, &mut eager_hook, &mut guard, true)?;
+                let eg = self.issue_program_eager(prog, eff, &mut eager_hook, &mut guard, true)?;
                 guard.set_stream_launched();
                 eager_guard = Some(eg);
                 self.stats.eager_runs += 1;
@@ -1935,8 +2249,9 @@ impl Engine {
             }
         }
 
-        let mut touched_lanes: BTreeSet<usize> = BTreeSet::new();
-        let mut prewarm_scratch = PrewarmScratchGuard::new(self.ctx.driver());
+        let mut touched_lanes: BTreeSet<(u32, usize)> = BTreeSet::new();
+        let mut prewarm_scratches: BTreeMap<u32, PrewarmScratchGuard> = BTreeMap::new();
+        prewarm_scratches.insert(self.primary_device, PrewarmScratchGuard::new(self.ctx.driver(), None));
 
         for call in &prog.calls {
             let op = self
@@ -1944,6 +2259,7 @@ impl Engine {
                 .get(&call.op)
                 .cloned()
                 .ok_or_else(|| ExecError::InvalidArg(format!("unknown op `{}`", call.op)))?;
+            let target_dev = self.call_target_device(call);
 
             for launch in &op.implementation.launches {
                 if let Some(w) = launch.when() {
@@ -1954,28 +2270,42 @@ impl Engine {
                 }
 
                 match launch {
-                    Launch::Module(ml) => self.prewarm_cubin_shared_mem(ml, vars)?,
+                    Launch::Module(ml) => self.prewarm_cubin_shared_mem(target_dev, ml, vars)?,
                     Launch::Builtin(bl) if bl.entry.starts_with("extern:cublaslt_") => {
-                        self.prewarm_cublaslt_launch(call, &op, bl, vars, &mut touched_lanes, &mut prewarm_scratch)?;
+                        let drv = self.ctx.driver();
+                        let sec_ctx = self.secondary_devices.get(&target_dev).map(|s| Arc::clone(&s.ctx));
+                        let scratch = prewarm_scratches
+                            .entry(target_dev)
+                            .or_insert_with(|| PrewarmScratchGuard::new(drv, sec_ctx));
+                        self.prewarm_cublaslt_launch(target_dev, call, &op, bl, vars, &mut touched_lanes, scratch)?;
                     }
                     Launch::Builtin(_) => {}
                 }
             }
         }
 
-        for lane in touched_lanes {
-            // SAFETY: `self.lanes[lane].stream` is a valid stream on the bound CUDA context.
-            let rc = unsafe { (self.ctx.driver().cuStreamSynchronize)(self.lanes[lane].stream) };
+        for (dev_id, lane) in touched_lanes {
+            let (sec_ctx, stream) = self.device_lane_stream(dev_id, lane)?;
+            let _g = bind_device_ctx(&self.ctx, sec_ctx.as_ref())?;
+            // SAFETY: `stream` is a valid stream on its owning CUDA context.
+            let rc = unsafe { (self.ctx.driver().cuStreamSynchronize)(stream) };
             self.ctx.driver().check(rc, "cuStreamSynchronize(prewarm)")?;
         }
-        prewarm_scratch.streams.clear();
+        for scratch in prewarm_scratches.values_mut() {
+            scratch.streams.clear();
+        }
         if let Some(mk) = memo_key {
             self.prewarmed_configs.insert(mk);
         }
         Ok(())
     }
 
-    fn prewarm_cubin_shared_mem(&mut self, ml: &ModuleLaunch, vars: &BTreeMap<String, u64>) -> Result<(), ExecError> {
+    fn prewarm_cubin_shared_mem(
+        &mut self,
+        target_dev: u32,
+        ml: &ModuleLaunch,
+        vars: &BTreeMap<String, u64>,
+    ) -> Result<(), ExecError> {
         let manifest = self.verified.manifest();
         if !manifest.modules.get(&ml.module).is_some_and(|m| m.target == ModuleTarget::Cubin) {
             return Ok(());
@@ -1988,28 +2318,58 @@ impl Engine {
         let smem = u32::try_from(smem_u64)
             .map_err(|_| ExecError::InvalidArg(format!("shared_mem value {smem_u64} exceeds u32::MAX")))?;
         if smem > 48 * 1024 {
-            let func = self.modules.get_cubin_func(&ml.module, &ml.entry)?;
-            // SAFETY: `func` was retrieved from loaded module `ml.module` on the active context.
-            unsafe {
-                self.modules.ensure_cubin_shared_mem(&ml.module, func, smem)?;
+            if target_dev == self.primary_device {
+                let func = self.modules.get_cubin_func(&ml.module, &ml.entry)?;
+                // SAFETY: `func` was retrieved from loaded module `ml.module` on the active context.
+                unsafe {
+                    self.modules.ensure_cubin_shared_mem(&ml.module, func, smem)?;
+                }
+            } else {
+                let sec = self.secondary_devices.get_mut(&target_dev).ok_or_else(|| {
+                    ExecError::InvalidArg(format!("CUDA device {target_dev} is not provisioned in Engine"))
+                })?;
+                let _g = sec.ctx.make_current_guard()?;
+                let func = sec.modules.get_cubin_func(&ml.module, &ml.entry)?;
+                // SAFETY: `func` was retrieved from loaded module `ml.module` on `sec.ctx`.
+                unsafe {
+                    sec.modules.ensure_cubin_shared_mem(&ml.module, func, smem)?;
+                }
             }
         }
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prewarm_cublaslt_launch(
         &mut self,
+        target_dev: u32,
         call: &Call,
         op: &OpSpec,
         bl: &BuiltinLaunch,
         vars: &BTreeMap<String, u64>,
-        touched_lanes: &mut BTreeSet<usize>,
+        touched_lanes: &mut BTreeSet<(u32, usize)>,
         prewarm_scratch: &mut PrewarmScratchGuard,
     ) -> Result<(), ExecError> {
         let lane = call.lane as usize;
         let args = self.resolve_builtin_args(call, op, bl, vars)?;
-        let stream = self.lanes[lane].stream;
-        let cublas = self.lanes[lane].ensure_cublas()?;
+        let _dev_guard = if target_dev != self.primary_device {
+            let sec = self.secondary_devices.get(&target_dev).ok_or_else(|| {
+                ExecError::InvalidArg(format!("CUDA device {target_dev} is not provisioned in Engine"))
+            })?;
+            Some(sec.ctx.make_current_guard()?)
+        } else {
+            None
+        };
+        let (stream, cublas) = if target_dev == self.primary_device {
+            let s = self.lanes[lane].stream;
+            let c = self.lanes[lane].ensure_cublas()?;
+            (s, c)
+        } else {
+            let sec = self.secondary_devices.get_mut(&target_dev).expect("checked above");
+            let s = sec.lanes[lane].stream;
+            let c = sec.lanes[lane].ensure_cublas()?;
+            (s, c)
+        };
         let f32_out = bl.entry.contains("_f32");
         let beta = if bl.entry.ends_with("_acc") { 1.0 } else { 0.0 };
         let beta_nonzero = beta != 0.0;
@@ -2044,7 +2404,7 @@ impl Engine {
                 else {
                     return Ok(());
                 };
-                if touched_lanes.insert(lane) {
+                if touched_lanes.insert((target_dev, lane)) {
                     prewarm_scratch.streams.push(stream);
                 }
                 // SAFETY: `stream` and resolved device pointers `g.a`, `g.w`, `warm_c` are valid on this context.
@@ -2099,7 +2459,7 @@ impl Engine {
                 else {
                     return Ok(());
                 };
-                if touched_lanes.insert(lane) {
+                if touched_lanes.insert((target_dev, lane)) {
                     prewarm_scratch.streams.push(stream);
                 }
                 // SAFETY: `stream` and resolved device pointers `g.a`, `g.w`, `warm_c`, `g.sa`, `g.sw` are valid.
@@ -2153,7 +2513,7 @@ impl Engine {
         }
 
         // Pre-create events outside capture (creating events inside capture is unnecessary overhead).
-        let events = ProgramEvents::create(drv, prog)?;
+        let events = ProgramEvents::create_single_device(drv, prog, self.primary_device)?;
 
         // RAII guard ensures `cuStreamEndCapture` runs even on early `?` or panic unwind.
         let capture_guard = StreamCaptureGuard::begin(drv, stream0)?;
@@ -2161,11 +2521,11 @@ impl Engine {
         let mut updatable = Vec::new();
         let mut when_guards = Vec::new();
         // Fork lane 0 -> all used side lanes so every side lane joins lane 0's capture!
-        if !events.used_side_lanes.is_empty() {
+        if !events.used_side_streams.is_empty() {
             // SAFETY: `events.fork_ev` and `stream0` are valid handles on the bound CUDA context.
             let rc = unsafe { (drv.cuEventRecord)(events.fork_ev, stream0) };
             drv.check(rc, "cuEventRecord(fork)")?;
-            for &lane in &events.used_side_lanes {
+            for &(_dev, lane) in &events.used_side_streams {
                 // SAFETY: `self.lanes[lane].stream` and `events.fork_ev` are valid handles on this context.
                 let rc = unsafe { (drv.cuStreamWaitEvent)(self.lanes[lane].stream, events.fork_ev, 0) };
                 drv.check(rc, "cuStreamWaitEvent(fork)")?;
@@ -2181,7 +2541,7 @@ impl Engine {
             for &dep_idx in &call.after {
                 let dep_lane = prog.calls[dep_idx].lane as usize;
                 if dep_lane != lane {
-                    let ev = events.call_events[&dep_idx];
+                    let (_, ev) = events.call_events[&dep_idx];
                     // SAFETY: `stream` and `ev` are valid handles on this context.
                     let rc = unsafe { (drv.cuStreamWaitEvent)(stream, ev, 0) };
                     drv.check(rc, "cuStreamWaitEvent(after)")?;
@@ -2196,9 +2556,10 @@ impl Engine {
                 when_guards: &mut when_guards,
             });
 
-            self.issue_call(call, vars, true, tracker.as_mut(), None, false)?;
+            let target_dev = self.primary_device;
+            self.issue_call(call, target_dev, vars, true, tracker.as_mut(), None, false, None)?;
 
-            if let Some(&ev) = events.call_events.get(&cidx) {
+            if let Some(&(_, ev)) = events.call_events.get(&cidx) {
                 // SAFETY: `ev` and `stream` are valid handles on this context.
                 let rc = unsafe { (drv.cuEventRecord)(ev, stream) };
                 drv.check(rc, "cuEventRecord(call)")?;
@@ -2206,8 +2567,8 @@ impl Engine {
         }
 
         // Join all side lanes back into lane 0 before cuStreamEndCapture!
-        for &lane in &events.used_side_lanes {
-            let ev = events.join_events[&lane];
+        for &(dev, lane) in &events.used_side_streams {
+            let (_, ev) = events.join_events[&(dev, lane)];
             // SAFETY: `ev` and `self.lanes[lane].stream` are valid handles on this context.
             let rc = unsafe { (drv.cuEventRecord)(ev, self.lanes[lane].stream) };
             drv.check(rc, "cuEventRecord(join)")?;
@@ -2342,9 +2703,9 @@ impl Engine {
         Ok(exec)
     }
 
-    /// Enqueues an eager program onto lane streams without performing the final `stream0` sync;
-    /// returns an RAII [`EagerEventsGuard`] so callers record `step_timer.end` BEFORE a single
-    /// `cuStreamSynchronize(stream0)`.
+    /// Enqueues an eager program onto lane streams (across primary and secondary GPUs when present)
+    /// without performing the final `stream0` sync; returns an RAII [`EagerEventsGuard`] so callers
+    /// record `step_timer.end` BEFORE a single `cuStreamSynchronize(stream0)`.
     fn issue_program_eager(
         &mut self,
         prog: &ProgramSpec,
@@ -2355,81 +2716,118 @@ impl Engine {
     ) -> Result<EagerEventsGuard, ExecError> {
         let drv = self.ctx.driver();
         let stream0 = self.lanes[0].stream;
-        let events = ProgramEvents::create(drv, prog)?;
-        let side_streams: Vec<CUstream> = events.used_side_lanes.iter().map(|&l| self.lanes[l].stream).collect();
-        let eager_guard = EagerEventsGuard::new(drv, stream0, side_streams, events);
-        let events_ref = eager_guard.events.as_ref().expect("events present");
+        let call_devs = self.plan_program_call_devices(prog);
+        let events = if self.secondary_devices.is_empty() {
+            ProgramEvents::create_single_device(drv, prog, self.primary_device)?
+        } else {
+            ProgramEvents::create_multi_device(drv, prog, self.primary_device, &call_devs, &self.secondary_devices)?
+        };
+        let mut side_streams = Vec::with_capacity(events.used_side_streams.len());
+        for &(dev_id, lane) in &events.used_side_streams {
+            side_streams.push(self.device_lane_stream(dev_id, lane)?);
+        }
+        let mut eager_guard = EagerEventsGuard::new(drv, stream0, side_streams, events);
 
-        if !events_ref.used_side_lanes.is_empty() {
-            // SAFETY: `events_ref.fork_ev` and `stream0` are valid handles on this context.
-            let rc = unsafe { (drv.cuEventRecord)(events_ref.fork_ev, stream0) };
+        let used_side = eager_guard.events.as_ref().expect("events present").used_side_streams.clone();
+        if !used_side.is_empty() {
+            let fork_ev = eager_guard.events.as_ref().expect("events present").fork_ev;
+            // SAFETY: `fork_ev` and `stream0` are valid handles on the primary context.
+            let rc = unsafe { (drv.cuEventRecord)(fork_ev, stream0) };
             drv.check(rc, "cuEventRecord(fork)")?;
-            for &lane in &events_ref.used_side_lanes {
-                // SAFETY: `self.lanes[lane].stream` and `events_ref.fork_ev` are valid handles on this context.
-                let rc = unsafe { (drv.cuStreamWaitEvent)(self.lanes[lane].stream, events_ref.fork_ev, 0) };
+            for &(dev_id, lane) in &used_side {
+                let (sec_ctx, s) = self.device_lane_stream(dev_id, lane)?;
+                let _g = bind_device_ctx(&self.ctx, sec_ctx.as_ref())?;
+                // SAFETY: `s` is valid on its owning context and `fork_ev` is a live CUDA event.
+                let rc = unsafe { (drv.cuStreamWaitEvent)(s, fork_ev, 0) };
                 drv.check(rc, "cuStreamWaitEvent(fork)")?;
             }
         }
 
         for (cidx, call) in prog.calls.iter().enumerate() {
             let lane = call.lane as usize;
-            let stream = self.lanes[lane].stream;
+            let (exec_dev, signal_dev) = call_devs[cidx];
+            let (exec_ctx_opt, exec_stream) = self.device_lane_stream(exec_dev, lane)?;
 
             for &dep_idx in &call.after {
                 let dep_lane = prog.calls[dep_idx].lane as usize;
-                if dep_lane != lane {
-                    let ev = eager_guard.events.as_ref().expect("events present").call_events[&dep_idx];
-                    // SAFETY: `stream` and `ev` are valid handles on this context.
-                    let rc = unsafe { (drv.cuStreamWaitEvent)(stream, ev, 0) };
+                let (_, dep_signal_dev) = call_devs[dep_idx];
+                if dep_lane != lane || dep_signal_dev != exec_dev {
+                    let (_, ev) = eager_guard.events.as_ref().expect("events present").call_events[&dep_idx];
+                    let _g = bind_device_ctx(&self.ctx, exec_ctx_opt.as_ref())?;
+                    // SAFETY: `exec_stream` is valid on `exec_dev` and `ev` is a live CUDA event.
+                    let rc = unsafe { (drv.cuStreamWaitEvent)(exec_stream, ev, 0) };
                     drv.check(rc, "cuStreamWaitEvent(after)")?;
                 }
             }
 
-            self.issue_call(call, vars, false, None, Some(armed_guard), record_wait_timers)?;
+            {
+                let extra_events = &mut eager_guard.events.as_mut().expect("events present").extra_events;
+                self.issue_call(
+                    call,
+                    exec_dev,
+                    vars,
+                    false,
+                    None,
+                    Some(armed_guard),
+                    record_wait_timers,
+                    Some(extra_events),
+                )?;
+            }
 
-            if let Some(&ev) = eager_guard.events.as_ref().expect("events present").call_events.get(&cidx) {
-                // SAFETY: `ev` and `stream` are valid handles on this context.
-                let rc = unsafe { (drv.cuEventRecord)(ev, stream) };
+            if let Some(&(_, ev)) = eager_guard.events.as_ref().expect("events present").call_events.get(&cidx) {
+                let (sig_ctx_opt, sig_stream) = self.device_lane_stream(signal_dev, lane)?;
+                let _g = bind_device_ctx(&self.ctx, sig_ctx_opt.as_ref())?;
+                // SAFETY: `ev` was created on `signal_dev` and `sig_stream` belongs to `signal_dev`.
+                let rc = unsafe { (drv.cuEventRecord)(ev, sig_stream) };
                 drv.check(rc, "cuEventRecord(call)")?;
             }
 
             if let Some(hook) = eager_hook.as_deref_mut() {
-                // Synchronize lane 0 and all active side lanes before invoking the hook so
-                // multi-lane buffer snapshots and writes are never racy.
-                // SAFETY: `stream0` and every `self.lanes[side_lane].stream` are live streams.
+                // Synchronize primary lane 0 and all active side streams (across all devices) before
+                // invoking the hook so multi-lane / multi-GPU buffer snapshots are never racy.
+                // SAFETY: `stream0` is a live stream on primary context.
                 let rc = unsafe { (drv.cuStreamSynchronize)(stream0) };
                 drv.check(rc, "cuStreamSynchronize(hook lane 0)")?;
-                for &side_lane in &eager_guard.events.as_ref().expect("events present").used_side_lanes {
-                    // SAFETY: `self.lanes[side_lane].stream` is a live stream on this context.
-                    let rc = unsafe { (drv.cuStreamSynchronize)(self.lanes[side_lane].stream) };
-                    drv.check(rc, &format!("cuStreamSynchronize(hook lane {side_lane})"))?;
+                for &(dev_id, side_lane) in &used_side {
+                    let (sec_ctx, s) = self.device_lane_stream(dev_id, side_lane)?;
+                    let _g = bind_device_ctx(&self.ctx, sec_ctx.as_ref())?;
+                    // SAFETY: `s` is a live stream on its owning context.
+                    let rc = unsafe { (drv.cuStreamSynchronize)(s) };
+                    drv.check(rc, &format!("cuStreamSynchronize(hook dev {dev_id} lane {side_lane})"))?;
                 }
                 let label = call.label.as_deref().unwrap_or(&call.op);
                 hook(cidx, label, &mut self.memory)?;
             }
         }
 
-        for &lane in &eager_guard.events.as_ref().expect("events present").used_side_lanes {
-            let ev = eager_guard.events.as_ref().expect("events present").join_events[&lane];
-            // SAFETY: `ev` and `self.lanes[lane].stream` are valid handles on this context.
-            let rc = unsafe { (drv.cuEventRecord)(ev, self.lanes[lane].stream) };
-            drv.check(rc, "cuEventRecord(join)")?;
-            // SAFETY: `stream0` and `ev` are valid handles on this context.
+        for &(dev_id, lane) in &used_side {
+            let (_, ev) = eager_guard.events.as_ref().expect("events present").join_events[&(dev_id, lane)];
+            let (sec_ctx, s) = self.device_lane_stream(dev_id, lane)?;
+            {
+                let _g = bind_device_ctx(&self.ctx, sec_ctx.as_ref())?;
+                // SAFETY: `ev` was created on `dev_id` and `s` belongs to `dev_id`.
+                let rc = unsafe { (drv.cuEventRecord)(ev, s) };
+                drv.check(rc, "cuEventRecord(join)")?;
+            }
+            // SAFETY: `stream0` belongs to primary context (now current) and `ev` is a live event.
             let rc = unsafe { (drv.cuStreamWaitEvent)(stream0, ev, 0) };
             drv.check(rc, "cuStreamWaitEvent(join)")?;
         }
         Ok(eager_guard)
     }
 
-    /// Issues all active launches of one `Call` onto its lane stream.
+    /// Issues all active launches of one `Call` onto its target device and lane stream.
+    #[allow(clippy::too_many_arguments)]
     fn issue_call(
         &mut self,
         call: &Call,
+        target_dev: u32,
         vars: &BTreeMap<String, u64>,
         capturing: bool,
         mut update_tracker: Option<&mut GraphUpdateTracker<'_>>,
         mut armed_guard: Option<&mut ArmedWorkersGuard>,
         record_wait_timers: bool,
+        mut extra_events: Option<&mut Vec<(Option<Arc<CudaContext>>, CUevent)>>,
     ) -> Result<(), ExecError> {
         let op = self
             .ops
@@ -2439,7 +2837,7 @@ impl Engine {
 
         let drv = self.ctx.driver();
         let lane = call.lane as usize;
-        let stream = self.lanes[lane].stream;
+        let is_primary = target_dev == self.primary_device;
 
         for (lidx, launch) in op.implementation.launches.iter().enumerate() {
             // Check optional `when` guard (and record its captured state on `update_on` calls).
@@ -2472,11 +2870,27 @@ impl Engine {
                             let (grid, smem, mut storage) =
                                 self.prepare_cubin_launch_params(&call.op, &op, call, ml, vars)?;
                             let block = ml.block.unwrap_or([1, 1, 1]);
-                            let func = self.modules.get_cubin_func(&ml.module, &ml.entry)?;
-                            // SAFETY: `func` was retrieved from loaded module `ml.module` on the active context.
-                            unsafe {
-                                self.modules.ensure_cubin_shared_mem(&ml.module, func, smem)?;
-                            }
+                            let (_dev_guard, stream, func) = if is_primary {
+                                let func = self.modules.get_cubin_func(&ml.module, &ml.entry)?;
+                                // SAFETY: `func` was retrieved from loaded module `ml.module` on the active context.
+                                unsafe {
+                                    self.modules.ensure_cubin_shared_mem(&ml.module, func, smem)?;
+                                }
+                                (None, self.lanes[lane].stream, func)
+                            } else {
+                                let sec = self.secondary_devices.get_mut(&target_dev).ok_or_else(|| {
+                                    ExecError::InvalidArg(format!(
+                                        "CUDA device {target_dev} is not provisioned in Engine"
+                                    ))
+                                })?;
+                                let g = sec.ctx.make_current_guard()?;
+                                let func = sec.modules.get_cubin_func(&ml.module, &ml.entry)?;
+                                // SAFETY: `func` was retrieved from loaded module `ml.module` on `sec.ctx`.
+                                unsafe {
+                                    sec.modules.ensure_cubin_shared_mem(&ml.module, func, smem)?;
+                                }
+                                (Some(g), sec.lanes[lane].stream, func)
+                            };
 
                             // Snapshot existing graph nodes immediately before THIS single `.cubin` launch
                             // so non-deterministic `cuGraphGetNodes` order or cuBLASLt kernel nodes can
@@ -2490,7 +2904,7 @@ impl Engine {
 
                             let mut ptrs: Vec<*mut c_void> =
                                 storage.iter_mut().map(|b| b.as_mut_ptr() as *mut c_void).collect();
-                            // SAFETY: `func` ABI was verified by `ModuleRegistry::load_and_verify`,
+                            // SAFETY: `func` ABI was verified by `ModuleRegistry::load_and_verify_for_arch`,
                             // `prepare_cubin_launch_params` enforced exact arity + per-slot byte width
                             // fail-closed, and `ptrs` points into live `storage`.
                             let rc = unsafe {
@@ -2581,6 +2995,7 @@ impl Engine {
                                     call.op
                                 )));
                             }
+                            let stream = self.lanes[lane].stream;
                             self.issue_direct_cpu_call(&op, call, ml, vars, stream, armed_guard.as_deref_mut())?;
                         }
                         other => {
@@ -2600,9 +3015,20 @@ impl Engine {
                         }
                     }
                     if bl.entry.starts_with("memop:") {
-                        self.issue_memop(&op, call, bl, vars, stream, record_wait_timers && !capturing)?;
+                        let (sec_ctx, stream) = self.device_lane_stream(target_dev, lane)?;
+                        let _g = if is_primary { None } else { Some(bind_device_ctx(&self.ctx, sec_ctx.as_ref())?) };
+                        self.issue_memop(&op, call, bl, vars, stream, record_wait_timers && !capturing && is_primary)?;
                     } else if bl.entry.starts_with("extern:") {
-                        self.issue_extern(&op, call, bl, vars, lane, capturing)?;
+                        self.issue_extern(
+                            &op,
+                            call,
+                            bl,
+                            vars,
+                            target_dev,
+                            lane,
+                            capturing,
+                            extra_events.as_deref_mut(),
+                        )?;
                     } else {
                         return Err(ExecError::InvalidArg(format!(
                             "unknown builtin entry `{}` in op `{}`",
@@ -2731,21 +3157,268 @@ impl Engine {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn issue_extern(
         &mut self,
         op: &OpSpec,
         call: &Call,
         bl: &BuiltinLaunch,
         vars: &BTreeMap<String, u64>,
+        target_dev: u32,
         lane: usize,
         capturing: bool,
+        extra_events: Option<&mut Vec<(Option<Arc<CudaContext>>, CUevent)>>,
     ) -> Result<(), ExecError> {
         let args = self.resolve_builtin_args(call, op, bl, vars)?;
+        if bl.entry == "extern:peer_copy" {
+            return self.issue_extern_peer_copy(call, bl, &args, lane, capturing, extra_events);
+        }
         if bl.entry == "extern:dma_gather_2d" {
-            let stream = self.lanes[lane].stream;
+            let (sec_ctx, stream) = self.device_lane_stream(target_dev, lane)?;
+            let _g = if target_dev == self.primary_device {
+                None
+            } else {
+                Some(bind_device_ctx(&self.ctx, sec_ctx.as_ref())?)
+            };
             return self.issue_extern_dma_gather_2d(&args, stream, capturing);
         }
-        self.issue_extern_cublaslt(bl, &args, lane)
+        self.issue_extern_cublaslt(bl, &args, target_dev, lane)
+    }
+
+    fn issue_extern_peer_copy(
+        &self,
+        call: &Call,
+        bl: &BuiltinLaunch,
+        args: &[RVal],
+        lane: usize,
+        capturing: bool,
+        extra_events: Option<&mut Vec<(Option<Arc<CudaContext>>, CUevent)>>,
+    ) -> Result<(), ExecError> {
+        if capturing {
+            return Err(ExecError::GraphCapture(
+                "extern:peer_copy is not supported inside a single-device CUDA Graph capture".into(),
+            ));
+        }
+        let src_dev = self.resolve_peer_copy_endpoint_device(call, bl, 0)?;
+        let dst_dev = self.resolve_peer_copy_endpoint_device(call, bl, 1)?;
+        let plan = validate_peer_copy_args(args, src_dev, dst_dev)?;
+        let (src_ctx_opt, src_stream) = self.device_lane_stream(plan.src_dev, lane)?;
+        let (dst_ctx_opt, dst_stream) = self.device_lane_stream(plan.dst_dev, lane)?;
+        let drv = self.ctx.driver();
+
+        // 1. Record `src_ready_ev` on `(src_dev, lane)` so `dst_stream` waits for prior writes on `src_dev`.
+        let src_ready_ev = {
+            let _g = bind_device_ctx(&self.ctx, src_ctx_opt.as_ref())?;
+            let mut ev: CUevent = std::ptr::null_mut();
+            // SAFETY: Owning context of `src_dev` is current and `&mut ev` is valid storage.
+            drv.check(unsafe { (drv.cuEventCreate)(&mut ev, CU_EVENT_DISABLE_TIMING) }, "cuEventCreate(peer src)")?;
+            // SAFETY: `ev` and `src_stream` both belong to `src_dev`'s current context.
+            if let Err(e) = drv.check(unsafe { (drv.cuEventRecord)(ev, src_stream) }, "cuEventRecord(peer src)") {
+                // SAFETY: Destroy `ev` on record error while `src_dev` context is current.
+                unsafe {
+                    let _ = (drv.cuEventDestroy_v2)(ev);
+                }
+                return Err(e.into());
+            }
+            ev
+        };
+        let mut owned_events = extra_events;
+        if let Some(ref mut list) = owned_events {
+            list.push((src_ctx_opt.clone(), src_ready_ev));
+        }
+
+        // 2. Make `(dst_dev, lane)` wait on `src_ready_ev`, enqueue `peer_copy_async`, and record `dst_done_ev`.
+        let dst_done_ev = {
+            let _g = bind_device_ctx(&self.ctx, dst_ctx_opt.as_ref())?;
+            // SAFETY: `dst_stream` belongs to `dst_dev` (current context) and `src_ready_ev` is a live event.
+            let rc_wait = unsafe { (drv.cuStreamWaitEvent)(dst_stream, src_ready_ev, 0) };
+            drv.check(rc_wait, "cuStreamWaitEvent(peer dst<-src)")?;
+            if plan.bytes > 0 {
+                // SAFETY: `validate_peer_copy_args` checked non-null pointers and byte bounds on both
+                // `src_dev` and `dst_dev`, and `dst_stream` is a live stream on `dst_dev`.
+                unsafe {
+                    self.memory.peer_copy_async(
+                        plan.dst_dev,
+                        plan.dst_ptr,
+                        plan.src_dev,
+                        plan.src_ptr,
+                        plan.bytes,
+                        dst_stream,
+                    )?;
+                }
+            }
+            let mut ev: CUevent = std::ptr::null_mut();
+            // SAFETY: Owning context of `dst_dev` is current and `&mut ev` is valid storage.
+            drv.check(unsafe { (drv.cuEventCreate)(&mut ev, CU_EVENT_DISABLE_TIMING) }, "cuEventCreate(peer dst)")?;
+            // SAFETY: `ev` and `dst_stream` both belong to `dst_dev`'s current context.
+            if let Err(e) = drv.check(unsafe { (drv.cuEventRecord)(ev, dst_stream) }, "cuEventRecord(peer dst)") {
+                // SAFETY: Destroy `ev` on record error while `dst_dev` context is current.
+                unsafe {
+                    let _ = (drv.cuEventDestroy_v2)(ev);
+                }
+                return Err(e.into());
+            }
+            ev
+        };
+        if let Some(ref mut list) = owned_events {
+            list.push((dst_ctx_opt.clone(), dst_done_ev));
+        }
+
+        // 3. Make `(src_dev, lane)` wait on `dst_done_ev` so subsequent writes to `src` never race the copy.
+        {
+            let _g = bind_device_ctx(&self.ctx, src_ctx_opt.as_ref())?;
+            // SAFETY: `src_stream` belongs to `src_dev` (current context) and `dst_done_ev` is a live event.
+            let rc_wait = unsafe { (drv.cuStreamWaitEvent)(src_stream, dst_done_ev, 0) };
+            drv.check(rc_wait, "cuStreamWaitEvent(peer src<-dst)")?;
+        }
+
+        // If caller did not supply an event lifetime sink, synchronize and destroy temporary events now.
+        if owned_events.is_none() {
+            {
+                let _g = bind_device_ctx(&self.ctx, dst_ctx_opt.as_ref())?;
+                // SAFETY: `dst_stream` and `dst_done_ev` belong to `dst_dev`.
+                let _ = unsafe { (drv.cuStreamSynchronize)(dst_stream) };
+                // SAFETY: `dst_done_ev` is no longer referenced after stream sync.
+                unsafe {
+                    let _ = (drv.cuEventDestroy_v2)(dst_done_ev);
+                }
+            }
+            {
+                let _g = bind_device_ctx(&self.ctx, src_ctx_opt.as_ref())?;
+                // SAFETY: `src_stream` and `src_ready_ev` belong to `src_dev`.
+                let _ = unsafe { (drv.cuStreamSynchronize)(src_stream) };
+                // SAFETY: `src_ready_ev` is no longer referenced after stream sync.
+                unsafe {
+                    let _ = (drv.cuEventDestroy_v2)(src_ready_ev);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn device_lane_stream(&self, dev_id: u32, lane: usize) -> Result<(Option<Arc<CudaContext>>, CUstream), ExecError> {
+        if dev_id == self.primary_device {
+            let l = self.lanes.get(lane).ok_or_else(|| {
+                ExecError::InvalidArg(format!("lane {lane} out of range (lanes={})", self.lanes.len()))
+            })?;
+            Ok((None, l.stream))
+        } else {
+            let sec = self
+                .secondary_devices
+                .get(&dev_id)
+                .ok_or_else(|| ExecError::InvalidArg(format!("CUDA device {dev_id} is not provisioned in Engine")))?;
+            let l = sec.lanes.get(lane).ok_or_else(|| {
+                ExecError::InvalidArg(format!("device {dev_id} lane {lane} out of range (lanes={})", sec.lanes.len()))
+            })?;
+            Ok((Some(Arc::clone(&sec.ctx)), l.stream))
+        }
+    }
+
+    fn call_arg_vram_device(&self, arg: &CallArg) -> Option<u32> {
+        let manifest = self.verified.manifest();
+        match arg {
+            CallArg::Buf { buf, .. } => self.memory.buffer_device(buf).or_else(|| {
+                manifest.buffers.get(buf).and_then(|b| manifest.arenas.get(&b.arena)).and_then(Arena::device)
+            }),
+            CallArg::State { state, .. } => self.memory.state_device(state).or_else(|| {
+                manifest.states.get(state).and_then(|s| manifest.arenas.get(s.arena())).and_then(Arena::device)
+            }),
+            _ => None,
+        }
+    }
+
+    fn call_target_device(&self, call: &Call) -> u32 {
+        if self.secondary_devices.is_empty() {
+            return self.primary_device;
+        }
+        for arg in &call.args {
+            if let Some(dev) = self.call_arg_vram_device(arg) {
+                return dev;
+            }
+        }
+        self.primary_device
+    }
+
+    fn resolve_peer_copy_endpoint_device(
+        &self,
+        call: &Call,
+        bl: &BuiltinLaunch,
+        slot: usize,
+    ) -> Result<u32, ExecError> {
+        let call_arg = match bl.args.as_deref() {
+            None => call.args.get(slot).ok_or_else(|| {
+                ExecError::InvalidArg(format!("extern:peer_copy in `{}` missing arg[{slot}]", call.op))
+            })?,
+            Some(largs) => match largs.get(slot) {
+                Some(LaunchArg::Param { param }) => call.args.get(*param).ok_or_else(|| {
+                    ExecError::InvalidArg(format!("extern:peer_copy in `{}` param {param} out of range", call.op))
+                })?,
+                Some(LaunchArg::Scratch { scratch }) => {
+                    let manifest = self.verified.manifest();
+                    let sdev = manifest
+                        .ops
+                        .get(&call.op)
+                        .and_then(|o| o.scratch.get(scratch))
+                        .and_then(|s| s.arena.as_deref())
+                        .and_then(|a| manifest.arenas.get(a))
+                        .and_then(Arena::device)
+                        .unwrap_or(self.primary_device);
+                    return Ok(sdev);
+                }
+                other => {
+                    return Err(ExecError::InvalidArg(format!(
+                        "extern:peer_copy in `{}` arg[{slot}] must be a VRAM buffer or state, got {other:?}",
+                        call.op
+                    )));
+                }
+            },
+        };
+        self.call_arg_vram_device(call_arg).ok_or_else(|| {
+            ExecError::InvalidArg(format!(
+                "extern:peer_copy in `{}` arg[{slot}] must reside in a `vram_static` or `vram_vmm` arena",
+                call.op
+            ))
+        })
+    }
+
+    fn plan_program_call_devices(&self, prog: &ProgramSpec) -> Vec<(u32, u32)> {
+        if self.secondary_devices.is_empty() {
+            return vec![(self.primary_device, self.primary_device); prog.calls.len()];
+        }
+        let mut out = Vec::with_capacity(prog.calls.len());
+        for call in &prog.calls {
+            let mut peer_pair = None;
+            if let Some(op) = self.ops.get(&call.op) {
+                for launch in &op.implementation.launches {
+                    if let Launch::Builtin(bl) = launch {
+                        if bl.entry == "extern:peer_copy" {
+                            let sdev =
+                                self.resolve_peer_copy_endpoint_device(call, bl, 0).unwrap_or(self.primary_device);
+                            let ddev =
+                                self.resolve_peer_copy_endpoint_device(call, bl, 1).unwrap_or(self.primary_device);
+                            peer_pair = Some((sdev, ddev));
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(pair) = peer_pair {
+                out.push(pair);
+            } else {
+                let dev = self.call_target_device(call);
+                out.push((dev, dev));
+            }
+        }
+        out
+    }
+
+    fn program_uses_secondary_device(&self, prog: &ProgramSpec) -> bool {
+        if self.secondary_devices.is_empty() {
+            return false;
+        }
+        self.plan_program_call_devices(prog)
+            .into_iter()
+            .any(|(ed, sd)| ed != self.primary_device || sd != self.primary_device)
     }
 
     fn issue_extern_dma_gather_2d(&self, args: &[RVal], stream: CUstream, capturing: bool) -> Result<(), ExecError> {
@@ -2883,9 +3556,31 @@ impl Engine {
         }
     }
 
-    fn issue_extern_cublaslt(&mut self, bl: &BuiltinLaunch, args: &[RVal], lane: usize) -> Result<(), ExecError> {
-        let stream = self.lanes[lane].stream;
-        let cublas = self.lanes[lane].ensure_cublas()?;
+    fn issue_extern_cublaslt(
+        &mut self,
+        bl: &BuiltinLaunch,
+        args: &[RVal],
+        target_dev: u32,
+        lane: usize,
+    ) -> Result<(), ExecError> {
+        let _dev_guard = if target_dev != self.primary_device {
+            let sec = self.secondary_devices.get(&target_dev).ok_or_else(|| {
+                ExecError::InvalidArg(format!("CUDA device {target_dev} is not provisioned in Engine"))
+            })?;
+            Some(sec.ctx.make_current_guard()?)
+        } else {
+            None
+        };
+        let (stream, cublas) = if target_dev == self.primary_device {
+            let s = self.lanes[lane].stream;
+            let c = self.lanes[lane].ensure_cublas()?;
+            (s, c)
+        } else {
+            let sec = self.secondary_devices.get_mut(&target_dev).expect("checked above");
+            let s = sec.lanes[lane].stream;
+            let c = sec.lanes[lane].ensure_cublas()?;
+            (s, c)
+        };
         let f32_out = bl.entry.contains("_f32");
         let beta = if bl.entry.ends_with("_acc") { 1.0 } else { 0.0 };
 
@@ -3341,6 +4036,7 @@ fn builtin_launch_uses_update_or_dynamic_var(manifest: &Manifest, call: &Call, b
 
 struct PrewarmScratchGuard {
     drv: &'static CudaDriver,
+    dev_ctx: Option<Arc<CudaContext>>,
     streams: Vec<CUstream>,
     allocs: Vec<u64>,
     cur_ptr: u64,
@@ -3350,8 +4046,8 @@ struct PrewarmScratchGuard {
 impl PrewarmScratchGuard {
     const MAX_PREWARM_SCRATCH_BYTES: u64 = 64 * 1024 * 1024;
 
-    fn new(drv: &'static CudaDriver) -> Self {
-        Self { drv, streams: Vec::new(), allocs: Vec::new(), cur_ptr: 0, cur_bytes: 0 }
+    fn new(drv: &'static CudaDriver, dev_ctx: Option<Arc<CudaContext>>) -> Self {
+        Self { drv, dev_ctx, streams: Vec::new(), allocs: Vec::new(), cur_ptr: 0, cur_bytes: 0 }
     }
 
     fn ensure_bytes(&mut self, bytes: u64, stream: CUstream) -> Result<u64, ExecError> {
@@ -3402,6 +4098,7 @@ impl PrewarmScratchGuard {
 
 impl Drop for PrewarmScratchGuard {
     fn drop(&mut self) {
+        let _g = self.dev_ctx.as_ref().and_then(|c| c.make_current_guard().ok());
         // SAFETY: Synchronizes every stream touched during prewarm before freeing temp scratches.
         unsafe {
             for &s in &self.streams {
@@ -3413,6 +4110,69 @@ impl Drop for PrewarmScratchGuard {
                 }
             }
         }
+    }
+}
+
+/// Validated cross-device peer copy arguments resolved for `extern:peer_copy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PeerCopyPlan {
+    src_dev: u32,
+    src_ptr: CUdeviceptr,
+    dst_dev: u32,
+    dst_ptr: CUdeviceptr,
+    bytes: usize,
+}
+
+fn validate_peer_copy_args(args: &[RVal], src_dev: u32, dst_dev: u32) -> Result<PeerCopyPlan, ExecError> {
+    if args.len() != 3 {
+        return Err(ExecError::InvalidArg(format!(
+            "extern:peer_copy expects 3 args [src, dst, bytes], got {}",
+            args.len()
+        )));
+    }
+    let (src_ptr, src_bytes) = match args[0] {
+        RVal::Ptr { dev_ptr, bytes, .. } if dev_ptr != 0 => (dev_ptr, bytes),
+        RVal::Ptr { .. } => {
+            return Err(ExecError::InvalidArg("extern:peer_copy src device pointer is null".into()));
+        }
+        other => {
+            return Err(ExecError::InvalidArg(format!("extern:peer_copy arg0 must be ptr, got {other:?}")));
+        }
+    };
+    let (dst_ptr, dst_bytes) = match args[1] {
+        RVal::Ptr { dev_ptr, bytes, .. } if dev_ptr != 0 => (dev_ptr, bytes),
+        RVal::Ptr { .. } => {
+            return Err(ExecError::InvalidArg("extern:peer_copy dst device pointer is null".into()));
+        }
+        other => {
+            return Err(ExecError::InvalidArg(format!("extern:peer_copy arg1 must be ptr, got {other:?}")));
+        }
+    };
+    if src_dev == dst_dev {
+        return Err(ExecError::InvalidArg(format!(
+            "extern:peer_copy requires distinct GPU devices for src and dst (both are device {src_dev})"
+        )));
+    }
+    let copy_bytes_u64 = args[2].as_u64()?;
+    if copy_bytes_u64 > src_bytes {
+        return Err(ExecError::InvalidArg(format!(
+            "extern:peer_copy: bytes ({copy_bytes_u64}) exceeds src capacity ({src_bytes} B)"
+        )));
+    }
+    if copy_bytes_u64 > dst_bytes {
+        return Err(ExecError::InvalidArg(format!(
+            "extern:peer_copy: bytes ({copy_bytes_u64}) exceeds dst capacity ({dst_bytes} B)"
+        )));
+    }
+    let bytes = usize::try_from(copy_bytes_u64)
+        .map_err(|_| ExecError::InvalidArg("extern:peer_copy bytes overflows usize".into()))?;
+    Ok(PeerCopyPlan { src_dev, src_ptr, dst_dev, dst_ptr, bytes })
+}
+
+fn bind_device_ctx(primary: &CudaContext, sec: Option<&Arc<CudaContext>>) -> Result<CudaContextGuard, ExecError> {
+    match sec {
+        Some(c) => Ok(c.make_current_guard()?),
+        None => Ok(primary.make_current_guard()?),
     }
 }
 
@@ -3644,18 +4404,23 @@ struct GraphUpdateTracker<'a> {
 struct ProgramEvents {
     drv: &'static CudaDriver,
     fork_ev: CUevent,
-    call_events: BTreeMap<usize, CUevent>,
-    join_events: BTreeMap<usize, CUevent>,
-    used_side_lanes: Vec<usize>,
+    call_events: BTreeMap<usize, (Option<Arc<CudaContext>>, CUevent)>,
+    join_events: BTreeMap<(u32, usize), (Option<Arc<CudaContext>>, CUevent)>,
+    used_side_streams: Vec<(u32, usize)>,
+    extra_events: Vec<(Option<Arc<CudaContext>>, CUevent)>,
 }
 
 impl ProgramEvents {
-    fn create(drv: &'static CudaDriver, prog: &ProgramSpec) -> Result<Self, ExecError> {
+    fn create_single_device(
+        drv: &'static CudaDriver,
+        prog: &ProgramSpec,
+        primary_device: u32,
+    ) -> Result<Self, ExecError> {
         let mut used_side = BTreeSet::new();
         let mut needs_event = BTreeSet::new();
         for call in &prog.calls {
             if call.lane > 0 {
-                used_side.insert(call.lane as usize);
+                used_side.insert((primary_device, call.lane as usize));
             }
             for &dep in &call.after {
                 if prog.calls[dep].lane != call.lane {
@@ -3677,16 +4442,82 @@ impl ProgramEvents {
             fork_ev: std::ptr::null_mut(),
             call_events: BTreeMap::new(),
             join_events: BTreeMap::new(),
-            used_side_lanes: used_side.iter().copied().collect(),
+            used_side_streams: used_side.iter().copied().collect(),
+            extra_events: Vec::new(),
         };
         if !used_side.is_empty() {
             events.fork_ev = make_ev()?;
         }
         for dep in needs_event {
-            events.call_events.insert(dep, make_ev()?);
+            events.call_events.insert(dep, (None, make_ev()?));
         }
-        for &lane in &used_side {
-            events.join_events.insert(lane, make_ev()?);
+        for &(dev, lane) in &used_side {
+            events.join_events.insert((dev, lane), (None, make_ev()?));
+        }
+        Ok(events)
+    }
+
+    fn create_multi_device(
+        drv: &'static CudaDriver,
+        prog: &ProgramSpec,
+        primary_device: u32,
+        call_devs: &[(u32, u32)],
+        secondary_devices: &BTreeMap<u32, DeviceExecState>,
+    ) -> Result<Self, ExecError> {
+        let mut used_side: BTreeSet<(u32, usize)> = BTreeSet::new();
+        let mut needs_event: BTreeSet<usize> = BTreeSet::new();
+        for (cidx, call) in prog.calls.iter().enumerate() {
+            let lane = call.lane as usize;
+            let (exec_dev, signal_dev) = call_devs[cidx];
+            if (exec_dev, lane) != (primary_device, 0) {
+                used_side.insert((exec_dev, lane));
+            }
+            if (signal_dev, lane) != (primary_device, 0) {
+                used_side.insert((signal_dev, lane));
+            }
+            for &dep in &call.after {
+                let dep_lane = prog.calls[dep].lane as usize;
+                let (_, dep_signal_dev) = call_devs[dep];
+                if dep_lane != lane || dep_signal_dev != exec_dev {
+                    needs_event.insert(dep);
+                }
+            }
+        }
+
+        let make_ev_on_dev = |dev: u32| -> Result<(Option<Arc<CudaContext>>, CUevent), ExecError> {
+            let sec_opt = if dev == primary_device {
+                None
+            } else {
+                let sec = secondary_devices
+                    .get(&dev)
+                    .ok_or_else(|| ExecError::InvalidArg(format!("CUDA device {dev} is not provisioned in Engine")))?;
+                Some(Arc::clone(&sec.ctx))
+            };
+            let _g = sec_opt.as_ref().map(|c| c.make_current_guard()).transpose()?;
+            let mut ev: CUevent = std::ptr::null_mut();
+            // SAFETY: Owning device context is current and `&mut ev` is valid storage.
+            let rc = unsafe { (drv.cuEventCreate)(&mut ev, CU_EVENT_DISABLE_TIMING) };
+            drv.check(rc, "cuEventCreate")?;
+            Ok((sec_opt, ev))
+        };
+
+        let mut events = Self {
+            drv,
+            fork_ev: std::ptr::null_mut(),
+            call_events: BTreeMap::new(),
+            join_events: BTreeMap::new(),
+            used_side_streams: used_side.iter().copied().collect(),
+            extra_events: Vec::new(),
+        };
+        if !used_side.is_empty() {
+            events.fork_ev = make_ev_on_dev(primary_device)?.1;
+        }
+        for dep in needs_event {
+            let (_, dep_signal_dev) = call_devs[dep];
+            events.call_events.insert(dep, make_ev_on_dev(dep_signal_dev)?);
+        }
+        for &(dev, lane) in &used_side {
+            events.join_events.insert((dev, lane), make_ev_on_dev(dev)?);
         }
         Ok(events)
     }
@@ -3694,16 +4525,22 @@ impl ProgramEvents {
 
 impl Drop for ProgramEvents {
     fn drop(&mut self) {
-        // SAFETY: All non-null event handles were created by `ProgramEvents::create` and callers
+        // SAFETY: All non-null event handles were created by `ProgramEvents` and callers
         // synchronize all active streams before dropping `ProgramEvents`.
         unsafe {
             if !self.fork_ev.is_null() {
                 let _ = (self.drv.cuEventDestroy_v2)(self.fork_ev);
             }
-            for &ev in self.call_events.values() {
-                let _ = (self.drv.cuEventDestroy_v2)(ev);
+            for (ctx_opt, ev) in self.call_events.values() {
+                let _g = ctx_opt.as_ref().and_then(|c| c.make_current_guard().ok());
+                let _ = (self.drv.cuEventDestroy_v2)(*ev);
             }
-            for &ev in self.join_events.values() {
+            for (ctx_opt, ev) in self.join_events.values() {
+                let _g = ctx_opt.as_ref().and_then(|c| c.make_current_guard().ok());
+                let _ = (self.drv.cuEventDestroy_v2)(*ev);
+            }
+            for (ctx_opt, ev) in self.extra_events.drain(..) {
+                let _g = ctx_opt.as_ref().and_then(|c| c.make_current_guard().ok());
                 let _ = (self.drv.cuEventDestroy_v2)(ev);
             }
         }
@@ -4097,17 +4934,7 @@ fn infer_buffer_row_bytes(manifest: &Manifest, buf_name: &str, env: &EvalEnv<'_>
     if spec.shape.len() < 2 {
         return 0;
     }
-    let mut elems = 1u64;
-    for dim in &spec.shape[1..] {
-        let Ok(d) = dim.eval(env) else {
-            return 0;
-        };
-        let Some(p) = elems.checked_mul(d) else {
-            return 0;
-        };
-        elems = p;
-    }
-    elems.saturating_mul(spec.dtype.bytes()) as usize
+    resolve_shape_bytes(spec.dtype, &spec.shape[1..], env).ok().and_then(|b| usize::try_from(b).ok()).unwrap_or(0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4121,6 +4948,8 @@ fn spawn_workers(
     cancel_flag: &Arc<AtomicU32>,
     state_active_bytes: &BTreeMap<String, Arc<AtomicU64>>,
     ctx: &CudaContext,
+    primary_device: u32,
+    secondary_devices: &BTreeMap<u32, DeviceExecState>,
     shared_mem: &SharedExecMemory,
     modules: &mut ModuleRegistry,
 ) -> Result<BTreeMap<String, Arc<WorkerReactor>>, ExecError> {
@@ -4203,6 +5032,20 @@ fn spawn_workers(
                         .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get())),
                 };
 
+                let worker_scratch_bytes = match &wspec.scratch_bytes {
+                    Some(expr) => {
+                        let val = expr
+                            .eval(&env)
+                            .map_err(|e| ExecError::Worker(format!("worker `{wname}` scratch_bytes: {e}")))?;
+                        usize::try_from(val)
+                            .map_err(|_| {
+                                ExecError::Worker(format!("worker `{wname}` scratch_bytes {val} exceeds usize"))
+                            })?
+                            .max(64)
+                    }
+                    None => cpu_scratch_bytes,
+                };
+
                 let reactor = CpuWorkerReactor::spawn(CpuWorkerConfig {
                     name: wname.clone(),
                     op_fn,
@@ -4217,7 +5060,7 @@ fn spawn_workers(
                     numa_policy: wspec.numa.unwrap_or(NumaPolicy::GpuLocal),
                     gpu_numa_node,
                     spin_budget: wspec.spin_budget.unwrap_or(32768),
-                    scratch_bytes: cpu_scratch_bytes,
+                    scratch_bytes: worker_scratch_bytes,
                     excluded_cores: claimed_cpu_cores.clone(),
                     cancel_flag: Some(Arc::clone(cancel_flag)),
                 })?;
@@ -4250,10 +5093,29 @@ fn spawn_workers(
                     ))
                 })?;
 
+                let dma_target_dev = [&wspec.args[0], &wspec.args[1]].iter().find_map(|warg| match warg {
+                    WorkerArg::Call(CallArg::Buf { buf, .. }) => mem.buffer_device(buf).or_else(|| {
+                        manifest.buffers.get(buf).and_then(|b| manifest.arenas.get(&b.arena)).and_then(Arena::device)
+                    }),
+                    WorkerArg::Call(CallArg::State { state, .. }) => mem.state_device(state).or_else(|| {
+                        manifest.states.get(state).and_then(|s| manifest.arenas.get(s.arena())).and_then(Arena::device)
+                    }),
+                    _ => None,
+                });
+                let dma_cuda_ctx = match dma_target_dev {
+                    Some(dev) if dev != primary_device => {
+                        let sec = secondary_devices.get(&dev).ok_or_else(|| {
+                            ExecError::Worker(format!("dma worker `{wname}` targets unprovisioned CUDA device {dev}"))
+                        })?;
+                        sec.ctx.raw_ctx() as usize
+                    }
+                    _ => ctx.raw_ctx() as usize,
+                };
+
                 let reactor = DmaWorkerReactor::spawn(DmaWorkerConfig {
                     name: wname.clone(),
                     drv: ctx.driver(),
-                    cuda_ctx: ctx.raw_ctx() as usize,
+                    cuda_ctx: dma_cuda_ctx,
                     memory: shared_mem.clone(),
                     op: dma_op,
                     src,
@@ -4352,6 +5214,8 @@ fn allocate_op_scratches(
     manifest: &Manifest,
     resolved_calib: &BTreeMap<String, ConstValue>,
     gpu_numa_node: i32,
+    primary_device: u32,
+    secondary_devices: &BTreeMap<u32, DeviceExecState>,
 ) -> Result<BTreeMap<(String, String), OwnedScratch>, ExecError> {
     let mut out = BTreeMap::new();
     let max_vars: BTreeMap<String, u64> = manifest.vars.iter().map(|(k, v)| (k.clone(), v.max)).collect();
@@ -4372,25 +5236,27 @@ fn allocate_op_scratches(
                 )),
                 None => None,
             };
-            let mut elems = 1u64;
-            for d in &sspec.shape {
-                let dim = d
-                    .eval(&env)
-                    .map_err(|e| ExecError::InvalidArg(format!("op `{op_name}` scratch `{sname}` dim: {e}")))?;
-                elems = elems
-                    .checked_mul(dim)
-                    .ok_or_else(|| ExecError::InvalidArg(format!("op `{op_name}` scratch `{sname}` overflow")))?;
-            }
-            let bytes = elems
-                .checked_mul(sspec.dtype.bytes())
-                .ok_or_else(|| ExecError::InvalidArg(format!("op `{op_name}` scratch `{sname}` byte overflow")))?
+            let bytes = resolve_scratch_bytes(sspec, &env)
+                .map_err(|e| ExecError::InvalidArg(format!("op `{op_name}` scratch `{sname}` size: {e}")))?
                 .max(256);
             let bytes_usize = usize::try_from(bytes).map_err(|_| {
                 ExecError::InvalidArg(format!("op `{op_name}` scratch `{sname}` size {bytes} exceeds usize"))
             })?;
 
             match arena_spec {
-                None | Some((_, Arena::VramStatic {} | Arena::VramVmm { .. })) => {
+                None | Some((_, Arena::VramStatic { .. } | Arena::VramVmm { .. })) => {
+                    let target_dev = arena_spec.and_then(|(_, a)| a.device()).unwrap_or(primary_device);
+                    let sec_ctx_opt = if target_dev != primary_device {
+                        let sec = secondary_devices.get(&target_dev).ok_or_else(|| {
+                            ExecError::InvalidArg(format!(
+                                "op `{op_name}` scratch `{sname}` targets unprovisioned CUDA device {target_dev}"
+                            ))
+                        })?;
+                        Some(Arc::clone(&sec.ctx))
+                    } else {
+                        None
+                    };
+                    let _sec_guard = sec_ctx_opt.as_ref().map(|c| c.make_current_guard()).transpose()?;
                     let mut dev_ptr = 0u64;
                     // SAFETY: `cuMemAlloc_v2` allocates `bytes_usize` bytes on the currently bound CUDA context.
                     let rc = unsafe { (drv.cuMemAlloc_v2)(&mut dev_ptr, bytes_usize) };
@@ -4404,10 +5270,16 @@ fn allocate_op_scratches(
                         }
                         return Err(e.into());
                     }
-                    zeroed_vram_scratch = true;
+                    if sec_ctx_opt.is_some() {
+                        // SAFETY: Synchronize legacy stream 0 on secondary device context.
+                        let rc_s = unsafe { (drv.cuStreamSynchronize)(std::ptr::null_mut()) };
+                        drv.check(rc_s, "cuStreamSynchronize(secondary scratch init)")?;
+                    } else {
+                        zeroed_vram_scratch = true;
+                    }
                     out.insert(
                         (op_name.clone(), sname.clone()),
-                        OwnedScratch { drv, dev_ptr, host_ptr: None, mapped_len: 0, bytes },
+                        OwnedScratch { drv, dev_ctx: sec_ctx_opt, dev_ptr, host_ptr: None, mapped_len: 0, bytes },
                     );
                 }
                 Some((_, Arena::HostPinned { numa, .. } | Arena::HostMapped { numa, .. })) => {
@@ -4443,7 +5315,7 @@ fn allocate_op_scratches(
                     }
                     out.insert(
                         (op_name.clone(), sname.clone()),
-                        OwnedScratch { drv, dev_ptr, host_ptr: Some(host_ptr), mapped_len, bytes },
+                        OwnedScratch { drv, dev_ctx: None, dev_ptr, host_ptr: Some(host_ptr), mapped_len, bytes },
                     );
                 }
                 Some((aname, Arena::NvmeDirect { .. })) => {
@@ -4529,7 +5401,7 @@ fn default_init_vars(manifest: &Manifest, protocol: Option<&Protocol>) -> BTreeM
                     vspec.snap_bucket(1)
                 }
             }
-            None => 0,
+            Some(VarRole::NumMedia) | Some(VarRole::MediaTokens) | None => 0,
         });
     }
     vars
@@ -5385,6 +6257,7 @@ mod reset_tests {
             step: None,
             graph: true,
             active_workers: vec![],
+            transient_vmm_states: vec![],
             calls: vec![
                 mk_call("c0", false, vec![]),
                 mk_call("c1_skip", true, vec![0]),
@@ -5476,5 +6349,255 @@ mod reset_tests {
             algo: None,
         };
         assert!(builtin_launch_uses_update_or_dynamic_var(&m, &call_with_update_arg, &dyn_bl));
+    }
+
+    #[test]
+    fn sub_byte_dtypes_infer_row_bytes_and_validate_peer_copy_args() {
+        let json = r#"{
+          "schema_version": "edge-1",
+          "model": "sub-byte-row-unit",
+          "arenas": { "vram": { "tier": "vram_static" } },
+          "buffers": {
+            "w_fp4": { "arena": "vram", "dtype": "fp4e2m1", "shape": [4, 64], "kind": "weight", "bind": ["a"] },
+            "w_i4":  { "arena": "vram", "dtype": "i4",      "shape": [4, 2, 16], "kind": "weight", "bind": ["b"] },
+            "w_u4":  { "arena": "vram", "dtype": "u4",      "shape": [8, 32], "kind": "weight", "bind": ["c"] }
+          },
+          "modules": {},
+          "ops": {},
+          "programs": {}
+        }"#;
+        let m = Manifest::from_json_str(json).expect("parse sub-byte manifest");
+        let empty_vars = BTreeMap::new();
+        let empty_calib = BTreeMap::new();
+        let env = EvalEnv { constants: &m.constants, vars: &empty_vars, calib: &empty_calib };
+        assert_eq!(infer_buffer_row_bytes(&m, "w_fp4", &env), 32);
+        assert_eq!(infer_buffer_row_bytes(&m, "w_i4", &env), 16);
+        assert_eq!(infer_buffer_row_bytes(&m, "w_u4", &env), 16);
+
+        let src = RVal::Ptr { dev_ptr: 0x1000, host_ptr: None, bytes: 256 };
+        let dst = RVal::Ptr { dev_ptr: 0x2000, host_ptr: None, bytes: 256 };
+        let plan = validate_peer_copy_args(&[src, dst, RVal::U64(128)], 0, 1).expect("valid peer_copy");
+        assert_eq!(plan, PeerCopyPlan { src_dev: 0, src_ptr: 0x1000, dst_dev: 1, dst_ptr: 0x2000, bytes: 128 });
+
+        // Zero-byte copy validates cleanly.
+        let zplan = validate_peer_copy_args(&[src, dst, RVal::U64(0)], 0, 1).expect("zero-byte peer_copy");
+        assert_eq!(zplan.bytes, 0);
+
+        // Negatives: wrong arity, same device, null ptr, OOB bytes.
+        assert!(validate_peer_copy_args(&[src, dst], 0, 1).is_err());
+        assert!(validate_peer_copy_args(&[src, dst, RVal::U64(64)], 0, 0).is_err());
+        assert!(validate_peer_copy_args(
+            &[RVal::Ptr { dev_ptr: 0, host_ptr: None, bytes: 256 }, dst, RVal::U64(64)],
+            0,
+            1
+        )
+        .is_err());
+        assert!(validate_peer_copy_args(&[src, dst, RVal::U64(512)], 0, 1).is_err());
+    }
+
+    #[test]
+    fn peer_copy_multi_device_exec_path_and_cross_stream_events() {
+        use kern_edge_mem::VramBuffer;
+        use std::process::Command;
+        use std::sync::Mutex;
+
+        let gpu: u32 = std::env::var("KERN_EDGE_TEST_GPU").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let ctx0 = Arc::new(CudaContext::retain(gpu).expect("retain CUDA context"));
+        let arch = ctx0.arch_sm();
+
+        let dir = std::env::temp_dir().join(format!("kern_edge_peer_copy_exec_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir temp dir");
+
+        let cu_src = r#"
+#include <stdint.h>
+extern "C" __global__ void dev0_add(const uint32_t* x, uint32_t* h) {
+    uint32_t i = threadIdx.x;
+    if (i < 64u) {
+        h[i] = x[i] + 10u;
+    }
+}
+extern "C" __global__ void dev1_mul(const uint32_t* h, uint32_t* y) {
+    uint32_t i = threadIdx.x;
+    if (i < 64u) {
+        y[i] = h[i] * 2u;
+    }
+}
+"#;
+        let cu_path = dir.join("peer_ops.cu");
+        let cubin_path = dir.join("peer_ops.cubin");
+        std::fs::write(&cu_path, cu_src).expect("write peer_ops.cu");
+        let nvcc = std::env::var_os("CUDA_HOME")
+            .map(|h| std::path::PathBuf::from(h).join("bin").join("nvcc"))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| {
+                let fb = std::path::PathBuf::from("/usr/local/cuda/bin/nvcc");
+                if fb.is_file() {
+                    fb
+                } else {
+                    std::path::PathBuf::from("nvcc")
+                }
+            });
+        let status = Command::new(&nvcc)
+            .args([
+                format!("-arch={arch}").as_str(),
+                "-cubin",
+                "-O3",
+                cu_path.to_str().unwrap(),
+                "-o",
+                cubin_path.to_str().unwrap(),
+            ])
+            .status()
+            .expect("invoke nvcc");
+        assert!(status.success(), "nvcc failed compiling peer_ops.cu");
+        let cubin_sha = kern_edge_manifest::sha256_hex(&std::fs::read(&cubin_path).expect("read cubin"));
+
+        let json = format!(
+            r#"{{
+          "schema_version": "edge-1",
+          "model": "peer-copy-exec-unit",
+          "arenas": {{
+            "vram0": {{ "tier": "vram_static", "device": 0 }},
+            "vram1": {{ "tier": "vram_static", "device": 1 }}
+          }},
+          "buffers": {{
+            "x0": {{ "arena": "vram0", "dtype": "u32", "shape": [64], "kind": "input" }},
+            "h0": {{ "arena": "vram0", "dtype": "u32", "shape": [64], "kind": "workspace" }},
+            "h1": {{ "arena": "vram1", "dtype": "u32", "shape": [64], "kind": "workspace" }},
+            "y1": {{ "arena": "vram1", "dtype": "u32", "shape": [64], "kind": "output" }}
+          }},
+          "modules": {{
+            "m": {{ "target": "cubin", "source": "peer_ops.cubin", "sha256": "{cubin_sha}" }}
+          }},
+          "ops": {{
+            "op_dev0": {{
+              "params": ["in buffer<u32>@vram0", "out buffer<u32>@vram0"],
+              "impl": {{ "launches": [{{ "module": "m", "entry": "dev0_add", "grid": [1, 1, 1], "block": [64, 1, 1] }}] }}
+            }},
+            "op_p2p": {{
+              "params": ["in buffer<u32>@vram0", "out buffer<u32>@vram1", "u64"],
+              "impl": {{ "launches": [{{ "entry": "extern:peer_copy" }}] }}
+            }},
+            "op_dev1": {{
+              "params": ["in buffer<u32>@vram1", "out buffer<u32>@vram1"],
+              "impl": {{ "launches": [{{ "module": "m", "entry": "dev1_mul", "grid": [1, 1, 1], "block": [64, 1, 1] }}] }}
+            }}
+          }},
+          "programs": {{
+            "p": {{
+              "calls": [
+                {{ "label": "d0",  "op": "op_dev0", "lane": 0, "args": [{{ "buf": "x0" }}, {{ "buf": "h0" }}] }},
+                {{ "label": "p2p", "op": "op_p2p",  "lane": 0, "args": [{{ "buf": "h0" }}, {{ "buf": "h1" }}, {{ "u64": 256 }}] }},
+                {{ "label": "d1",  "op": "op_dev1", "lane": 1, "after": [1], "args": [{{ "buf": "h1" }}, {{ "buf": "y1" }}] }}
+              ]
+            }}
+          }}
+        }}"#
+        );
+        let m = Manifest::from_json_str(&json).expect("parse peer-copy manifest");
+        let verified = verify(&m, None).expect("verify peer-copy manifest");
+
+        struct RecordingPeerMem {
+            ctx0: Arc<CudaContext>,
+            vram: BTreeMap<String, VramBuffer>,
+            devices: BTreeMap<String, u32>,
+            recorded_copies: Arc<Mutex<Vec<(u32, u32, usize)>>>,
+        }
+
+        impl ExecMemory for RecordingPeerMem {
+            fn buffer(&self, name: &str) -> Option<crate::memory::BufferAddr> {
+                let vb = self.vram.get(name)?;
+                Some(crate::memory::BufferAddr {
+                    dev_ptr: vb.dev_ptr(),
+                    host_ptr: None,
+                    bytes: vb.bytes(),
+                    tier: ArenaTier::VramStatic,
+                    align: 256,
+                    reset_before_exec: None,
+                })
+            }
+            fn state(&self, _name: &str) -> Option<crate::memory::StateRegion> {
+                None
+            }
+            fn set_state_active_bytes(&mut self, _name: &str, active_bytes: u64) -> Result<u64, ExecError> {
+                Ok(active_bytes)
+            }
+            fn reset_mailboxes(&self) {}
+            fn copy_h2d(&mut self, buf_name: &str, data: &[u8]) -> Result<(), ExecError> {
+                Ok(self.vram.get(buf_name).unwrap().copy_from_host(0, data)?)
+            }
+            fn copy_d2h(&self, buf_name: &str, out: &mut [u8]) -> Result<(), ExecError> {
+                Ok(self.vram.get(buf_name).unwrap().copy_to_host(0, out)?)
+            }
+            fn buffer_names(&self) -> Vec<String> {
+                self.vram.keys().cloned().collect()
+            }
+            fn buffer_device(&self, name: &str) -> Option<u32> {
+                self.devices.get(name).copied()
+            }
+            fn device_context(&self, device: u32) -> Option<Arc<CudaContext>> {
+                (device == 0 || device == 1).then(|| Arc::clone(&self.ctx0))
+            }
+            fn device_contexts(&self) -> BTreeMap<u32, Arc<CudaContext>> {
+                BTreeMap::from([(0, Arc::clone(&self.ctx0)), (1, Arc::clone(&self.ctx0))])
+            }
+            unsafe fn peer_copy_async(
+                &self,
+                dst_dev: u32,
+                dst_ptr: CUdeviceptr,
+                src_dev: u32,
+                src_ptr: CUdeviceptr,
+                bytes: usize,
+                stream: CUstream,
+            ) -> Result<(), ExecError> {
+                self.recorded_copies.lock().unwrap().push((src_dev, dst_dev, bytes));
+                let drv = self.ctx0.driver();
+                // SAFETY: Both buffers are live 256B `VramBuffer`s on `ctx0` and `stream` is valid.
+                let rc = unsafe { (drv.cuMemcpyDtoDAsync_v2)(dst_ptr, src_ptr, bytes, stream) };
+                drv.check(rc, "cuMemcpyDtoDAsync_v2(test peer_copy_async)")?;
+                Ok(())
+            }
+            unsafe fn nvme_gather_fixed(
+                &self,
+                _buf_name: &str,
+                _byte_offsets: &[u64],
+                _row_bytes: usize,
+                _dst_host_ptr: *mut u8,
+                _cancel: Option<&std::sync::atomic::AtomicBool>,
+            ) -> Result<crate::memory::NvmeGatherStats, ExecError> {
+                Err(ExecError::Unsupported("mock".into()))
+            }
+        }
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let mut vram = BTreeMap::new();
+        let mut devices = BTreeMap::new();
+        for (name, dev) in [("x0", 0u32), ("h0", 0), ("h1", 1), ("y1", 1)] {
+            vram.insert(name.to_string(), VramBuffer::alloc_zeroed(Arc::clone(&ctx0), 256).expect("alloc vram"));
+            devices.insert(name.to_string(), dev);
+        }
+        let mem = RecordingPeerMem { ctx0: Arc::clone(&ctx0), vram, devices, recorded_copies: Arc::clone(&recorded) };
+
+        let mut engine = Engine::init(verified, None, gpu, &dir, Box::new(mem)).expect("init multi-device engine");
+        assert_eq!(engine.buffer_device("x0"), Some(0));
+        assert_eq!(engine.buffer_device("y1"), Some(1));
+        let input: Vec<u32> = (0..64u32).map(|i| i * 3 + 1).collect();
+        let input_bytes: Vec<u8> = input.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        engine.memory_mut().copy_h2d("x0", &input_bytes).expect("copy x0");
+
+        engine.run_program("p", &BTreeMap::new()).expect("run multi-device peer_copy program");
+
+        let mut out_bytes = vec![0u8; 256];
+        engine.memory().copy_d2h("y1", &mut out_bytes).expect("read y1");
+        let output: Vec<u32> = out_bytes.chunks_exact(4).map(|c| u32::from_ne_bytes(c.try_into().unwrap())).collect();
+        for (i, &got) in output.iter().enumerate() {
+            let expected = (input[i] + 10) * 2;
+            assert_eq!(got, expected, "y1[{i}] mismatch");
+        }
+        let copies = recorded.lock().unwrap().clone();
+        assert_eq!(copies, vec![(0, 1, 256)], "extern:peer_copy must invoke peer_copy_async(0 -> 1, 256 B)");
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

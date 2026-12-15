@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
 
-use kern_edge_mem::cuda_driver::{CUdevice, CUstream, CudaDriver};
+use kern_edge_mem::cuda_driver::{CUdevice, CUdeviceptr, CUstream, CudaContext, CudaDriver};
 use kern_edge_mem::{os, MemError, MemoryManager};
 pub use kern_edge_mem::{BufferAddr, NvmeGatherStats, StateRegion, TierBytesBreakdown};
 
@@ -96,6 +96,84 @@ pub trait ExecMemory: Send + Sync {
         } else {
             Err(ExecError::Unsupported(format!("copy_state_slice_h2d unsupported for `{state_name}`")))
         }
+    }
+
+    /// Zeroes a single sequence `slot` (`[slot * bytes_per_seq, (slot + 1) * bytes_per_seq)`)
+    /// inside a `PerSeq` persistent state (and its host backing if present).
+    fn reset_state_slot(&mut self, state_name: &str, _slot: usize) -> Result<(), ExecError> {
+        Err(ExecError::Unsupported(format!("reset_state_slot unsupported for `{state_name}`")))
+    }
+
+    /// Copies discontiguous physical pages `page_ids` from a `PagedTokens` state into `out`.
+    fn copy_state_pages_d2h(&self, state_name: &str, _page_ids: &[u32], _out: &mut [u8]) -> Result<(), ExecError> {
+        Err(ExecError::Unsupported(format!("copy_state_pages_d2h unsupported for `{state_name}`")))
+    }
+
+    /// Copies contiguous host slice `data` into discontiguous physical pages `page_ids` of a
+    /// `PagedTokens` state.
+    fn copy_state_pages_h2d(&mut self, state_name: &str, _page_ids: &[u32], _data: &[u8]) -> Result<(), ExecError> {
+        Err(ExecError::Unsupported(format!("copy_state_pages_h2d unsupported for `{state_name}`")))
+    }
+
+    /// Copies `(src_offset, dst_offset, len_bytes)` byte slices inside persistent state
+    /// `state_name` directly on GPU via `cuMemcpyDtoDAsync_v2` (and mirrors writable host backing
+    /// when covered).
+    fn copy_state_slices_d2d(&mut self, state_name: &str, _copies: &[(u64, u64, u64)]) -> Result<(), ExecError> {
+        Err(ExecError::Unsupported(format!("copy_state_slices_d2d unsupported for `{state_name}`")))
+    }
+
+    /// Copies `(src_page, dst_page)` physical pages inside a `PagedTokens` state directly on GPU
+    /// via `cuMemcpyDtoDAsync_v2`.
+    fn copy_state_pages_d2d(&mut self, state_name: &str, _page_moves: &[(u32, u32)]) -> Result<(), ExecError> {
+        Err(ExecError::Unsupported(format!("copy_state_pages_d2d unsupported for `{state_name}`")))
+    }
+
+    /// Returns the resolved minimum physical byte floor for persistent state `state_name`.
+    fn state_min_bytes(&self, state_name: &str) -> Option<u64> {
+        let _ = state_name;
+        None
+    }
+
+    /// Returns the logical GPU device index owning VRAM buffer `name` (`None` for host/NVMe or unknown).
+    fn buffer_device(&self, name: &str) -> Option<u32> {
+        let _ = name;
+        None
+    }
+
+    /// Returns the logical GPU device index owning persistent state `name` (`None` if unknown).
+    fn state_device(&self, name: &str) -> Option<u32> {
+        let _ = name;
+        None
+    }
+
+    /// Returns the retained [`CudaContext`] for logical GPU `device`, if provisioned.
+    fn device_context(&self, device: u32) -> Option<Arc<CudaContext>> {
+        let _ = device;
+        None
+    }
+
+    /// Returns all retained GPU device contexts keyed by logical device index.
+    fn device_contexts(&self) -> BTreeMap<u32, Arc<CudaContext>> {
+        BTreeMap::new()
+    }
+
+    /// Issues an asynchronous cross-GPU peer copy of `bytes` from `(src_dev, src_ptr)` to
+    /// `(dst_dev, dst_ptr)` on `stream` (backing `extern:peer_copy`).
+    ///
+    /// # Safety
+    /// `src_ptr` and `dst_ptr` must be valid device allocations for `bytes` on `src_dev` and
+    /// `dst_dev` respectively, and `stream` must be a valid `CUstream` (or null).
+    unsafe fn peer_copy_async(
+        &self,
+        dst_dev: u32,
+        dst_ptr: CUdeviceptr,
+        src_dev: u32,
+        src_ptr: CUdeviceptr,
+        bytes: usize,
+        stream: CUstream,
+    ) -> Result<(), ExecError> {
+        let _ = (dst_dev, dst_ptr, src_dev, src_ptr, bytes, stream);
+        Err(ExecError::Unsupported("peer_copy_async requires kern-edge-mem::MemoryManager".into()))
     }
 
     /// Resets persistent state `state_name`'s optional host `backing_arena` to zeros without
@@ -270,6 +348,59 @@ impl<T: ExecMemory + ?Sized> ExecMemory for Box<T> {
         (**self).copy_state_slice_h2d(state_name, byte_offset, data)
     }
 
+    fn reset_state_slot(&mut self, state_name: &str, slot: usize) -> Result<(), ExecError> {
+        (**self).reset_state_slot(state_name, slot)
+    }
+
+    fn copy_state_pages_d2h(&self, state_name: &str, page_ids: &[u32], out: &mut [u8]) -> Result<(), ExecError> {
+        (**self).copy_state_pages_d2h(state_name, page_ids, out)
+    }
+
+    fn copy_state_pages_h2d(&mut self, state_name: &str, page_ids: &[u32], data: &[u8]) -> Result<(), ExecError> {
+        (**self).copy_state_pages_h2d(state_name, page_ids, data)
+    }
+
+    fn copy_state_slices_d2d(&mut self, state_name: &str, copies: &[(u64, u64, u64)]) -> Result<(), ExecError> {
+        (**self).copy_state_slices_d2d(state_name, copies)
+    }
+
+    fn copy_state_pages_d2d(&mut self, state_name: &str, page_moves: &[(u32, u32)]) -> Result<(), ExecError> {
+        (**self).copy_state_pages_d2d(state_name, page_moves)
+    }
+
+    fn state_min_bytes(&self, state_name: &str) -> Option<u64> {
+        (**self).state_min_bytes(state_name)
+    }
+
+    fn buffer_device(&self, name: &str) -> Option<u32> {
+        (**self).buffer_device(name)
+    }
+
+    fn state_device(&self, name: &str) -> Option<u32> {
+        (**self).state_device(name)
+    }
+
+    fn device_context(&self, device: u32) -> Option<Arc<CudaContext>> {
+        (**self).device_context(device)
+    }
+
+    fn device_contexts(&self) -> BTreeMap<u32, Arc<CudaContext>> {
+        (**self).device_contexts()
+    }
+
+    unsafe fn peer_copy_async(
+        &self,
+        dst_dev: u32,
+        dst_ptr: CUdeviceptr,
+        src_dev: u32,
+        src_ptr: CUdeviceptr,
+        bytes: usize,
+        stream: CUstream,
+    ) -> Result<(), ExecError> {
+        // SAFETY: Caller upholds `ExecMemory::peer_copy_async` safety invariants.
+        unsafe { (**self).peer_copy_async(dst_dev, dst_ptr, src_dev, src_ptr, bytes, stream) }
+    }
+
     fn zero_state_backing(&mut self, state_name: &str) -> Result<(), ExecError> {
         (**self).zero_state_backing(state_name)
     }
@@ -426,6 +557,60 @@ impl<T: ExecMemory + ?Sized> ExecMemory for SharedExec<T> {
 
     fn copy_state_slice_h2d(&mut self, state_name: &str, byte_offset: u64, data: &[u8]) -> Result<(), ExecError> {
         self.0.write().expect("SharedExec lock poisoned").copy_state_slice_h2d(state_name, byte_offset, data)
+    }
+
+    fn reset_state_slot(&mut self, state_name: &str, slot: usize) -> Result<(), ExecError> {
+        self.0.write().expect("SharedExec lock poisoned").reset_state_slot(state_name, slot)
+    }
+
+    fn copy_state_pages_d2h(&self, state_name: &str, page_ids: &[u32], out: &mut [u8]) -> Result<(), ExecError> {
+        self.0.read().expect("SharedExec lock poisoned").copy_state_pages_d2h(state_name, page_ids, out)
+    }
+
+    fn copy_state_pages_h2d(&mut self, state_name: &str, page_ids: &[u32], data: &[u8]) -> Result<(), ExecError> {
+        self.0.write().expect("SharedExec lock poisoned").copy_state_pages_h2d(state_name, page_ids, data)
+    }
+
+    fn copy_state_slices_d2d(&mut self, state_name: &str, copies: &[(u64, u64, u64)]) -> Result<(), ExecError> {
+        self.0.write().expect("SharedExec lock poisoned").copy_state_slices_d2d(state_name, copies)
+    }
+
+    fn copy_state_pages_d2d(&mut self, state_name: &str, page_moves: &[(u32, u32)]) -> Result<(), ExecError> {
+        self.0.write().expect("SharedExec lock poisoned").copy_state_pages_d2d(state_name, page_moves)
+    }
+
+    fn state_min_bytes(&self, state_name: &str) -> Option<u64> {
+        self.0.read().expect("SharedExec lock poisoned").state_min_bytes(state_name)
+    }
+
+    fn buffer_device(&self, name: &str) -> Option<u32> {
+        self.0.read().expect("SharedExec lock poisoned").buffer_device(name)
+    }
+
+    fn state_device(&self, name: &str) -> Option<u32> {
+        self.0.read().expect("SharedExec lock poisoned").state_device(name)
+    }
+
+    fn device_context(&self, device: u32) -> Option<Arc<CudaContext>> {
+        self.0.read().expect("SharedExec lock poisoned").device_context(device)
+    }
+
+    fn device_contexts(&self) -> BTreeMap<u32, Arc<CudaContext>> {
+        self.0.read().expect("SharedExec lock poisoned").device_contexts()
+    }
+
+    unsafe fn peer_copy_async(
+        &self,
+        dst_dev: u32,
+        dst_ptr: CUdeviceptr,
+        src_dev: u32,
+        src_ptr: CUdeviceptr,
+        bytes: usize,
+        stream: CUstream,
+    ) -> Result<(), ExecError> {
+        let guard = self.0.read().expect("SharedExec lock poisoned");
+        // SAFETY: Caller upholds `ExecMemory::peer_copy_async` safety invariants.
+        unsafe { guard.peer_copy_async(dst_dev, dst_ptr, src_dev, src_ptr, bytes, stream) }
     }
 
     fn zero_state_backing(&mut self, state_name: &str) -> Result<(), ExecError> {
@@ -598,6 +783,62 @@ impl ExecMemory for MemoryManager {
 
     fn copy_state_slice_h2d(&mut self, state_name: &str, byte_offset: u64, data: &[u8]) -> Result<(), ExecError> {
         Ok(MemoryManager::copy_state_slice_h2d(self, state_name, byte_offset, data)?)
+    }
+
+    fn reset_state_slot(&mut self, state_name: &str, slot: usize) -> Result<(), ExecError> {
+        Ok(MemoryManager::reset_state_slot(self, state_name, slot)?)
+    }
+
+    fn copy_state_pages_d2h(&self, state_name: &str, page_ids: &[u32], out: &mut [u8]) -> Result<(), ExecError> {
+        Ok(MemoryManager::copy_state_pages_d2h(self, state_name, page_ids, out)?)
+    }
+
+    fn copy_state_pages_h2d(&mut self, state_name: &str, page_ids: &[u32], data: &[u8]) -> Result<(), ExecError> {
+        Ok(MemoryManager::copy_state_pages_h2d(self, state_name, page_ids, data)?)
+    }
+
+    fn copy_state_slices_d2d(&mut self, state_name: &str, copies: &[(u64, u64, u64)]) -> Result<(), ExecError> {
+        Ok(MemoryManager::copy_state_slices_d2d(self, state_name, copies)?)
+    }
+
+    fn copy_state_pages_d2d(&mut self, state_name: &str, page_moves: &[(u32, u32)]) -> Result<(), ExecError> {
+        Ok(MemoryManager::copy_state_pages_d2d(self, state_name, page_moves)?)
+    }
+
+    fn state_min_bytes(&self, state_name: &str) -> Option<u64> {
+        MemoryManager::state_min_bytes(self, state_name)
+    }
+
+    fn buffer_device(&self, name: &str) -> Option<u32> {
+        MemoryManager::buffer_device(self, name)
+    }
+
+    fn state_device(&self, name: &str) -> Option<u32> {
+        MemoryManager::state_device(self, name)
+    }
+
+    fn device_context(&self, device: u32) -> Option<Arc<CudaContext>> {
+        MemoryManager::device_context(self, device).cloned()
+    }
+
+    fn device_contexts(&self) -> BTreeMap<u32, Arc<CudaContext>> {
+        MemoryManager::device_contexts(self).clone()
+    }
+
+    unsafe fn peer_copy_async(
+        &self,
+        dst_dev: u32,
+        dst_ptr: CUdeviceptr,
+        src_dev: u32,
+        src_ptr: CUdeviceptr,
+        bytes: usize,
+        stream: CUstream,
+    ) -> Result<(), ExecError> {
+        // SAFETY: Caller upholds `MemoryManager::peer_copy_async` safety invariants.
+        unsafe {
+            MemoryManager::peer_copy_async(self, dst_dev, dst_ptr, src_dev, src_ptr, bytes, stream)?;
+        }
+        Ok(())
     }
 
     fn zero_state_backing(&mut self, state_name: &str) -> Result<(), ExecError> {
