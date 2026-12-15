@@ -1,41 +1,49 @@
 //! Lightweight `axum` + `tokio` HTTP/1.1 + SSE server for `kern-edge-serve`.
 //!
 //! Endpoints:
-//! - `POST /v1/chat/completions` (OpenAI-compatible SSE + JSON, `tools`, `reasoning_content`)
-//! - `POST /v1/messages` (Anthropic-compatible 6-event SSE + JSON, `thinking` & `tool_use`)
+//! - `POST /v1/chat/completions` (OpenAI-compatible SSE + JSON, `tools`, `reasoning_content`, `logprobs`)
+//! - `POST /v1/completions` (OpenAI legacy text completions for eval harnesses, `logprobs`, `echo`)
+//! - `POST /v1/messages` (Anthropic-compatible 6-event SSE + JSON, `thinking` + `signature_delta`, `tool_use`)
+//! - `POST /v1/messages/count_tokens` (Anthropic context pre-flight token counting)
 //! - `POST /v1/kv/warm` (frontend focus/keystroke KV/GDN promotion oracle)
 //! - `POST /v1/kv/blur` (tab blur immediate DRAM demotion + `expert_cache` reclaim)
 //! - `POST /v1/vram` (`{"reserve_mib": N}` elastic CUDA VMM shrink/grow + dynamic `offload_policy`)
 //! - `GET /v1/pool/status` (live VMM/DRAM/Radix/ConcurrencyGate snapshot)
-//! - `GET /v1/models`
+//! - `GET /v1/models` and `GET /v1/models/{id}`
 //! - `GET /health`
 //!
 //! Features:
-//! - CORS middleware handling `OPTIONS` preflight + permissive local-agent CORS headers.
+//! - Sole-owner `ServeBackend` teardown: `AppState` holds only lightweight [`PromptFrontend`]
+//!   while `SchedulerActor` is the sole owner of `Arc<dyn ServeBackend>`.
+//! - Per-session delta tokenization cache anchored strictly at verified special-token boundaries.
+//! - CORS middleware handling `OPTIONS` preflight + permissive local-agent CORS headers (`anthropic-beta`).
 //! - `DefaultBodyLimit::max(64 * 1024 * 1024)` (64 MiB) for long-context prompts.
-//! - `Drop`-based client-disconnect cancellation ([`CancelOnDropStream`] & [`CancelGuard`])
-//!   flipping `cancel: Arc<AtomicBool>` immediately when a client aborts.
+//! - `Drop`-based client-disconnect cancellation ([`CancelOnDropStream`] & [`CancelGuard`]).
 //! - Bounded shutdown drain timeout + immediate scheduler shutdown on `SIGINT`/`SIGTERM`.
 
-use crate::actor::{spawn_scheduler_actor, GenerateCommand, SchedulerHandle, StreamEvent, MAX_TOKENS_LIMIT};
-use crate::backend::{SamplingRequest, ServeBackend};
-use crate::chat::ChatRenderOptions;
+use crate::actor::{spawn_scheduler_actor, GenerateCommand, SchedulerHandle, StreamEvent};
+use crate::backend::{SamplingRequest, ServeBackend, TokenLogprob};
+use crate::chat::{ChatRenderOptions, ChatRenderer};
 use crate::parsers::{
-    parse_assistant_output_with_options, prompt_ends_with_open_think, ReasoningParserKind, StreamDelta,
-    StreamOutputParser,
+    extract_tool_param_schemas, parse_assistant_output_with_schemas, prompt_ends_with_open_think,
+    ParsedAssistantOutput, ReasoningParserKind, StreamDelta, StreamOutputParser, ToolParamSchemas,
 };
 use crate::protocol::{
     canonicalize_anthropic_tools, canonicalize_messages, extract_anthropic_enable_thinking,
     format_anthropic_block_delta_payload, format_anthropic_block_start_payload, format_anthropic_block_stop_payload,
     format_anthropic_message_delta_payload, format_anthropic_message_start_payload,
-    format_anthropic_parsed_json_response, format_openai_parsed_json_response, format_openai_sse_delta_payload,
-    format_openai_sse_done_payload, format_openai_sse_reasoning_payload, format_openai_sse_tool_call_payload,
-    format_openai_sse_usage_payload, parse_request_priority, render_chat_prompt, AnthropicMessagesRequest,
-    KvControlRequest, OpenAiChatRequest, VramControlRequest,
+    format_anthropic_parsed_json_response, format_openai_completion_json_response, format_openai_completion_sse_chunk,
+    format_openai_completion_sse_usage, format_openai_parsed_json_response_with_logprobs,
+    format_openai_sse_delta_payload_with_logprob, format_openai_sse_done_payload, format_openai_sse_reasoning_payload,
+    format_openai_sse_role_payload, format_openai_sse_tool_call_args_delta_payload,
+    format_openai_sse_tool_call_payload, format_openai_sse_tool_call_start_payload, format_openai_sse_usage_payload,
+    parse_request_priority, AnthropicCountTokensRequest, AnthropicMessagesRequest, CompletionPrompt, KvControlRequest,
+    OpenAiChatRequest, OpenAiCompletionRequest, VramControlRequest,
 };
+use crate::tokenizer::{longest_common_byte_prefix, EdgeTokenizer, SpecialTokenBoundary};
 use crate::{ServeConfig, ServeError};
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Request, State};
 use axum::http::header::{
     HeaderValue, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
 };
@@ -45,7 +53,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use kern_edge_manifest::{ChatConfig, SCHEMA_VERSION};
+use kern_edge_manifest::{ChatConfig, ToolParser, SCHEMA_VERSION};
 use kern_edge_pool::{FinishReason, PoolError, RequestPriority};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
@@ -54,7 +62,7 @@ use std::future::IntoFuture;
 use std::net::{SocketAddr, TcpListener as StdTcpListener};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -72,6 +80,10 @@ pub const STREAM_CHANNEL_CAPACITY: usize = 256;
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Bounded LRU prompt delta-tokenization cache limits.
+const DELTA_CACHE_MAX_ENTRIES: usize = 64;
+const DELTA_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
 static REQ_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn unix_timestamp_secs() -> u64 {
@@ -83,11 +95,151 @@ fn next_req_id(prefix: &str) -> String {
     format!("{prefix}_{n}")
 }
 
-/// Shared application state cloned cheaply across `axum` handlers.
+// ---------------------------------------------------------------------------
+// Per-Session Delta Tokenization Cache & Lightweight `PromptFrontend`
+// ---------------------------------------------------------------------------
+
+struct CachedPromptEntry {
+    prompt: String,
+    tokens: Vec<u32>,
+    boundaries: Vec<SpecialTokenBoundary>,
+    approx_bytes: usize,
+    last_used_seq: u64,
+}
+
+#[derive(Default)]
+struct PromptTokenCache {
+    entries: BTreeMap<String, CachedPromptEntry>,
+    total_bytes: usize,
+    seq: u64,
+}
+
+impl PromptTokenCache {
+    fn find_best_base(
+        &self,
+        session_id: &str,
+        new_prompt: &str,
+    ) -> Option<(String, Vec<u32>, Vec<SpecialTokenBoundary>)> {
+        if let Some(entry) = self.entries.get(session_id) {
+            return Some((entry.prompt.clone(), entry.tokens.clone(), entry.boundaries.clone()));
+        }
+        // Anonymous multi-turn support: pick the cached entry with the longest shared prefix (>= 32 B).
+        let new_bytes = new_prompt.as_bytes();
+        let mut best_key: Option<&String> = None;
+        let mut best_lcp = 31usize;
+        for (k, entry) in &self.entries {
+            let lcp = longest_common_byte_prefix(entry.prompt.as_bytes(), new_bytes);
+            if lcp > best_lcp {
+                best_lcp = lcp;
+                best_key = Some(k);
+            }
+        }
+        best_key.and_then(|k| self.entries.get(k)).map(|e| (e.prompt.clone(), e.tokens.clone(), e.boundaries.clone()))
+    }
+
+    fn insert(&mut self, session_id: String, prompt: String, tokens: Vec<u32>, boundaries: Vec<SpecialTokenBoundary>) {
+        let approx_bytes = prompt
+            .len()
+            .saturating_add(tokens.len().saturating_mul(std::mem::size_of::<u32>()))
+            .saturating_add(boundaries.len().saturating_mul(std::mem::size_of::<SpecialTokenBoundary>()));
+        if approx_bytes > DELTA_CACHE_MAX_BYTES {
+            return;
+        }
+        if let Some(old) = self.entries.remove(&session_id) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.approx_bytes);
+        }
+        self.seq += 1;
+        let seq = self.seq;
+        while self.entries.len() >= DELTA_CACHE_MAX_ENTRIES
+            || self.total_bytes.saturating_add(approx_bytes) > DELTA_CACHE_MAX_BYTES
+        {
+            let Some(oldest_key) = self.entries.iter().min_by_key(|(_, e)| e.last_used_seq).map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(approx_bytes);
+        self.entries
+            .insert(session_id, CachedPromptEntry { prompt, tokens, boundaries, approx_bytes, last_used_seq: seq });
+    }
+}
+
+/// Lightweight pure-CPU prompt rendering & tokenization frontend stored in [`AppState`] and
+/// moved into `tokio::task::spawn_blocking` tasks so `SchedulerActor` remains the SOLE owner of
+/// `Arc<dyn ServeBackend>` (guaranteeing deterministic GPU/VMM/worker `Drop` teardown).
+#[derive(Clone)]
+pub struct PromptFrontend {
+    pub model_name: String,
+    pub chat_config: ChatConfig,
+    pub chat_renderer: Option<Arc<ChatRenderer>>,
+    fallback_renderer: Arc<ChatRenderer>,
+    pub edge_tokenizer: Option<Arc<EdgeTokenizer>>,
+    pub default_speculative_draft_tokens: usize,
+    pub supports_logprobs: bool,
+    delta_cache: Arc<Mutex<PromptTokenCache>>,
+}
+
+impl PromptFrontend {
+    /// Extracts pure-CPU frontend components from `backend` without cloning `Arc<dyn ServeBackend>`.
+    pub fn from_backend(backend: &dyn ServeBackend) -> Self {
+        Self {
+            model_name: backend.model_name().to_string(),
+            chat_config: backend.chat_config(),
+            chat_renderer: backend.chat_renderer(),
+            fallback_renderer: Arc::new(ChatRenderer::fallback_chatml()),
+            edge_tokenizer: backend.edge_tokenizer(),
+            default_speculative_draft_tokens: backend.default_speculative_draft_tokens().max(1),
+            supports_logprobs: backend.supports_logprobs(),
+            delta_cache: Arc::new(Mutex::new(PromptTokenCache::default())),
+        }
+    }
+
+    fn tokenize_with_delta_cache(&self, session_id: &str, prompt: &str) -> Result<Option<Vec<u32>>, ServeError> {
+        let Some(ref tok) = self.edge_tokenizer else {
+            return Ok(None);
+        };
+        let cached_base = self.delta_cache.lock().ok().and_then(|c| c.find_best_base(session_id, prompt));
+        let (tokens, boundaries) = if let Some((prev_prompt, prev_tokens, prev_bounds)) = cached_base {
+            tok.encode_incremental(prompt, &prev_prompt, &prev_tokens, &prev_bounds)?
+        } else {
+            tok.encode_with_boundaries(prompt)?
+        };
+        if let Ok(mut cache) = self.delta_cache.lock() {
+            cache.insert(session_id.to_string(), prompt.to_string(), tokens.clone(), boundaries);
+        }
+        Ok(Some(tokens))
+    }
+
+    fn prepare_chat_prompt(
+        &self,
+        session_id: &str,
+        system: Option<&crate::protocol::MessageContent>,
+        messages: &[crate::protocol::ChatMessage],
+        opts: &ChatRenderOptions,
+        extra_kwargs: &BTreeMap<String, Value>,
+    ) -> Result<PreparedPrompt, ServeError> {
+        // Route both templated and template-less checkpoints through canonical Jinja2 rendering
+        // (using `ChatRenderer::fallback_chatml()` when no checkpoint template exists).
+        let renderer = self.chat_renderer.as_deref().unwrap_or(self.fallback_renderer.as_ref());
+        let canonical = canonicalize_messages(system, messages);
+        let prompt = renderer.render_messages_with_kwargs(&canonical, opts, extra_kwargs)?;
+        let prompt_tokens = self.tokenize_with_delta_cache(session_id, &prompt)?;
+
+        let starts_in_think = ReasoningParserKind::from_config(&self.chat_config) == ReasoningParserKind::ThinkTags
+            && prompt_ends_with_open_think(&prompt);
+
+        Ok(PreparedPrompt { prompt, prompt_tokens, starts_in_think })
+    }
+}
+
+/// Shared application state cloned cheaply across `axum` handlers (owns ZERO `Arc<dyn ServeBackend>`).
 #[derive(Clone)]
 pub struct AppState {
     pub sched: SchedulerHandle,
-    pub backend: Arc<dyn ServeBackend>,
+    pub frontend: PromptFrontend,
 }
 
 /// Builds the complete `axum::Router` with all OpenAI, Anthropic, and control-plane endpoints,
@@ -95,12 +247,15 @@ pub struct AppState {
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/v1/chat/completions", post(handle_openai_chat))
+        .route("/v1/completions", post(handle_openai_completions))
         .route("/v1/messages", post(handle_anthropic_messages))
+        .route("/v1/messages/count_tokens", post(handle_anthropic_count_tokens))
         .route("/v1/kv/warm", post(handle_kv_warm))
         .route("/v1/kv/blur", post(handle_kv_blur))
         .route("/v1/vram", post(handle_vram_control))
         .route("/v1/pool/status", get(handle_pool_status))
         .route("/v1/models", get(handle_models))
+        .route("/v1/models/{id}", get(handle_model_by_id))
         .route("/health", get(handle_health))
         .fallback(handle_not_found)
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
@@ -190,8 +345,10 @@ impl ServeHandle {
         let local_addr = std_listener.local_addr().map_err(|e| ServeError::Io(format!("local_addr: {e}")))?;
         std_listener.set_nonblocking(true).map_err(|e| ServeError::Io(format!("set_nonblocking: {e}")))?;
 
-        let (sched, actor_thread) = spawn_scheduler_actor(&cfg, Arc::clone(&backend))?;
-        let state = AppState { sched: sched.clone(), backend };
+        // Extract pure-CPU `PromptFrontend` BEFORE moving `backend` exclusively into `SchedulerActor`.
+        let frontend = PromptFrontend::from_backend(backend.as_ref());
+        let (sched, actor_thread) = spawn_scheduler_actor(&cfg, backend)?;
+        let state = AppState { sched: sched.clone(), frontend };
         let sched_for_shutdown = sched.clone();
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -227,9 +384,6 @@ impl ServeHandle {
                             } else {
                                 let _ = shutdown_rx.await;
                             }
-                            // Immediately stop the scheduler actor so all active SSE stream_tx
-                            // senders drop and open SSE responses terminate cleanly instead of
-                            // deadlocking graceful shutdown.
                             sched_for_shutdown.shutdown();
                             let _ = drain_tx.send(());
                         })
@@ -255,14 +409,14 @@ impl ServeHandle {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
                 sched.shutdown();
-                let _ = server_thread.join();
                 let _ = actor_thread.join();
+                let _ = server_thread.join();
                 return Err(e);
             }
             Err(_) => {
                 sched.shutdown();
-                let _ = server_thread.join();
                 let _ = actor_thread.join();
+                let _ = server_thread.join();
                 return Err(ServeError::Io("HTTP server thread exited before ready".into()));
             }
         }
@@ -284,7 +438,8 @@ impl ServeHandle {
         &self.sched
     }
 
-    /// Signals graceful shutdown and joins both the HTTP runtime thread and scheduler actor.
+    /// Signals graceful shutdown and joins both the scheduler actor (dropping `Arc<dyn ServeBackend>`
+    /// deterministically) and the HTTP runtime thread.
     pub fn shutdown(mut self) {
         self.stop_inner();
     }
@@ -305,10 +460,12 @@ impl ServeHandle {
             let _ = tx.send(());
         }
         self.sched.shutdown();
-        if let Some(h) = self.server_thread.take() {
+        // Join the scheduler actor FIRST so the sole `Arc<dyn ServeBackend>` drops deterministically
+        // even while Tokio's blocking pool finishes draining any pure-CPU `PromptFrontend` tasks.
+        if let Some(h) = self.actor_thread.take() {
             let _ = h.join();
         }
-        if let Some(h) = self.actor_thread.take() {
+        if let Some(h) = self.server_thread.take() {
             let _ = h.join();
         }
     }
@@ -398,6 +555,9 @@ fn map_serve_error_openai(err: ServeError) -> Response {
         ServeError::Pool(PoolError::UnknownSession(sid)) => {
             openai_error_response(StatusCode::NOT_FOUND, "not_found_error", format!("unknown session `{sid}`"))
         }
+        ServeError::Pool(PoolError::UnsupportedOperation(msg)) => {
+            openai_error_response(StatusCode::NOT_IMPLEMENTED, "unsupported_operation_error", msg)
+        }
         ServeError::Pool(PoolError::OutOfCapacity { requested_bytes, available_bytes }) => openai_error_response(
             StatusCode::CONFLICT,
             "conflict_error",
@@ -421,6 +581,9 @@ fn map_serve_error_anthropic(err: ServeError) -> Response {
         ServeError::Pool(PoolError::UnknownSession(sid)) => {
             anthropic_error_response(StatusCode::NOT_FOUND, "not_found_error", format!("unknown session `{sid}`"))
         }
+        ServeError::Pool(PoolError::UnsupportedOperation(msg)) => {
+            anthropic_error_response(StatusCode::NOT_IMPLEMENTED, "invalid_request_error", msg)
+        }
         ServeError::Pool(PoolError::OutOfCapacity { requested_bytes, available_bytes }) => anthropic_error_response(
             StatusCode::CONFLICT,
             "overloaded_error",
@@ -437,6 +600,123 @@ fn map_serve_error_anthropic(err: ServeError) -> Response {
         }
         other => anthropic_error_response(StatusCode::INTERNAL_SERVER_ERROR, "api_error", other.to_string()),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Request Validation Helpers
+// ---------------------------------------------------------------------------
+
+enum ToolChoiceDecision {
+    Auto,
+    None,
+}
+
+fn validate_openai_tool_choice(val: Option<&Value>) -> Result<ToolChoiceDecision, String> {
+    let Some(v) = val else {
+        return Ok(ToolChoiceDecision::Auto);
+    };
+    match v {
+        Value::Null => Ok(ToolChoiceDecision::Auto),
+        Value::String(s) if s == "auto" => Ok(ToolChoiceDecision::Auto),
+        Value::String(s) if s == "none" => Ok(ToolChoiceDecision::None),
+        Value::String(s) if s == "required" => {
+            Err("tool_choice=\"required\" is not supported without constrained decoding".to_string())
+        }
+        Value::Object(_) => {
+            Err("forced function selection in tool_choice is not supported without constrained decoding".to_string())
+        }
+        _ => Err(format!("unsupported tool_choice value: {v}")),
+    }
+}
+
+fn validate_anthropic_tool_choice(val: Option<&Value>) -> Result<ToolChoiceDecision, String> {
+    let Some(v) = val else {
+        return Ok(ToolChoiceDecision::Auto);
+    };
+    match v {
+        Value::Null => Ok(ToolChoiceDecision::Auto),
+        Value::Object(map) => match map.get("type").and_then(Value::as_str) {
+            Some("auto") | None => Ok(ToolChoiceDecision::Auto),
+            Some("none") => Ok(ToolChoiceDecision::None),
+            Some(other) => Err(format!("tool_choice.type=\"{other}\" is not supported without constrained decoding")),
+        },
+        _ => Err(format!("unsupported Anthropic tool_choice value: {v}")),
+    }
+}
+
+fn validate_response_format(val: Option<&Value>) -> Result<(), String> {
+    let Some(v) = val else {
+        return Ok(());
+    };
+    match v {
+        Value::Null => Ok(()),
+        Value::Object(map) => match map.get("type").and_then(Value::as_str) {
+            Some("text") | None => Ok(()),
+            Some(other) => {
+                Err(format!("response_format.type=\"{other}\" is not supported without constrained decoding"))
+            }
+        },
+        _ => Err(format!("unsupported response_format value: {v}")),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_validated_sampling(
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    top_k: Option<i32>,
+    min_p: Option<f32>,
+    seed: Option<i64>,
+    presence_penalty: Option<f32>,
+    frequency_penalty: Option<f32>,
+    repetition_penalty: Option<f32>,
+    min_tokens: Option<usize>,
+    ignore_eos: bool,
+    logprobs: bool,
+    top_logprobs: usize,
+) -> Result<SamplingRequest, String> {
+    let temperature = temperature.unwrap_or(0.0);
+    let top_p = top_p.unwrap_or(1.0);
+    let top_k = top_k.unwrap_or(0);
+    let min_p = min_p.unwrap_or(0.0);
+    let presence_penalty = presence_penalty.unwrap_or(0.0);
+    let frequency_penalty = frequency_penalty.unwrap_or(0.0);
+    let repetition_penalty = repetition_penalty.unwrap_or(1.0);
+    let min_tokens = min_tokens.unwrap_or(0);
+
+    if !temperature.is_finite() || temperature < 0.0 {
+        return Err("temperature must be a finite number >= 0.0".into());
+    }
+    if !top_p.is_finite() || !(0.0..=1.0).contains(&top_p) {
+        return Err("top_p must be a finite number in [0.0, 1.0]".into());
+    }
+    if !min_p.is_finite() || !(0.0..=1.0).contains(&min_p) {
+        return Err("min_p must be a finite number in [0.0, 1.0]".into());
+    }
+    if !presence_penalty.is_finite() {
+        return Err("presence_penalty must be finite".into());
+    }
+    if !frequency_penalty.is_finite() {
+        return Err("frequency_penalty must be finite".into());
+    }
+    if !repetition_penalty.is_finite() || repetition_penalty <= 0.0 {
+        return Err("repetition_penalty must be a finite number > 0.0".into());
+    }
+
+    Ok(SamplingRequest {
+        temperature,
+        top_p,
+        top_k,
+        min_p,
+        seed,
+        presence_penalty,
+        frequency_penalty,
+        repetition_penalty,
+        min_tokens,
+        ignore_eos,
+        logprobs,
+        top_logprobs,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -459,12 +739,19 @@ fn attach_cors_headers(headers: &mut HeaderMap) {
     headers.insert(ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, OPTIONS"));
     headers.insert(
         ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("Content-Type, Authorization, X-Session-Id, X-Priority, x-api-key, anthropic-version"),
+        HeaderValue::from_static(
+            "Content-Type, Authorization, X-Session-Id, X-Priority, x-api-key, anthropic-version, anthropic-beta",
+        ),
     );
 }
 
 async fn handle_not_found(method: Method, uri: axum::http::Uri) -> impl IntoResponse {
-    openai_error_response(StatusCode::NOT_FOUND, "not_found_error", format!("unknown route {method} {}", uri.path()))
+    let msg = format!("unknown route {method} {}", uri.path());
+    if uri.path().starts_with("/v1/messages") {
+        anthropic_error_response(StatusCode::NOT_FOUND, "not_found_error", msg)
+    } else {
+        openai_error_response(StatusCode::NOT_FOUND, "not_found_error", msg)
+    }
 }
 
 async fn handle_health(State(state): State<AppState>) -> impl IntoResponse {
@@ -485,6 +772,20 @@ async fn handle_models(State(state): State<AppState>) -> impl IntoResponse {
             "owned_by": "kern-edge",
         }]
     }))
+}
+
+async fn handle_model_by_id(State(state): State<AppState>, AxumPath(id): AxumPath<String>) -> Response {
+    if id == state.sched.model_name() {
+        Json(json!({
+            "id": state.sched.model_name(),
+            "object": "model",
+            "created": unix_timestamp_secs(),
+            "owned_by": "kern-edge",
+        }))
+        .into_response()
+    } else {
+        openai_error_response(StatusCode::NOT_FOUND, "not_found_error", format!("model `{id}` not found"))
+    }
 }
 
 async fn handle_pool_status(State(state): State<AppState>) -> Response {
@@ -562,35 +863,7 @@ fn resolve_priority(body_priority: Option<&str>, headers: &HeaderMap) -> Request
 struct PreparedPrompt {
     prompt: String,
     prompt_tokens: Option<Vec<u32>>,
-    history_tokens: Option<usize>,
     starts_in_think: bool,
-}
-
-fn prepare_prompt(
-    backend: &dyn ServeBackend,
-    system: Option<&crate::protocol::MessageContent>,
-    messages: &[crate::protocol::ChatMessage],
-    opts: &ChatRenderOptions,
-    extra_kwargs: &BTreeMap<String, Value>,
-) -> Result<PreparedPrompt, ServeError> {
-    let chat_cfg = backend.chat_config();
-    let (prompt, prompt_tokens, history_tokens) = if let Some(renderer) = backend.chat_renderer() {
-        let canonical = canonicalize_messages(system, messages);
-        if let Some(tok) = backend.edge_tokenizer() {
-            let (p, toks, hist) = renderer.render_full_with_history_split(&tok, &canonical, opts, extra_kwargs)?;
-            (p, Some(toks), hist)
-        } else {
-            let p = renderer.render_messages_with_kwargs(&canonical, opts, extra_kwargs)?;
-            (p, None, None)
-        }
-    } else {
-        (render_chat_prompt(system, messages), None, None)
-    };
-
-    let starts_in_think = ReasoningParserKind::from_config(&chat_cfg) == ReasoningParserKind::ThinkTags
-        && prompt_ends_with_open_think(&prompt);
-
-    Ok(PreparedPrompt { prompt, prompt_tokens, history_tokens, starts_in_think })
 }
 
 async fn handle_openai_chat(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
@@ -611,6 +884,72 @@ async fn handle_openai_chat(State(state): State<AppState>, headers: HeaderMap, b
             "messages must be a non-empty array",
         );
     }
+    if let Some(n) = parsed.n {
+        if n != 1 {
+            return openai_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                format!("n={n} is not supported (only n=1 is supported)"),
+            );
+        }
+    }
+    if let Err(msg) = validate_response_format(parsed.response_format.as_ref()) {
+        return openai_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", msg);
+    }
+    let tool_choice = match validate_openai_tool_choice(parsed.tool_choice.as_ref()) {
+        Ok(tc) => tc,
+        Err(msg) => return openai_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", msg),
+    };
+    let suppress_tool_parsing = matches!(tool_choice, ToolChoiceDecision::None);
+
+    let requested_max_tokens = parsed.max_completion_tokens.or(parsed.max_tokens);
+    if requested_max_tokens == Some(0) {
+        return openai_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", "max_tokens must be >= 1");
+    }
+
+    if let Some(top_lp) = parsed.top_logprobs {
+        if top_lp > 20 {
+            return openai_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "top_logprobs must be <= 20",
+            );
+        }
+        if parsed.logprobs == Some(false) {
+            return openai_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "top_logprobs requires logprobs=true",
+            );
+        }
+    }
+    let want_logprobs = parsed.logprobs.unwrap_or(false) || parsed.top_logprobs.is_some();
+    if want_logprobs && !state.frontend.supports_logprobs {
+        return openai_error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "logprobs requested but active backend does not expose logits output",
+        );
+    }
+    let top_logprobs = parsed.top_logprobs.unwrap_or(0);
+
+    let sampling = match build_validated_sampling(
+        parsed.temperature,
+        parsed.top_p,
+        parsed.top_k,
+        parsed.min_p,
+        parsed.seed,
+        parsed.presence_penalty,
+        parsed.frequency_penalty,
+        parsed.repetition_penalty,
+        parsed.min_tokens,
+        parsed.ignore_eos,
+        want_logprobs,
+        top_logprobs,
+    ) {
+        Ok(s) => s,
+        Err(msg) => return openai_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", msg),
+    };
 
     let session_id = resolve_session_id(parsed.session_id, &headers);
     let priority = resolve_priority(parsed.priority.as_deref(), &headers);
@@ -628,12 +967,19 @@ async fn handle_openai_chat(State(state): State<AppState>, headers: HeaderMap, b
         extra_kwargs.insert("reasoning_effort".to_string(), Value::String(effort));
     }
 
-    let render_opts =
-        ChatRenderOptions { add_generation_prompt: true, enable_thinking: parsed.enable_thinking, tools: parsed.tools };
-    let backend_for_prep = Arc::clone(&state.backend);
+    let effective_tools = if suppress_tool_parsing { Vec::new() } else { parsed.tools };
+    let tool_schemas = extract_tool_param_schemas(&effective_tools);
+    let render_opts = ChatRenderOptions {
+        add_generation_prompt: true,
+        enable_thinking: parsed.enable_thinking,
+        tools: effective_tools,
+    };
+
+    let frontend_for_prep = state.frontend.clone();
+    let sid_for_prep = session_id.clone();
     let messages_for_prep = parsed.messages;
     let prepared = match tokio::task::spawn_blocking(move || {
-        prepare_prompt(backend_for_prep.as_ref(), None, &messages_for_prep, &render_opts, &extra_kwargs)
+        frontend_for_prep.prepare_chat_prompt(&sid_for_prep, None, &messages_for_prep, &render_opts, &extra_kwargs)
     })
     .await
     {
@@ -650,18 +996,14 @@ async fn handle_openai_chat(State(state): State<AppState>, headers: HeaderMap, b
         }
     };
 
-    let chat_cfg = state.backend.chat_config();
-    let max_tokens = parsed.max_completion_tokens.unwrap_or(parsed.max_tokens).clamp(1, MAX_TOKENS_LIMIT);
+    let mut effective_chat_cfg = state.frontend.chat_config.clone();
+    if suppress_tool_parsing {
+        effective_chat_cfg.tool_parser = Some(ToolParser::None);
+    }
     let stop_sequences = parsed.stop.map_or_else(Vec::new, crate::protocol::StopCondition::into_vec);
-    let sampling = SamplingRequest {
-        temperature: parsed.temperature.unwrap_or(0.0),
-        top_p: parsed.top_p.unwrap_or(1.0),
-        top_k: parsed.top_k.unwrap_or(0),
-        min_p: parsed.min_p.unwrap_or(0.0),
-        seed: parsed.seed,
-    };
 
     let cancel = Arc::new(AtomicBool::new(false));
+    let backpressure_timed_out = Arc::new(AtomicBool::new(false));
     let mut cancel_guard = CancelGuard::new(Arc::clone(&cancel));
     let (tx, mut rx) = tokio_mpsc::channel(STREAM_CHANNEL_CAPACITY);
 
@@ -669,17 +1011,21 @@ async fn handle_openai_chat(State(state): State<AppState>, headers: HeaderMap, b
         session_id: session_id.clone(),
         prompt: prepared.prompt,
         prompt_tokens: prepared.prompt_tokens,
-        history_tokens: prepared.history_tokens,
-        max_tokens,
+        max_tokens: requested_max_tokens,
         sampling,
         starts_in_think: prepared.starts_in_think,
         stop_sequences,
         priority,
         speculative_draft_tokens: parsed
             .speculative_draft_tokens
-            .unwrap_or_else(|| state.backend.default_speculative_draft_tokens())
+            .unwrap_or(state.frontend.default_speculative_draft_tokens)
             .max(1),
+        tool_schemas: tool_schemas.clone(),
+        suppress_tool_parsing,
+        tool_call_id_prefix: Some(req_id.clone()),
+        parse_output_on_finish: !parsed.stream,
         cancel: Arc::clone(&cancel),
+        backpressure_timed_out: Arc::clone(&backpressure_timed_out),
         stream_tx: tx,
     };
 
@@ -692,13 +1038,15 @@ async fn handle_openai_chat(State(state): State<AppState>, headers: HeaderMap, b
         let include_usage = parsed.stream_options.as_ref().and_then(|opts| opts.include_usage).unwrap_or(false);
         let stream = OpenAiSseStream::new(
             ReceiverStream::new(rx),
-            chat_cfg,
+            effective_chat_cfg,
             prepared.starts_in_think,
+            tool_schemas,
             req_id,
             created,
             model,
             session_id,
             include_usage,
+            backpressure_timed_out,
         );
         return Sse::new(CancelOnDropStream::new(stream, cancel))
             .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keepalive"))
@@ -706,11 +1054,13 @@ async fn handle_openai_chat(State(state): State<AppState>, headers: HeaderMap, b
     }
 
     let mut full_text = String::new();
+    let mut collected_logprobs: Vec<TokenLogprob> = Vec::new();
     let mut prompt_tokens = 0usize;
     let mut cached_tokens = 0usize;
     let mut completion_tokens = 0usize;
     let mut finish_reason = FinishReason::Stop;
     let mut matched_stop: Option<String> = None;
+    let mut pre_parsed: Option<ParsedAssistantOutput> = None;
     let mut saw_done = false;
 
     while let Some(ev) = rx.recv().await {
@@ -719,11 +1069,278 @@ async fn handle_openai_chat(State(state): State<AppState>, headers: HeaderMap, b
                 prompt_tokens = pt;
                 cached_tokens = ct;
             }
-            StreamEvent::Token { text, .. } => full_text.push_str(&text),
-            StreamEvent::Done { finish_reason: fr, stop_sequence, prompt_tokens: pt, completion_tokens: ct } => {
+            StreamEvent::Token { text, logprob, .. } => {
+                full_text.push_str(&text);
+                if want_logprobs {
+                    if let Some(lp) = logprob {
+                        collected_logprobs.push(lp);
+                    }
+                }
+            }
+            StreamEvent::Done {
+                finish_reason: fr,
+                stop_sequence,
+                prompt_tokens: pt,
+                completion_tokens: ct,
+                parsed: p,
+            } => {
                 finish_reason = fr;
                 matched_stop = stop_sequence;
                 prompt_tokens = pt;
+                completion_tokens = ct;
+                pre_parsed = p;
+                saw_done = true;
+                break;
+            }
+            StreamEvent::Error(msg) => {
+                return openai_error_response(StatusCode::INTERNAL_SERVER_ERROR, "server_error", msg);
+            }
+        }
+    }
+
+    if !saw_done {
+        let msg = if backpressure_timed_out.load(Ordering::Acquire) {
+            "stream backpressure timeout"
+        } else {
+            "generation interrupted before completion"
+        };
+        return openai_error_response(StatusCode::SERVICE_UNAVAILABLE, "server_error", msg);
+    }
+
+    // Single-pass parse: reuse the actor's already-parsed output when present.
+    let parsed_out = pre_parsed.unwrap_or_else(|| {
+        parse_assistant_output_with_schemas(
+            &effective_chat_cfg,
+            &full_text,
+            prepared.starts_in_think,
+            &tool_schemas,
+            Some(&req_id),
+        )
+    });
+    if !suppress_tool_parsing {
+        let tool_parser_active = effective_chat_cfg.tool_parser.unwrap_or(ToolParser::None) != ToolParser::None;
+        if tool_parser_active {
+            if finish_reason == FinishReason::Stop && matched_stop.is_none() && !parsed_out.tool_calls.is_empty() {
+                finish_reason = FinishReason::ToolCalls;
+            } else if finish_reason == FinishReason::ToolCalls && parsed_out.tool_calls.is_empty() {
+                finish_reason = FinishReason::Stop;
+            }
+        }
+    }
+
+    let lp_slice = want_logprobs.then_some(collected_logprobs.as_slice());
+    let payload = format_openai_parsed_json_response_with_logprobs(
+        &req_id,
+        created,
+        &model,
+        &session_id,
+        &parsed_out,
+        finish_reason,
+        prompt_tokens,
+        completion_tokens,
+        cached_tokens,
+        lp_slice,
+    );
+    Json(payload).into_response()
+}
+
+async fn handle_openai_completions(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    let parsed: OpenAiCompletionRequest = match serde_json::from_slice(&body) {
+        Ok(p) => p,
+        Err(e) => {
+            return openai_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                format!("invalid OpenAI completions request: {e}"),
+            );
+        }
+    };
+    if let Some(n) = parsed.n {
+        if n != 1 {
+            return openai_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                format!("n={n} is not supported (only n=1 is supported)"),
+            );
+        }
+    }
+    if parsed.max_tokens == Some(0) {
+        return openai_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", "max_tokens must be >= 1");
+    }
+
+    let want_logprobs = parsed.logprobs.is_some();
+    if want_logprobs && !state.frontend.supports_logprobs {
+        return openai_error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "logprobs requested but active backend does not expose logits output",
+        );
+    }
+    let top_logprobs = parsed.logprobs.unwrap_or(0).min(20);
+
+    let sampling = match build_validated_sampling(
+        parsed.temperature,
+        parsed.top_p,
+        parsed.top_k,
+        parsed.min_p,
+        parsed.seed,
+        parsed.presence_penalty,
+        parsed.frequency_penalty,
+        parsed.repetition_penalty,
+        parsed.min_tokens,
+        parsed.ignore_eos,
+        want_logprobs,
+        top_logprobs,
+    ) {
+        Ok(s) => s,
+        Err(msg) => return openai_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", msg),
+    };
+
+    let (prompt_str, explicit_tokens): (String, Option<Vec<u32>>) = match parsed.prompt {
+        CompletionPrompt::Single(s) => (s, None),
+        CompletionPrompt::Multiple(mut v) => {
+            if v.len() != 1 {
+                return openai_error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "prompt array must contain exactly 1 prompt",
+                );
+            }
+            (v.remove(0), None)
+        }
+        CompletionPrompt::Tokens(toks) => {
+            if toks.is_empty() {
+                return openai_error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "prompt token array must be non-empty",
+                );
+            }
+            (String::new(), Some(toks))
+        }
+        CompletionPrompt::TokenBatches(mut batches) => {
+            if batches.len() != 1 || batches[0].is_empty() {
+                return openai_error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "prompt token batch array must contain exactly 1 non-empty sequence",
+                );
+            }
+            (String::new(), Some(batches.remove(0)))
+        }
+    };
+
+    let session_id = resolve_session_id(parsed.session_id, &headers);
+    let priority = resolve_priority(parsed.priority.as_deref(), &headers);
+    let model = parsed.model.unwrap_or_else(|| state.sched.model_name().to_string());
+    let req_id = next_req_id("cmpl");
+    let created = unix_timestamp_secs();
+
+    let prompt_tokens = if let Some(toks) = explicit_tokens {
+        Some(toks)
+    } else if state.frontend.edge_tokenizer.is_some() {
+        let frontend_for_tok = state.frontend.clone();
+        let sid_for_tok = session_id.clone();
+        let prompt_for_tok = prompt_str.clone();
+        match tokio::task::spawn_blocking(move || {
+            frontend_for_tok.tokenize_with_delta_cache(&sid_for_tok, &prompt_for_tok)
+        })
+        .await
+        {
+            Ok(Ok(t)) => t,
+            Ok(Err(e)) => {
+                return openai_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", e.to_string());
+            }
+            Err(e) => {
+                return openai_error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    format!("prompt tokenization task failed: {e}"),
+                );
+            }
+        }
+    } else {
+        None
+    };
+
+    let stop_sequences = parsed.stop.map_or_else(Vec::new, crate::protocol::StopCondition::into_vec);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let backpressure_timed_out = Arc::new(AtomicBool::new(false));
+    let mut cancel_guard = CancelGuard::new(Arc::clone(&cancel));
+    let (tx, mut rx) = tokio_mpsc::channel(STREAM_CHANNEL_CAPACITY);
+
+    let cmd = GenerateCommand {
+        session_id: session_id.clone(),
+        prompt: prompt_str.clone(),
+        prompt_tokens,
+        max_tokens: parsed.max_tokens,
+        sampling,
+        starts_in_think: false,
+        stop_sequences,
+        priority,
+        speculative_draft_tokens: parsed
+            .speculative_draft_tokens
+            .unwrap_or(state.frontend.default_speculative_draft_tokens)
+            .max(1),
+        tool_schemas: ToolParamSchemas::new(),
+        suppress_tool_parsing: true,
+        tool_call_id_prefix: None,
+        parse_output_on_finish: false,
+        cancel: Arc::clone(&cancel),
+        backpressure_timed_out: Arc::clone(&backpressure_timed_out),
+        stream_tx: tx,
+    };
+
+    if let Err(e) = state.sched.submit_generate_async(cmd).await {
+        return map_serve_error_openai(e);
+    }
+
+    if parsed.stream {
+        cancel_guard.disarm();
+        let include_usage = parsed.stream_options.as_ref().and_then(|opts| opts.include_usage).unwrap_or(false);
+        let echo_prefix = parsed.echo.then_some(prompt_str);
+        let stream = OpenAiCompletionsSseStream::new(
+            ReceiverStream::new(rx),
+            req_id,
+            created,
+            model,
+            session_id,
+            echo_prefix,
+            include_usage,
+            want_logprobs,
+            backpressure_timed_out,
+        );
+        return Sse::new(CancelOnDropStream::new(stream, cancel))
+            .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keepalive"))
+            .into_response();
+    }
+
+    let mut full_text = if parsed.echo { prompt_str.clone() } else { String::new() };
+    let base_offset = if parsed.echo { prompt_str.len() } else { 0 };
+    let mut collected_logprobs: Vec<TokenLogprob> = Vec::new();
+    let mut prompt_tokens_count = 0usize;
+    let mut cached_tokens = 0usize;
+    let mut completion_tokens = 0usize;
+    let mut finish_reason = FinishReason::Stop;
+    let mut saw_done = false;
+
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            StreamEvent::Started { prompt_tokens: pt, cached_tokens: ct } => {
+                prompt_tokens_count = pt;
+                cached_tokens = ct;
+            }
+            StreamEvent::Token { text, logprob, .. } => {
+                full_text.push_str(&text);
+                if want_logprobs {
+                    if let Some(lp) = logprob {
+                        collected_logprobs.push(lp);
+                    }
+                }
+            }
+            StreamEvent::Done { finish_reason: fr, prompt_tokens: pt, completion_tokens: ct, .. } => {
+                finish_reason = fr;
+                prompt_tokens_count = pt;
                 completion_tokens = ct;
                 saw_done = true;
                 break;
@@ -735,30 +1352,93 @@ async fn handle_openai_chat(State(state): State<AppState>, headers: HeaderMap, b
     }
 
     if !saw_done {
-        return openai_error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "server_error",
-            "generation interrupted before completion",
-        );
+        let msg = if backpressure_timed_out.load(Ordering::Acquire) {
+            "stream backpressure timeout"
+        } else {
+            "generation interrupted before completion"
+        };
+        return openai_error_response(StatusCode::SERVICE_UNAVAILABLE, "server_error", msg);
     }
 
-    let parsed_out = parse_assistant_output_with_options(&chat_cfg, &full_text, prepared.starts_in_think);
-    if finish_reason == FinishReason::Stop && matched_stop.is_none() && !parsed_out.tool_calls.is_empty() {
-        finish_reason = FinishReason::ToolCalls;
-    }
-
-    let payload = format_openai_parsed_json_response(
+    let lp_slice = want_logprobs.then_some(collected_logprobs.as_slice());
+    let payload = format_openai_completion_json_response(
         &req_id,
         created,
         &model,
         &session_id,
-        &parsed_out,
+        &full_text,
         finish_reason,
-        prompt_tokens,
+        prompt_tokens_count,
         completion_tokens,
         cached_tokens,
+        lp_slice,
+        base_offset,
     );
     Json(payload).into_response()
+}
+
+async fn handle_anthropic_count_tokens(State(state): State<AppState>, body: Bytes) -> Response {
+    let parsed: AnthropicCountTokensRequest = match serde_json::from_slice(&body) {
+        Ok(p) => p,
+        Err(e) => {
+            return anthropic_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                format!("invalid Anthropic count_tokens request: {e}"),
+            );
+        }
+    };
+    if parsed.messages.is_empty() {
+        return anthropic_error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "messages must be a non-empty array",
+        );
+    }
+    let tool_choice = match validate_anthropic_tool_choice(parsed.tool_choice.as_ref()) {
+        Ok(tc) => tc,
+        Err(msg) => return anthropic_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", msg),
+    };
+    let suppress_tools = matches!(tool_choice, ToolChoiceDecision::None);
+    let enable_thinking = extract_anthropic_enable_thinking(parsed.thinking.as_ref());
+    let tools = if suppress_tools { Vec::new() } else { canonicalize_anthropic_tools(&parsed.tools) };
+    let render_opts = ChatRenderOptions { add_generation_prompt: true, enable_thinking, tools };
+
+    let frontend_for_prep = state.frontend.clone();
+    let system_for_prep = parsed.system;
+    let messages_for_prep = parsed.messages;
+    let prepared = match tokio::task::spawn_blocking(move || {
+        frontend_for_prep.prepare_chat_prompt(
+            "__count_tokens__",
+            system_for_prep.as_ref(),
+            &messages_for_prep,
+            &render_opts,
+            &BTreeMap::new(),
+        )
+    })
+    .await
+    {
+        Ok(Ok(p)) => p,
+        Ok(Err(e)) => {
+            return anthropic_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", e.to_string());
+        }
+        Err(e) => {
+            return anthropic_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "api_error",
+                format!("token counting task failed: {e}"),
+            );
+        }
+    };
+
+    let count = match prepared.prompt_tokens {
+        Some(toks) => toks.len(),
+        None => match state.sched.count_tokens_async(prepared.prompt).await {
+            Ok(n) => n,
+            Err(e) => return map_serve_error_anthropic(e),
+        },
+    };
+    Json(json!({ "input_tokens": count })).into_response()
 }
 
 async fn handle_anthropic_messages(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
@@ -779,6 +1459,37 @@ async fn handle_anthropic_messages(State(state): State<AppState>, headers: Heade
             "messages must be a non-empty array",
         );
     }
+    // Per Anthropic Messages API spec, `max_tokens` is required and must be >= 1.
+    let Some(max_tokens) = parsed.max_tokens.filter(|&m| m >= 1) else {
+        return anthropic_error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "max_tokens is required and must be >= 1",
+        );
+    };
+    let tool_choice = match validate_anthropic_tool_choice(parsed.tool_choice.as_ref()) {
+        Ok(tc) => tc,
+        Err(msg) => return anthropic_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", msg),
+    };
+    let suppress_tool_parsing = matches!(tool_choice, ToolChoiceDecision::None);
+
+    let sampling = match build_validated_sampling(
+        parsed.temperature,
+        parsed.top_p,
+        parsed.top_k,
+        parsed.min_p,
+        parsed.seed,
+        parsed.presence_penalty,
+        parsed.frequency_penalty,
+        parsed.repetition_penalty,
+        parsed.min_tokens,
+        parsed.ignore_eos,
+        false,
+        0,
+    ) {
+        Ok(s) => s,
+        Err(msg) => return anthropic_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", msg),
+    };
 
     let session_id = resolve_session_id(parsed.session_id, &headers);
     let priority = resolve_priority(parsed.priority.as_deref(), &headers);
@@ -786,15 +1497,17 @@ async fn handle_anthropic_messages(State(state): State<AppState>, headers: Heade
     let req_id = next_req_id("msg");
 
     let enable_thinking = extract_anthropic_enable_thinking(parsed.thinking.as_ref());
-    let tools = canonicalize_anthropic_tools(&parsed.tools);
+    let tools = if suppress_tool_parsing { Vec::new() } else { canonicalize_anthropic_tools(&parsed.tools) };
+    let tool_schemas = extract_tool_param_schemas(&tools);
     let render_opts = ChatRenderOptions { add_generation_prompt: true, enable_thinking, tools };
 
-    let backend_for_prep = Arc::clone(&state.backend);
+    let frontend_for_prep = state.frontend.clone();
+    let sid_for_prep = session_id.clone();
     let system_for_prep = parsed.system;
     let messages_for_prep = parsed.messages;
     let prepared = match tokio::task::spawn_blocking(move || {
-        prepare_prompt(
-            backend_for_prep.as_ref(),
+        frontend_for_prep.prepare_chat_prompt(
+            &sid_for_prep,
             system_for_prep.as_ref(),
             &messages_for_prep,
             &render_opts,
@@ -816,17 +1529,13 @@ async fn handle_anthropic_messages(State(state): State<AppState>, headers: Heade
         }
     };
 
-    let chat_cfg = state.backend.chat_config();
-    let max_tokens = parsed.max_tokens.clamp(1, MAX_TOKENS_LIMIT);
-    let sampling = SamplingRequest {
-        temperature: parsed.temperature.unwrap_or(0.0),
-        top_p: parsed.top_p.unwrap_or(1.0),
-        top_k: parsed.top_k.unwrap_or(0),
-        min_p: parsed.min_p.unwrap_or(0.0),
-        seed: parsed.seed,
-    };
+    let mut effective_chat_cfg = state.frontend.chat_config.clone();
+    if suppress_tool_parsing {
+        effective_chat_cfg.tool_parser = Some(ToolParser::None);
+    }
 
     let cancel = Arc::new(AtomicBool::new(false));
+    let backpressure_timed_out = Arc::new(AtomicBool::new(false));
     let mut cancel_guard = CancelGuard::new(Arc::clone(&cancel));
     let (tx, mut rx) = tokio_mpsc::channel(STREAM_CHANNEL_CAPACITY);
 
@@ -834,17 +1543,21 @@ async fn handle_anthropic_messages(State(state): State<AppState>, headers: Heade
         session_id: session_id.clone(),
         prompt: prepared.prompt,
         prompt_tokens: prepared.prompt_tokens,
-        history_tokens: prepared.history_tokens,
-        max_tokens,
+        max_tokens: Some(max_tokens),
         sampling,
         starts_in_think: prepared.starts_in_think,
         stop_sequences: parsed.stop_sequences,
         priority,
         speculative_draft_tokens: parsed
             .speculative_draft_tokens
-            .unwrap_or_else(|| state.backend.default_speculative_draft_tokens())
+            .unwrap_or(state.frontend.default_speculative_draft_tokens)
             .max(1),
+        tool_schemas: tool_schemas.clone(),
+        suppress_tool_parsing,
+        tool_call_id_prefix: Some(req_id.clone()),
+        parse_output_on_finish: !parsed.stream,
         cancel: Arc::clone(&cancel),
+        backpressure_timed_out: Arc::clone(&backpressure_timed_out),
         stream_tx: tx,
     };
 
@@ -854,8 +1567,15 @@ async fn handle_anthropic_messages(State(state): State<AppState>, headers: Heade
 
     if parsed.stream {
         cancel_guard.disarm();
-        let stream =
-            AnthropicSseStream::new(ReceiverStream::new(rx), chat_cfg, prepared.starts_in_think, req_id, model);
+        let stream = AnthropicSseStream::new(
+            ReceiverStream::new(rx),
+            effective_chat_cfg,
+            prepared.starts_in_think,
+            tool_schemas,
+            req_id,
+            model,
+            backpressure_timed_out,
+        );
         return Sse::new(CancelOnDropStream::new(stream, cancel))
             .keep_alive(
                 KeepAlive::new()
@@ -871,6 +1591,7 @@ async fn handle_anthropic_messages(State(state): State<AppState>, headers: Heade
     let mut completion_tokens = 0usize;
     let mut finish_reason = FinishReason::Stop;
     let mut stop_sequence: Option<String> = None;
+    let mut pre_parsed: Option<ParsedAssistantOutput> = None;
     let mut saw_done = false;
 
     while let Some(ev) = rx.recv().await {
@@ -880,11 +1601,18 @@ async fn handle_anthropic_messages(State(state): State<AppState>, headers: Heade
                 cached_tokens = ct;
             }
             StreamEvent::Token { text, .. } => full_text.push_str(&text),
-            StreamEvent::Done { finish_reason: fr, stop_sequence: ss, prompt_tokens: pt, completion_tokens: ct } => {
+            StreamEvent::Done {
+                finish_reason: fr,
+                stop_sequence: ss,
+                prompt_tokens: pt,
+                completion_tokens: ct,
+                parsed: p,
+            } => {
                 finish_reason = fr;
                 stop_sequence = ss;
                 prompt_tokens = pt;
                 completion_tokens = ct;
+                pre_parsed = p;
                 saw_done = true;
                 break;
             }
@@ -895,16 +1623,33 @@ async fn handle_anthropic_messages(State(state): State<AppState>, headers: Heade
     }
 
     if !saw_done {
-        return anthropic_error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "api_error",
-            "generation interrupted before completion",
-        );
+        let msg = if backpressure_timed_out.load(Ordering::Acquire) {
+            "stream backpressure timeout"
+        } else {
+            "generation interrupted before completion"
+        };
+        // Anthropic 503 uses `"overloaded_error"`.
+        return anthropic_error_response(StatusCode::SERVICE_UNAVAILABLE, "overloaded_error", msg);
     }
 
-    let parsed_out = parse_assistant_output_with_options(&chat_cfg, &full_text, prepared.starts_in_think);
-    if finish_reason == FinishReason::Stop && stop_sequence.is_none() && !parsed_out.tool_calls.is_empty() {
-        finish_reason = FinishReason::ToolCalls;
+    let parsed_out = pre_parsed.unwrap_or_else(|| {
+        parse_assistant_output_with_schemas(
+            &effective_chat_cfg,
+            &full_text,
+            prepared.starts_in_think,
+            &tool_schemas,
+            Some(&req_id),
+        )
+    });
+    if !suppress_tool_parsing {
+        let tool_parser_active = effective_chat_cfg.tool_parser.unwrap_or(ToolParser::None) != ToolParser::None;
+        if tool_parser_active {
+            if finish_reason == FinishReason::Stop && stop_sequence.is_none() && !parsed_out.tool_calls.is_empty() {
+                finish_reason = FinishReason::ToolCalls;
+            } else if finish_reason == FinishReason::ToolCalls && parsed_out.tool_calls.is_empty() {
+                finish_reason = FinishReason::Stop;
+            }
+        }
     }
 
     let payload = format_anthropic_parsed_json_response(
@@ -922,13 +1667,14 @@ async fn handle_anthropic_messages(State(state): State<AppState>, headers: Heade
 }
 
 // ---------------------------------------------------------------------------
-// Real-Time Incremental SSE Stream Adapters (OpenAI & Anthropic)
+// Real-Time Incremental SSE Stream Adapters (OpenAI Chat, OpenAI Completions, Anthropic)
 // ---------------------------------------------------------------------------
 
 struct OpenAiSseStream {
     inner: ReceiverStream<StreamEvent>,
     pending: VecDeque<Event>,
     parser: StreamOutputParser,
+    tool_parser_active: bool,
     req_id: String,
     created: u64,
     model: String,
@@ -936,7 +1682,7 @@ struct OpenAiSseStream {
     cached_tokens: usize,
     include_usage: bool,
     include_role: bool,
-    tool_index: usize,
+    backpressure_timed_out: Arc<AtomicBool>,
     finished: bool,
 }
 
@@ -946,16 +1692,21 @@ impl OpenAiSseStream {
         inner: ReceiverStream<StreamEvent>,
         chat_cfg: ChatConfig,
         starts_in_think: bool,
+        tool_schemas: ToolParamSchemas,
         req_id: String,
         created: u64,
         model: String,
         session_id: String,
         include_usage: bool,
+        backpressure_timed_out: Arc<AtomicBool>,
     ) -> Self {
+        let tool_parser_active = chat_cfg.tool_parser.unwrap_or(ToolParser::None) != ToolParser::None;
+        let parser = StreamOutputParser::with_options(&chat_cfg, starts_in_think, tool_schemas, Some(req_id.clone()));
         Self {
             inner,
             pending: VecDeque::new(),
-            parser: StreamOutputParser::with_starts_in_think(&chat_cfg, starts_in_think),
+            parser,
+            tool_parser_active,
             req_id,
             created,
             model,
@@ -963,35 +1714,76 @@ impl OpenAiSseStream {
             cached_tokens: 0,
             include_usage,
             include_role: true,
-            tool_index: 0,
+            backpressure_timed_out,
             finished: false,
         }
     }
 
-    fn enqueue_deltas(&mut self, deltas: Vec<StreamDelta>) {
+    fn enqueue_deltas(&mut self, deltas: Vec<StreamDelta>, mut logprob: Option<TokenLogprob>) {
         for delta in deltas {
-            let payload = match delta {
+            match delta {
                 StreamDelta::Reasoning(r) => {
-                    format_openai_sse_reasoning_payload(&self.req_id, self.created, &self.model, &r, self.include_role)
+                    let payload = format_openai_sse_reasoning_payload(
+                        &self.req_id,
+                        self.created,
+                        &self.model,
+                        &r,
+                        self.include_role,
+                    );
+                    self.include_role = false;
+                    self.pending.push_back(Event::default().data(payload.to_string()));
                 }
                 StreamDelta::Content(c) => {
-                    format_openai_sse_delta_payload(&self.req_id, self.created, &self.model, &c, self.include_role)
+                    let lp = logprob.take();
+                    let payload = format_openai_sse_delta_payload_with_logprob(
+                        &self.req_id,
+                        self.created,
+                        &self.model,
+                        &c,
+                        self.include_role,
+                        lp.as_ref(),
+                    );
+                    self.include_role = false;
+                    self.pending.push_back(Event::default().data(payload.to_string()));
                 }
                 StreamDelta::ToolCall(tc) => {
-                    let idx = self.tool_index;
-                    self.tool_index += 1;
-                    format_openai_sse_tool_call_payload(
+                    let idx = self.parser.tool_call_count().saturating_sub(1);
+                    let payload = format_openai_sse_tool_call_payload(
                         &self.req_id,
                         self.created,
                         &self.model,
                         idx,
                         &tc,
                         self.include_role,
-                    )
+                    );
+                    self.include_role = false;
+                    self.pending.push_back(Event::default().data(payload.to_string()));
                 }
-            };
-            self.include_role = false;
-            self.pending.push_back(Event::default().data(payload.to_string()));
+                StreamDelta::ToolCallStart { index, id, name } => {
+                    let payload = format_openai_sse_tool_call_start_payload(
+                        &self.req_id,
+                        self.created,
+                        &self.model,
+                        index,
+                        &id,
+                        &name,
+                        self.include_role,
+                    );
+                    self.include_role = false;
+                    self.pending.push_back(Event::default().data(payload.to_string()));
+                }
+                StreamDelta::ToolCallArgumentsDelta { index, delta: args_delta } => {
+                    let payload = format_openai_sse_tool_call_args_delta_payload(
+                        &self.req_id,
+                        self.created,
+                        &self.model,
+                        index,
+                        &args_delta,
+                    );
+                    self.pending.push_back(Event::default().data(payload.to_string()));
+                }
+                StreamDelta::ToolCallEnd { .. } => {}
+            }
         }
     }
 }
@@ -1010,6 +1802,14 @@ impl Stream for OpenAiSseStream {
             match Pin::new(&mut self.inner).poll_next(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(None) => {
+                    if self.backpressure_timed_out.load(Ordering::Acquire) {
+                        let err_payload =
+                            json!({ "error": { "message": "stream backpressure timeout", "type": "server_error" } });
+                        self.pending.push_back(Event::default().data(err_payload.to_string()));
+                        self.pending.push_back(Event::default().data("[DONE]"));
+                        self.finished = true;
+                        continue;
+                    }
                     self.finished = true;
                     return Poll::Ready(None);
                 }
@@ -1017,23 +1817,49 @@ impl Stream for OpenAiSseStream {
                     self.cached_tokens = cached_tokens;
                     continue;
                 }
-                Poll::Ready(Some(StreamEvent::Token { text, .. })) => {
+                Poll::Ready(Some(StreamEvent::Token { text, logprob, .. })) => {
                     let deltas = self.parser.push(&text);
-                    self.enqueue_deltas(deltas);
+                    if deltas.is_empty() && logprob.is_some() && text.is_empty() {
+                        let payload = format_openai_sse_delta_payload_with_logprob(
+                            &self.req_id,
+                            self.created,
+                            &self.model,
+                            "",
+                            self.include_role,
+                            logprob.as_ref(),
+                        );
+                        self.include_role = false;
+                        self.pending.push_back(Event::default().data(payload.to_string()));
+                    } else {
+                        self.enqueue_deltas(deltas, logprob);
+                    }
                 }
                 Poll::Ready(Some(StreamEvent::Done {
                     finish_reason,
                     stop_sequence,
                     prompt_tokens,
                     completion_tokens,
+                    ..
                 })) => {
                     let tail = self.parser.finish();
-                    self.enqueue_deltas(tail);
-                    let eff_reason = if finish_reason == FinishReason::Stop
-                        && stop_sequence.is_none()
-                        && self.parser.has_tool_calls()
-                    {
-                        FinishReason::ToolCalls
+                    self.enqueue_deltas(tail, None);
+                    // Always emit `"role": "assistant"` even on 0-token EOS responses.
+                    if self.include_role {
+                        let role_payload = format_openai_sse_role_payload(&self.req_id, self.created, &self.model);
+                        self.include_role = false;
+                        self.pending.push_back(Event::default().data(role_payload.to_string()));
+                    }
+                    let eff_reason = if self.tool_parser_active {
+                        if finish_reason == FinishReason::Stop
+                            && stop_sequence.is_none()
+                            && self.parser.has_tool_calls()
+                        {
+                            FinishReason::ToolCalls
+                        } else if finish_reason == FinishReason::ToolCalls && !self.parser.has_tool_calls() {
+                            FinishReason::Stop
+                        } else {
+                            finish_reason
+                        }
                     } else {
                         finish_reason
                     };
@@ -1071,22 +1897,172 @@ impl Stream for OpenAiSseStream {
     }
 }
 
+struct OpenAiCompletionsSseStream {
+    inner: ReceiverStream<StreamEvent>,
+    pending: VecDeque<Event>,
+    req_id: String,
+    created: u64,
+    model: String,
+    session_id: String,
+    echo_prefix: Option<String>,
+    text_offset: usize,
+    cached_tokens: usize,
+    include_usage: bool,
+    want_logprobs: bool,
+    backpressure_timed_out: Arc<AtomicBool>,
+    finished: bool,
+}
+
+impl OpenAiCompletionsSseStream {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        inner: ReceiverStream<StreamEvent>,
+        req_id: String,
+        created: u64,
+        model: String,
+        session_id: String,
+        echo_prefix: Option<String>,
+        include_usage: bool,
+        want_logprobs: bool,
+        backpressure_timed_out: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            inner,
+            pending: VecDeque::new(),
+            req_id,
+            created,
+            model,
+            session_id,
+            echo_prefix,
+            text_offset: 0,
+            cached_tokens: 0,
+            include_usage,
+            want_logprobs,
+            backpressure_timed_out,
+            finished: false,
+        }
+    }
+
+    fn flush_echo_if_needed(&mut self) {
+        if let Some(prefix) = self.echo_prefix.take() {
+            if !prefix.is_empty() {
+                let chunk = format_openai_completion_sse_chunk(
+                    &self.req_id,
+                    self.created,
+                    &self.model,
+                    &prefix,
+                    None,
+                    None,
+                    self.text_offset,
+                );
+                self.text_offset += prefix.len();
+                self.pending.push_back(Event::default().data(chunk.to_string()));
+            }
+        }
+    }
+}
+
+impl Stream for OpenAiCompletionsSseStream {
+    type Item = Result<Event, Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        loop {
+            if let Some(ev) = self.pending.pop_front() {
+                return Poll::Ready(Some(Ok(ev)));
+            }
+            if self.finished {
+                return Poll::Ready(None);
+            }
+            match Pin::new(&mut self.inner).poll_next(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => {
+                    if self.backpressure_timed_out.load(Ordering::Acquire) {
+                        let err_payload =
+                            json!({ "error": { "message": "stream backpressure timeout", "type": "server_error" } });
+                        self.pending.push_back(Event::default().data(err_payload.to_string()));
+                        self.pending.push_back(Event::default().data("[DONE]"));
+                        self.finished = true;
+                        continue;
+                    }
+                    self.finished = true;
+                    return Poll::Ready(None);
+                }
+                Poll::Ready(Some(StreamEvent::Started { cached_tokens, .. })) => {
+                    self.cached_tokens = cached_tokens;
+                    self.flush_echo_if_needed();
+                }
+                Poll::Ready(Some(StreamEvent::Token { text, logprob, .. })) => {
+                    self.flush_echo_if_needed();
+                    let lp = if self.want_logprobs { logprob.as_ref() } else { None };
+                    let chunk = format_openai_completion_sse_chunk(
+                        &self.req_id,
+                        self.created,
+                        &self.model,
+                        &text,
+                        None,
+                        lp,
+                        self.text_offset,
+                    );
+                    self.text_offset += text.len();
+                    self.pending.push_back(Event::default().data(chunk.to_string()));
+                }
+                Poll::Ready(Some(StreamEvent::Done { finish_reason, prompt_tokens, completion_tokens, .. })) => {
+                    self.flush_echo_if_needed();
+                    let done_chunk = format_openai_completion_sse_chunk(
+                        &self.req_id,
+                        self.created,
+                        &self.model,
+                        "",
+                        Some(finish_reason),
+                        None,
+                        self.text_offset,
+                    );
+                    self.pending.push_back(Event::default().data(done_chunk.to_string()));
+                    if self.include_usage {
+                        let usage = format_openai_completion_sse_usage(
+                            &self.req_id,
+                            self.created,
+                            &self.model,
+                            &self.session_id,
+                            prompt_tokens,
+                            completion_tokens,
+                            self.cached_tokens,
+                        );
+                        self.pending.push_back(Event::default().data(usage.to_string()));
+                    }
+                    self.pending.push_back(Event::default().data("[DONE]"));
+                    self.finished = true;
+                }
+                Poll::Ready(Some(StreamEvent::Error(msg))) => {
+                    let err_payload = json!({ "error": { "message": msg, "type": "server_error" } });
+                    self.pending.push_back(Event::default().data(err_payload.to_string()));
+                    self.pending.push_back(Event::default().data("[DONE]"));
+                    self.finished = true;
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AnthropicBlockKind {
     Thinking,
     Text,
+    ToolUse,
 }
 
 struct AnthropicSseStream {
     inner: ReceiverStream<StreamEvent>,
     pending: VecDeque<Event>,
     parser: StreamOutputParser,
+    tool_parser_active: bool,
     req_id: String,
     model: String,
     started_sent: bool,
     open_block: Option<(usize, AnthropicBlockKind)>,
     next_block_index: usize,
     any_block_emitted: bool,
+    backpressure_timed_out: Arc<AtomicBool>,
     finished: bool,
 }
 
@@ -1095,19 +2071,25 @@ impl AnthropicSseStream {
         inner: ReceiverStream<StreamEvent>,
         chat_cfg: ChatConfig,
         starts_in_think: bool,
+        tool_schemas: ToolParamSchemas,
         req_id: String,
         model: String,
+        backpressure_timed_out: Arc<AtomicBool>,
     ) -> Self {
+        let tool_parser_active = chat_cfg.tool_parser.unwrap_or(ToolParser::None) != ToolParser::None;
+        let parser = StreamOutputParser::with_options(&chat_cfg, starts_in_think, tool_schemas, Some(req_id.clone()));
         Self {
             inner,
             pending: VecDeque::new(),
-            parser: StreamOutputParser::with_starts_in_think(&chat_cfg, starts_in_think),
+            parser,
+            tool_parser_active,
             req_id,
             model,
             started_sent: false,
             open_block: None,
             next_block_index: 0,
             any_block_emitted: false,
+            backpressure_timed_out,
             finished: false,
         }
     }
@@ -1122,7 +2104,13 @@ impl AnthropicSseStream {
     }
 
     fn close_open_block(&mut self) {
-        if let Some((idx, _)) = self.open_block.take() {
+        if let Some((idx, kind)) = self.open_block.take() {
+            // Emit `signature_delta` before closing a `thinking` block.
+            if kind == AnthropicBlockKind::Thinking {
+                let sig =
+                    format_anthropic_block_delta_payload(idx, json!({ "type": "signature_delta", "signature": "" }));
+                self.pending.push_back(Event::default().event("content_block_delta").data(sig.to_string()));
+            }
             let stop = format_anthropic_block_stop_payload(idx);
             self.pending.push_back(Event::default().event("content_block_stop").data(stop.to_string()));
         }
@@ -1139,8 +2127,9 @@ impl AnthropicSseStream {
         self.next_block_index += 1;
         self.any_block_emitted = true;
         let block = match kind {
-            AnthropicBlockKind::Thinking => json!({ "type": "thinking", "thinking": "" }),
+            AnthropicBlockKind::Thinking => json!({ "type": "thinking", "thinking": "", "signature": "" }),
             AnthropicBlockKind::Text => json!({ "type": "text", "text": "" }),
+            AnthropicBlockKind::ToolUse => json!({ "type": "tool_use", "id": "", "name": "", "input": {} }),
         };
         let start = format_anthropic_block_start_payload(idx, block);
         self.pending.push_back(Event::default().event("content_block_start").data(start.to_string()));
@@ -1185,6 +2174,38 @@ impl AnthropicSseStream {
                     self.pending.push_back(Event::default().event("content_block_delta").data(delta_ev.to_string()));
                     self.pending.push_back(Event::default().event("content_block_stop").data(stop.to_string()));
                 }
+                StreamDelta::ToolCallStart { id, name, .. } => {
+                    self.close_open_block();
+                    let idx = self.next_block_index;
+                    self.next_block_index += 1;
+                    self.any_block_emitted = true;
+                    let start = format_anthropic_block_start_payload(
+                        idx,
+                        json!({
+                            "type": "tool_use",
+                            "id": id,
+                            "name": name,
+                            "input": {}
+                        }),
+                    );
+                    self.pending.push_back(Event::default().event("content_block_start").data(start.to_string()));
+                    self.open_block = Some((idx, AnthropicBlockKind::ToolUse));
+                }
+                StreamDelta::ToolCallArgumentsDelta { delta: partial_json, .. } => {
+                    if let Some((idx, AnthropicBlockKind::ToolUse)) = self.open_block {
+                        let delta_ev = format_anthropic_block_delta_payload(
+                            idx,
+                            json!({ "type": "input_json_delta", "partial_json": partial_json }),
+                        );
+                        self.pending
+                            .push_back(Event::default().event("content_block_delta").data(delta_ev.to_string()));
+                    }
+                }
+                StreamDelta::ToolCallEnd { .. } => {
+                    if matches!(self.open_block, Some((_, AnthropicBlockKind::ToolUse))) {
+                        self.close_open_block();
+                    }
+                }
             }
         }
     }
@@ -1204,6 +2225,15 @@ impl Stream for AnthropicSseStream {
             match Pin::new(&mut self.inner).poll_next(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(None) => {
+                    if self.backpressure_timed_out.load(Ordering::Acquire) {
+                        let err_payload = json!({
+                            "type": "error",
+                            "error": { "type": "api_error", "message": "stream backpressure timeout" }
+                        });
+                        self.pending.push_back(Event::default().event("error").data(err_payload.to_string()));
+                        self.finished = true;
+                        continue;
+                    }
                     self.finished = true;
                     return Poll::Ready(None);
                 }
@@ -1223,11 +2253,17 @@ impl Stream for AnthropicSseStream {
                         let _ = self.ensure_open_block(AnthropicBlockKind::Text);
                     }
                     self.close_open_block();
-                    let eff_reason = if finish_reason == FinishReason::Stop
-                        && stop_sequence.is_none()
-                        && self.parser.has_tool_calls()
-                    {
-                        FinishReason::ToolCalls
+                    let eff_reason = if self.tool_parser_active {
+                        if finish_reason == FinishReason::Stop
+                            && stop_sequence.is_none()
+                            && self.parser.has_tool_calls()
+                        {
+                            FinishReason::ToolCalls
+                        } else if finish_reason == FinishReason::ToolCalls && !self.parser.has_tool_calls() {
+                            FinishReason::Stop
+                        } else {
+                            finish_reason
+                        }
                     } else {
                         finish_reason
                     };
@@ -1255,7 +2291,7 @@ mod tests {
     use axum::body::to_bytes;
 
     #[tokio::test]
-    async fn capacity_error_maps_to_503_openai_and_anthropic_envelopes() {
+    async fn capacity_and_unsupported_errors_map_to_spec_envelopes() {
         let oai_resp = map_serve_error_openai(ServeError::Capacity("scheduler command queue full".into()));
         assert_eq!(oai_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         let oai_bytes = to_bytes(oai_resp.into_body(), 1024 * 1024).await.expect("oai body");
@@ -1270,5 +2306,10 @@ mod tests {
         assert_eq!(anth_json["type"], "error");
         assert_eq!(anth_json["error"]["type"], "overloaded_error");
         assert_eq!(anth_json["error"]["message"], "scheduler command queue full");
+
+        let unsup = map_serve_error_openai(ServeError::Pool(PoolError::UnsupportedOperation(
+            "kv/warm requires device-state demote".into(),
+        )));
+        assert_eq!(unsup.status(), StatusCode::NOT_IMPLEMENTED);
     }
 }

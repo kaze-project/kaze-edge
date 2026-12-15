@@ -4,6 +4,7 @@
 
 use crate::ServeError;
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 use tokenizers::Tokenizer;
@@ -16,6 +17,16 @@ const STREAM_WINDOW_KEEP_TOKENS: usize = 8;
 /// UTF-8 scalar spans at most 4 bytes, so >= 4 unresolved byte tokens cannot complete validly).
 const STREAM_FFFD_MAX_HOLDBACK_TOKENS: usize = 4;
 
+/// Verified isolated special-token boundary recorded during prompt encoding so incremental
+/// delta tokenization can reuse an exact prefix without arbitrary token backoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpecialTokenBoundary {
+    pub token_index: usize,
+    pub token_id: u32,
+    pub byte_start: usize,
+    pub byte_end: usize,
+}
+
 /// Model-agnostic wrapper around HuggingFace [`tokenizers::Tokenizer`] plus discovered
 /// EOS/BOS metadata from `generation_config.json` and `tokenizer_config.json`.
 #[derive(Debug)]
@@ -25,6 +36,7 @@ pub struct EdgeTokenizer {
     bos_token_id: Option<u32>,
     bos_token: Option<String>,
     eos_token: Option<String>,
+    boundary_special_token_ids: BTreeSet<u32>,
 }
 
 impl EdgeTokenizer {
@@ -67,7 +79,20 @@ impl EdgeTokenizer {
 
     /// Wraps an already-constructed [`tokenizers::Tokenizer`].
     pub fn from_inner(inner: Tokenizer) -> Self {
-        Self { inner, eos_token_ids: Vec::new(), bos_token_id: None, bos_token: None, eos_token: None }
+        let boundary_special_token_ids: BTreeSet<u32> = inner
+            .get_added_tokens_decoder()
+            .into_iter()
+            .filter(|(_, added)| added.special && !added.lstrip && !added.rstrip && !added.single_word)
+            .map(|(id, _)| id)
+            .collect();
+        Self {
+            inner,
+            eos_token_ids: Vec::new(),
+            bos_token_id: None,
+            bos_token: None,
+            eos_token: None,
+            boundary_special_token_ids,
+        }
     }
 
     /// Attaches explicit EOS token IDs (deduplicated, preserving order).
@@ -177,6 +202,92 @@ impl EdgeTokenizer {
             .encode(text, add_special_tokens)
             .map_err(|e| ServeError::Backend(format!("tokenizer encode failed: {e}")))?;
         Ok(enc.get_ids().to_vec())
+    }
+
+    fn encode_with_boundaries_inner(
+        &self,
+        text: &str,
+    ) -> Result<(Vec<u32>, Vec<SpecialTokenBoundary>, Option<(usize, usize)>), ServeError> {
+        let enc =
+            self.inner.encode(text, false).map_err(|e| ServeError::Backend(format!("tokenizer encode failed: {e}")))?;
+        let ids = enc.get_ids().to_vec();
+        let offsets = enc.get_offsets();
+        let first_offset = offsets.first().copied();
+        let mut boundaries = Vec::new();
+        for (idx, (&id, &(b_start, b_end))) in ids.iter().zip(offsets.iter()).enumerate() {
+            if idx == 0 || b_start == 0 || b_end <= b_start || b_end > text.len() {
+                continue;
+            }
+            if !self.boundary_special_token_ids.contains(&id) {
+                continue;
+            }
+            if !text.is_char_boundary(b_start) || !text.is_char_boundary(b_end) {
+                continue;
+            }
+            if offsets[idx - 1].1 > b_start {
+                continue;
+            }
+            boundaries.push(SpecialTokenBoundary {
+                token_index: idx,
+                token_id: id,
+                byte_start: b_start,
+                byte_end: b_end,
+            });
+        }
+        Ok((ids, boundaries, first_offset))
+    }
+
+    /// Encodes `text` (with `add_special_tokens = false`) and returns verified isolated
+    /// special-token boundaries safe for exact incremental delta tokenization.
+    pub fn encode_with_boundaries(&self, text: &str) -> Result<(Vec<u32>, Vec<SpecialTokenBoundary>), ServeError> {
+        let (ids, boundaries, _) = self.encode_with_boundaries_inner(text)?;
+        Ok((ids, boundaries))
+    }
+
+    /// Incrementally encodes `new_text` by reusing a cached `(prev_text, prev_tokens, prev_boundaries)`
+    /// prefix strictly up to the rightmost verified special-token boundary inside their common byte
+    /// prefix. Falls back cleanly to a full single encode when no verified special-token boundary
+    /// qualifies or when the boundary token verification disagrees.
+    pub fn encode_incremental(
+        &self,
+        new_text: &str,
+        prev_text: &str,
+        prev_tokens: &[u32],
+        prev_boundaries: &[SpecialTokenBoundary],
+    ) -> Result<(Vec<u32>, Vec<SpecialTokenBoundary>), ServeError> {
+        if new_text == prev_text {
+            return Ok((prev_tokens.to_vec(), prev_boundaries.to_vec()));
+        }
+        let lcp_bytes = longest_common_byte_prefix(prev_text.as_bytes(), new_text.as_bytes());
+        let candidate = prev_boundaries.iter().rev().find(|b| {
+            b.byte_end <= lcp_bytes
+                && b.token_index <= prev_tokens.len()
+                && new_text.is_char_boundary(b.byte_start)
+                && new_text.is_char_boundary(b.byte_end)
+        });
+        if let Some(anchor) = candidate {
+            let suffix = &new_text[anchor.byte_start..];
+            let (suffix_ids, suffix_bounds, first_offset) = self.encode_with_boundaries_inner(suffix)?;
+            let expected_len = anchor.byte_end - anchor.byte_start;
+            if suffix_ids.first().copied() == Some(anchor.token_id) && first_offset == Some((0, expected_len)) {
+                let mut combined_ids = Vec::with_capacity(anchor.token_index + suffix_ids.len());
+                combined_ids.extend_from_slice(&prev_tokens[..anchor.token_index]);
+                combined_ids.extend_from_slice(&suffix_ids);
+
+                let mut combined_bounds: Vec<SpecialTokenBoundary> =
+                    prev_boundaries.iter().copied().take_while(|b| b.token_index <= anchor.token_index).collect();
+                for b in suffix_bounds {
+                    combined_bounds.push(SpecialTokenBoundary {
+                        token_index: anchor.token_index + b.token_index,
+                        token_id: b.token_id,
+                        byte_start: anchor.byte_start + b.byte_start,
+                        byte_end: anchor.byte_start + b.byte_end,
+                    });
+                }
+                return Ok((combined_ids, combined_bounds));
+            }
+        }
+        self.encode_with_boundaries(new_text)
     }
 
     /// Decodes `ids` into UTF-8 text.
@@ -324,6 +435,18 @@ impl StreamDecoder {
         self.held_tokens = 0;
         Ok(remainder)
     }
+}
+
+pub(crate) fn longest_common_byte_prefix(a: &[u8], b: &[u8]) -> usize {
+    let min_len = a.len().min(b.len());
+    let mut i = 0usize;
+    while i + 64 <= min_len && a[i..i + 64] == b[i..i + 64] {
+        i += 64;
+    }
+    while i < min_len && a[i] == b[i] {
+        i += 1;
+    }
+    i
 }
 
 fn clamp_char_boundary(s: &str, mut idx: usize) -> usize {

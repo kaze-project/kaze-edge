@@ -1,12 +1,24 @@
-//! OpenAI (`/v1/chat/completions`), Anthropic (`/v1/messages`), and control-plane
-//! (`/v1/kv/warm`, `/v1/kv/blur`, `/v1/vram`, `/v1/models`, `/v1/pool/status`, `/health`)
-//! wire DTOs, canonical message conversion, and JSON/SSE formatters.
+//! OpenAI (`/v1/chat/completions`, `/v1/completions`), Anthropic (`/v1/messages`,
+//! `/v1/messages/count_tokens`), and control-plane (`/v1/kv/warm`, `/v1/kv/blur`,
+//! `/v1/vram`, `/v1/models`, `/v1/models/{id}`, `/v1/pool/status`, `/health`) wire DTOs,
+//! canonical message conversion, and JSON/SSE formatters.
 
+use crate::backend::TokenLogprob;
 use crate::parsers::{ParsedAssistantOutput, ParsedToolCall};
 use kern_edge_pool::{FinishReason, PoolAction, RequestPriority, SessionState};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
+
+/// Deserializes an omitted field or explicit JSON `null` into `T::default()`.
+pub(crate) fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    let opt = Option::<T>::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
+}
 
 /// OpenAI `stop` parameter accepting either a single string or a list of stop sequences.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -87,6 +99,10 @@ pub struct ContentBlock {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_use_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_error: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<Value>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -122,8 +138,8 @@ pub struct OpenAiChatRequest {
     #[serde(default)]
     pub model: Option<String>,
     pub messages: Vec<ChatMessage>,
-    #[serde(default = "default_max_tokens")]
-    pub max_tokens: usize,
+    #[serde(default)]
+    pub max_tokens: Option<usize>,
     #[serde(default)]
     pub max_completion_tokens: Option<usize>,
     #[serde(default)]
@@ -137,13 +153,33 @@ pub struct OpenAiChatRequest {
     #[serde(default)]
     pub seed: Option<i64>,
     #[serde(default)]
-    pub stop: Option<StopCondition>,
+    pub presence_penalty: Option<f32>,
     #[serde(default)]
+    pub frequency_penalty: Option<f32>,
+    #[serde(default)]
+    pub repetition_penalty: Option<f32>,
+    #[serde(default)]
+    pub min_tokens: Option<usize>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub ignore_eos: bool,
+    #[serde(default)]
+    pub n: Option<usize>,
+    #[serde(default)]
+    pub logprobs: Option<bool>,
+    #[serde(default)]
+    pub top_logprobs: Option<usize>,
+    #[serde(default)]
+    pub stop: Option<StopCondition>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub stream: bool,
     #[serde(default)]
     pub stream_options: Option<StreamOptions>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub tools: Vec<Value>,
+    #[serde(default)]
+    pub tool_choice: Option<Value>,
+    #[serde(default)]
+    pub response_format: Option<Value>,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
     #[serde(default)]
@@ -160,16 +196,25 @@ pub struct OpenAiChatRequest {
     pub speculative_draft_tokens: Option<usize>,
 }
 
-/// Request payload for `POST /v1/messages` (Anthropic-compatible).
+/// Prompt input accepted by `POST /v1/completions` (string, single-element string array,
+/// or pre-tokenized token ID list).
 #[derive(Debug, Clone, Deserialize)]
-pub struct AnthropicMessagesRequest {
+#[serde(untagged)]
+pub enum CompletionPrompt {
+    Single(String),
+    Multiple(Vec<String>),
+    Tokens(Vec<u32>),
+    TokenBatches(Vec<Vec<u32>>),
+}
+
+/// Request payload for `POST /v1/completions` (OpenAI legacy text completions for eval harnesses).
+#[derive(Debug, Clone, Deserialize)]
+pub struct OpenAiCompletionRequest {
     #[serde(default)]
     pub model: Option<String>,
+    pub prompt: CompletionPrompt,
     #[serde(default)]
-    pub system: Option<MessageContent>,
-    pub messages: Vec<ChatMessage>,
-    #[serde(default = "default_max_tokens")]
-    pub max_tokens: usize,
+    pub max_tokens: Option<usize>,
     #[serde(default)]
     pub temperature: Option<f32>,
     #[serde(default)]
@@ -181,11 +226,73 @@ pub struct AnthropicMessagesRequest {
     #[serde(default)]
     pub seed: Option<i64>,
     #[serde(default)]
-    pub stop_sequences: Vec<String>,
+    pub presence_penalty: Option<f32>,
     #[serde(default)]
+    pub frequency_penalty: Option<f32>,
+    #[serde(default)]
+    pub repetition_penalty: Option<f32>,
+    #[serde(default)]
+    pub min_tokens: Option<usize>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub ignore_eos: bool,
+    #[serde(default)]
+    pub n: Option<usize>,
+    #[serde(default)]
+    pub logprobs: Option<usize>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub echo: bool,
+    #[serde(default)]
+    pub stop: Option<StopCondition>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub stream: bool,
     #[serde(default)]
+    pub stream_options: Option<StreamOptions>,
+    #[serde(default)]
+    pub priority: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub speculative_draft_tokens: Option<usize>,
+}
+
+/// Request payload for `POST /v1/messages` (Anthropic-compatible).
+#[derive(Debug, Clone, Deserialize)]
+pub struct AnthropicMessagesRequest {
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub system: Option<MessageContent>,
+    pub messages: Vec<ChatMessage>,
+    #[serde(default)]
+    pub max_tokens: Option<usize>,
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub top_p: Option<f32>,
+    #[serde(default)]
+    pub top_k: Option<i32>,
+    #[serde(default)]
+    pub min_p: Option<f32>,
+    #[serde(default)]
+    pub seed: Option<i64>,
+    #[serde(default)]
+    pub presence_penalty: Option<f32>,
+    #[serde(default)]
+    pub frequency_penalty: Option<f32>,
+    #[serde(default)]
+    pub repetition_penalty: Option<f32>,
+    #[serde(default)]
+    pub min_tokens: Option<usize>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub ignore_eos: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub stop_sequences: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub stream: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub tools: Vec<Value>,
+    #[serde(default)]
+    pub tool_choice: Option<Value>,
     #[serde(default)]
     pub thinking: Option<Value>,
     #[serde(default)]
@@ -195,6 +302,22 @@ pub struct AnthropicMessagesRequest {
     pub session_id: Option<String>,
     #[serde(default)]
     pub speculative_draft_tokens: Option<usize>,
+}
+
+/// Request payload for `POST /v1/messages/count_tokens` (Anthropic context pre-flight).
+#[derive(Debug, Clone, Deserialize)]
+pub struct AnthropicCountTokensRequest {
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub system: Option<MessageContent>,
+    pub messages: Vec<ChatMessage>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub tools: Vec<Value>,
+    #[serde(default)]
+    pub tool_choice: Option<Value>,
+    #[serde(default)]
+    pub thinking: Option<Value>,
 }
 
 /// Request payload for `POST /v1/kv/warm` and `POST /v1/kv/blur`.
@@ -215,13 +338,9 @@ pub struct VramControlResponse {
     pub reserve_mib: u64,
     pub vmm_total_bytes: u64,
     pub expert_cache_bytes: u64,
-    pub expert_residency: f64,
+    pub expert_residency: Option<f64>,
     pub offload_frac_q16: u32,
     pub promote_min_k: u32,
-}
-
-fn default_max_tokens() -> usize {
-    4096
 }
 
 /// Extracts `enable_thinking` from Anthropic's `thinking` object (`{"type": "enabled"|"disabled"}`).
@@ -270,10 +389,20 @@ pub fn canonicalize_anthropic_tools(tools: &[Value]) -> Vec<Value> {
         .collect()
 }
 
+fn canonical_role(role: &str) -> &str {
+    if role == "developer" {
+        "system"
+    } else {
+        role
+    }
+}
+
 /// Converts OpenAI or Anthropic [`ChatMessage`] slices into canonical HuggingFace Jinja2
 /// chat-template message JSON objects:
+/// - Normalizes OpenAI `"role": "developer"` to `"system"`.
 /// - Expands Anthropic `thinking` blocks into `reasoning_content`, `tool_use` blocks into
-///   `tool_calls`, and `tool_result` blocks into `role: "tool"` messages.
+///   `tool_calls`, and `tool_result` blocks into `role: "tool"` messages (preserving
+///   `is_error` and non-text content blocks, while filtering opaque `redacted_thinking`).
 /// - Normalizes stringified JSON `tool_calls[].function.arguments` into JSON objects so
 ///   HuggingFace templates inspecting `arguments is mapping` render cleanly.
 pub fn canonicalize_messages(system: Option<&MessageContent>, messages: &[ChatMessage]) -> Vec<Value> {
@@ -293,7 +422,7 @@ pub fn canonicalize_messages(system: Option<&MessageContent>, messages: &[ChatMe
             MessageContent::Blocks(blocks) => canonicalize_block_message(msg, blocks, &mut out),
             _ => {
                 let mut obj = Map::new();
-                obj.insert("role".to_string(), Value::String(msg.role.clone()));
+                obj.insert("role".to_string(), Value::String(canonical_role(&msg.role).to_string()));
                 obj.insert("content".to_string(), message_content_to_value(&msg.content));
                 if let Some(ref name) = msg.name {
                     obj.insert("name".to_string(), Value::String(name.clone()));
@@ -328,6 +457,10 @@ fn canonicalize_block_message(msg: &ChatMessage, blocks: &[ContentBlock], out: &
                     reasoning_parts.push(t.clone());
                 }
             }
+            "redacted_thinking" => {
+                // Encrypted Anthropic `redacted_thinking` blobs must not pollute visible `content`
+                // or break string-only template rendering.
+            }
             "tool_use" => {
                 let args = b.input.clone().unwrap_or_else(|| json!({}));
                 let mut tc = Map::new();
@@ -350,14 +483,23 @@ fn canonicalize_block_message(msg: &ChatMessage, blocks: &[ContentBlock], out: &
                 if let Some(ref tid) = b.tool_use_id {
                     tr.insert("tool_call_id".to_string(), Value::String(tid.clone()));
                 }
+                if b.is_error == Some(true) {
+                    tr.insert("is_error".to_string(), Value::Bool(true));
+                }
                 let tr_content = match &b.content {
                     Some(Value::String(s)) => Value::String(s.clone()),
                     Some(Value::Array(arr)) => {
-                        let parts: Vec<&str> = arr
-                            .iter()
-                            .filter_map(|item| item.get("text").and_then(Value::as_str).or_else(|| item.as_str()))
-                            .collect();
-                        if !parts.is_empty() {
+                        let all_text = !arr.is_empty()
+                            && arr.iter().all(|item| {
+                                item.is_string()
+                                    || (item.get("type").and_then(Value::as_str).is_none_or(|t| t == "text")
+                                        && item.get("text").and_then(Value::as_str).is_some())
+                            });
+                        if all_text {
+                            let parts: Vec<&str> = arr
+                                .iter()
+                                .filter_map(|item| item.get("text").and_then(Value::as_str).or_else(|| item.as_str()))
+                                .collect();
                             Value::String(parts.join("\n"))
                         } else {
                             Value::Array(arr.clone())
@@ -388,7 +530,7 @@ fn canonicalize_block_message(msg: &ChatMessage, blocks: &[ContentBlock], out: &
     }
 
     let mut obj = Map::new();
-    obj.insert("role".to_string(), Value::String(msg.role.clone()));
+    obj.insert("role".to_string(), Value::String(canonical_role(&msg.role).to_string()));
     if remaining_blocks.is_empty() {
         obj.insert("content".to_string(), Value::String(String::new()));
     } else if all_text_only {
@@ -515,6 +657,27 @@ pub fn anthropic_stop_reason(reason: FinishReason) -> &'static str {
     }
 }
 
+/// Formats one OpenAI `logprobs.content[]` entry from a [`TokenLogprob`].
+pub fn format_openai_logprob_content_entry(lp: &TokenLogprob) -> Value {
+    let top: Vec<Value> = lp
+        .top_logprobs
+        .iter()
+        .map(|entry| {
+            json!({
+                "token": entry.token,
+                "logprob": entry.logprob,
+                "bytes": entry.token.as_bytes(),
+            })
+        })
+        .collect();
+    json!({
+        "token": lp.token,
+        "logprob": lp.logprob,
+        "bytes": lp.token.as_bytes(),
+        "top_logprobs": top,
+    })
+}
+
 /// Formats one OpenAI SSE `chat.completion.chunk` JSON payload for visible content text.
 pub fn format_openai_sse_delta_payload(
     req_id: &str,
@@ -523,10 +686,79 @@ pub fn format_openai_sse_delta_payload(
     delta_text: &str,
     include_role: bool,
 ) -> Value {
+    format_openai_sse_delta_payload_with_logprob(req_id, created, model, delta_text, include_role, None)
+}
+
+/// Formats one OpenAI SSE `chat.completion.chunk` JSON payload with optional per-token logprobs.
+pub fn format_openai_sse_delta_payload_with_logprob(
+    req_id: &str,
+    created: u64,
+    model: &str,
+    delta_text: &str,
+    include_role: bool,
+    logprob: Option<&TokenLogprob>,
+) -> Value {
     let delta = if include_role {
         json!({ "role": "assistant", "content": delta_text })
     } else {
         json!({ "content": delta_text })
+    };
+    let mut choice = json!({
+        "index": 0,
+        "delta": delta,
+        "finish_reason": Value::Null
+    });
+    if let Some(lp) = logprob {
+        choice["logprobs"] = json!({ "content": [format_openai_logprob_content_entry(lp)] });
+    }
+    json!({
+        "id": req_id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model,
+        "choices": [choice]
+    })
+}
+
+/// Formats an initial OpenAI SSE role-only chunk emitted on 0-token EOS responses so clients
+/// always observe `"role": "assistant"`.
+pub fn format_openai_sse_role_payload(req_id: &str, created: u64, model: &str) -> Value {
+    json!({
+        "id": req_id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "delta": { "role": "assistant", "content": "" },
+            "finish_reason": Value::Null
+        }]
+    })
+}
+
+/// Formats an incremental OpenAI SSE `chat.completion.chunk` opening a tool call header.
+pub fn format_openai_sse_tool_call_start_payload(
+    req_id: &str,
+    created: u64,
+    model: &str,
+    tool_index: usize,
+    id: &str,
+    name: &str,
+    include_role: bool,
+) -> Value {
+    let tc_val = json!({
+        "index": tool_index,
+        "id": id,
+        "type": "function",
+        "function": {
+            "name": name,
+            "arguments": "",
+        }
+    });
+    let delta = if include_role {
+        json!({ "role": "assistant", "tool_calls": [tc_val] })
+    } else {
+        json!({ "tool_calls": [tc_val] })
     };
     json!({
         "id": req_id,
@@ -536,6 +768,34 @@ pub fn format_openai_sse_delta_payload(
         "choices": [{
             "index": 0,
             "delta": delta,
+            "finish_reason": Value::Null
+        }]
+    })
+}
+
+/// Formats an incremental OpenAI SSE `chat.completion.chunk` streaming tool call `arguments`.
+pub fn format_openai_sse_tool_call_args_delta_payload(
+    req_id: &str,
+    created: u64,
+    model: &str,
+    tool_index: usize,
+    args_delta: &str,
+) -> Value {
+    json!({
+        "id": req_id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "delta": {
+                "tool_calls": [{
+                    "index": tool_index,
+                    "function": {
+                        "arguments": args_delta,
+                    }
+                }]
+            },
             "finish_reason": Value::Null
         }]
     })
@@ -656,7 +916,7 @@ pub fn format_openai_sse_usage_payload(
 }
 
 /// Formats a non-streaming OpenAI `chat.completion` JSON response with optional
-/// `reasoning_content` and structured `tool_calls`.
+/// `reasoning_content`, structured `tool_calls`, and optional `logprobs`.
 #[allow(clippy::too_many_arguments)]
 pub fn format_openai_parsed_json_response(
     req_id: &str,
@@ -668,6 +928,34 @@ pub fn format_openai_parsed_json_response(
     prompt_tokens: usize,
     completion_tokens: usize,
     cached_tokens: usize,
+) -> Value {
+    format_openai_parsed_json_response_with_logprobs(
+        req_id,
+        created,
+        model,
+        session_id,
+        parsed,
+        finish_reason,
+        prompt_tokens,
+        completion_tokens,
+        cached_tokens,
+        None,
+    )
+}
+
+/// Formats a non-streaming OpenAI `chat.completion` JSON response with optional `logprobs`.
+#[allow(clippy::too_many_arguments)]
+pub fn format_openai_parsed_json_response_with_logprobs(
+    req_id: &str,
+    created: u64,
+    model: &str,
+    session_id: &str,
+    parsed: &ParsedAssistantOutput,
+    finish_reason: FinishReason,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    cached_tokens: usize,
+    logprobs: Option<&[TokenLogprob]>,
 ) -> Value {
     let mut msg = Map::new();
     msg.insert("role".to_string(), Value::String("assistant".to_string()));
@@ -697,6 +985,14 @@ pub fn format_openai_parsed_json_response(
         msg.insert("tool_calls".to_string(), Value::Array(calls));
     }
 
+    let logprobs_val = match logprobs {
+        Some(items) => {
+            let content: Vec<Value> = items.iter().map(format_openai_logprob_content_entry).collect();
+            json!({ "content": content })
+        }
+        None => Value::Null,
+    };
+
     json!({
         "id": req_id,
         "object": "chat.completion",
@@ -706,6 +1002,7 @@ pub fn format_openai_parsed_json_response(
         "choices": [{
             "index": 0,
             "message": Value::Object(msg),
+            "logprobs": logprobs_val,
             "finish_reason": openai_finish_reason(finish_reason)
         }],
         "usage": {
@@ -719,7 +1016,129 @@ pub fn format_openai_parsed_json_response(
     })
 }
 
-/// Builds the Anthropic SSE `message_start` payload.
+/// Formats OpenAI legacy `/v1/completions` `logprobs` object.
+pub fn format_openai_completion_logprobs(items: &[TokenLogprob], base_offset: usize) -> Value {
+    let mut tokens = Vec::with_capacity(items.len());
+    let mut token_logprobs = Vec::with_capacity(items.len());
+    let mut top_logprobs = Vec::with_capacity(items.len());
+    let mut text_offset = Vec::with_capacity(items.len());
+    let mut cursor = base_offset;
+    for lp in items {
+        tokens.push(Value::String(lp.token.clone()));
+        token_logprobs.push(json!(lp.logprob));
+        text_offset.push(json!(cursor));
+        cursor += lp.token.len();
+        let mut top_map = Map::new();
+        for entry in &lp.top_logprobs {
+            top_map.insert(entry.token.clone(), json!(entry.logprob));
+        }
+        top_logprobs.push(Value::Object(top_map));
+    }
+    json!({
+        "tokens": tokens,
+        "token_logprobs": token_logprobs,
+        "top_logprobs": top_logprobs,
+        "text_offset": text_offset,
+    })
+}
+
+/// Formats a non-streaming OpenAI `text_completion` JSON response for `POST /v1/completions`.
+#[allow(clippy::too_many_arguments)]
+pub fn format_openai_completion_json_response(
+    req_id: &str,
+    created: u64,
+    model: &str,
+    session_id: &str,
+    text: &str,
+    finish_reason: FinishReason,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    cached_tokens: usize,
+    logprobs: Option<&[TokenLogprob]>,
+    logprob_base_offset: usize,
+) -> Value {
+    let lp_val = logprobs.map_or(Value::Null, |items| format_openai_completion_logprobs(items, logprob_base_offset));
+    json!({
+        "id": req_id,
+        "object": "text_completion",
+        "created": created,
+        "model": model,
+        "session_id": session_id,
+        "choices": [{
+            "text": text,
+            "index": 0,
+            "logprobs": lp_val,
+            "finish_reason": openai_finish_reason(finish_reason)
+        }],
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens.saturating_add(completion_tokens),
+            "prompt_tokens_details": {
+                "cached_tokens": cached_tokens
+            }
+        }
+    })
+}
+
+/// Formats one streaming SSE chunk for `POST /v1/completions`.
+pub fn format_openai_completion_sse_chunk(
+    req_id: &str,
+    created: u64,
+    model: &str,
+    text: &str,
+    finish_reason: Option<FinishReason>,
+    logprob: Option<&TokenLogprob>,
+    text_offset: usize,
+) -> Value {
+    let lp_val =
+        logprob.map_or(Value::Null, |lp| format_openai_completion_logprobs(std::slice::from_ref(lp), text_offset));
+    json!({
+        "id": req_id,
+        "object": "text_completion",
+        "created": created,
+        "model": model,
+        "choices": [{
+            "text": text,
+            "index": 0,
+            "logprobs": lp_val,
+            "finish_reason": finish_reason.map(openai_finish_reason)
+        }]
+    })
+}
+
+/// Formats the final SSE usage chunk for `POST /v1/completions` when `stream_options.include_usage` is true.
+#[allow(clippy::too_many_arguments)]
+pub fn format_openai_completion_sse_usage(
+    req_id: &str,
+    created: u64,
+    model: &str,
+    session_id: &str,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    cached_tokens: usize,
+) -> Value {
+    json!({
+        "id": req_id,
+        "object": "text_completion",
+        "created": created,
+        "model": model,
+        "session_id": session_id,
+        "choices": [],
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens.saturating_add(completion_tokens),
+            "prompt_tokens_details": {
+                "cached_tokens": cached_tokens
+            }
+        }
+    })
+}
+
+/// Builds the Anthropic SSE `message_start` payload with spec-compliant additive usage
+/// (`input_tokens = prompt_tokens - cached_tokens`, `cache_creation_input_tokens = 0`,
+/// `cache_read_input_tokens = cached_tokens`).
 pub fn format_anthropic_message_start_payload(
     req_id: &str,
     model: &str,
@@ -737,7 +1156,8 @@ pub fn format_anthropic_message_start_payload(
             "stop_reason": Value::Null,
             "stop_sequence": Value::Null,
             "usage": {
-                "input_tokens": prompt_tokens,
+                "input_tokens": prompt_tokens.saturating_sub(cached_tokens),
+                "cache_creation_input_tokens": 0,
                 "cache_read_input_tokens": cached_tokens,
                 "output_tokens": 0
             }
@@ -817,7 +1237,8 @@ pub fn format_anthropic_parsed_json_response(
         if !thinking.is_empty() {
             blocks.push(json!({
                 "type": "thinking",
-                "thinking": thinking
+                "thinking": thinking,
+                "signature": ""
             }));
         }
     }
@@ -857,7 +1278,8 @@ pub fn format_anthropic_parsed_json_response(
         "stop_reason": stop_reason,
         "stop_sequence": stop_seq_val,
         "usage": {
-            "input_tokens": prompt_tokens,
+            "input_tokens": prompt_tokens.saturating_sub(cached_tokens),
+            "cache_creation_input_tokens": 0,
             "cache_read_input_tokens": cached_tokens,
             "output_tokens": completion_tokens
         }
@@ -925,6 +1347,10 @@ pub fn describe_session_state(state: &SessionState) -> Value {
             "ttl_until_ms": ttl_until_ms,
             "write_through_done": write_through_done,
         }),
+        SessionState::VramIdle { idle_since_ms } => json!({
+            "kind": "vram_idle",
+            "idle_since_ms": idle_since_ms,
+        }),
         SessionState::DramCold { demoted_at_ms } => json!({
             "kind": "dram_cold",
             "demoted_at_ms": demoted_at_ms,
@@ -964,7 +1390,7 @@ pub struct VmmStatusSnapshot {
     pub kv_mapped_bytes: u64,
     pub gdn_mapped_bytes: u64,
     pub expert_cache_bytes: u64,
-    pub expert_residency_ratio: f64,
+    pub expert_residency_ratio: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -990,6 +1416,7 @@ pub struct ServeStatsSnapshot {
     pub nvme_spills: u64,
     pub nvme_restores: u64,
     pub anti_avalanche_deferrals: u64,
+    pub pool_action_errors: u64,
 }
 
 #[cfg(test)]
@@ -1128,6 +1555,92 @@ mod tests {
         );
         assert_eq!(resp["stop_reason"], "stop_sequence");
         assert_eq!(resp["stop_sequence"], "END_SEQ");
+        assert_eq!(resp["usage"]["input_tokens"], 6);
+        assert_eq!(resp["usage"]["cache_creation_input_tokens"], 0);
         assert_eq!(resp["usage"]["cache_read_input_tokens"], 4);
+    }
+
+    #[test]
+    fn canonicalize_preserves_is_error_non_text_tool_results_developer_role_and_filters_redacted_thinking() {
+        let msgs = vec![
+            ChatMessage {
+                role: "developer".into(),
+                content: MessageContent::Text("Strict policy.".into()),
+                name: None,
+                tool_call_id: None,
+                tool_calls: None,
+                reasoning_content: None,
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: MessageContent::Blocks(vec![
+                    ContentBlock {
+                        kind: "redacted_thinking".into(),
+                        data: Some("opaque_blob".into()),
+                        ..Default::default()
+                    },
+                    ContentBlock { kind: "text".into(), text: Some("Running check.".into()), ..Default::default() },
+                ]),
+                name: None,
+                tool_call_id: None,
+                tool_calls: None,
+                reasoning_content: None,
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: MessageContent::Blocks(vec![ContentBlock {
+                    kind: "tool_result".into(),
+                    tool_use_id: Some("toolu_err".into()),
+                    is_error: Some(true),
+                    content: Some(json!([
+                        {"type": "text", "text": "screenshot:"},
+                        {"type": "image", "source": {"type": "base64", "data": "AA=="}}
+                    ])),
+                    ..Default::default()
+                }]),
+                name: None,
+                tool_call_id: None,
+                tool_calls: None,
+                reasoning_content: None,
+            },
+        ];
+
+        let canonical = canonicalize_messages(None, &msgs);
+        assert_eq!(canonical[0]["role"], "system");
+        assert_eq!(canonical[0]["content"], "Strict policy.");
+        assert_eq!(canonical[1]["role"], "assistant");
+        assert_eq!(canonical[1]["content"], "Running check.");
+        assert_eq!(canonical[2]["role"], "tool");
+        assert_eq!(canonical[2]["tool_call_id"], "toolu_err");
+        assert_eq!(canonical[2]["is_error"], true);
+        assert!(canonical[2]["content"].is_array(), "non-text image block inside tool_result must be preserved");
+        assert_eq!(canonical[2]["content"].as_array().unwrap().len(), 2);
+
+        // Template-less fallback ChatML must preserve tools, tool_calls, tool_call_id, is_error, reasoning_content.
+        let renderer = crate::chat::ChatRenderer::fallback_chatml();
+        let rendered = renderer
+            .render_messages(
+                &[
+                    json!({"role": "system", "content": "rules"}),
+                    json!({
+                        "role": "assistant",
+                        "reasoning_content": "plan",
+                        "content": "",
+                        "tool_calls": [{"id": "c0", "type": "function", "function": {"name": "ls", "arguments": {"path": "."}}}]
+                    }),
+                    json!({"role": "tool", "tool_call_id": "c0", "is_error": true, "content": "denied"}),
+                ],
+                &crate::chat::ChatRenderOptions {
+                    add_generation_prompt: true,
+                    enable_thinking: None,
+                    tools: vec![json!({"type": "function", "function": {"name": "ls"}})],
+                },
+            )
+            .expect("fallback chatml render");
+        assert!(rendered.contains("# Tools"), "rendered={rendered}");
+        assert!(rendered.contains("<think>\nplan\n</think>"), "rendered={rendered}");
+        assert!(rendered.contains("\"name\":\"ls\""), "rendered={rendered}");
+        assert!(rendered.contains("id=c0"), "rendered={rendered}");
+        assert!(rendered.contains("is_error=true"), "rendered={rendered}");
     }
 }

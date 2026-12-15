@@ -1,7 +1,7 @@
-//! Model-agnostic `minijinja` Jinja2 chat template renderer with Python dict/string
-//! compatibility methods, HF `{% generation %}` tag normalization, `tojson` (without HTML
-//! entity escaping), `items`, `raise_exception`, and exact `(prompt_tokens, history_tokens)`
-//! dual-render prefix boundary measurement.
+//! Model-agnostic `minijinja` Jinja2 chat template renderer with Python dict/string/list
+//! compatibility methods, HF `{% generation %}` tag normalization, `strftime_now`, `tojson`
+//! (without HTML entity escaping), `items`, `raise_exception`, and single-pass prompt
+//! rendering & tokenization.
 
 use crate::tokenizer::{extract_token_string, read_optional_json, EdgeTokenizer};
 use crate::ServeError;
@@ -10,12 +10,31 @@ use minijinja::{AutoEscape, Environment, Error as JinjaError, ErrorKind, State, 
 use serde_json::Value as JsonValue;
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const TEMPLATE_NAME: &str = "chat";
 
 /// Standard ChatML fallback template used when a model directory ships no Jinja2 template.
-const FALLBACK_CHATML_TEMPLATE: &str = r#"{%- for message in messages -%}
-{{- '<|im_start|>' ~ message.get('role', 'user') ~ '\n' -}}
+/// Preserves `tools`, `tool_calls`, `tool_call_id`, `is_error`, and `reasoning_content` while
+/// rendering plain role/content conversations identically to classic ChatML.
+const FALLBACK_CHATML_TEMPLATE: &str = r#"{%- set has_tools = tools is defined and tools -%}
+{%- set has_leading_system = messages and messages[0].get('role') == 'system' -%}
+{%- if has_tools and not has_leading_system -%}
+{{- '<|im_start|>system\n# Tools\n' ~ (tools | tojson) ~ '<|im_end|>\n' -}}
+{%- endif -%}
+{%- for message in messages -%}
+{%- set role = message.get('role', 'user') -%}
+{{- '<|im_start|>' ~ role ~ '\n' -}}
+{%- set reasoning = message.get('reasoning_content') -%}
+{%- if reasoning -%}
+{{- '<think>\n' ~ reasoning ~ '\n</think>\n' -}}
+{%- endif -%}
+{%- if role == 'tool' and (message.get('tool_call_id') or message.get('is_error')) -%}
+{{- '[tool' -}}
+{%- if message.get('tool_call_id') -%}{{- ' id=' ~ message.get('tool_call_id') -}}{%- endif -%}
+{%- if message.get('is_error') -%}{{- ' is_error=true' -}}{%- endif -%}
+{{- ']\n' -}}
+{%- endif -%}
 {%- set content = message.get('content', '') -%}
 {%- if content is string -%}
 {{- content -}}
@@ -26,6 +45,16 @@ const FALLBACK_CHATML_TEMPLATE: &str = r#"{%- for message in messages -%}
 {%- elif content is not none -%}
 {{- content | tojson -}}
 {%- endif -%}
+{%- if loop.first and has_tools and has_leading_system -%}
+{{- '\n# Tools\n' ~ (tools | tojson) -}}
+{%- endif -%}
+{%- set tool_calls = message.get('tool_calls') -%}
+{%- if tool_calls -%}
+{%- for tc in tool_calls -%}
+{%- set fn = tc.get('function', tc) -%}
+{{- '\n<tool_call>\n' ~ ({'name': fn.get('name', ''), 'arguments': fn.get('arguments', {})} | tojson) ~ '\n</tool_call>' -}}
+{%- endfor -%}
+{%- endif -%}
 {{- '<|im_end|>\n' -}}
 {%- endfor -%}
 {%- if add_generation_prompt -%}
@@ -33,7 +62,7 @@ const FALLBACK_CHATML_TEMPLATE: &str = r#"{%- for message in messages -%}
 {%- endif -%}"#;
 
 /// Rendering options passed to [`ChatRenderer::render_messages`] and
-/// [`ChatRenderer::render_with_history_split`].
+/// [`ChatRenderer::render_and_tokenize`].
 #[derive(Debug, Clone, Default)]
 pub struct ChatRenderOptions {
     pub add_generation_prompt: bool,
@@ -87,18 +116,20 @@ impl ChatRenderer {
     }
 
     /// Compiles an arbitrary HuggingFace Jinja2 chat template source with full Python
-    /// compatibility methods (`get`, `strip`, `startswith`, `split`, `items`, `tojson`,
-    /// `raise_exception`, and HF `{% generation %}` / `{% endgeneration %}` normalization).
+    /// compatibility methods (`get`, `strip`, `startswith`, `split`, `title`, `find`,
+    /// `splitlines`, `Seq::append`, `items`, `tojson`, `strftime_now`, `raise_exception`,
+    /// and HF `{% generation %}` / `{% endgeneration %}` normalization).
     pub fn from_template(
         source: &str,
         bos_token: Option<String>,
         eos_token: Option<String>,
     ) -> Result<Self, ServeError> {
-        let normalized = preprocess_hf_generation_tags(source);
+        let normalized = preprocess_hf_template(source);
 
         let mut env = Environment::new();
         env.set_auto_escape_callback(|_| AutoEscape::None);
         env.add_function("raise_exception", raise_exception_fn);
+        env.add_function("strftime_now", strftime_now_fn);
         env.add_filter("items", items_filter);
         env.add_filter("tojson", tojson_filter);
         env.set_unknown_method_callback(python_compat_method);
@@ -116,6 +147,10 @@ impl ChatRenderer {
 
     /// Renders `messages` with `opts` plus optional extra template keyword arguments
     /// (such as `reasoning_effort` or `chat_template_kwargs`).
+    ///
+    /// Leaves `"enable_thinking"` and `"tools"` undefined (omitted from the Jinja2 context)
+    /// when `None` / empty so templates checking `enable_thinking is not defined` or
+    /// `enable_thinking | default(true)` honor checkpoint defaults accurately.
     pub fn render_messages_with_kwargs(
         &self,
         messages: &[JsonValue],
@@ -127,13 +162,9 @@ impl ChatRenderer {
         ctx_map.insert("add_generation_prompt".to_string(), JsonValue::Bool(opts.add_generation_prompt));
         if let Some(et) = opts.enable_thinking {
             ctx_map.insert("enable_thinking".to_string(), JsonValue::Bool(et));
-        } else {
-            ctx_map.entry("enable_thinking".to_string()).or_insert(JsonValue::Null);
         }
         if !opts.tools.is_empty() {
             ctx_map.insert("tools".to_string(), JsonValue::Array(opts.tools.clone()));
-        } else {
-            ctx_map.entry("tools".to_string()).or_insert(JsonValue::Null);
         }
         ctx_map
             .entry("bos_token".to_string())
@@ -150,55 +181,27 @@ impl ChatRenderer {
             .map_err(|e| ServeError::Backend(format!("chat template render failed: {e}")))
     }
 
-    /// Computes exact `(prompt_tokens, history_tokens)` via dual render (`messages[..n-1]`
-    /// without generation prompt vs full `messages` with `opts`).
-    /// Returns `history_tokens = None` when `messages.len() <= 1` so single-message prompts
-    /// are not artificially prevented from reusing cached Radix prefixes.
-    pub fn render_with_history_split(
+    /// Renders `messages` once and tokenizes the rendered prompt once (`1` render + `1` encode).
+    pub fn render_and_tokenize(
         &self,
         tokenizer: &EdgeTokenizer,
         messages: &[JsonValue],
         opts: &ChatRenderOptions,
-    ) -> Result<(Vec<u32>, Option<usize>), ServeError> {
-        let (_, tokens, history) = self.render_full_with_history_split(tokenizer, messages, opts, &BTreeMap::new())?;
-        Ok((tokens, history))
+    ) -> Result<(String, Vec<u32>), ServeError> {
+        self.render_and_tokenize_with_kwargs(tokenizer, messages, opts, &BTreeMap::new())
     }
 
-    /// Renders `(rendered_prompt, prompt_tokens, history_tokens)` with extra template kwargs.
-    /// Returns `history_tokens = None` when `messages.len() <= 1`.
-    pub fn render_full_with_history_split(
+    /// Renders `messages` once with `extra_kwargs` and tokenizes the rendered prompt once.
+    pub fn render_and_tokenize_with_kwargs(
         &self,
         tokenizer: &EdgeTokenizer,
         messages: &[JsonValue],
         opts: &ChatRenderOptions,
         extra_kwargs: &BTreeMap<String, JsonValue>,
-    ) -> Result<(String, Vec<u32>, Option<usize>), ServeError> {
+    ) -> Result<(String, Vec<u32>), ServeError> {
         let full_prompt = self.render_messages_with_kwargs(messages, opts, extra_kwargs)?;
         let full_tokens = tokenizer.encode(&full_prompt, false)?;
-
-        if messages.len() <= 1 {
-            return Ok((full_prompt, full_tokens, None));
-        }
-
-        let prefix_opts = ChatRenderOptions {
-            add_generation_prompt: false,
-            enable_thinking: opts.enable_thinking,
-            tools: opts.tools.clone(),
-        };
-        // Best-effort prefix dual-render: some templates reject standalone `[system]` prefixes on
-        // Turn 1 (`[system, user]`), so fall back cleanly to `history_tokens = None`.
-        let Ok(prefix_prompt) =
-            self.render_messages_with_kwargs(&messages[..messages.len() - 1], &prefix_opts, extra_kwargs)
-        else {
-            return Ok((full_prompt, full_tokens, None));
-        };
-        let Ok(prefix_tokens) = tokenizer.encode(&prefix_prompt, false) else {
-            return Ok((full_prompt, full_tokens, None));
-        };
-
-        let history_tokens = prefix_tokens.iter().zip(full_tokens.iter()).take_while(|(a, b)| a == b).count();
-
-        Ok((full_prompt, full_tokens, Some(history_tokens)))
+        Ok((full_prompt, full_tokens))
     }
 }
 
@@ -228,10 +231,12 @@ fn extract_chat_template_field(val: &JsonValue) -> Option<String> {
     }
 }
 
-/// Replaces HuggingFace Transformers `{% generation %}` / `{% endgeneration %}` extension tags
-/// (including `{%- ... -%}` whitespace trim markers) with equivalent no-op empty output
-/// expressions `{{- '' -}}` that preserve exact left/right whitespace trimming semantics.
-fn preprocess_hf_generation_tags(source: &str) -> String {
+/// Normalizes HuggingFace Jinja2 template extensions unsupported directly by `minijinja`:
+/// 1. `{% generation %}` / `{% endgeneration %}` -> `{{ '' }}` preserving whitespace trim markers.
+/// 2. `{% set _ = target.append(arg) %}` and `{% do target.append(arg) %}` ->
+///    `{% set target = target + [arg] %}` so Python-style list accumulation on `namespace` fields
+///    works across loop iterations.
+fn preprocess_hf_template(source: &str) -> String {
     let mut out = String::with_capacity(source.len());
     let mut rest = source;
     while let Some(start) = rest.find("{%") {
@@ -255,6 +260,16 @@ fn preprocess_hf_generation_tags(source: &str) -> String {
             out.push_str(if trim_left { "{{-" } else { "{{" });
             out.push_str(" '' ");
             out.push_str(if trim_right { "-}}" } else { "}}" });
+        } else if let Some((target, arg)) = parse_append_statement(keyword) {
+            out.push_str(if trim_left { "{%- " } else { "{% " });
+            out.push_str("set ");
+            out.push_str(target);
+            out.push_str(" = ");
+            out.push_str(target);
+            out.push_str(" + [");
+            out.push_str(arg);
+            out.push(']');
+            out.push_str(if trim_right { " -%}" } else { " %}" });
         } else {
             out.push_str(&rest[start..start + 2 + end_rel + 2]);
         }
@@ -264,8 +279,150 @@ fn preprocess_hf_generation_tags(source: &str) -> String {
     out
 }
 
+fn parse_append_statement(stmt: &str) -> Option<(&str, &str)> {
+    let expr = if let Some(after_set) = stmt.strip_prefix("set ") {
+        let (lhs, rhs) = after_set.split_once('=')?;
+        if lhs.trim() != "_" {
+            return None;
+        }
+        rhs.trim()
+    } else {
+        let after_do = stmt.strip_prefix("do ")?;
+        after_do.trim()
+    };
+    let dot_append = expr.find(".append(")?;
+    let target = expr[..dot_append].trim();
+    if target.is_empty()
+        || !target.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+        || !expr.ends_with(')')
+    {
+        return None;
+    }
+    let arg_region = &expr[dot_append + ".append(".len()..expr.len() - 1];
+    // Verify balanced parentheses outside string literals inside `arg_region`.
+    let mut depth = 0i32;
+    let mut in_quote: Option<u8> = None;
+    let mut escaped = false;
+    for b in arg_region.bytes() {
+        if let Some(q) = in_quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                in_quote = None;
+            }
+        } else if b == b'\'' || b == b'"' {
+            in_quote = Some(b);
+        } else if b == b'(' {
+            depth += 1;
+        } else if b == b')' {
+            depth -= 1;
+            if depth < 0 {
+                return None;
+            }
+        }
+    }
+    if depth != 0 || in_quote.is_some() {
+        return None;
+    }
+    Some((target, arg_region.trim()))
+}
+
 fn raise_exception_fn(msg: String) -> Result<String, JinjaError> {
     Err(JinjaError::new(ErrorKind::InvalidOperation, msg))
+}
+
+/// Pure-Rust UTC `strftime_now(fmt)` matching HuggingFace Jinja2's global (used by standard chat templates).
+fn strftime_now_fn(fmt: String) -> Result<String, JinjaError> {
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) as i64;
+    Ok(format_utc_strftime(secs, &fmt))
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = y + i64::from(m <= 2);
+    (y, m as u32, d as u32)
+}
+
+fn format_utc_strftime(unix_secs: i64, fmt: &str) -> String {
+    const MONTHS_SHORT: [&str; 12] =
+        ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const MONTHS_LONG: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    const DAYS_SHORT: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const DAYS_LONG: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
+    let days = unix_secs.div_euclid(86_400);
+    let secs_of_day = unix_secs.rem_euclid(86_400) as u32;
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+    let (year, month, day) = civil_from_days(days);
+    let weekday = (days + 4).rem_euclid(7) as usize;
+    let month_idx = month.saturating_sub(1).min(11) as usize;
+
+    let mut out = String::with_capacity(fmt.len() + 16);
+    let mut chars = fmt.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '%' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('Y') => out.push_str(&format!("{year:04}")),
+            Some('y') => out.push_str(&format!("{:02}", year.rem_euclid(100))),
+            Some('m') => out.push_str(&format!("{month:02}")),
+            Some('d') => out.push_str(&format!("{day:02}")),
+            Some('e') => out.push_str(&format!("{day:2}")),
+            Some('b') | Some('h') => out.push_str(MONTHS_SHORT[month_idx]),
+            Some('B') => out.push_str(MONTHS_LONG[month_idx]),
+            Some('a') => out.push_str(DAYS_SHORT[weekday]),
+            Some('A') => out.push_str(DAYS_LONG[weekday]),
+            Some('H') => out.push_str(&format!("{hour:02}")),
+            Some('I') => {
+                let h12 = match hour % 12 {
+                    0 => 12,
+                    h => h,
+                };
+                out.push_str(&format!("{h12:02}"));
+            }
+            Some('M') => out.push_str(&format!("{minute:02}")),
+            Some('S') => out.push_str(&format!("{second:02}")),
+            Some('p') => out.push_str(if hour < 12 { "AM" } else { "PM" }),
+            Some('F') => out.push_str(&format!("{year:04}-{month:02}-{day:02}")),
+            Some('T') => out.push_str(&format!("{hour:02}:{minute:02}:{second:02}")),
+            Some('Z') => out.push_str("UTC"),
+            Some('z') => out.push_str("+0000"),
+            Some('%') => out.push('%'),
+            Some(other) => {
+                out.push('%');
+                out.push(other);
+            }
+            None => out.push('%'),
+        }
+    }
+    out
 }
 
 fn items_filter(value: JinjaValue) -> Result<JinjaValue, JinjaError> {
@@ -330,6 +487,25 @@ fn python_compat_method(
     match value.kind() {
         ValueKind::Map => python_dict_method(value, method, args),
         ValueKind::String => python_str_method(value.as_str().unwrap_or(""), method, args),
+        ValueKind::Seq => python_seq_method(value, method, args),
+        _ => Err(JinjaError::from(ErrorKind::UnknownMethod)),
+    }
+}
+
+fn python_seq_method(value: &JinjaValue, method: &str, args: &[JinjaValue]) -> Result<JinjaValue, JinjaError> {
+    match method {
+        "append" => {
+            let item = args
+                .first()
+                .ok_or_else(|| JinjaError::new(ErrorKind::MissingArgument, "list.append() requires 1 argument"))?;
+            let mut items: Vec<JinjaValue> = value.try_iter()?.collect();
+            items.push(item.clone());
+            Ok(JinjaValue::from(items))
+        }
+        "copy" => {
+            let items: Vec<JinjaValue> = value.try_iter()?.collect();
+            Ok(JinjaValue::from(items))
+        }
         _ => Err(JinjaError::from(ErrorKind::UnknownMethod)),
     }
 }
@@ -394,6 +570,9 @@ fn python_str_method(s: &str, method: &str, args: &[JinjaValue]) -> Result<Jinja
         "rsplit" => python_str_split(s, args, true),
         "lower" => Ok(JinjaValue::from(s.to_lowercase())),
         "upper" => Ok(JinjaValue::from(s.to_uppercase())),
+        "title" => Ok(JinjaValue::from(python_str_title(s))),
+        "find" => python_str_find(s, args),
+        "splitlines" => Ok(JinjaValue::from(python_str_splitlines(s, args))),
         "replace" => {
             if args.len() < 2 {
                 return Err(JinjaError::new(ErrorKind::MissingArgument, "str.replace() requires at least 2 arguments"));
@@ -414,6 +593,106 @@ fn python_str_method(s: &str, method: &str, args: &[JinjaValue]) -> Result<Jinja
         }
         _ => Err(JinjaError::from(ErrorKind::UnknownMethod)),
     }
+}
+
+fn python_str_title(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_cased = false;
+    for ch in s.chars() {
+        if ch.is_alphabetic() {
+            if prev_cased {
+                for lc in ch.to_lowercase() {
+                    out.push(lc);
+                }
+            } else {
+                for uc in ch.to_uppercase() {
+                    out.push(uc);
+                }
+            }
+            prev_cased = true;
+        } else {
+            out.push(ch);
+            prev_cased = false;
+        }
+    }
+    out
+}
+
+fn python_str_find(s: &str, args: &[JinjaValue]) -> Result<JinjaValue, JinjaError> {
+    let sub = args
+        .first()
+        .and_then(JinjaValue::as_str)
+        .ok_or_else(|| JinjaError::new(ErrorKind::MissingArgument, "str.find() requires a substring argument"))?;
+    let char_count = s.chars().count();
+    let resolve_idx = |arg: Option<&JinjaValue>, default: usize| -> usize {
+        let Some(v) = arg else {
+            return default;
+        };
+        if v.is_none() {
+            return default;
+        }
+        let raw = i64::try_from(v.clone()).unwrap_or(default as i64);
+        if raw < 0 {
+            (char_count as i64 + raw).max(0) as usize
+        } else {
+            (raw as usize).min(char_count)
+        }
+    };
+    let start = resolve_idx(args.get(1), 0);
+    let end = resolve_idx(args.get(2), char_count);
+    if start > end {
+        return Ok(JinjaValue::from(-1i64));
+    }
+    let byte_start = s.char_indices().nth(start).map_or(s.len(), |(i, _)| i);
+    let byte_end = s.char_indices().nth(end).map_or(s.len(), |(i, _)| i);
+    let slice = &s[byte_start..byte_end];
+    match slice.find(sub) {
+        Some(rel_byte) => {
+            let char_offset = slice[..rel_byte].chars().count();
+            Ok(JinjaValue::from((start + char_offset) as i64))
+        }
+        None => Ok(JinjaValue::from(-1i64)),
+    }
+}
+
+fn python_str_splitlines(s: &str, args: &[JinjaValue]) -> Vec<String> {
+    let keepends = args.first().is_some_and(JinjaValue::is_true);
+    let mut out = Vec::new();
+    let mut line_start = 0usize;
+    let mut chars = s.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        let is_break = matches!(
+            ch,
+            '\n' | '\r'
+                | '\u{000B}'
+                | '\u{000C}'
+                | '\u{001C}'
+                | '\u{001D}'
+                | '\u{001E}'
+                | '\u{0085}'
+                | '\u{2028}'
+                | '\u{2029}'
+        );
+        if !is_break {
+            continue;
+        }
+        let mut break_end = idx + ch.len_utf8();
+        if ch == '\r' && matches!(chars.peek(), Some(&(_, '\n'))) {
+            if let Some((nl_idx, _)) = chars.next() {
+                break_end = nl_idx + 1;
+            }
+        }
+        if keepends {
+            out.push(s[line_start..break_end].to_string());
+        } else {
+            out.push(s[line_start..idx].to_string());
+        }
+        line_start = break_end;
+    }
+    if line_start < s.len() {
+        out.push(s[line_start..].to_string());
+    }
+    out
 }
 
 fn matches_prefix_or_suffix(s: &str, arg: &JinjaValue, is_prefix: bool) -> Result<bool, JinjaError> {
@@ -581,17 +860,56 @@ mod tests {
     }
 
     #[test]
-    fn single_message_history_split_returns_none_while_multiturn_returns_some() {
+    fn single_render_and_tokenize_preserves_enable_thinking_defaults_and_jinja_helpers() {
         use tokenizers::models::bpe::Vocab;
         use tokenizers::models::wordlevel::WordLevel;
         use tokenizers::pre_tokenizers::whitespace::Whitespace;
         use tokenizers::Tokenizer;
 
+        // 1. Omitted `enable_thinking` and `tools` MUST remain undefined (not `none`), so standard
+        //    HF templates checking `enable_thinking is not defined or enable_thinking` keep thinking enabled.
+        let tmpl = r#"{%- if enable_thinking is not defined or enable_thinking -%}THINK_ON{%- else -%}THINK_OFF{%- endif -%}|{%- if tools is defined -%}HAS_TOOLS{%- else -%}NO_TOOLS{%- endif -%}"#;
+        let renderer = ChatRenderer::from_template(tmpl, None, None).expect("compile");
+        let msgs = vec![json!({"role": "user", "content": "hi"})];
+
+        let default_out = renderer.render_messages(&msgs, &ChatRenderOptions::default()).expect("default render");
+        assert_eq!(default_out, "THINK_ON|NO_TOOLS");
+
+        let explicit_off = renderer
+            .render_messages(&msgs, &ChatRenderOptions { enable_thinking: Some(false), ..Default::default() })
+            .expect("explicit false");
+        assert_eq!(explicit_off, "THINK_OFF|NO_TOOLS");
+
+        // 2. Standard chat-template `strftime_now`, `Seq::append`, and `str.{title,find,splitlines}`.
+        let helper_tmpl = concat!(
+            "Date={{ strftime_now('%d %b %Y') }}|",
+            "{% set ns = namespace(items=[]) %}",
+            "{% for m in messages %}{% set _ = ns.items.append(m.content.title()) %}{% endfor %}",
+            "Items={{ ns.items | tojson }}|",
+            "FuncAppend={{ [1, 2].append(3) | tojson }}|",
+            "Find={{ 'hello world'.find('world') }}/{{ 'hello'.find('z') }}|",
+            "Lines={{ 'a\\r\\nb\\nc\\n'.splitlines() | tojson }}|",
+            "Keep={{ 'a\\nb\\n'.splitlines(true) | tojson }}"
+        );
+        let helper_renderer =
+            ChatRenderer::from_template(helper_tmpl, None, None).expect("compile chat template helpers");
+        let helper_out = helper_renderer
+            .render_messages(
+                &[json!({"role": "user", "content": "hello world"}), json!({"role": "user", "content": "foo_bar"})],
+                &ChatRenderOptions::default(),
+            )
+            .expect("render chat template helpers");
+        assert!(helper_out.starts_with("Date="), "helper_out={helper_out}");
+        assert!(helper_out.contains(r#"Items=["Hello World","Foo_Bar"]"#), "helper_out={helper_out}");
+        assert!(helper_out.contains("FuncAppend=[1,2,3]"), "helper_out={helper_out}");
+        assert!(helper_out.contains("Find=6/-1"), "helper_out={helper_out}");
+        assert!(helper_out.contains(r#"Lines=["a","b","c"]"#), "helper_out={helper_out}");
+        assert!(helper_out.contains(r#"Keep=["a\n","b\n"]"#), "helper_out={helper_out}");
+
+        // 3. Single-pass `render_and_tokenize` renders once and tokenizes once.
         let mut vocab = Vocab::default();
         for (idx, tok) in
-            ["<unk>", "<|im_start|>", "<|im_end|>", "user", "assistant", "hello", "world", "reply", "next"]
-                .iter()
-                .enumerate()
+            ["<unk>", "<|im_start|>", "<|im_end|>", "user", "assistant", "hello", "world"].iter().enumerate()
         {
             vocab.insert((*tok).to_string(), idx as u32);
         }
@@ -599,82 +917,16 @@ mod tests {
         let mut inner = Tokenizer::new(wl);
         inner.with_pre_tokenizer(Some(Whitespace));
         let tok = EdgeTokenizer::from_inner(inner);
-        let renderer = ChatRenderer::fallback_chatml();
-        let opts = ChatRenderOptions { add_generation_prompt: true, ..Default::default() };
-
-        let (single_toks, single_hist) = renderer
-            .render_with_history_split(&tok, &[json!({"role": "user", "content": "hello world"})], &opts)
-            .expect("single render");
-        assert!(!single_toks.is_empty());
-        assert_eq!(single_hist, None, "single-message prompt must not force history_tokens = Some(0)");
-
-        let (multi_toks, multi_hist) = renderer
-            .render_with_history_split(
+        let chatml = ChatRenderer::fallback_chatml();
+        let (rendered, toks) = chatml
+            .render_and_tokenize(
                 &tok,
-                &[
-                    json!({"role": "user", "content": "hello world"}),
-                    json!({"role": "assistant", "content": "reply"}),
-                    json!({"role": "user", "content": "next"}),
-                ],
-                &opts,
+                &[json!({"role": "user", "content": "hello world"})],
+                &ChatRenderOptions { add_generation_prompt: true, ..Default::default() },
             )
-            .expect("multi render");
-        let hist = multi_hist.expect("multi-turn must return Some(history_tokens)");
-        assert!(hist > 0 && hist < multi_toks.len());
-    }
-
-    #[test]
-    fn best_effort_prefix_dual_render_survives_turn1_system_only_template_rejection() {
-        use tokenizers::models::bpe::Vocab;
-        use tokenizers::models::wordlevel::WordLevel;
-        use tokenizers::pre_tokenizers::whitespace::Whitespace;
-        use tokenizers::Tokenizer;
-
-        // Mirrors strict HuggingFace templates that reject `[system]` without any user/assistant turn.
-        let strict_tmpl = r#"{%- if messages | length == 1 and messages[0].role == 'system' -%}
-{{- raise_exception('conversation must include a user message') -}}
-{%- endif -%}
-{%- for m in messages -%}{{ m.role }} {{ m.content }} {% endfor -%}
-{%- if add_generation_prompt -%}assistant {% endif -%}"#;
-
-        let mut vocab = Vocab::default();
-        for (idx, tok) in ["<unk>", "system", "user", "assistant", "rules", "hello", "reply", "next"].iter().enumerate()
-        {
-            vocab.insert((*tok).to_string(), idx as u32);
-        }
-        let wl = WordLevel::builder().vocab(vocab).unk_token("<unk>".into()).build().expect("wordlevel");
-        let mut inner = Tokenizer::new(wl);
-        inner.with_pre_tokenizer(Some(Whitespace));
-        let tok = EdgeTokenizer::from_inner(inner);
-        let renderer = ChatRenderer::from_template(strict_tmpl, None, None).expect("compile");
-        let opts = ChatRenderOptions { add_generation_prompt: true, ..Default::default() };
-
-        // Turn 1 `[system, user]`: prefix render of `[system]` raises, so must fall back cleanly to `None`.
-        let (turn1_toks, turn1_hist) = renderer
-            .render_with_history_split(
-                &tok,
-                &[json!({"role": "system", "content": "rules"}), json!({"role": "user", "content": "hello"})],
-                &opts,
-            )
-            .expect("turn 1 [system, user] must succeed");
-        assert!(!turn1_toks.is_empty());
-        assert_eq!(turn1_hist, None);
-
-        // Turn 2 `[system, user, assistant, user]`: prefix `[system, user, assistant]` succeeds with `Some(hist)`.
-        let (turn2_toks, turn2_hist) = renderer
-            .render_with_history_split(
-                &tok,
-                &[
-                    json!({"role": "system", "content": "rules"}),
-                    json!({"role": "user", "content": "hello"}),
-                    json!({"role": "assistant", "content": "reply"}),
-                    json!({"role": "user", "content": "next"}),
-                ],
-                &opts,
-            )
-            .expect("turn 2 must succeed");
-        let hist = turn2_hist.expect("turn 2 must compute history_tokens");
-        assert!(hist > 0 && hist < turn2_toks.len());
+            .expect("render_and_tokenize");
+        assert!(rendered.contains("hello world"));
+        assert!(!toks.is_empty());
     }
 
     #[test]

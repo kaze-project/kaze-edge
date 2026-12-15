@@ -3,30 +3,39 @@
 //! to [`ServeBackend`].
 //!
 //! Design properties:
-//! - Zero GPU/pool lock contention: one actor thread owns the pool ledger & steps the backend.
-//! - Immediate control-plane responsiveness: `/v1/kv/warm`, `/v1/kv/blur`, `/v1/vram`, and
-//!   `/v1/pool/status` are drained between every 2K-4K prefill chunk and every decode step.
-//! - Immediate client-disconnect cancellation: `cancel: Arc<AtomicBool>` is checked before
-//!   EVERY prefill chunk and EVERY decode step.
-//! - Real-time SSE token delivery over bounded `tokio::sync::mpsc::Sender` channels with
-//!   strict multi-token stop-sequence holdback so stop tokens never leak into SSE/JSON output.
+//! - Sole owner of `Arc<dyn ServeBackend>` so `SIGINT`/`SIGTERM` teardown deterministically
+//!   drops GPU/VMM/worker resources before `ServeHandle::shutdown` returns.
+//! - Zero `thread::sleep` head-of-line stalls: non-blocking `try_send` + bounded per-request
+//!   outbound event queue isolates stalled SSE consumers to their own session and emits an
+//!   explicit error on backpressure timeout (never `"stop"`/`"end_turn"`).
+//! - Single-slot admission queue: when `max_resident_slots <= 1` and slot 1 is busy, arriving
+//!   requests wait in a priority-ordered `waiting_queue` without shrinking `expert_cache`,
+//!   evicting slot 1 on waiter cancel, or computing stale `cached_tokens`.
+//! - Async background I/O worker (`kern-edge-io`) offloads `ScheduleDramWriteThrough`,
+//!   `SpillToNvme`, and `PromoteFromNvme` off the hot actor thread when
+//!   `supports_device_state_demote == true`, keeping active decode responsive.
+//! - Fail-closed VMM resync on any `execute_pool_actions` error via `query_vmm_active_bytes()`
+//!   + `state_capacity_actions()` + `set_offload_policy()`.
 
-use crate::backend::{SamplingRequest, ServeBackend};
-use crate::parsers::{longest_suffix_matching_prefix, parse_assistant_output_with_options};
+use crate::backend::{SamplingRequest, ServeBackend, TokenLogprob};
+use crate::parsers::{
+    longest_suffix_matching_prefix, parse_assistant_output_with_schemas, ParsedAssistantOutput, ToolParamSchemas,
+};
 use crate::protocol::{
     describe_pool_action, describe_session_state, PoolStatusResponse, ServeStatsSnapshot, SessionStatusEntry,
     VmmStatusSnapshot, VramControlResponse,
 };
 use crate::{ServeConfig, ServeError};
+use kern_edge_manifest::ToolParser;
 use kern_edge_pool::{
     ConcurrencyGate, DecodeCandidate, FinishReason, OffloadPolicy, PoolAction, PrefillJob, PrefillTimeSlicer,
     RequestPriority, ScheduledStep, SessionPoolManager, VmmResizeAction,
 };
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc as tokio_mpsc, oneshot};
@@ -37,16 +46,36 @@ pub const MAX_TOKENS_LIMIT: usize = 1_048_576;
 /// Bounded capacity of the HTTP-to-scheduler actor command channel (`sync_channel`).
 pub const ACTOR_COMMAND_QUEUE_CAPACITY: usize = 256;
 
-/// Maximum time the actor waits when a client's bounded stream channel is full before treating
-/// the client as stalled/disconnected (prevents one slow socket from deadlocking the actor).
-const STREAM_BACKPRESSURE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default maximum time a session may remain backpressured (bounded SSE channel full) before
+/// ONLY that session is aborted with an explicit backpressure error.
+pub const DEFAULT_STREAM_BACKPRESSURE_TIMEOUT_MS: u64 = 5_000;
+
+/// Maximum buffered events held per request in its non-blocking backpressure queue.
+const MAX_PENDING_EVENTS_PER_REQUEST: usize = 512;
+
+/// Maximum initial KV lookahead tokens reserved upfront at `activate_request`.
+const MAX_INITIAL_DECODE_LOOKAHEAD_TOKENS: usize = 2048;
 
 /// Streaming event pushed from the scheduler actor to an HTTP handler task.
 #[derive(Debug, Clone)]
 pub enum StreamEvent {
-    Started { prompt_tokens: usize, cached_tokens: usize },
-    Token { token_id: u32, text: String },
-    Done { finish_reason: FinishReason, stop_sequence: Option<String>, prompt_tokens: usize, completion_tokens: usize },
+    Started {
+        prompt_tokens: usize,
+        cached_tokens: usize,
+    },
+    Token {
+        token_id: u32,
+        text: String,
+        logprob: Option<TokenLogprob>,
+    },
+    Done {
+        finish_reason: FinishReason,
+        stop_sequence: Option<String>,
+        prompt_tokens: usize,
+        completion_tokens: usize,
+        /// Pre-parsed output when non-streaming single-pass parsing ran inside the actor.
+        parsed: Option<ParsedAssistantOutput>,
+    },
     Error(String),
 }
 
@@ -55,20 +84,33 @@ pub struct GenerateCommand {
     pub session_id: String,
     pub prompt: String,
     pub prompt_tokens: Option<Vec<u32>>,
-    pub history_tokens: Option<usize>,
-    pub max_tokens: usize,
+    /// Requested max completion tokens (`None` = remaining model context up to `MAX_TOKENS_LIMIT`;
+    /// `Some(0)` is rejected fail-closed with HTTP 400).
+    pub max_tokens: Option<usize>,
     pub sampling: SamplingRequest,
     pub starts_in_think: bool,
     pub stop_sequences: Vec<String>,
     pub priority: RequestPriority,
     pub speculative_draft_tokens: usize,
+    /// Declared tool parameter schemas for schema-aware XML parsing on non-streaming requests.
+    pub tool_schemas: ToolParamSchemas,
+    /// Suppresses tool-call parsing and `FinishReason::ToolCalls` upgrade (`tool_choice: "none"`).
+    pub suppress_tool_parsing: bool,
+    /// Optional request-scoped prefix for deterministic tool-call IDs (`call_{prefix}_{idx}`).
+    pub tool_call_id_prefix: Option<String>,
+    /// When `true`, parses `generated_text` once on finish and attaches it to [`StreamEvent::Done`].
+    pub parse_output_on_finish: bool,
     pub cancel: Arc<AtomicBool>,
+    /// Set by the actor if this request is aborted specifically due to SSE backpressure timeout
+    /// so the HTTP handler/SSE adapter emits an explicit error instead of `"stop"`/`"end_turn"`.
+    pub backpressure_timed_out: Arc<AtomicBool>,
     pub stream_tx: tokio_mpsc::Sender<StreamEvent>,
 }
 
 /// Control/data command sent to [`SchedulerHandle`].
 pub enum ActorCommand {
-    Generate { cmd: GenerateCommand, reply_tx: oneshot::Sender<Result<(), ServeError>> },
+    Generate { cmd: Box<GenerateCommand>, reply_tx: oneshot::Sender<Result<(), ServeError>> },
+    CountTokens { prompt: String, reply_tx: oneshot::Sender<Result<usize, ServeError>> },
     Warm { session_id: String, reply_tx: oneshot::Sender<Result<Value, ServeError>> },
     Blur { session_id: String, reply_tx: oneshot::Sender<Result<Value, ServeError>> },
     VramResize { reserve_mib: u64, reply_tx: oneshot::Sender<Result<VramControlResponse, ServeError>> },
@@ -81,6 +123,7 @@ pub enum ActorCommand {
 pub struct SchedulerHandle {
     tx: mpsc::SyncSender<ActorCommand>,
     shutdown_flag: Arc<AtomicBool>,
+    active_prefill_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     model_name: String,
 }
 
@@ -115,11 +158,15 @@ impl SchedulerHandle {
     }
 
     pub fn submit_generate(&self, cmd: GenerateCommand) -> Result<(), ServeError> {
-        self.call_sync(|reply_tx| ActorCommand::Generate { cmd, reply_tx })
+        self.call_sync(|reply_tx| ActorCommand::Generate { cmd: Box::new(cmd), reply_tx })
     }
 
     pub async fn submit_generate_async(&self, cmd: GenerateCommand) -> Result<(), ServeError> {
-        self.call_async(|reply_tx| ActorCommand::Generate { cmd, reply_tx }).await
+        self.call_async(|reply_tx| ActorCommand::Generate { cmd: Box::new(cmd), reply_tx }).await
+    }
+
+    pub async fn count_tokens_async(&self, prompt: String) -> Result<usize, ServeError> {
+        self.call_async(|reply_tx| ActorCommand::CountTokens { prompt, reply_tx }).await
     }
 
     pub fn kv_warm(&self, session_id: String) -> Result<Value, ServeError> {
@@ -160,8 +207,32 @@ impl SchedulerHandle {
 
     pub fn shutdown(&self) {
         self.shutdown_flag.store(true, Ordering::Release);
+        if let Ok(guard) = self.active_prefill_cancel.lock() {
+            if let Some(ref cancel) = *guard {
+                cancel.store(true, Ordering::Release);
+            }
+        }
         let _ = self.tx.try_send(ActorCommand::Shutdown);
     }
+}
+
+struct ValidatedGenerateRequest {
+    session_id: String,
+    tokens: Vec<u32>,
+    max_tokens: usize,
+    sampling: SamplingRequest,
+    starts_in_think: bool,
+    stop_sequences: Vec<String>,
+    priority: RequestPriority,
+    speculative_draft_tokens: usize,
+    tool_schemas: ToolParamSchemas,
+    suppress_tool_parsing: bool,
+    tool_call_id_prefix: Option<String>,
+    parse_output_on_finish: bool,
+    arrival_seq: u64,
+    cancel: Arc<AtomicBool>,
+    backpressure_timed_out: Arc<AtomicBool>,
+    stream_tx: tokio_mpsc::Sender<StreamEvent>,
 }
 
 struct InFlightRequest {
@@ -176,11 +247,165 @@ struct InFlightRequest {
     stop_pending: String,
     priority: RequestPriority,
     speculative_draft_tokens: usize,
+    tool_schemas: ToolParamSchemas,
+    suppress_tool_parsing: bool,
+    tool_call_id_prefix: Option<String>,
+    parse_output_on_finish: bool,
     decode_steps_done: usize,
     generated_text: String,
     ready_at: Instant,
     cancel: Arc<AtomicBool>,
+    backpressure_timed_out: Arc<AtomicBool>,
     stream_tx: tokio_mpsc::Sender<StreamEvent>,
+    /// Non-blocking outbound event queue for brief channel fullness without blocking the actor.
+    pending_events: VecDeque<StreamEvent>,
+    /// Instant when `pending_events` first became non-empty (drives per-session timeout).
+    backpressure_since: Option<Instant>,
+}
+
+impl InFlightRequest {
+    fn is_backpressured(&self) -> bool {
+        !self.pending_events.is_empty()
+    }
+}
+
+struct DrainingClient {
+    stream_tx: tokio_mpsc::Sender<StreamEvent>,
+    cancel: Arc<AtomicBool>,
+    backpressure_timed_out: Arc<AtomicBool>,
+    pending_events: VecDeque<StreamEvent>,
+    backpressure_since: Instant,
+}
+
+enum SendOutcome {
+    Delivered,
+    Buffered,
+    Closed,
+}
+
+fn enqueue_stream_event(
+    pending_events: &mut VecDeque<StreamEvent>,
+    backpressure_since: &mut Option<Instant>,
+    tx: &tokio_mpsc::Sender<StreamEvent>,
+    ev: StreamEvent,
+) -> SendOutcome {
+    if pending_events.is_empty() {
+        match tx.try_send(ev) {
+            Ok(()) => SendOutcome::Delivered,
+            Err(tokio_mpsc::error::TrySendError::Closed(_)) => SendOutcome::Closed,
+            Err(tokio_mpsc::error::TrySendError::Full(returned)) => {
+                pending_events.push_back(returned);
+                *backpressure_since = Some(Instant::now());
+                SendOutcome::Buffered
+            }
+        }
+    } else if tx.is_closed() {
+        SendOutcome::Closed
+    } else {
+        if pending_events.len() >= MAX_PENDING_EVENTS_PER_REQUEST {
+            return SendOutcome::Buffered;
+        }
+        pending_events.push_back(ev);
+        if backpressure_since.is_none() {
+            *backpressure_since = Some(Instant::now());
+        }
+        SendOutcome::Buffered
+    }
+}
+
+fn drain_event_queue(
+    pending_events: &mut VecDeque<StreamEvent>,
+    backpressure_since: &mut Option<Instant>,
+    tx: &tokio_mpsc::Sender<StreamEvent>,
+) -> bool {
+    while let Some(ev) = pending_events.pop_front() {
+        match tx.try_send(ev) {
+            Ok(()) => {}
+            Err(tokio_mpsc::error::TrySendError::Closed(_)) => {
+                pending_events.clear();
+                *backpressure_since = None;
+                return false;
+            }
+            Err(tokio_mpsc::error::TrySendError::Full(returned)) => {
+                pending_events.push_front(returned);
+                return true;
+            }
+        }
+    }
+    *backpressure_since = None;
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Async Background I/O Worker (Write-Through / NVMe Spill & Restore)
+// ---------------------------------------------------------------------------
+
+enum IoJob {
+    WriteThrough { session_id: String, kv_bytes: u64, gdn_bytes: u64 },
+    SpillToNvme { session_id: String, path: String, total_bytes: u64 },
+    PromoteFromNvme { session_id: String, path: String, total_bytes: u64, then_promote_dram: Option<(u64, u64)> },
+    ReleaseSession { session_id: String },
+}
+
+enum IoCompletion {
+    WriteThrough { session_id: String, result: Result<(), ServeError> },
+    Spill { session_id: String, result: Result<u64, ServeError> },
+    Promote { session_id: String, result: Result<(), ServeError> },
+    Release { session_id: String },
+}
+
+struct AsyncIoWorker {
+    tx: Option<mpsc::Sender<IoJob>>,
+    done_rx: mpsc::Receiver<IoCompletion>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl AsyncIoWorker {
+    fn spawn(backend: Arc<dyn ServeBackend>) -> Result<Self, ServeError> {
+        let (job_tx, job_rx) = mpsc::channel::<IoJob>();
+        let (done_tx, done_rx) = mpsc::channel::<IoCompletion>();
+        let join = thread::Builder::new()
+            .name("kern-edge-io".to_string())
+            .spawn(move || {
+                while let Ok(job) = job_rx.recv() {
+                    match job {
+                        IoJob::WriteThrough { session_id, kv_bytes, gdn_bytes } => {
+                            let result = backend.schedule_dram_write_through(&session_id, kv_bytes, gdn_bytes);
+                            let _ = done_tx.send(IoCompletion::WriteThrough { session_id, result });
+                        }
+                        IoJob::SpillToNvme { session_id, path, total_bytes } => {
+                            let result = backend.spill_session_to_nvme(&session_id, Path::new(&path), total_bytes);
+                            let _ = done_tx.send(IoCompletion::Spill { session_id, result });
+                        }
+                        IoJob::PromoteFromNvme { session_id, path, total_bytes, then_promote_dram } => {
+                            let res = backend
+                                .restore_session_from_nvme(&session_id, Path::new(&path), total_bytes)
+                                .and_then(|_| {
+                                    if let Some((kv_bytes, gdn_bytes)) = then_promote_dram {
+                                        backend.promote_session_to_vram(&session_id, kv_bytes, gdn_bytes)
+                                    } else {
+                                        Ok(())
+                                    }
+                                });
+                            let _ = done_tx.send(IoCompletion::Promote { session_id, result: res });
+                        }
+                        IoJob::ReleaseSession { session_id } => {
+                            backend.release_session(&session_id);
+                            let _ = done_tx.send(IoCompletion::Release { session_id });
+                        }
+                    }
+                }
+            })
+            .map_err(|e| ServeError::Io(e.to_string()))?;
+        Ok(Self { tx: Some(job_tx), done_rx, join: Some(join) })
+    }
+
+    fn shutdown_and_join(&mut self) {
+        self.tx.take();
+        if let Some(h) = self.join.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 struct SchedulerActor {
@@ -190,39 +415,62 @@ struct SchedulerActor {
     slicer: PrefillTimeSlicer,
     current_offload_policy: OffloadPolicy,
     tick_interval: Duration,
+    last_tick_at: Instant,
+    stream_backpressure_timeout: Duration,
     started_at: Instant,
     prefill_reqs: BTreeMap<String, InFlightRequest>,
     decode_reqs: BTreeMap<String, InFlightRequest>,
+    /// Single-slot deferred admission queue preserving priority + FIFO arrival order.
+    waiting_queue: Vec<ValidatedGenerateRequest>,
+    next_arrival_seq: u64,
+    /// Finished requests with remaining buffered outbound events still draining non-blockingly.
+    draining_clients: Vec<DrainingClient>,
     pinned_active_session: Option<String>,
+    /// Lazy background I/O thread for write-through and NVMe spill/restore.
+    io_worker: Option<AsyncIoWorker>,
+    pending_io_counts: BTreeMap<String, usize>,
+    sessions_awaiting_promote: BTreeSet<String>,
     stats: ServeStatsSnapshot,
+    active_prefill_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     shutdown_flag: Arc<AtomicBool>,
     shutdown: bool,
 }
 
 /// Spawns the central scheduler actor thread and returns `(handle, join_handle)`.
+///
+/// The actor takes sole ownership of `backend` so dropping the actor on shutdown
+/// deterministically tears down GPU/VMM/worker resources.
 pub fn spawn_scheduler_actor(
     cfg: &ServeConfig,
     backend: Arc<dyn ServeBackend>,
 ) -> Result<(SchedulerHandle, JoinHandle<()>), ServeError> {
-    let pool = SessionPoolManager::new(cfg.vmm_config.clone(), cfg.lifecycle_config.clone())?;
+    let caps = backend.capabilities();
+    let mut lifecycle_cfg = cfg.lifecycle_config.clone();
+    lifecycle_cfg.supports_device_state_demote &= caps.supports_device_state_demote;
+    let pool = SessionPoolManager::new(cfg.vmm_config.clone(), lifecycle_cfg)?;
+
     let mut gate_cfg = cfg.gate_config;
     if cfg.max_concurrent_offload > 0 {
         gate_cfg.hard_max_batch = gate_cfg.hard_max_batch.min(cfg.max_concurrent_offload);
     }
-    if backend.capabilities().max_resident_slots <= 1 {
+    if caps.max_resident_slots <= 1 {
         gate_cfg.hard_max_batch = 1;
     }
     let gate = ConcurrencyGate::new(gate_cfg);
     let slicer = PrefillTimeSlicer::new(cfg.prefill_slicer_config);
     let model_name = backend.model_name().to_string();
     let tick_interval = Duration::from_millis(cfg.tick_interval_ms.clamp(5, 1000));
+    let stream_backpressure_timeout = Duration::from_millis(cfg.stream_backpressure_timeout_ms.max(20));
 
     let total_experts = backend.total_routed_expert_bytes();
     let initial_policy = pool.vmm().recommended_offload_policy(backend.base_frac_q16(), total_experts);
     backend.set_offload_policy(initial_policy.frac_q16, initial_policy.promote_min_k)?;
+
     let shutdown_flag = Arc::new(AtomicBool::new(false));
+    let active_prefill_cancel = Arc::new(Mutex::new(None));
 
     let (tx, rx) = mpsc::sync_channel::<ActorCommand>(ACTOR_COMMAND_QUEUE_CAPACITY);
+    let now = Instant::now();
     let mut actor = SchedulerActor {
         backend,
         pool,
@@ -230,53 +478,36 @@ pub fn spawn_scheduler_actor(
         slicer,
         current_offload_policy: initial_policy,
         tick_interval,
-        started_at: Instant::now(),
+        last_tick_at: now,
+        stream_backpressure_timeout,
+        started_at: now,
         prefill_reqs: BTreeMap::new(),
         decode_reqs: BTreeMap::new(),
+        waiting_queue: Vec::new(),
+        next_arrival_seq: 0,
+        draining_clients: Vec::new(),
         pinned_active_session: None,
+        io_worker: None,
+        pending_io_counts: BTreeMap::new(),
+        sessions_awaiting_promote: BTreeSet::new(),
         stats: ServeStatsSnapshot::default(),
+        active_prefill_cancel: Arc::clone(&active_prefill_cancel),
         shutdown_flag: Arc::clone(&shutdown_flag),
         shutdown: false,
     };
 
     let join = thread::Builder::new()
         .name("kern-edge-sched".to_string())
-        .spawn(move || actor.run_loop(rx))
+        .spawn(move || {
+            actor.run_loop(rx);
+            // Always join the background I/O worker before dropping `actor.backend`.
+            if let Some(ref mut io) = actor.io_worker {
+                io.shutdown_and_join();
+            }
+        })
         .map_err(|e| ServeError::Io(e.to_string()))?;
 
-    Ok((SchedulerHandle { tx, shutdown_flag, model_name }, join))
-}
-
-/// Sends a [`StreamEvent`] over a bounded channel without ever hanging on shutdown or stalled
-/// clients, while tolerating brief bursts (e.g. fast synthetic decode loops).
-fn send_stream_event(
-    tx: &tokio_mpsc::Sender<StreamEvent>,
-    cancel: &AtomicBool,
-    shutdown_flag: &AtomicBool,
-    mut ev: StreamEvent,
-) -> bool {
-    match tx.try_send(ev) {
-        Ok(()) => return true,
-        Err(tokio_mpsc::error::TrySendError::Closed(_)) => return false,
-        Err(tokio_mpsc::error::TrySendError::Full(returned)) => ev = returned,
-    }
-    let deadline = Instant::now() + STREAM_BACKPRESSURE_TIMEOUT;
-    loop {
-        if cancel.load(Ordering::Relaxed) || shutdown_flag.load(Ordering::Acquire) || tx.is_closed() {
-            return false;
-        }
-        thread::sleep(Duration::from_millis(1));
-        match tx.try_send(ev) {
-            Ok(()) => return true,
-            Err(tokio_mpsc::error::TrySendError::Closed(_)) => return false,
-            Err(tokio_mpsc::error::TrySendError::Full(returned)) => {
-                if Instant::now() >= deadline {
-                    return false;
-                }
-                ev = returned;
-            }
-        }
-    }
+    Ok((SchedulerHandle { tx, shutdown_flag, active_prefill_cancel, model_name }, join))
 }
 
 impl SchedulerActor {
@@ -284,7 +515,11 @@ impl SchedulerActor {
         self.started_at.elapsed().as_millis() as u64
     }
 
-    fn live_expert_residency(&self) -> f64 {
+    fn is_single_slot(&self) -> bool {
+        self.backend.capabilities().max_resident_slots <= 1
+    }
+
+    fn live_expert_residency(&self) -> Option<f64> {
         let total_experts = self.backend.total_routed_expert_bytes();
         self.pool.vmm().expert_residency_ratio(total_experts)
     }
@@ -297,6 +532,121 @@ impl SchedulerActor {
             self.current_offload_policy = policy;
         }
         Ok(policy)
+    }
+
+    /// Resynchronizes [`ElasticVmmLedger`] against physical backend VMM active bytes and
+    /// unconditionally re-issues `state_capacity` scalars + dynamic `offload_policy` after ANY
+    /// mid-plan `execute_pool_actions` error.
+    fn resync_vmm_after_action_error(&mut self) {
+        if let Some((kv_active, gdn_active, expert_active)) = self.backend.query_vmm_active_bytes() {
+            self.pool.resync_vmm_active_bytes(kv_active, gdn_active, expert_active);
+        }
+        for scalar_act in self.pool.vmm().state_capacity_actions() {
+            if let VmmResizeAction::UpdateStateCapacityScalar { state_name, active_bytes } = scalar_act {
+                if self.backend.sync_state_capacity_scalar(&state_name, active_bytes).is_err() {
+                    self.stats.pool_action_errors += 1;
+                }
+            }
+        }
+        let total_experts = self.backend.total_routed_expert_bytes();
+        let policy = self.pool.vmm().recommended_offload_policy(self.backend.base_frac_q16(), total_experts);
+        if self.backend.set_offload_policy(policy.frac_q16, policy.promote_min_k).is_ok() {
+            self.current_offload_policy = policy;
+        } else {
+            self.stats.pool_action_errors += 1;
+        }
+    }
+
+    /// Executes `actions` and resynchronizes VMM + `state_capacity` + `offload_policy` on error.
+    fn execute_pool_actions_with_resync(&mut self, actions: &[PoolAction]) -> Result<(), ServeError> {
+        match self.execute_pool_actions(actions) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.stats.pool_action_errors += 1;
+                self.resync_vmm_after_action_error();
+                Err(e)
+            }
+        }
+    }
+
+    /// Executes pool actions in non-HTTP-returning paths (teardown/tick) without silently
+    /// discarding failures: always resyncs VMM/scalars/policy and records `pool_action_errors`.
+    fn run_pool_actions_checked(&mut self, actions: &[PoolAction]) {
+        if !actions.is_empty() {
+            let _ = self.execute_pool_actions_with_resync(actions);
+        }
+    }
+
+    fn ensure_io_worker(&mut self) -> Result<&AsyncIoWorker, ServeError> {
+        if self.io_worker.is_none() {
+            let worker = AsyncIoWorker::spawn(Arc::clone(&self.backend))?;
+            self.io_worker = Some(worker);
+        }
+        Ok(self.io_worker.as_ref().expect("io worker initialized"))
+    }
+
+    fn dispatch_io_job(&mut self, session_id: &str, job: IoJob) -> Result<(), ServeError> {
+        let worker = self.ensure_io_worker()?;
+        let tx = worker.tx.as_ref().ok_or_else(|| ServeError::Backend("background I/O worker stopped".into()))?;
+        tx.send(job).map_err(|_| ServeError::Backend("background I/O worker disconnected".into()))?;
+        *self.pending_io_counts.entry(session_id.to_string()).or_insert(0) += 1;
+        Ok(())
+    }
+
+    fn drain_io_completions(&mut self) {
+        let mut completed = Vec::new();
+        if let Some(ref worker) = self.io_worker {
+            while let Ok(done) = worker.done_rx.try_recv() {
+                completed.push(done);
+            }
+        }
+        let now = self.now_ms();
+        for done in completed {
+            match done {
+                IoCompletion::WriteThrough { session_id, result } => {
+                    self.dec_pending_io(&session_id);
+                    match result {
+                        Ok(()) => {
+                            let _ = self.pool.on_write_through_complete(&session_id);
+                        }
+                        Err(_) => {
+                            self.stats.pool_action_errors += 1;
+                        }
+                    }
+                }
+                IoCompletion::Spill { session_id, result } => {
+                    self.dec_pending_io(&session_id);
+                    if result.is_err() {
+                        self.stats.pool_action_errors += 1;
+                    }
+                }
+                IoCompletion::Promote { session_id, result } => {
+                    self.dec_pending_io(&session_id);
+                    self.sessions_awaiting_promote.remove(&session_id);
+                    if let Err(e) = result {
+                        self.stats.pool_action_errors += 1;
+                        let msg = e.to_string();
+                        if self.prefill_reqs.contains_key(&session_id) {
+                            self.abort_prefill_with_error(&session_id, msg, now);
+                        } else if self.decode_reqs.contains_key(&session_id) {
+                            self.abort_decode_with_error(&session_id, msg, now);
+                        }
+                    }
+                }
+                IoCompletion::Release { session_id } => {
+                    self.dec_pending_io(&session_id);
+                }
+            }
+        }
+    }
+
+    fn dec_pending_io(&mut self, session_id: &str) {
+        if let Some(cnt) = self.pending_io_counts.get_mut(session_id) {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                self.pending_io_counts.remove(session_id);
+            }
+        }
     }
 
     fn run_loop(&mut self, rx: mpsc::Receiver<ActorCommand>) {
@@ -312,21 +662,55 @@ impl SchedulerActor {
                 }
             }
 
-            // 2. Sweep any requests whose clients disconnected before starting another step.
+            // 2. Drain background I/O completions (write-through / NVMe spill & restore).
+            self.drain_io_completions();
+
+            // 3. Non-blockingly drain any backpressured SSE client queues & enforce per-session timeout.
+            self.drain_backpressured_streams();
+
+            // 4. Sweep cancelled requests (in-flight + single-slot waiters).
             self.sweep_cancelled_requests();
 
-            // 3. Periodic TTL expiry & SpillCost DRAM pressure check.
+            // 5. If single-slot and idle, activate the next highest-priority waiter.
             let now = self.now_ms();
-            if let Ok(tick_actions) = self.pool.on_tick(now) {
-                let _ = self.execute_pool_actions(&tick_actions);
+            self.maybe_activate_next_waiter(now);
+
+            // 6. Throttled periodic TTL expiry & SpillCost DRAM pressure check.
+            if self.last_tick_at.elapsed() >= self.tick_interval {
+                self.last_tick_at = Instant::now();
+                let tick_now = self.now_ms();
+                if let Ok(tick_actions) = self.pool.on_tick(tick_now) {
+                    self.run_pool_actions_checked(&tick_actions);
+                }
             }
 
-            // 4. If completely idle, park cleanly on `recv_timeout` (0% idle CPU!).
-            if self.prefill_reqs.is_empty() && self.decode_reqs.is_empty() {
+            // 7. Determine whether any active request is immediately runnable.
+            let has_runnable_prefill = self.prefill_reqs.values().any(|r| {
+                !r.is_backpressured()
+                    && !r.cancel.load(Ordering::Relaxed)
+                    && !self.sessions_awaiting_promote.contains(&r.session_id)
+            });
+            let has_runnable_decode = self.decode_reqs.values().any(|r| {
+                !r.is_backpressured()
+                    && !r.cancel.load(Ordering::Relaxed)
+                    && !self.sessions_awaiting_promote.contains(&r.session_id)
+            });
+
+            if !has_runnable_prefill && !has_runnable_decode {
                 if self.shutdown || self.shutdown_flag.load(Ordering::Acquire) {
                     break;
                 }
-                match rx.recv_timeout(self.tick_interval) {
+                let has_pending_drain_or_io = !self.draining_clients.is_empty()
+                    || !self.pending_io_counts.is_empty()
+                    || !self.prefill_reqs.is_empty()
+                    || !self.decode_reqs.is_empty()
+                    || !self.waiting_queue.is_empty();
+                let wait_dur = if has_pending_drain_or_io {
+                    Duration::from_millis(1).min(self.tick_interval)
+                } else {
+                    self.tick_interval
+                };
+                match rx.recv_timeout(wait_dur) {
                     Ok(cmd) => {
                         if self.shutdown || self.shutdown_flag.load(Ordering::Acquire) {
                             break;
@@ -339,13 +723,98 @@ impl SchedulerActor {
                 continue;
             }
 
-            // 5. Execute ONE interleaved step (bounded 2K-4K prefill chunk OR anti-avalanche decode batch).
+            // 8. Execute ONE interleaved step (bounded prefill chunk OR anti-avalanche decode batch).
             self.step_once();
+        }
+    }
+
+    fn drain_backpressured_streams(&mut self) {
+        let now = self.now_ms();
+        let timeout = self.stream_backpressure_timeout;
+
+        // 1. Finished requests still flushing their trailing events / `Done`.
+        self.draining_clients.retain_mut(|client| {
+            if client.cancel.load(Ordering::Relaxed) || client.stream_tx.is_closed() {
+                return false;
+            }
+            let mut since = Some(client.backpressure_since);
+            if !drain_event_queue(&mut client.pending_events, &mut since, &client.stream_tx) {
+                return false;
+            }
+            if client.pending_events.is_empty() {
+                return false;
+            }
+            if client.backpressure_since.elapsed() >= timeout {
+                client.backpressure_timed_out.store(true, Ordering::Release);
+                return false;
+            }
+            true
+        });
+
+        // 2. Active prefill requests with buffered `Started` event.
+        let mut prefill_timed_out = Vec::new();
+        let mut prefill_closed = Vec::new();
+        for (sid, req) in &mut self.prefill_reqs {
+            if req.pending_events.is_empty() {
+                continue;
+            }
+            if !drain_event_queue(&mut req.pending_events, &mut req.backpressure_since, &req.stream_tx) {
+                prefill_closed.push(sid.clone());
+            } else if !req.pending_events.is_empty() && req.backpressure_since.is_some_and(|t| t.elapsed() >= timeout) {
+                prefill_timed_out.push(sid.clone());
+            }
+        }
+        for sid in prefill_closed {
+            self.cancel_prefill_session(&sid, now);
+        }
+        for sid in prefill_timed_out {
+            self.abort_prefill_backpressure_timeout(&sid, now);
+        }
+
+        // 3. Active decode requests with buffered token events.
+        let mut decode_timed_out = Vec::new();
+        let mut decode_closed = Vec::new();
+        for (sid, req) in &mut self.decode_reqs {
+            if req.pending_events.is_empty() {
+                continue;
+            }
+            if !drain_event_queue(&mut req.pending_events, &mut req.backpressure_since, &req.stream_tx) {
+                decode_closed.push(sid.clone());
+            } else if !req.pending_events.is_empty() && req.backpressure_since.is_some_and(|t| t.elapsed() >= timeout) {
+                decode_timed_out.push(sid.clone());
+            }
+        }
+        for sid in decode_closed {
+            self.cancel_decode_session(&sid, now);
+        }
+        for sid in decode_timed_out {
+            self.abort_decode_backpressure_timeout(&sid, now);
         }
     }
 
     fn sweep_cancelled_requests(&mut self) {
         let now = self.now_ms();
+
+        // Reap cancelled single-slot waiters cleanly WITHOUT touching pool / VMM / GPU slot 1.
+        let mut idx = 0usize;
+        while idx < self.waiting_queue.len() {
+            let cancelled =
+                self.waiting_queue[idx].cancel.load(Ordering::Relaxed) || self.waiting_queue[idx].stream_tx.is_closed();
+            if cancelled {
+                let w = self.waiting_queue.remove(idx);
+                self.stats.requests_cancelled += 1;
+                let _ = w.stream_tx.try_send(StreamEvent::Done {
+                    finish_reason: FinishReason::Cancelled,
+                    stop_sequence: None,
+                    prompt_tokens: w.tokens.len(),
+                    completion_tokens: 0,
+                    parsed: None,
+                });
+            } else {
+                idx += 1;
+            }
+        }
+
         let cancelled_prefill: Vec<String> = self
             .prefill_reqs
             .iter()
@@ -367,45 +836,126 @@ impl SchedulerActor {
         }
     }
 
+    fn clear_pinned_if_matches(&mut self, sid: &str) {
+        if self.pinned_active_session.as_deref() == Some(sid) {
+            self.pinned_active_session = None;
+        }
+    }
+
     fn cancel_prefill_session(&mut self, sid: &str, now: u64) {
         if let Some(req) = self.prefill_reqs.remove(sid) {
+            self.clear_pinned_if_matches(sid);
+            self.sessions_awaiting_promote.remove(sid);
             self.slicer.cancel_prefill(sid);
+            self.backend.abort_prefill(sid);
             self.stats.requests_cancelled += 1;
             if let Ok(acts) = self.pool.abort_prefill_session(sid, now) {
-                let _ = self.execute_pool_actions(&acts);
+                self.run_pool_actions_checked(&acts);
             }
             let _ = req.stream_tx.try_send(StreamEvent::Done {
                 finish_reason: FinishReason::Cancelled,
                 stop_sequence: None,
                 prompt_tokens: req.tokens.len(),
                 completion_tokens: 0,
+                parsed: None,
             });
+        }
+    }
+
+    fn abort_prefill_with_error(&mut self, sid: &str, err_msg: String, now: u64) {
+        if let Some(mut req) = self.prefill_reqs.remove(sid) {
+            self.clear_pinned_if_matches(sid);
+            self.sessions_awaiting_promote.remove(sid);
+            self.slicer.cancel_prefill(sid);
+            self.backend.abort_prefill(sid);
+            let _ = enqueue_stream_event(
+                &mut req.pending_events,
+                &mut req.backpressure_since,
+                &req.stream_tx,
+                StreamEvent::Error(err_msg),
+            );
+            self.handoff_draining_if_needed(req);
+            if let Ok(acts) = self.pool.abort_prefill_session(sid, now) {
+                self.run_pool_actions_checked(&acts);
+            }
+        }
+    }
+
+    fn abort_prefill_backpressure_timeout(&mut self, sid: &str, now: u64) {
+        if let Some(req) = self.prefill_reqs.remove(sid) {
+            self.clear_pinned_if_matches(sid);
+            self.sessions_awaiting_promote.remove(sid);
+            self.slicer.cancel_prefill(sid);
+            self.backend.abort_prefill(sid);
+            self.stats.requests_cancelled += 1;
+            req.backpressure_timed_out.store(true, Ordering::Release);
+            let _ = req.stream_tx.try_send(StreamEvent::Error("stream backpressure timeout".into()));
+            if let Ok(acts) = self.pool.abort_prefill_session(sid, now) {
+                self.run_pool_actions_checked(&acts);
+            }
         }
     }
 
     fn cancel_decode_session(&mut self, sid: &str, now: u64) {
         if let Some(req) = self.decode_reqs.remove(sid) {
+            self.clear_pinned_if_matches(sid);
+            self.sessions_awaiting_promote.remove(sid);
             self.stats.requests_cancelled += 1;
             let prompt_tokens = req.tokens.len().saturating_sub(req.decode_steps_done);
             let _ = self.pool.commit_session_tokens(sid, &req.tokens, now);
             if let Ok(acts) = self.pool.on_finish(sid, FinishReason::Cancelled, now) {
-                let _ = self.execute_pool_actions(&acts);
+                self.run_pool_actions_checked(&acts);
             }
             let _ = req.stream_tx.try_send(StreamEvent::Done {
                 finish_reason: FinishReason::Cancelled,
                 stop_sequence: None,
                 prompt_tokens,
                 completion_tokens: req.decode_steps_done,
+                parsed: None,
             });
         }
     }
 
     fn abort_decode_with_error(&mut self, sid: &str, err_msg: String, now: u64) {
-        if let Some(req) = self.decode_reqs.remove(sid) {
-            let _ = send_stream_event(&req.stream_tx, &req.cancel, &self.shutdown_flag, StreamEvent::Error(err_msg));
+        if let Some(mut req) = self.decode_reqs.remove(sid) {
+            self.clear_pinned_if_matches(sid);
+            self.sessions_awaiting_promote.remove(sid);
+            let _ = enqueue_stream_event(
+                &mut req.pending_events,
+                &mut req.backpressure_since,
+                &req.stream_tx,
+                StreamEvent::Error(err_msg),
+            );
+            self.handoff_draining_if_needed(req);
             if let Ok(acts) = self.pool.on_finish(sid, FinishReason::Cancelled, now) {
-                let _ = self.execute_pool_actions(&acts);
+                self.run_pool_actions_checked(&acts);
             }
+        }
+    }
+
+    fn abort_decode_backpressure_timeout(&mut self, sid: &str, now: u64) {
+        if let Some(req) = self.decode_reqs.remove(sid) {
+            self.clear_pinned_if_matches(sid);
+            self.sessions_awaiting_promote.remove(sid);
+            self.stats.requests_cancelled += 1;
+            req.backpressure_timed_out.store(true, Ordering::Release);
+            let _ = req.stream_tx.try_send(StreamEvent::Error("stream backpressure timeout".into()));
+            let _ = self.pool.commit_session_tokens(sid, &req.tokens, now);
+            if let Ok(acts) = self.pool.on_finish(sid, FinishReason::Cancelled, now) {
+                self.run_pool_actions_checked(&acts);
+            }
+        }
+    }
+
+    fn handoff_draining_if_needed(&mut self, req: InFlightRequest) {
+        if !req.pending_events.is_empty() && !req.stream_tx.is_closed() {
+            self.draining_clients.push(DrainingClient {
+                stream_tx: req.stream_tx,
+                cancel: req.cancel,
+                backpressure_timed_out: req.backpressure_timed_out,
+                pending_events: req.pending_events,
+                backpressure_since: req.backpressure_since.unwrap_or_else(Instant::now),
+            });
         }
     }
 
@@ -416,14 +966,18 @@ impl SchedulerActor {
                 self.shutdown = true;
             }
             ActorCommand::Generate { cmd: gen_cmd, reply_tx } => {
-                let res = self.handle_generate(gen_cmd, now);
+                let res = self.handle_generate(*gen_cmd, now);
+                let _ = reply_tx.send(res);
+            }
+            ActorCommand::CountTokens { prompt, reply_tx } => {
+                let res = self.backend.tokenize(&prompt).map(|t| t.len());
                 let _ = reply_tx.send(res);
             }
             ActorCommand::Warm { session_id, reply_tx } => {
                 let t0 = Instant::now();
                 self.stats.kv_warm_calls += 1;
                 self.sweep_cancelled_requests();
-                if self.backend.capabilities().max_resident_slots <= 1 {
+                if self.is_single_slot() {
                     let other_active =
                         self.prefill_reqs.keys().chain(self.decode_reqs.keys()).any(|k| k != &session_id);
                     if other_active {
@@ -440,7 +994,10 @@ impl SchedulerActor {
                 let t0 = Instant::now();
                 self.stats.kv_blur_calls += 1;
                 self.sweep_cancelled_requests();
-                if self.prefill_reqs.contains_key(&session_id) || self.decode_reqs.contains_key(&session_id) {
+                if self.prefill_reqs.contains_key(&session_id)
+                    || self.decode_reqs.contains_key(&session_id)
+                    || self.waiting_queue.iter().any(|w| w.session_id == session_id)
+                {
                     let _ = reply_tx.send(Err(ServeError::Conflict(format!(
                         "cannot blur active session `{session_id}` while generation is in flight"
                     ))));
@@ -454,6 +1011,7 @@ impl SchedulerActor {
                 let _ = reply_tx.send(res);
             }
             ActorCommand::Status { reply_tx } => {
+                self.drain_io_completions();
                 let _ = reply_tx.send(self.build_status_snapshot());
             }
         }
@@ -467,11 +1025,17 @@ impl SchedulerActor {
         is_warm: bool,
     ) -> Result<Value, ServeError> {
         let rollback_pool = self.pool.clone();
-        let actions =
-            if is_warm { self.pool.on_kv_warm(session_id, now)? } else { self.pool.on_tab_blur(session_id, now)? };
+        let actions = if is_warm {
+            let deadline = now.saturating_add(self.pool.config().warming_ttl_ms);
+            self.pool.on_kv_warm_with_deadline(session_id, now, Some(deadline))?
+        } else {
+            self.pool.on_tab_blur(session_id, now)?
+        };
         let action_vals: Vec<Value> = actions.iter().map(describe_pool_action).collect();
         if let Err(e) = self.execute_pool_actions(&actions) {
             self.pool = rollback_pool;
+            self.stats.pool_action_errors += 1;
+            self.resync_vmm_after_action_error();
             return Err(e);
         }
         let state_val = self.pool.session(session_id).map(|s| describe_session_state(&s.state)).unwrap_or(Value::Null);
@@ -491,6 +1055,8 @@ impl SchedulerActor {
         let actions = self.pool.set_reserved_vram_bytes(reserve_bytes, now)?;
         if let Err(e) = self.execute_pool_actions(&actions) {
             self.pool = rollback_pool;
+            self.stats.pool_action_errors += 1;
+            self.resync_vmm_after_action_error();
             return Err(e);
         }
 
@@ -508,6 +1074,45 @@ impl SchedulerActor {
         })
     }
 
+    /// Computes a bounded initial KV decode headroom (`<= 1` VMM chunk / `<= 2048` tokens) so
+    /// requests with large `max_tokens` (e.g. `65536`) do not evict multi-GiB `expert_cache`
+    /// upfront or spuriously `409` on VRAM-only models.
+    fn compute_initial_decode_headroom(
+        &self,
+        prompt_tokens: usize,
+        clamped_max_tokens: usize,
+        eff_spec_draft: usize,
+    ) -> usize {
+        let desired = clamped_max_tokens.saturating_add(1);
+        let chunk_bytes = self.pool.vmm().config().chunk_bytes;
+        let bytes_per_tok = self.pool.config().bytes_per_kv_token;
+        let page_tokens = self.pool.config().page_tokens.max(1);
+
+        let lookahead_cap = if bytes_per_tok == 0 || chunk_bytes == 0 {
+            MAX_INITIAL_DECODE_LOOKAHEAD_TOKENS
+        } else {
+            let bytes_per_page = (page_tokens as u64).saturating_mul(bytes_per_tok);
+            let tokens_per_chunk = ((chunk_bytes / bytes_per_tok) as usize).max(1);
+            let prompt_pages = prompt_tokens.div_ceil(page_tokens) as u64;
+            let prompt_bytes = prompt_pages.saturating_mul(bytes_per_page);
+            let aligned_chunks = prompt_bytes.div_ceil(chunk_bytes).max(1);
+            let aligned_bytes = aligned_chunks.saturating_mul(chunk_bytes);
+            let chunk_token_cap = (aligned_bytes / bytes_per_tok) as usize;
+            let spare_in_current_chunk = chunk_token_cap.saturating_sub(prompt_tokens);
+            if spare_in_current_chunk > 0 {
+                spare_in_current_chunk.min(MAX_INITIAL_DECODE_LOOKAHEAD_TOKENS)
+            } else {
+                eff_spec_draft.max(1).min(tokens_per_chunk).min(MAX_INITIAL_DECODE_LOOKAHEAD_TOKENS)
+            }
+        };
+
+        let mut headroom = desired.min(lookahead_cap);
+        if let Some(max_ctx) = self.backend.max_context_tokens() {
+            headroom = headroom.min(max_ctx.saturating_sub(prompt_tokens));
+        }
+        headroom
+    }
+
     fn handle_generate(&mut self, cmd: GenerateCommand, now: u64) -> Result<(), ServeError> {
         // Reap any already-disconnected requests before checking for duplicate active sessions.
         self.sweep_cancelled_requests();
@@ -517,8 +1122,15 @@ impl SchedulerActor {
             return Ok(());
         }
 
-        if self.prefill_reqs.contains_key(&cmd.session_id) || self.decode_reqs.contains_key(&cmd.session_id) {
+        if self.prefill_reqs.contains_key(&cmd.session_id)
+            || self.decode_reqs.contains_key(&cmd.session_id)
+            || self.waiting_queue.iter().any(|w| w.session_id == cmd.session_id)
+        {
             return Err(ServeError::Conflict(format!("session `{}` already has an active request", cmd.session_id)));
+        }
+
+        if cmd.max_tokens == Some(0) {
+            return Err(ServeError::Http("max_tokens must be >= 1".into()));
         }
 
         let tokens = match cmd.prompt_tokens {
@@ -529,94 +1141,210 @@ impl SchedulerActor {
             return Err(ServeError::Http("prompt tokenized to 0 tokens".into()));
         }
 
-        let mut clamped_max_tokens = cmd.max_tokens.clamp(1, MAX_TOKENS_LIMIT);
-        if let Some(max_ctx) = self.backend.max_context_tokens() {
-            if tokens.len() >= max_ctx {
+        let clamped_max_tokens = match (cmd.max_tokens, self.backend.max_context_tokens()) {
+            (_, Some(max_ctx)) if tokens.len() >= max_ctx => {
                 return Err(ServeError::Http(format!(
                     "prompt length {} exceeds or fills model max_context {}",
                     tokens.len(),
                     max_ctx
                 )));
             }
-            let remaining = max_ctx.saturating_sub(tokens.len()).max(1);
-            clamped_max_tokens = clamped_max_tokens.min(remaining);
-        }
+            (Some(requested), Some(max_ctx)) => {
+                let remaining = max_ctx.saturating_sub(tokens.len()).max(1);
+                requested.clamp(1, MAX_TOKENS_LIMIT).min(remaining)
+            }
+            (None, Some(max_ctx)) => max_ctx.saturating_sub(tokens.len()).clamp(1, MAX_TOKENS_LIMIT),
+            (Some(requested), None) => requested.clamp(1, MAX_TOKENS_LIMIT),
+            (None, None) => MAX_TOKENS_LIMIT,
+        };
 
         let default_spec = self.backend.default_speculative_draft_tokens().max(1);
         let eff_spec_draft = if cmd.speculative_draft_tokens <= 1 || default_spec <= 1 { 1 } else { default_spec };
 
-        let decode_headroom = clamped_max_tokens.saturating_add(1);
-        let act = self.pool.activate_session_for_prefill(&cmd.session_id, &tokens, decode_headroom, now)?;
-
-        if let Err(e) = self.execute_pool_actions(&act.actions) {
-            if let Ok(rollback_acts) = self.pool.abort_prefill_session(&cmd.session_id, now) {
-                let _ = self.execute_pool_actions(&rollback_acts);
-            }
-            return Err(e);
-        }
-
-        let prompt_tokens = tokens.len();
-        let mut cached_tokens = act.prefix_match.matched_tokens;
-        if let Some(hist_bound) = cmd.history_tokens {
-            cached_tokens = cached_tokens.min(hist_bound);
-        }
-        // Zero-unmatched safety: always evaluate at least the final prompt token through
-        // `prefill_chunk` so fresh logits / token 0 are produced (never emitting a dummy token).
-        if cached_tokens >= prompt_tokens && prompt_tokens > 0 {
-            cached_tokens = prompt_tokens - 1;
-        }
-        // Physical residency check: never skip prefix tokens that the backend cannot physically
-        // reuse for `session_id` (e.g. single-slot GPU backends on cross-session shared prefixes
-        // or non-rewindable recurrent states).
-        if cached_tokens > 0 {
-            let physical_match = self.backend.reusable_prefix_len(&cmd.session_id, &tokens[..cached_tokens]);
-            cached_tokens = cached_tokens.min(physical_match);
-        }
-
-        if !send_stream_event(
-            &cmd.stream_tx,
-            &cmd.cancel,
-            &self.shutdown_flag,
-            StreamEvent::Started { prompt_tokens, cached_tokens },
-        ) {
-            self.stats.requests_cancelled += 1;
-            if let Ok(rollback_acts) = self.pool.abort_prefill_session(&cmd.session_id, now) {
-                let _ = self.execute_pool_actions(&rollback_acts);
-            }
-            return Ok(());
-        }
-
-        let unmatched_len = prompt_tokens.saturating_sub(cached_tokens);
+        let arrival_seq = self.next_arrival_seq;
+        self.next_arrival_seq += 1;
         let stop_sequences: Vec<String> = cmd.stop_sequences.into_iter().filter(|s| !s.is_empty()).collect();
-        let req = InFlightRequest {
-            session_id: cmd.session_id.clone(),
+
+        let validated = ValidatedGenerateRequest {
+            session_id: cmd.session_id,
             tokens,
-            unmatched_start: cached_tokens,
             max_tokens: clamped_max_tokens,
             sampling: cmd.sampling,
             starts_in_think: cmd.starts_in_think,
             stop_sequences,
-            stop_pending: String::new(),
             priority: cmd.priority,
             speculative_draft_tokens: eff_spec_draft,
-            decode_steps_done: 0,
-            generated_text: String::new(),
-            ready_at: Instant::now(),
+            tool_schemas: cmd.tool_schemas,
+            suppress_tool_parsing: cmd.suppress_tool_parsing,
+            tool_call_id_prefix: cmd.tool_call_id_prefix,
+            parse_output_on_finish: cmd.parse_output_on_finish,
+            arrival_seq,
             cancel: cmd.cancel,
+            backpressure_timed_out: cmd.backpressure_timed_out,
             stream_tx: cmd.stream_tx,
         };
 
+        // Single-slot admission queue: when slot 1 is busy, queue the validated request
+        // without touching pool/VMM state, physical residency, or sending `Started`.
+        let single_slot_busy = self.is_single_slot()
+            && (self.pinned_active_session.is_some() || !self.prefill_reqs.is_empty() || !self.decode_reqs.is_empty());
+        if single_slot_busy {
+            self.waiting_queue.push(validated);
+            return Ok(());
+        }
+
+        let sid = validated.session_id.clone();
+        self.activate_request(validated, now)?;
+        if self.is_single_slot() && (self.prefill_reqs.contains_key(&sid) || self.decode_reqs.contains_key(&sid)) {
+            self.pinned_active_session = Some(sid);
+        }
+        Ok(())
+    }
+
+    fn maybe_activate_next_waiter(&mut self, now: u64) {
+        if !self.is_single_slot()
+            || self.pinned_active_session.is_some()
+            || !self.prefill_reqs.is_empty()
+            || !self.decode_reqs.is_empty()
+            || self.waiting_queue.is_empty()
+        {
+            return;
+        }
+
+        while !self.waiting_queue.is_empty() {
+            let best_idx = self
+                .waiting_queue
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, w)| (!w.priority.is_foreground(), w.arrival_seq))
+                .map(|(i, _)| i)
+                .expect("non-empty waiting_queue");
+            let next = self.waiting_queue.remove(best_idx);
+            if next.cancel.load(Ordering::Relaxed) || next.stream_tx.is_closed() {
+                self.stats.requests_cancelled += 1;
+                let _ = next.stream_tx.try_send(StreamEvent::Done {
+                    finish_reason: FinishReason::Cancelled,
+                    stop_sequence: None,
+                    prompt_tokens: next.tokens.len(),
+                    completion_tokens: 0,
+                    parsed: None,
+                });
+                continue;
+            }
+            let sid = next.session_id.clone();
+            let err_tx = next.stream_tx.clone();
+            match self.activate_request(next, now) {
+                Ok(()) => {
+                    if self.prefill_reqs.contains_key(&sid) || self.decode_reqs.contains_key(&sid) {
+                        self.pinned_active_session = Some(sid);
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = err_tx.try_send(StreamEvent::Error(e.to_string()));
+                }
+            }
+        }
+    }
+
+    fn activate_request(&mut self, req: ValidatedGenerateRequest, now: u64) -> Result<(), ServeError> {
+        let prompt_tokens = req.tokens.len();
+        // Zero-unmatched safety: always evaluate at least the final prompt token through
+        // `prefill_chunk` so fresh logits / token 0 are produced (never emitting a dummy token).
+        let max_prefix_cap = prompt_tokens.saturating_sub(1);
+
+        // Query physical residency BEFORE pool activation so `token_count`, `pending_prefill_tokens`,
+        // and incremental commits match physical device state from Chunk 0.
+        let pre_physical = if max_prefix_cap > 0 {
+            self.backend.reusable_prefix_len(&req.session_id, &req.tokens[..max_prefix_cap]).min(max_prefix_cap)
+        } else {
+            0
+        };
+
+        let decode_headroom =
+            self.compute_initial_decode_headroom(prompt_tokens, req.max_tokens, req.speculative_draft_tokens);
+        let act = self.pool.activate_session_for_prefill_with_reusable(
+            &req.session_id,
+            &req.tokens,
+            decode_headroom,
+            Some(pre_physical),
+            now,
+        )?;
+
+        if let Err(e) = self.execute_pool_actions_with_resync(&act.actions) {
+            if let Ok(rollback_acts) = self.pool.abort_prefill_session(&req.session_id, now) {
+                self.run_pool_actions_checked(&rollback_acts);
+            }
+            return Err(e);
+        }
+
+        // Re-verify physical residency AFTER pool actions in case a VMM shrink invalidated slot 1.
+        let mut cached_tokens = act.prefix_match.matched_tokens.min(max_prefix_cap);
+        if cached_tokens > 0 {
+            let post_physical =
+                self.backend.reusable_prefix_len(&req.session_id, &req.tokens[..cached_tokens]).min(cached_tokens);
+            if post_physical < cached_tokens {
+                let _ = self.pool.downgrade_session_prefix_tokens(&req.session_id, &req.tokens[..post_physical], now);
+                cached_tokens = post_physical;
+            }
+        }
+
+        let mut pending_events = VecDeque::new();
+        let mut backpressure_since = None;
+        match enqueue_stream_event(
+            &mut pending_events,
+            &mut backpressure_since,
+            &req.stream_tx,
+            StreamEvent::Started { prompt_tokens, cached_tokens },
+        ) {
+            SendOutcome::Closed => {
+                self.stats.requests_cancelled += 1;
+                if let Ok(rollback_acts) = self.pool.abort_prefill_session(&req.session_id, now) {
+                    self.run_pool_actions_checked(&rollback_acts);
+                }
+                return Ok(());
+            }
+            SendOutcome::Delivered | SendOutcome::Buffered => {}
+        }
+
+        let unmatched_len = prompt_tokens.saturating_sub(cached_tokens);
+        let sid = req.session_id.clone();
+        let inflight = InFlightRequest {
+            session_id: req.session_id,
+            tokens: req.tokens,
+            unmatched_start: cached_tokens,
+            max_tokens: req.max_tokens,
+            sampling: req.sampling,
+            starts_in_think: req.starts_in_think,
+            stop_sequences: req.stop_sequences,
+            stop_pending: String::new(),
+            priority: req.priority,
+            speculative_draft_tokens: req.speculative_draft_tokens,
+            tool_schemas: req.tool_schemas,
+            suppress_tool_parsing: req.suppress_tool_parsing,
+            tool_call_id_prefix: req.tool_call_id_prefix,
+            parse_output_on_finish: req.parse_output_on_finish,
+            decode_steps_done: 0,
+            generated_text: String::new(),
+            ready_at: Instant::now(),
+            cancel: req.cancel,
+            backpressure_timed_out: req.backpressure_timed_out,
+            stream_tx: req.stream_tx,
+            pending_events,
+            backpressure_since,
+        };
+
         if unmatched_len > 0 {
-            let numeric_prio = if req.priority.is_foreground() { 10 } else { 1 };
+            let numeric_prio = if inflight.priority.is_foreground() { 10 } else { 1 };
             self.slicer.enqueue_prefill(PrefillJob::with_request_priority(
-                cmd.session_id.clone(),
+                sid.clone(),
                 unmatched_len,
                 numeric_prio,
-                req.priority,
+                inflight.priority,
             ));
-            self.prefill_reqs.insert(cmd.session_id, req);
+            self.prefill_reqs.insert(sid, inflight);
         } else {
-            self.decode_reqs.insert(cmd.session_id, req);
+            self.decode_reqs.insert(sid, inflight);
         }
         Ok(())
     }
@@ -624,7 +1352,11 @@ impl SchedulerActor {
     fn select_single_slot_session(&self) -> Option<String> {
         let best_from = |map: &BTreeMap<String, InFlightRequest>| -> Option<String> {
             map.values()
-                .filter(|r| !r.cancel.load(Ordering::Relaxed))
+                .filter(|r| {
+                    !r.cancel.load(Ordering::Relaxed)
+                        && !r.is_backpressured()
+                        && !self.sessions_awaiting_promote.contains(&r.session_id)
+                })
                 .min_by_key(|r| (!r.priority.is_foreground(), r.ready_at, r.session_id.as_str()))
                 .map(|r| r.session_id.clone())
         };
@@ -633,7 +1365,7 @@ impl SchedulerActor {
 
     fn step_once(&mut self) {
         let now = self.now_ms();
-        if self.backend.capabilities().max_resident_slots <= 1 {
+        if self.is_single_slot() {
             if let Some(ref sid) = self.pinned_active_session {
                 if !self.prefill_reqs.contains_key(sid) && !self.decode_reqs.contains_key(sid) {
                     self.pinned_active_session = None;
@@ -645,9 +1377,20 @@ impl SchedulerActor {
             let Some(sid) = self.pinned_active_session.clone() else {
                 return;
             };
-            if self.decode_reqs.contains_key(&sid) {
+            if self.sessions_awaiting_promote.contains(&sid) {
+                return;
+            }
+            if let Some(r) = self.decode_reqs.get(&sid) {
+                if r.is_backpressured() {
+                    return;
+                }
                 self.execute_decode_step(vec![sid], now);
                 return;
+            }
+            if let Some(r) = self.prefill_reqs.get(&sid) {
+                if r.is_backpressured() {
+                    return;
+                }
             }
             if let Some(chunk) = self.slicer.next_chunk_for_session(&sid) {
                 self.execute_prefill_step(chunk, now);
@@ -656,11 +1399,15 @@ impl SchedulerActor {
         }
         let residency = self.live_expert_residency();
 
-        // Anti-expert-union-avalanche concurrency gate (unlocks full concurrency at >= 0.95):
+        // Anti-expert-union-avalanche concurrency gate (skips backpressured / promoting sessions):
         let decode_cands: Vec<DecodeCandidate> = self
             .decode_reqs
             .values()
-            .filter(|r| !r.cancel.load(Ordering::Relaxed))
+            .filter(|r| {
+                !r.cancel.load(Ordering::Relaxed)
+                    && !r.is_backpressured()
+                    && !self.sessions_awaiting_promote.contains(&r.session_id)
+            })
             .map(|r| DecodeCandidate {
                 session_id: r.session_id.clone(),
                 speculative_draft_tokens: r.speculative_draft_tokens,
@@ -674,23 +1421,37 @@ impl SchedulerActor {
             self.gate.select_decode_batch(&decode_cands, residency, |a, b| self.pool.shared_prefix_tokens(a, b));
         self.stats.anti_avalanche_deferrals += decision.deferred_sessions.len() as u64;
 
-        // Two-speed, priority-aware prefill time-slicer (pure alternation, no mixed batch).
-        let Some(step) = self.slicer.decide_with_priority(&decision.selected_sessions, false) else {
+        // Wire `background_budget_ready()` so `RequestPriority::Background` prefills make bounded
+        // progress under continuous foreground decode.
+        let background_budget_permits = self.slicer.background_budget_ready();
+        let Some(step) = self.slicer.decide_with_priority(&decision.selected_sessions, background_budget_permits)
+        else {
             return;
         };
 
         match step {
-            ScheduledStep::Prefill(chunk) => self.execute_prefill_step(chunk, now),
+            ScheduledStep::Prefill(chunk) => {
+                if self.sessions_awaiting_promote.contains(&chunk.session_id) {
+                    // Re-queue chunk by not executing until promote finishes: instead check before
+                    // pop — if promoting, fall back to decode if available.
+                    if !decision.selected_sessions.is_empty() {
+                        self.execute_decode_step(decision.selected_sessions, now);
+                    }
+                    return;
+                }
+                self.execute_prefill_step(chunk, now);
+            }
             ScheduledStep::Decode { active_sessions } => self.execute_decode_step(active_sessions, now),
         }
     }
 
     fn execute_prefill_step(&mut self, chunk: kern_edge_pool::PrefillChunkPlan, now: u64) {
-        let (is_cancelled, abs_start, abs_end) = match self.prefill_reqs.get(&chunk.session_id) {
+        let (is_cancelled, abs_start, abs_end, req_cancel) = match self.prefill_reqs.get(&chunk.session_id) {
             Some(req) => (
                 req.cancel.load(Ordering::Relaxed) || req.stream_tx.is_closed(),
                 req.unmatched_start + chunk.token_offset,
                 (req.unmatched_start + chunk.token_offset + chunk.chunk_tokens).min(req.tokens.len()),
+                Arc::clone(&req.cancel),
             ),
             None => return,
         };
@@ -699,6 +1460,21 @@ impl SchedulerActor {
             return;
         }
 
+        // Publish per-request cancel flag to `SchedulerHandle::shutdown()` so `SIGINT`/`SIGTERM`
+        // cancels multi-pass backend prefill loops immediately.
+        if let Ok(mut guard) = self.active_prefill_cancel.lock() {
+            *guard = Some(Arc::clone(&req_cancel));
+        }
+        if self.shutdown_flag.load(Ordering::Acquire) {
+            req_cancel.store(true, Ordering::Release);
+            if let Ok(mut guard) = self.active_prefill_cancel.lock() {
+                *guard = None;
+            }
+            self.cancel_prefill_session(&chunk.session_id, now);
+            return;
+        }
+
+        let chunk_t0 = Instant::now();
         let res = {
             let req = &self.prefill_reqs[&chunk.session_id];
             self.backend.prefill_chunk(
@@ -708,27 +1484,28 @@ impl SchedulerActor {
                 abs_start,
                 chunk.is_final_chunk,
                 req.sampling,
+                &req.cancel,
             )
         };
+        if let Ok(mut guard) = self.active_prefill_cancel.lock() {
+            *guard = None;
+        }
 
-        if let Err(e) = res {
-            if let Some(failed) = self.prefill_reqs.remove(&chunk.session_id) {
-                let _ = send_stream_event(
-                    &failed.stream_tx,
-                    &failed.cancel,
-                    &self.shutdown_flag,
-                    StreamEvent::Error(e.to_string()),
-                );
-            }
-            self.slicer.cancel_prefill(&chunk.session_id);
-            if let Ok(acts) = self.pool.abort_prefill_session(&chunk.session_id, now) {
-                let _ = self.execute_pool_actions(&acts);
-            }
+        if req_cancel.load(Ordering::Relaxed) || self.shutdown_flag.load(Ordering::Acquire) {
+            self.cancel_prefill_session(&chunk.session_id, now);
             return;
         }
 
+        if let Err(e) = res {
+            self.abort_prefill_with_error(&chunk.session_id, e.to_string(), now);
+            return;
+        }
+
+        let processed = abs_end.saturating_sub(abs_start);
+        let elapsed_ms = chunk_t0.elapsed().as_secs_f64() * 1000.0;
+        self.slicer.observe_prefill_throughput(processed, elapsed_ms);
         self.stats.prefill_chunks_executed += 1;
-        self.stats.prefill_tokens_processed += (abs_end - abs_start) as u64;
+        self.stats.prefill_tokens_processed += processed as u64;
 
         // Commit ONLY the tokens whose prefill chunk has actually completed into RadixPrefixTree.
         if let Some(req) = self.prefill_reqs.get(&chunk.session_id) {
@@ -738,15 +1515,18 @@ impl SchedulerActor {
         if chunk.is_final_chunk {
             if let Some(mut finished_pf) = self.prefill_reqs.remove(&chunk.session_id) {
                 if finished_pf.cancel.load(Ordering::Relaxed) || finished_pf.stream_tx.is_closed() {
+                    self.clear_pinned_if_matches(&chunk.session_id);
+                    self.backend.abort_prefill(&chunk.session_id);
                     self.stats.requests_cancelled += 1;
                     if let Ok(acts) = self.pool.abort_prefill_session(&chunk.session_id, now) {
-                        let _ = self.execute_pool_actions(&acts);
+                        self.run_pool_actions_checked(&acts);
                     }
                     let _ = finished_pf.stream_tx.try_send(StreamEvent::Done {
                         finish_reason: FinishReason::Cancelled,
                         stop_sequence: None,
                         prompt_tokens: finished_pf.tokens.len(),
                         completion_tokens: 0,
+                        parsed: None,
                     });
                     return;
                 }
@@ -767,19 +1547,22 @@ impl SchedulerActor {
             }
 
             let (needed_tokens, step_idx, max_tokens, sampling, spec_draft) = match self.decode_reqs.get(&sid) {
-                Some(r) => (
-                    r.tokens.len().saturating_add(r.speculative_draft_tokens.max(2)),
-                    r.decode_steps_done,
-                    r.max_tokens,
-                    r.sampling,
-                    r.speculative_draft_tokens,
-                ),
+                Some(r) => {
+                    let remaining_gen = r.max_tokens.saturating_sub(r.decode_steps_done).max(1);
+                    let step_lookahead = r.speculative_draft_tokens.max(1).min(remaining_gen);
+                    let mut needed = r.tokens.len().saturating_add(step_lookahead);
+                    // Never request KV capacity past `max_context`.
+                    if let Some(max_ctx) = self.backend.max_context_tokens() {
+                        needed = needed.min(max_ctx);
+                    }
+                    (needed, r.decode_steps_done, r.max_tokens, r.sampling, r.speculative_draft_tokens)
+                }
                 None => continue,
             };
             match self.pool.ensure_session_kv_capacity(&sid, needed_tokens, now) {
                 Ok(grow_acts) => {
                     if !grow_acts.is_empty() {
-                        if let Err(e) = self.execute_pool_actions(&grow_acts) {
+                        if let Err(e) = self.execute_pool_actions_with_resync(&grow_acts) {
                             self.abort_decode_with_error(&sid, e.to_string(), now);
                             continue;
                         }
@@ -810,7 +1593,8 @@ impl SchedulerActor {
 
             for out in outputs {
                 consumed += 1;
-                let (token_id, text, mut finish_reason) = (out.token_id, out.text, out.finish_reason);
+                let (token_id, text, mut finish_reason, logprob) =
+                    (out.token_id, out.text, out.finish_reason, out.logprob);
 
                 let Some(req) = self.decode_reqs.get_mut(&sid) else {
                     break;
@@ -818,25 +1602,44 @@ impl SchedulerActor {
                 req.decode_steps_done += 1;
                 req.tokens.push(token_id);
 
-                let mut emit_text = String::new();
-                let mut matched_stop: Option<String> = None;
-                if !text.is_empty() {
-                    req.stop_pending.push_str(&text);
+                // Honor `ignore_eos` and `min_tokens` on backend EOS stop.
+                if finish_reason == Some(FinishReason::Stop)
+                    && (req.sampling.ignore_eos || req.decode_steps_done < req.sampling.min_tokens)
+                    && req.decode_steps_done < req.max_tokens
+                {
+                    finish_reason = None;
                 }
-                if let Some((cut_at, matched_seq)) = find_earliest_stop_match(&req.stop_pending, &req.stop_sequences) {
-                    emit_text = req.stop_pending[..cut_at].to_string();
-                    matched_stop = Some(matched_seq.to_string());
-                    req.stop_pending.clear();
-                    req.generated_text.push_str(&emit_text);
-                    finish_reason = Some(FinishReason::Stop);
-                } else if !req.stop_pending.is_empty() {
-                    let keep = longest_suffix_matching_prefix(&req.stop_pending, &req.stop_sequences);
-                    let safe_len = req.stop_pending.len().saturating_sub(keep);
-                    if safe_len > 0 {
-                        emit_text = req.stop_pending.drain(..safe_len).collect();
-                        req.generated_text.push_str(&emit_text);
+
+                // Fast-path empty `stop_sequences`: zero `stop_pending` copies or `drain().collect()`.
+                let (mut emit_text, matched_stop) = if req.stop_sequences.is_empty() {
+                    if !text.is_empty() {
+                        req.generated_text.push_str(&text);
                     }
-                }
+                    (text, None)
+                } else {
+                    let mut emitted = String::new();
+                    let mut matched: Option<String> = None;
+                    if !text.is_empty() {
+                        req.stop_pending.push_str(&text);
+                    }
+                    if let Some((cut_at, matched_seq)) =
+                        find_earliest_stop_match(&req.stop_pending, &req.stop_sequences)
+                    {
+                        emitted = req.stop_pending[..cut_at].to_string();
+                        matched = Some(matched_seq.to_string());
+                        req.stop_pending.clear();
+                        req.generated_text.push_str(&emitted);
+                        finish_reason = Some(FinishReason::Stop);
+                    } else if !req.stop_pending.is_empty() {
+                        let keep = longest_suffix_matching_prefix(&req.stop_pending, &req.stop_sequences);
+                        let safe_len = req.stop_pending.len().saturating_sub(keep);
+                        if safe_len > 0 {
+                            emitted = req.stop_pending.drain(..safe_len).collect();
+                            req.generated_text.push_str(&emitted);
+                        }
+                    }
+                    (emitted, matched)
+                };
 
                 let mut client_disconnected = req.cancel.load(Ordering::Relaxed);
                 let mut final_reason = if client_disconnected {
@@ -861,12 +1664,15 @@ impl SchedulerActor {
                 }
 
                 if !client_disconnected
-                    && !emit_text.is_empty()
-                    && !send_stream_event(
-                        &req.stream_tx,
-                        &req.cancel,
-                        &self.shutdown_flag,
-                        StreamEvent::Token { token_id, text: emit_text },
+                    && (!emit_text.is_empty() || logprob.is_some())
+                    && matches!(
+                        enqueue_stream_event(
+                            &mut req.pending_events,
+                            &mut req.backpressure_since,
+                            &req.stream_tx,
+                            StreamEvent::Token { token_id, text: emit_text, logprob },
+                        ),
+                        SendOutcome::Closed
                     )
                 {
                     client_disconnected = true;
@@ -881,55 +1687,91 @@ impl SchedulerActor {
 
             if let Some((mut reason, matched_stop, client_disconnected)) = finish_outcome {
                 if consumed < total_emitted {
-                    self.backend.on_generation_truncated(&sid, consumed);
+                    // Pass exact `discarded_tokens = total_emitted - consumed`!
+                    let discarded_tokens = total_emitted.saturating_sub(consumed);
+                    self.backend.on_generation_truncated(&sid, discarded_tokens);
                 }
-                let done_req = self.decode_reqs.remove(&sid).expect("req exists");
-                // Upgrade Stop -> ToolCalls when declarative parser detects structured tool calls
-                // (using exact `starts_in_think` hint) so `kern-edge-pool` pins KV for tool-wait TTL.
-                if reason == FinishReason::Stop && matched_stop.is_none() {
-                    let chat_cfg = self.backend.chat_config();
-                    let parsed = parse_assistant_output_with_options(
-                        &chat_cfg,
+                let mut done_req = self.decode_reqs.remove(&sid).expect("req exists");
+                self.clear_pinned_if_matches(&sid);
+                self.sessions_awaiting_promote.remove(&sid);
+
+                // Single-pass parse for tool-call finish-reason derivation & non-streaming.
+                let mut effective_chat_cfg = self.backend.chat_config();
+                if done_req.suppress_tool_parsing {
+                    effective_chat_cfg.tool_parser = Some(ToolParser::None);
+                }
+                let tool_parser_active = effective_chat_cfg.tool_parser.unwrap_or(ToolParser::None) != ToolParser::None;
+                let parsed_for_done = if done_req.parse_output_on_finish || tool_parser_active {
+                    let parsed = parse_assistant_output_with_schemas(
+                        &effective_chat_cfg,
                         &done_req.generated_text,
                         done_req.starts_in_think,
+                        &done_req.tool_schemas,
+                        done_req.tool_call_id_prefix.as_deref(),
                     );
-                    if !parsed.tool_calls.is_empty() {
-                        reason = FinishReason::ToolCalls;
+                    if tool_parser_active {
+                        if reason == FinishReason::Stop && matched_stop.is_none() && !parsed.tool_calls.is_empty() {
+                            reason = FinishReason::ToolCalls;
+                        } else if reason == FinishReason::ToolCalls && parsed.tool_calls.is_empty() {
+                            reason = FinishReason::Stop;
+                        }
+                    } else if done_req.suppress_tool_parsing && reason == FinishReason::ToolCalls {
+                        reason = FinishReason::Stop;
                     }
-                }
+                    done_req.parse_output_on_finish.then_some(parsed)
+                } else {
+                    if done_req.suppress_tool_parsing && reason == FinishReason::ToolCalls {
+                        reason = FinishReason::Stop;
+                    }
+                    None
+                };
 
                 let finish_now = self.now_ms();
                 let prompt_tokens = done_req.tokens.len().saturating_sub(done_req.decode_steps_done);
                 let _ = self.pool.commit_session_tokens(&sid, &done_req.tokens, finish_now);
                 if let Ok(acts) = self.pool.on_finish(&sid, reason, finish_now) {
-                    let _ = self.execute_pool_actions(&acts);
+                    self.run_pool_actions_checked(&acts);
                 }
                 if reason == FinishReason::Cancelled {
                     self.stats.requests_cancelled += 1;
                 } else {
                     self.stats.requests_completed += 1;
                 }
+
                 let done_ev = StreamEvent::Done {
                     finish_reason: reason,
                     stop_sequence: matched_stop,
                     prompt_tokens,
                     completion_tokens: done_req.decode_steps_done,
+                    parsed: parsed_for_done,
                 };
                 if client_disconnected || reason == FinishReason::Cancelled {
                     let _ = done_req.stream_tx.try_send(done_ev);
                 } else {
-                    let _ = send_stream_event(&done_req.stream_tx, &done_req.cancel, &self.shutdown_flag, done_ev);
+                    let _ = enqueue_stream_event(
+                        &mut done_req.pending_events,
+                        &mut done_req.backpressure_since,
+                        &done_req.stream_tx,
+                        done_ev,
+                    );
+                    self.handoff_draining_if_needed(done_req);
                 }
+            } else if let Some(req) = self.decode_reqs.get_mut(&sid) {
+                // Refresh `ready_at` after each decode step so equal-priority sessions round-robin
+                // fairly under `ConcurrencyGate` instead of degenerating into FIFO.
+                req.ready_at = Instant::now();
             }
         }
     }
 
     fn execute_pool_actions(&mut self, actions: &[PoolAction]) -> Result<(), ServeError> {
         let expert_state_name = self.pool.vmm().config().expert_cache_state_name.clone();
+        let offload_async_io = self.pool.supports_device_state_demote();
         let mut expert_changed = false;
 
-        for action in actions {
-            match action {
+        let mut i = 0usize;
+        while i < actions.len() {
+            match &actions[i] {
                 PoolAction::VmmResize(r) => {
                     self.stats.vmm_resizes += 1;
                     match r {
@@ -962,8 +1804,19 @@ impl SchedulerActor {
                     }
                 }
                 PoolAction::ScheduleDramWriteThrough { session_id, kv_bytes, gdn_bytes } => {
-                    self.backend.schedule_dram_write_through(session_id, *kv_bytes, *gdn_bytes)?;
-                    let _ = self.pool.on_write_through_complete(session_id);
+                    if offload_async_io {
+                        self.dispatch_io_job(
+                            session_id,
+                            IoJob::WriteThrough {
+                                session_id: session_id.clone(),
+                                kv_bytes: *kv_bytes,
+                                gdn_bytes: *gdn_bytes,
+                            },
+                        )?;
+                    } else {
+                        self.backend.schedule_dram_write_through(session_id, *kv_bytes, *gdn_bytes)?;
+                        let _ = self.pool.on_write_through_complete(session_id);
+                    }
                 }
                 PoolAction::DemoteToDram { session_id, kv_bytes, gdn_bytes, already_written_through } => {
                     self.stats.dram_demotions += 1;
@@ -971,18 +1824,61 @@ impl SchedulerActor {
                 }
                 PoolAction::SpillToNvme { session_id, path, total_bytes, .. } => {
                     self.stats.nvme_spills += 1;
-                    self.backend.spill_session_to_nvme(session_id, Path::new(path), *total_bytes)?;
+                    if offload_async_io {
+                        self.dispatch_io_job(
+                            session_id,
+                            IoJob::SpillToNvme {
+                                session_id: session_id.clone(),
+                                path: path.clone(),
+                                total_bytes: *total_bytes,
+                            },
+                        )?;
+                    } else {
+                        self.backend.spill_session_to_nvme(session_id, Path::new(path), *total_bytes)?;
+                    }
                 }
                 PoolAction::PromoteFromNvme { session_id, path, total_bytes } => {
                     self.stats.nvme_restores += 1;
-                    self.backend.restore_session_from_nvme(session_id, Path::new(path), *total_bytes)?;
+                    if offload_async_io {
+                        let then_promote_dram = match actions.get(i + 1) {
+                            Some(PoolAction::PromoteFromDram { session_id: next_sid, kv_bytes, gdn_bytes })
+                                if next_sid == session_id =>
+                            {
+                                self.stats.dram_promotions += 1;
+                                i += 1;
+                                Some((*kv_bytes, *gdn_bytes))
+                            }
+                            _ => None,
+                        };
+                        self.sessions_awaiting_promote.insert(session_id.clone());
+                        self.dispatch_io_job(
+                            session_id,
+                            IoJob::PromoteFromNvme {
+                                session_id: session_id.clone(),
+                                path: path.clone(),
+                                total_bytes: *total_bytes,
+                                then_promote_dram,
+                            },
+                        )?;
+                    } else {
+                        self.backend.restore_session_from_nvme(session_id, Path::new(path), *total_bytes)?;
+                    }
                 }
                 PoolAction::PromoteFromDram { session_id, kv_bytes, gdn_bytes } => {
                     self.stats.dram_promotions += 1;
                     self.backend.promote_session_to_vram(session_id, *kv_bytes, *gdn_bytes)?;
                 }
-                PoolAction::DropColdSession { .. } | PoolAction::EvictRadixComponent { .. } => {}
+                PoolAction::DropColdSession { session_id, .. } => {
+                    if self.pending_io_counts.contains_key(session_id) {
+                        let _ =
+                            self.dispatch_io_job(session_id, IoJob::ReleaseSession { session_id: session_id.clone() });
+                    } else {
+                        self.backend.release_session(session_id);
+                    }
+                }
+                PoolAction::EvictRadixComponent { .. } => {}
             }
+            i += 1;
         }
 
         if expert_changed {
@@ -1020,7 +1916,7 @@ impl SchedulerActor {
             b_max_offload_unrelated: self.gate.compute_b_max_offload(residency, 0.0),
             b_max_offload_shared_prefix: self.gate.compute_b_max_offload(residency, shared_corr),
             active_decode_sessions: self.decode_reqs.len(),
-            pending_prefill_jobs: self.slicer.pending_jobs().len(),
+            pending_prefill_jobs: self.slicer.pending_jobs().len() + self.waiting_queue.len(),
             sessions,
             stats: self.stats.clone(),
         }
@@ -1064,7 +1960,7 @@ mod tests {
         fn model_name(&self) -> &str {
             self.inner.model_name()
         }
-        fn total_routed_expert_bytes(&self) -> u64 {
+        fn total_routed_expert_bytes(&self) -> Option<u64> {
             self.inner.total_routed_expert_bytes()
         }
         fn tokenize(&self, text: &str) -> Result<Vec<u32>, ServeError> {
@@ -1123,10 +2019,19 @@ mod tests {
             token_offset: usize,
             is_final_chunk: bool,
             sampling: SamplingRequest,
+            cancel: &AtomicBool,
         ) -> Result<(), ServeError> {
             self.entered_prefill.wait();
             self.release_prefill.wait();
-            self.inner.prefill_chunk(session_id, expected_prefix, tokens, token_offset, is_final_chunk, sampling)
+            self.inner.prefill_chunk(
+                session_id,
+                expected_prefix,
+                tokens,
+                token_offset,
+                is_final_chunk,
+                sampling,
+                cancel,
+            )
         }
         fn decode_step(
             &self,
@@ -1151,19 +2056,24 @@ mod tests {
         let (handle, join) = spawn_scheduler_actor(&ServeConfig::default(), backend).expect("spawn actor");
 
         let (stream_tx, _stream_rx) = tokio_mpsc::channel(8);
+        let cancel = Arc::new(AtomicBool::new(false));
         handle
             .submit_generate(GenerateCommand {
                 session_id: "blocker".to_string(),
                 prompt: "hello".to_string(),
                 prompt_tokens: Some(vec![1, 2, 3]),
-                history_tokens: None,
-                max_tokens: 1,
+                max_tokens: Some(1),
                 sampling: SamplingRequest::default(),
                 starts_in_think: false,
                 stop_sequences: Vec::new(),
                 priority: RequestPriority::Foreground,
                 speculative_draft_tokens: 1,
-                cancel: Arc::new(AtomicBool::new(false)),
+                tool_schemas: ToolParamSchemas::new(),
+                suppress_tool_parsing: false,
+                tool_call_id_prefix: None,
+                parse_output_on_finish: false,
+                cancel: Arc::clone(&cancel),
+                backpressure_timed_out: Arc::new(AtomicBool::new(false)),
                 stream_tx,
             })
             .expect("admit blocker");
@@ -1183,10 +2093,12 @@ mod tests {
         let err = handle.pool_status().expect_err("full queue must reject immediately");
         assert!(matches!(err, ServeError::Capacity(_)), "expected ServeError::Capacity, got {err:?}");
 
-        // `shutdown()` MUST NOT block even when the bounded command queue is 100% full!
+        // `shutdown()` MUST NOT block even when the bounded command queue is 100% full,
+        // and MUST immediately signal the active prefill's cancel flag!
         let t0 = Instant::now();
         handle.shutdown();
         assert!(t0.elapsed() < Duration::from_millis(200), "shutdown blocked on full queue: {:?}", t0.elapsed());
+        assert!(cancel.load(Ordering::Acquire), "shutdown must immediately flip active prefill cancel flag");
 
         // Unblock `prefill_chunk` and confirm the actor observes `shutdown_flag` and exits cleanly.
         release.wait();
