@@ -1,6 +1,6 @@
 # Runtime & Five-Tier Memory
 
-`kern-edge-mem` manages the five physical memory arenas, the single unified `dlopen` CUDA driver (`CudaDriver`/`CudaContext`), OS isolation probes, and weight loading; `kern-edge-exec` loads verified device/CPU modules, captures single-graph CUDA Graphs, drives resident async workers, and records per-step four-engine telemetry.
+`kern-edge-mem` manages the five physical memory arenas (across single/multi-GPU and UMA hosts), the single unified `dlopen` CUDA driver (`CudaDriver`/`CudaContext`), OS isolation probes, and weight loading; `kern-edge-exec` loads verified device/CPU modules, captures single-graph CUDA Graphs, coordinates multi-GPU peer copies and transient VMM states, drives resident async workers, and records per-step four-engine telemetry.
 
 **Crate DAG boundary**: `kern-edge-manifest`, `kern-edge-pool`, `kern-edge-test`, and `kern-edge-serve` are 100% pure-CPU (`#![forbid(unsafe_code)]`, zero GPU or OS crate dependencies). Only `kern-edge-mem`, `kern-edge-exec`, and the binary wiring in `kern-edge-cli` interact with CUDA/OS layers.
 
@@ -10,32 +10,47 @@
 
 | Tier | Allocation Mechanism | Accessors | Key Properties |
 | :--- | :--- | :--- | :--- |
-| `vram_static` | `cuMemAlloc_v2` | GPU | Fixed lifetime; dense weights and scratch |
-| `vram_vmm` | `cuMemAddressReserve` + `cuMemCreate`/`cuMemMap`/`cuMemSetAccess` | GPU | Invariant virtual base address; power-of-two `chunk_mib` aligned to device VMM granularity (e.g., 2–256 MiB) tail-shrink/grow without breaking CUDA Graphs |
+| `vram_static` | `cuMemAlloc_v2` (or unified host-mapped `VramBuffer::alloc_uma_folded` when `uma_fold: true` on UMA) | GPU (+ zero-copy CPU on UMA) | Fixed lifetime; dense weights and scratch; supports per-arena `device: u32` |
+| `vram_vmm` | `cuMemAddressReserve` + `cuMemCreate`/`cuMemMap`/`cuMemSetAccess` | GPU | Invariant virtual base address; declarative Pass A VA bounds (`PagedTokens::{min_pages, initial_pages, max_pages}`, `PerSeq::{initial_seqs, max_seqs}`); power-of-two `chunk_mib` aligned to device VMM granularity tail-shrink/grow without breaking CUDA Graphs; supports per-arena `device: u32` |
 | `host_pinned` | Anonymous `mmap` + `mbind` (NUMA) → `pread`/`O_DIRECT` → `cuMemHostRegister_v2` (or alignment-checked lazy read-only file `mmap` for `pin_strategy: "none"` contiguous non-`derive`-written weights / lazy `MADV_DONTNEED`-reset anonymous unpinned state backing) | GPU (UVA/DMA) + CPU | `Pin-After-Fill` avoids `cuMemHostAlloc` zero-fill latency; file-backed `mmap` avoids startup disk read and upfront RSS for cold tables (excluded from pinned RAM budget); pinned and anonymous unpinned allocations are tracked separately in `TierBytesBreakdown` and bounded by `--ram-budget` |
 | `host_mapped` | Anonymous `mmap` + `mbind` (NUMA) + `cuMemHostRegister_v2(..., DEVICEMAP \| PORTABLE)` + `cuMemHostGetDevicePointer_v2` (fallback: `cuMemHostAlloc`) | GPU (`CUdeviceptr`) + CPU (`host_ptr`) | 64B cache-line isolated NUMA-local doorbells and activation bridges, charged against `--ram-budget` |
 | `nvme_direct` | `O_DIRECT` file + `io_uring` (AIO / `pread` fallback) | `nvme` worker | LBA-sorted sector deduplication, fixed buffers, cooperative cancellation |
 
+### Declarative VMM VA Bounds & State I/O
+- Pass A virtual address reservation sizes `vram_vmm` states strictly from resolved manifest geometry (`PagedTokens::{min_pages, initial_pages, max_pages}` and `PerSeq::{initial_seqs, max_seqs}` with slot 0 reserved null), eliminating guesswork in downstream pool/CLI configuration.
+- `MemoryManager` exposes page- and slot-level state transfer primitives (`copy_state_pages_d2d`, `copy_state_slices_d2d`, `copy_state_pages_d2h`, `copy_state_pages_h2d`, `reset_state_slot`, `state_min_bytes`) so CoW page copies and fragmented VMM tail compaction execute directly on GPU via `cuMemcpyDtoDAsync_v2` (zero host bounce or PCIe traffic), while per-session NVMe `.spill` files stream through page-cache-bypassing `O_DIRECT` I/O (`write_bytes_odirect_atomic` / `read_bytes_odirect`, with `tmpfs` fallback).
+
+### UMA Folding (`uma_fold: true`) & Unified OS `MemAvailable` Ledger
+- On integrated / unified-memory devices (`CU_DEVICE_ATTRIBUTE_INTEGRATED != 0`, probed into `GpuInfo::integrated`), `MemoryManager` activates unified UMA accounting against OS `MemAvailable` (`/proc/meminfo`, via `probe_mem_available_bytes`) intersected with any explicit `--ram-budget` / `AllocateOptions::uma_unified_budget_bytes`.
+- During Pass B `BytePool` sizing, the unified ledger subtracts unfaulted `Pin-After-Fill` host-weight commitments so elastic VRAM pools never overcommit shared system memory.
+- Arenas declaring `"uma_fold": true` allocate `VramStatic` buffers as zero-copy host-accessible unified memory (`VramBuffer::alloc_uma_folded`), allowing weight loading to stream directly into the folded buffer with zero H2D copy.
+
+### Single-Process Multi-GPU (`DeviceExecState` & `extern:peer_copy`)
+- Manifests referencing multiple `Arena::device` indices run inside **one** process (`MemoryManager::device_contexts`), sharing a single `host_pinned` weight pool and a single resident CPU worker pool (zero NCCL and zero multi-process DRAM duplication). Device indices exceeding `CudaDriver::device_count()` fail closed at allocation time.
+- All CUDA allocation, copy, VMM, and drop paths preserve caller thread context via RAII `CudaContextGuard`.
+- In `kern-edge-exec`, `Engine` maintains per-device `DeviceExecState` (device context, streams, cuBLASLt handle, and `.cubin` modules loaded for each device's `ctx.arch_sm()` via `ModuleSpec::arch_sources`) with zero overhead on single-GPU manifests.
+- `extern:peer_copy` transfers device buffers/states across distinct GPU ordinals using `cuMemcpyPeerAsync` (enabling `cuCtxEnablePeerAccess` when `cuDeviceCanAccessPeer` succeeds, or falling back cleanly through a host-staged copy) synchronized by cross-device CUDA events.
+
 ### Unified CUDA Driver & OS Isolation Seam
-- **Unified CUDA Driver (`kern_edge_mem::cuda_driver`)**: `kern-edge-mem` owns the single `dlopen` `CudaDriver` / `CudaContext` table (using strict `_v2` driver symbols across memory, VMM, streams, events, MemOps, modules, kernels, and graphs) shared by both `kern-edge-mem` and `kern-edge-exec`.
+- **Unified CUDA Driver (`kern_edge_mem::cuda_driver`)**: `kern-edge-mem` owns the single `dlopen` `CudaDriver` / `CudaContext` table (using strict `_v2` driver symbols across memory, VMM, streams, events, MemOps, modules, kernels, graphs, and optional P2P symbols `cuDeviceCanAccessPeer`/`cuCtxEnablePeerAccess`/`cuMemcpyPeerAsync`) shared by both `kern-edge-mem` and `kern-edge-exec`.
 - **OS Isolation Seam (`kern_edge_mem::os`)**: All Linux-specific syscalls, arch-gated constants (`x86_64` and `aarch64`, compile-error on unsupported Linux arches), `/proc`/`/sys` probes, and `DynLib` (`dlopen`/`dlsym`/`dlclose`) live in [`crates/kern-edge-mem/src/os/linux.rs`](../crates/kern-edge-mem/src/os/linux.rs) and are re-exported via `kern_edge_mem::os` for `kern-edge-mem`, `kern-edge-exec`, and `kern-edge-cli`. Future OS backends (such as Windows WDDM) plug in behind this seam without changing upper crates.
-  - Isolated primitives: `SYS_mbind`, `SYS_move_pages`, `io_uring`, Linux AIO (`SYS_io_*`), `O_DIRECT`, `fadvise_dontneed`, `read_exact_at`, `DynLib`, CPU/NUMA topology & thread affinity, `probe_host_ram`, `probe_pcie_link`, `probe_cpu_isa`, and `/proc/self/status` (`VmRSS`/`VmHWM`).
+  - Isolated primitives: `SYS_mbind`, `SYS_move_pages`, `io_uring`, Linux AIO (`SYS_io_*`), `O_DIRECT`, `fadvise_dontneed`, `read_exact_at`, `DynLib`, CPU/NUMA topology & thread affinity, `probe_host_ram`, `probe_mem_available_bytes` (`parse_mem_available_bytes`), `probe_pcie_link`, `probe_cpu_isa`, and `/proc/self/status` (`VmRSS`/`VmHWM`).
 
 ---
 
 ## 2. Weight Loading & Optional `.kew` Local Cache
 
-- **Distribution Format**: Always standard Hugging Face `.safetensors` (with prefixed overlay support such as `"draft::*"` for speculative heads). Checkpoints run directly without mandatory offline conversion.
+- **Distribution Format**: Always standard Hugging Face `.safetensors` (with prefixed overlay support such as `"draft::*"` for speculative heads, and native validation of packed sub-byte 4-bit dtypes `fp4e2m1`/`i4`/`u4`). Checkpoints run directly without mandatory offline conversion.
 - **Why `.kew` Exists**: Raw `.safetensors` tensor offsets are not 4096-byte aligned, which causes `O_DIRECT` (`EINVAL`) on runtime NVMe reads. `.kew` (`Kern-Edge Weights`) is an **optional, disposable local materialized cache** (4096B-aligned shards ≤ 8 GiB plus `index.json`).
 - **Selective Packing & Hybrid Loading**:
   - `kern-edge pack --only-tier nvme_direct` materializes **only** `nvme_direct` (and `overflow_arena` targeting `nvme_direct`) buffers into `.kew`, avoiding duplicating an entire checkpoint on SSD.
   - `kern-edge pack --all` packs every bound weight buffer for maximum `O_DIRECT` cold-start speed.
   - At load time, `MemoryManager` resolves each buffer from `.kew` if present (zero-copy `O_DIRECT`) and transparently falls back to `.safetensors` for unpacked buffers.
-- **Post-`derive` Caching & Integrity**: With `--run-derive` (mutually exclusive with `--only-tier`), `pack` executes `derive: true` programs once offline (respecting `--ram-budget`) and persists finalized `weight` buffers into `.kew` via atomic temp-file + `fsync` + `rename` writes (omitting transient `source` buffers and eliminating `SIGBUS` truncation hazards). `index.manifest_sha256` binds a deterministic weight/layout fingerprint together with resolved calibration constants, source `.safetensors` digests, and (when `derive_completed: true`) `derive` programs and module `.cubin`/`.so` hashes so compute-kernel optimizations can share `.kew` caches across `test span` and `bench --compare` without repacking. At load time, `KewReader` verifies `index.manifest_sha256`, `index.model`, `entry.logical_bytes`, `entry.dtype`, 4096B alignment, `fstat` shard length, and entry bounds fail-closed.
+- **Post-`derive` Caching & Integrity**: With `--run-derive` (mutually exclusive with `--only-tier`), `pack` executes `derive: true` programs once offline (respecting `--ram-budget`) and persists finalized `weight` buffers into `.kew` via atomic temp-file + `fsync` + `rename` writes (omitting transient `source` buffers and eliminating `SIGBUS` truncation hazards). `index.manifest_sha256` binds a deterministic weight/layout fingerprint together with resolved calibration constants, source `.safetensors` digests, and (when `derive_completed: true`) `derive` programs and module `.cubin`/`.so` hashes (including `arch_sources`) so compute-kernel optimizations can share `.kew` caches across `test span` and `bench --compare` without repacking. At load time, `KewReader` verifies `index.manifest_sha256`, `index.model`, `entry.logical_bytes`, `entry.dtype`, 4096B alignment, `fstat` shard length, and entry bounds fail-closed.
 
 ---
 
-## 3. Single-Graph Execution Lifecycle (`kern-edge-exec`)
+## 3. Single-Graph Execution Lifecycle & Transient VMM (`kern-edge-exec`)
 
 Every invocation of a `graph: true` program with `active_workers` follows a strict 5-step sequence:
 
@@ -44,6 +59,10 @@ Every invocation of a `graph: true` program with `active_workers` follows a stri
 3. **Stage Inputs & Dynamic Updates**: Populate `input` fills, refresh `state_capacity` and `offload_policy` (`frac_q16`, `promote_min_k`) scalar buffers, and — only when an opted-in `update_node` variable changes buckets — invoke `cuGraphExecKernelNodeSetParams_v2` on per-launch matched `update_on` `.cubin` nodes.
 4. **Launch**: A single `cuGraphLaunch` executes the full model; GPU hardware front-end waits (`cuStreamWaitValue64_v2` on mapped `CUdeviceptr`) synchronize with resident workers at 0 SM occupancy.
 5. **Quiesce**: Explicit `quiesce_req` + `idle_cv` barriers disarm `cpu`/`dma`/`nvme` workers cleanly before step teardown; workers park via condvar after `spin_budget` idle iterations so an idle local server consumes ~0% CPU.
+
+### Automatic RAII `transient_vmm_states` Borrow & Reclaim
+- When a program declares `transient_vmm_states` (for example, an `encode_vision` auxiliary program borrowing elastic `vram_vmm` scratch), `Engine::run_program_with_hook` automatically maps physical VMM chunks for each listed state before execution and wraps the run in a RAII `TransientVmmGuard`.
+- On normal completion, runtime error, or panic unwind (in both eager and CUDA Graph modes), `TransientVmmGuard` unmaps every transient state back down to its `min_bytes` (`0`) and re-synchronizes `Fill::StateCapacity` buffers so zero transient VRAM leaks into subsequent decode steps.
 
 ---
 

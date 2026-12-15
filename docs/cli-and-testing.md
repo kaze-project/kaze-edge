@@ -8,9 +8,9 @@
 
 | Command | Purpose |
 | :--- | :--- |
-| `kern-edge calibrate` | Probe GPU SM/VRAM, NUMA topology, concurrent PCIe/DRAM/CPU bandwidth, NVMe `O_DIRECT` BW, MemOp `_v2`, and VMM support → emit `machine.toml`. |
+| `kern-edge calibrate` | Probe primary and multi-GPU SM/VRAM/UMA (`integrated`), pairwise P2P links, NUMA topology, live `available_ram_mib`, concurrent PCIe/DRAM/CPU bandwidth, NVMe `O_DIRECT` BW, MemOp `_v2`, and VMM support → emit `machine.toml` (supports `--json`). |
 | `kern-edge pack` | Materialize local 4096B-aligned `.kew` cache from HF `.safetensors` (+ optional `--draft-weights`) with atomic temp-file + `fsync` + `rename` writes. Supports `--only-tier nvme_direct` (selective packing) or `--all`, plus `--run-derive` (mutually exclusive with `--only-tier`) with `--ram-budget` enforcement for post-`derive` layout caching, binding resolved calibration constants, `derive` module hashes, and source `.safetensors` digests into `index.manifest_sha256`. |
-| `kern-edge verify [manifest]` | Pure-CPU fail-closed static check (`verify()` Rules 1–7 + `verify_artifacts_with_context()` Rule 8) and serving `Protocol` check (unless `--no-protocol`). Supports `--machine`, `--kernels` (verifying `cpu_cabi` `.so` ABI v1, declared entry symbols, and optional `__abi_args_size` without a GPU), `--weights`, `--draft-weights`, `--kew-cache` (validating full `KewFingerprintContext` and skipping raw `.safetensors` alignment errors for `.kew`-covered buffers), and `--json`. |
+| `kern-edge verify [manifest]` | Pure-CPU fail-closed static check (`verify()` Rules 1–7 + `verify_artifacts_with_context()` Rule 8) and serving `Protocol` check (unless `--no-protocol`), summarizing `devices`, `logits_layout`, `per_seq_sampling`, `encode_vision`, and `transient_vmm_states`. Supports `--machine`, `--kernels` (verifying `cpu_cabi` `.so` ABI v1 via `resolve_for_arch`, declared entry symbols, and optional `__abi_args_size` without a GPU), `--weights`, `--draft-weights`, `--kew-cache` (validating full `KewFingerprintContext` and skipping raw `.safetensors` alignment errors for `.kew`-covered buffers), and `--json`. |
 | `kern-edge dump` | Surgical bring-up debugger: runs eager on exact token IDs (automatically priming via `--prefill-first` with optional `--decode-tokens` when dumping `decode`/`spec_decode` on multi-token prompts), exports `--after <label>:<buf>` mid-program boundary tensors (rejecting malformed `--after` arguments and disambiguating duplicate labels by call index), final `logits`, and per-step 4-engine worker telemetry traces (`--trace-workers`). |
 | `kern-edge test <subcmd>` | Unified correctness & regression gate (`test span`, `test logits [record \| check]`, `test invariants`) with `--json` output (see below). |
 | `kern-edge bench` | Trajectory-realistic workload benchmark (`workload.toml`) with thermal-prewarmed `--compare <cand>` ABBA interleaving and 4-engine critical-path JSON `StepTelemetry` (see below). |
@@ -28,7 +28,7 @@
   - `cpu_worker_ms`, `cpu_worker_sum_ms`, and `cpu_dispatches`
   - `nvme_io_ms`, `nvme_io_sum_ms`, `nvme_unique_sectors`, `nvme_bytes`, and `nvme_gbps`
   - `vram_vmm_mib` and `rss_hwm_mib`
-- **Unified `--json` output semantics**: Across `verify` and `test` (`span`, `logits check`, `invariants`), passing `--json` emits compact single-line JSON for machine parsing, while default output is pretty-printed for terminal readability.
+- **Unified `--json` output semantics**: Across `calibrate`, `verify`, and `test` (`span`, `logits check`, `invariants`), passing `--json` emits compact single-line JSON for machine parsing, while default output is pretty-printed for terminal readability.
 
 ---
 

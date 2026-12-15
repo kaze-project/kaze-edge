@@ -1,6 +1,6 @@
 # Architecture & First Principles
 
-`kern-edge` applies the verticalization thesis of [kern](https://github.com/pegainfer-project/kern) — decoupling a minimal, model-agnostic runtime from per-target model repositories — to **single-machine AI PCs and workstations** spanning `VRAM ⇄ DRAM ⇄ NVMe` (with UMA folding planned on the roadmap).
+`kern-edge` applies the verticalization thesis of [kern](https://github.com/pegainfer-project/kern) — decoupling a minimal, model-agnostic runtime from per-target model repositories — to **single-machine AI PCs and workstations** spanning `VRAM ⇄ DRAM ⇄ NVMe`, single-process multi-GPU pooling, and Linux UMA folding.
 
 ---
 
@@ -24,7 +24,7 @@
 4. **`host_mapped`**: 64-byte cache-line isolated coherent shared memory (NUMA-bound anonymous `mmap` + `mbind` + `cuMemHostRegister_v2`, with `cuMemHostAlloc` fallback) exposing both `host_ptr` and `CUdeviceptr` for lock-free doorbells (`ready`/`done`/`seq`) and small activation bridges (~6–10 µs round-trip, 0 SM spin).
 5. **`nvme_direct`**: 4096-byte aligned `O_DIRECT` NVMe storage (`io_uring` / Linux AIO / `pread` fallback) for large lookup tables, `SpillCost`-gated cold sessions, and low-RAM weight overflow.
 
-On **UMA platforms** (planned — not yet implemented in v1 `crates/`; see [roadmap.md](roadmap.md)), `vram_static`, `vram_vmm`, `host_pinned`, and `host_mapped` are designed to fold onto unified memory with OS `MemAvailable` pressure accounting.
+On **UMA platforms** (`CU_DEVICE_ATTRIBUTE_INTEGRATED != 0`), arenas declaring `uma_fold: true` fold onto host-accessible unified memory with zero H2D weight copies and unified OS `MemAvailable` pressure accounting. Single-process **multi-GPU** manifests assign `vram_static` and `vram_vmm` arenas by `device` ordinal and exchange activations via `extern:peer_copy` while sharing a single `host_pinned` weight pool and CPU worker pool.
 
 ### Single-Copy GPU-Native Host Weights
 Host DRAM stores **one copy** of routed expert weights in GPU-native quantized layout (FP8, BF16, FP4, or regular-grid low-bit). Both PCIe UVA/DMA gathers and CPU SIMD (`cpu_cabi` `.so`) compute directly over the same physical memory, avoiding 2× DRAM duplication and repack latency.
