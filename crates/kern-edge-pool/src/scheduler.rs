@@ -141,6 +141,9 @@ impl ConcurrencyGateConfig {
         } else if let Some(ns) = &proto.num_seqs {
             cfg.hard_max_batch = (ns.max as usize).max(1);
         }
+        if let Some(ps_max) = proto.per_seq_state_info().and_then(|s| s.max_seqs_resolved) {
+            cfg.hard_max_batch = cfg.hard_max_batch.min((ps_max as usize).max(1));
+        }
         cfg
     }
 }

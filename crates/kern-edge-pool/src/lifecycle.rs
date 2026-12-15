@@ -11,11 +11,12 @@
 //! - DRAM pressure (`--ram-budget`) -> gates DRAM -> NVMe spilling with `SpillCost`
 //!   (`T_recompute > 1.25 * (T_write + T_read)`), dropping tiny sessions instead of wasting SSD I/O.
 
+use crate::page_table::{PhysicalPageAllocator, SessionPhysicalBinding, SlotTable};
 use crate::radix::{AnchorCheckpoint, NodeId, PrefixKey, PrefixMatch, RadixPrefixTree, StorageTier};
 use crate::vmm::{ElasticVmmLedger, VmmLedgerConfig, VmmResizeAction};
 use crate::{ElasticBudget, PoolError};
 use kern_edge_manifest::{align_up, MachineConfig, Protocol, SpillPolicy};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Unique identifier for a user conversation tab or subagent session.
 pub type SessionId = String;
@@ -192,6 +193,13 @@ pub struct LifecycleConfig {
     /// Recurrent state size per sequence in bytes (single-slot stride `bytes_per_seq`, NOT `2 * bytes_per_seq`;
     /// VRAM accounting adds null slot 0 once for the pool as `(resident_count + 1) * gdn_bytes_per_seq`).
     pub gdn_bytes_per_seq: u64,
+    /// Maximum concurrent VRAM-resident sequence slots managed by [`SlotTable`] (`1..=max_resident_slots`,
+    /// slot `0` always reserved null). `0` disables slot-table assignment (neutral library default);
+    /// [`LifecycleConfig::from_protocol`] derives this from `per_seq.max_seqs_resolved` / `proto.num_seqs.max`.
+    pub max_resident_slots: usize,
+    /// Fixed physical KV page capacity when `kv_state` resides in `vram_static` (not managed by
+    /// [`ElasticVmmLedger`]). `0` when elastic `vram_vmm` or unspecified.
+    pub static_kv_pages: usize,
     /// Token ID -> semantic anchor label map (e.g. `</think>`, `</tool_call>`, `</tool_output>`).
     pub anchor_token_ids: BTreeMap<u32, String>,
 }
@@ -212,6 +220,8 @@ impl Default for LifecycleConfig {
             bytes_per_kv_token: 0,
             page_tokens: 1,
             gdn_bytes_per_seq: 0,
+            max_resident_slots: 0,
+            static_kv_pages: 0,
             anchor_token_ids: BTreeMap::new(),
         }
     }
@@ -219,8 +229,8 @@ impl Default for LifecycleConfig {
 
 impl LifecycleConfig {
     /// Derives exact KV page bytes (`bytes_per_token`, `page_tokens`), single-session recurrent
-    /// footprint (`bytes_per_seq`), `spill_policy`, and `has_spill_arena` purely from a projected
-    /// [`Protocol`].
+    /// footprint (`bytes_per_seq`), `max_resident_slots`, `spill_policy`, and `has_spill_arena`
+    /// purely from a projected [`Protocol`].
     ///
     /// When `proto.kv_state` or `proto.per_seq_state` is `None`, the corresponding footprint
     /// is set to `0` so pure-attention models never reserve phantom recurrent state.
@@ -247,6 +257,10 @@ impl LifecycleConfig {
         if let Some(kv) = kv_info {
             cfg.bytes_per_kv_token = kv.bytes_per_token.unwrap_or(0).max(1);
             cfg.page_tokens = (kv.page_tokens.unwrap_or(1) as usize).max(1);
+            if !kv.is_elastic() {
+                let page_bytes = cfg.bytes_per_kv_token.saturating_mul(cfg.page_tokens as u64);
+                cfg.static_kv_pages = kv.initial_bytes_resolved.checked_div(page_bytes).unwrap_or(0) as usize;
+            }
         } else {
             cfg.bytes_per_kv_token = 0;
         }
@@ -257,6 +271,13 @@ impl LifecycleConfig {
         } else {
             cfg.gdn_bytes_per_seq = 0;
         }
+        cfg.max_resident_slots = ps_info
+            .and_then(|s| s.max_seqs_resolved)
+            .or_else(|| proto.num_seqs.as_ref().map(|ns| ns.max))
+            .or_else(|| proto.decode.as_ref().map(|d| d.max_seqs))
+            .or_else(|| proto.prefill.as_ref().map(|p| p.max_seqs))
+            .unwrap_or(1)
+            .max(1) as usize;
         cfg.spill_policy = kv_info
             .and_then(|s| s.spill_policy)
             .or_else(|| ps_info.and_then(|s| s.spill_policy))
@@ -301,6 +322,10 @@ pub struct SessionInfo {
     pub gdn_bytes: u64,
     pub vram_pinned: bool,
     pub last_active_ms: u64,
+    /// Assigned 1-based physical `PerSeq` recurrent slot (`1..=max_resident_slots`), if resident.
+    pub slot_id: Option<u32>,
+    /// Assigned physical KV page IDs backing logical pages `0..page_table.len()`, if resident.
+    pub page_table: Vec<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -325,6 +350,10 @@ struct SessionEntry {
     /// Whether this session currently owns a GDN copy in Host DRAM (`DramCold` or written-through).
     dram_has_gdn: bool,
     last_active_ms: u64,
+    /// Assigned 1-based physical `PerSeq` recurrent slot (`None` when cold or `max_resident_slots == 0`).
+    slot_id: Option<u32>,
+    /// Assigned physical KV page IDs in [`PhysicalPageAllocator`] (`empty` when cold or `bytes_per_page == 0`).
+    page_table: Vec<u32>,
 }
 
 /// Outcome returned by [`SessionPoolManager::activate_session`] and
@@ -335,18 +364,30 @@ pub struct ActivationResult {
     pub actions: Vec<PoolAction>,
     /// Uncommitted prompt tokens still awaiting prefill execution (`0` for immediate activation).
     pub pending_prefill_tokens: usize,
+    /// Assigned physical residency bindings (`slot_id`, `page_table`) for the activated session.
+    pub binding: SessionPhysicalBinding,
+    /// Optional `(src_shared_page, dst_unique_page)` Copy-on-Write page copies required when
+    /// appending into a previously shared partial boundary page.
+    pub cow_copies: Vec<(u32, u32)>,
 }
 
 /// Unified pure-CPU deterministic pool manager combining:
 /// 1. [`ElasticVmmLedger`] (`kv_vram` / `gdn_rec` <-> `expert_cache` chunk sliding),
-/// 2. [`RadixPrefixTree`] (shared prefix pages, GDN anchors, Union-Find component eviction), and
-/// 3. Single-user multi-session KV lifecycle and `SpillCost` NVMe gating.
+/// 2. [`RadixPrefixTree`] (shared prefix pages, GDN anchors, Union-Find component eviction),
+/// 3. [`PhysicalPageAllocator`] & [`SlotTable`] (CoW refcounted physical KV pages & 1-based slots), and
+/// 4. Multi-session KV lifecycle and `SpillCost` NVMe gating.
 #[derive(Debug, Clone)]
 pub struct SessionPoolManager {
     vmm: ElasticVmmLedger,
     radix: RadixPrefixTree,
+    page_allocator: PhysicalPageAllocator,
+    slot_table: SlotTable,
     cfg: LifecycleConfig,
     sessions: BTreeMap<SessionId, SessionEntry>,
+    last_released_bindings: BTreeMap<SessionId, SessionPhysicalBinding>,
+    released_binding_order: VecDeque<SessionId>,
+    pending_kv_compaction_moves: Vec<(u32, u32)>,
+    pending_slot_compaction_moves: Vec<(SessionId, u32, u32)>,
     spill_seq: u64,
 }
 
@@ -354,10 +395,31 @@ impl SessionPoolManager {
     /// Creates a new [`SessionPoolManager`].
     pub fn new(vmm_cfg: VmmLedgerConfig, lifecycle_cfg: LifecycleConfig) -> Result<Self, PoolError> {
         let vmm = ElasticVmmLedger::new(vmm_cfg)?;
-        let bytes_per_page = lifecycle_cfg.bytes_per_kv_token.saturating_mul(lifecycle_cfg.page_tokens.max(1) as u64);
-        let radix =
-            RadixPrefixTree::new(lifecycle_cfg.page_tokens, bytes_per_page, lifecycle_cfg.anchor_token_ids.clone());
-        Ok(Self { vmm, radix, cfg: lifecycle_cfg, sessions: BTreeMap::new(), spill_seq: 0 })
+        let page_tokens = lifecycle_cfg.page_tokens.max(1);
+        let bytes_per_page = lifecycle_cfg.bytes_per_kv_token.saturating_mul(page_tokens as u64);
+        let radix = RadixPrefixTree::new(page_tokens, bytes_per_page, lifecycle_cfg.anchor_token_ids.clone());
+        let initial_pages = if vmm.config().kv_state_name.is_some() {
+            vmm.kv_mapped_bytes().checked_div(bytes_per_page).unwrap_or(0) as usize
+        } else if bytes_per_page > 0 {
+            lifecycle_cfg.static_kv_pages
+        } else {
+            0
+        };
+        let page_allocator = PhysicalPageAllocator::with_geometry(initial_pages, page_tokens as u64, bytes_per_page);
+        let slot_table = SlotTable::new(lifecycle_cfg.max_resident_slots);
+        Ok(Self {
+            vmm,
+            radix,
+            page_allocator,
+            slot_table,
+            cfg: lifecycle_cfg,
+            sessions: BTreeMap::new(),
+            last_released_bindings: BTreeMap::new(),
+            released_binding_order: VecDeque::new(),
+            pending_kv_compaction_moves: Vec::new(),
+            pending_slot_compaction_moves: Vec::new(),
+            spill_seq: 0,
+        })
     }
 
     pub fn vmm(&self) -> &ElasticVmmLedger {
@@ -366,6 +428,104 @@ impl SessionPoolManager {
 
     pub fn radix(&self) -> &RadixPrefixTree {
         &self.radix
+    }
+
+    pub fn page_allocator(&self) -> &PhysicalPageAllocator {
+        &self.page_allocator
+    }
+
+    pub fn slot_table(&self) -> &SlotTable {
+        &self.slot_table
+    }
+
+    pub fn max_resident_slots(&self) -> usize {
+        self.slot_table.max_slots()
+    }
+
+    /// Returns the assigned 1-based physical `PerSeq` slot for `session_id`, if resident.
+    pub fn session_slot(&self, session_id: &str) -> Option<u32> {
+        self.sessions.get(session_id).and_then(|e| e.slot_id)
+    }
+
+    /// Returns the assigned physical KV page table for `session_id`, if tracked.
+    pub fn session_page_table(&self, session_id: &str) -> Option<&[u32]> {
+        self.sessions.get(session_id).map(|e| e.page_table.as_slice())
+    }
+
+    /// Returns a cloned snapshot of `session_id`'s current physical residency bindings.
+    pub fn session_binding(&self, session_id: &str) -> Option<SessionPhysicalBinding> {
+        self.sessions
+            .get(session_id)
+            .map(|e| SessionPhysicalBinding { slot_id: e.slot_id, page_table: e.page_table.clone() })
+    }
+
+    /// Returns the pre-release physical residency binding (`slot_id`, `page_table`) snapshotted
+    /// immediately before `session_id` was demoted, aborted, evicted, or dropped so the backend
+    /// knows the exact GPU slot and pages to serialize out to DRAM/NVMe.
+    pub fn last_released_binding(&self, session_id: &str) -> Option<&SessionPhysicalBinding> {
+        self.last_released_bindings.get(session_id)
+    }
+
+    /// Removes and returns the pre-release physical residency binding snapshotted for `session_id`.
+    pub fn take_released_binding(&mut self, session_id: &str) -> Option<SessionPhysicalBinding> {
+        let binding = self.last_released_bindings.remove(session_id)?;
+        self.released_binding_order.retain(|sid| sid != session_id);
+        Some(binding)
+    }
+
+    /// Pending `(old_high_page, new_low_free_page)` KV page copies emitted when a VMM tail-shrink
+    /// compacted fragmented live pages into low addresses.
+    pub fn pending_kv_compaction_moves(&self) -> &[(u32, u32)] {
+        &self.pending_kv_compaction_moves
+    }
+
+    /// Drains and returns all pending `(old_high_page, new_low_free_page)` KV compaction copies.
+    pub fn take_kv_compaction_moves(&mut self) -> Vec<(u32, u32)> {
+        std::mem::take(&mut self.pending_kv_compaction_moves)
+    }
+
+    /// Pending `(session_id, old_high_slot, new_low_free_slot)` recurrent slot copies emitted
+    /// when a `PerSeq` VMM tail-shrink compacted fragmented live slots into low addresses.
+    pub fn pending_slot_compaction_moves(&self) -> &[(SessionId, u32, u32)] {
+        &self.pending_slot_compaction_moves
+    }
+
+    /// Drains and returns all pending `(session_id, old_high_slot, new_low_free_slot)` slot copies.
+    pub fn take_slot_compaction_moves(&mut self) -> Vec<(SessionId, u32, u32)> {
+        std::mem::take(&mut self.pending_slot_compaction_moves)
+    }
+
+    /// Plans `(old_high_page, new_low_free_page)` copies required to compact all live physical KV
+    /// pages below `target_pages` so `kv_vram` can tail-shrink cleanly.
+    pub fn plan_kv_compaction_for_shrink(&self, target_pages: usize) -> Option<Vec<(u32, u32)>> {
+        self.page_allocator.plan_compaction_for_shrink(target_pages)
+    }
+
+    /// Applies a completed physical KV compaction plan (`(old_high_page, new_low_free_page)` pairs
+    /// from [`Self::plan_kv_compaction_for_shrink`]) to [`PhysicalPageAllocator`] and every active
+    /// session's `page_table`, then reconciles VMM to immediately reclaim freed tail chunks.
+    pub fn apply_kv_compaction(&mut self, moves: &[(u32, u32)]) -> Result<Vec<PoolAction>, PoolError> {
+        if moves.is_empty() {
+            let mut actions = Vec::new();
+            self.reconcile_vmm(&mut actions)?;
+            return Ok(actions);
+        }
+        let rollback = self.clone();
+        self.page_allocator.apply_compaction(moves)?;
+        let remap: BTreeMap<u32, u32> = moves.iter().copied().collect();
+        for entry in self.sessions.values_mut() {
+            for page_id in &mut entry.page_table {
+                if let Some(&new_id) = remap.get(page_id) {
+                    *page_id = new_id;
+                }
+            }
+        }
+        let mut actions = Vec::new();
+        if let Err(err) = self.reconcile_vmm(&mut actions) {
+            *self = rollback;
+            return Err(err);
+        }
+        Ok(actions)
     }
 
     pub fn config(&self) -> &LifecycleConfig {
@@ -388,10 +548,11 @@ impl SessionPoolManager {
         self.cfg.supports_device_state_demote = supported;
     }
 
-    /// Resynchronizes the underlying [`ElasticVmmLedger`] to live GPU VMM active bytes
-    /// (e.g. after any partial mid-plan `GrowState` failure).
+    /// Resynchronizes the underlying [`ElasticVmmLedger`] (and elastic [`PhysicalPageAllocator`]
+    /// capacity) to live GPU VMM active bytes (e.g. after any partial mid-plan `GrowState` failure).
     pub fn resync_vmm_active_bytes(&mut self, kv_active: u64, gdn_active: u64, expert_active: u64) {
         self.vmm.resync_active_bytes(kv_active, gdn_active, expert_active);
+        self.sync_page_allocator_capacity();
     }
 
     pub fn session(&self, session_id: &str) -> Option<SessionInfo> {
@@ -404,6 +565,8 @@ impl SessionPoolManager {
             gdn_bytes: e.gdn_bytes,
             vram_pinned: e.vram_pinned,
             last_active_ms: e.last_active_ms,
+            slot_id: e.slot_id,
+            page_table: e.page_table.clone(),
         })
     }
 
@@ -419,6 +582,8 @@ impl SessionPoolManager {
                 gdn_bytes: e.gdn_bytes,
                 vram_pinned: e.vram_pinned,
                 last_active_ms: e.last_active_ms,
+                slot_id: e.slot_id,
+                page_table: e.page_table.clone(),
             })
             .collect()
     }
@@ -468,7 +633,118 @@ impl SessionPoolManager {
             // Reserve null slot 0 once for the VRAM PerSeq pool: `(count + 1) * bytes_per_seq`.
             session_vram_gdn = session_vram_gdn.saturating_add(self.cfg.gdn_bytes_per_seq);
         }
-        (radix_vram_kv.saturating_add(headroom_vram_kv), session_vram_gdn.saturating_add(radix_vram_anchor_gdn))
+        let physical_allocated_kv =
+            (self.page_allocator.allocated_pages() as u64).saturating_mul(self.radix.bytes_per_page());
+        let total_vram_kv = radix_vram_kv.saturating_add(headroom_vram_kv).max(physical_allocated_kv);
+        (total_vram_kv, session_vram_gdn.saturating_add(radix_vram_anchor_gdn))
+    }
+
+    /// Physical VMM byte demand matching [`Self::live_vram_usage`]. Tail-shrink fragmentation
+    /// is resolved automatically in [`Self::sync_page_allocator_capacity`] via compaction plans.
+    fn effective_vmm_demand(&self) -> (u64, u64) {
+        self.live_vram_usage()
+    }
+
+    fn sync_page_allocator_capacity(&mut self) {
+        let bytes_per_page = self.radix.bytes_per_page();
+        if bytes_per_page > 0 && self.vmm.config().kv_state_name.is_some() {
+            let target_pages = (self.vmm.kv_mapped_bytes() / bytes_per_page) as usize;
+            if target_pages > self.page_allocator.total_pages() {
+                self.page_allocator.grow_capacity(target_pages);
+            } else if target_pages < self.page_allocator.total_pages()
+                && self.page_allocator.shrink_capacity(target_pages).is_err()
+            {
+                if let Some(moves) = self.page_allocator.plan_compaction_for_shrink(target_pages) {
+                    if self.page_allocator.apply_compaction(&moves).is_ok() {
+                        let remap: BTreeMap<u32, u32> = moves.iter().copied().collect();
+                        for entry in self.sessions.values_mut() {
+                            for page_id in &mut entry.page_table {
+                                if let Some(&new_id) = remap.get(page_id) {
+                                    *page_id = new_id;
+                                }
+                            }
+                        }
+                        self.pending_kv_compaction_moves.extend(moves);
+                        let _ = self.page_allocator.shrink_capacity(target_pages);
+                    }
+                }
+            }
+        }
+
+        if self.cfg.gdn_bytes_per_seq > 0
+            && self.cfg.max_resident_slots > 0
+            && self.vmm.config().gdn_state_name.is_some()
+        {
+            let mapped_slots = (self.vmm.gdn_mapped_bytes() / self.cfg.gdn_bytes_per_seq).saturating_sub(1) as usize;
+            if self.slot_table.highest_active_slot().is_some_and(|hi| hi as usize > mapped_slots) {
+                if let Some(moves) = self.slot_table.plan_compaction_for_shrink(mapped_slots) {
+                    if self.slot_table.apply_compaction(&moves).is_ok() {
+                        for (sid, _, new_slot) in &moves {
+                            if let Some(entry) = self.sessions.get_mut(sid) {
+                                entry.slot_id = Some(*new_slot);
+                            }
+                        }
+                        self.pending_slot_compaction_moves.extend(moves);
+                    }
+                }
+            }
+        }
+    }
+
+    fn record_released_binding(&mut self, session_id: &str, binding: SessionPhysicalBinding) {
+        if binding.slot_id.is_none() && binding.page_table.is_empty() {
+            return;
+        }
+        if !self.last_released_bindings.contains_key(session_id) {
+            self.released_binding_order.push_back(session_id.to_string());
+        }
+        self.last_released_bindings.insert(session_id.to_string(), binding);
+        let cap = self.cfg.max_tracked_sessions.max(64);
+        while self.last_released_bindings.len() > cap {
+            let Some(oldest) = self.released_binding_order.pop_front() else {
+                break;
+            };
+            self.last_released_bindings.remove(&oldest);
+        }
+    }
+
+    fn clear_released_binding(&mut self, session_id: &str) {
+        if self.last_released_bindings.remove(session_id).is_some() {
+            self.released_binding_order.retain(|sid| sid != session_id);
+        }
+    }
+
+    fn release_physical_binding(&mut self, session_id: &str, slot_id: Option<u32>, pages: Vec<u32>) {
+        if slot_id.is_some() || !pages.is_empty() {
+            self.record_released_binding(session_id, SessionPhysicalBinding { slot_id, page_table: pages.clone() });
+        }
+        if slot_id.is_some() {
+            let _ = self.slot_table.release_slot(session_id);
+        }
+        if !pages.is_empty() {
+            self.page_allocator.release_pages(&pages);
+        }
+    }
+
+    fn trim_session_headroom_pages_inner(&mut self, session_id: &str) {
+        let bytes_per_page = self.radix.bytes_per_page();
+        if bytes_per_page == 0 {
+            return;
+        }
+        let page_tokens = self.radix.page_tokens();
+        let excess = if let Some(entry) = self.sessions.get_mut(session_id) {
+            let keep = entry.token_count.div_ceil(page_tokens);
+            if entry.page_table.len() > keep {
+                entry.page_table.split_off(keep)
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        if !excess.is_empty() {
+            self.page_allocator.release_pages(&excess);
+        }
     }
 
     /// Live total Host DRAM bytes occupied by cold sessions, anchors, and write-through mirrors.
@@ -612,9 +888,10 @@ impl SessionPoolManager {
             return Err(err);
         }
 
-        let (vram_kv, vram_gdn) = self.live_vram_usage();
+        let (vram_kv, vram_gdn) = self.effective_vmm_demand();
         match self.vmm.set_reserved_and_reconcile(reserve_bytes, vram_kv, vram_gdn) {
             Ok(resizes) => {
+                self.sync_page_allocator_capacity();
                 for r in resizes {
                     actions.push(PoolAction::VmmResize(r));
                 }
@@ -690,15 +967,25 @@ impl SessionPoolManager {
         now_ms: u64,
     ) -> Result<ActivationResult, PoolError> {
         let prev = self.sessions.get(session_id).cloned();
-        let (cur_kv, cur_gdn) = self.live_vram_usage();
+        let (cur_kv, cur_gdn) = self.effective_vmm_demand();
         let prev_kv = prev.as_ref().map_or(0, |p| self.session_kv_bytes(p.token_count));
         let worst_kv = cur_kv
             .saturating_add(self.session_kv_bytes(prompt_keys.len().saturating_add(headroom_tokens)))
-            .saturating_add(prev_kv);
+            .saturating_add(prev_kv)
+            .saturating_add(self.radix.bytes_per_page());
         let worst_gdn = cur_gdn
             .saturating_add(self.cfg.gdn_bytes_per_seq.saturating_mul(2))
             .saturating_add(self.non_vram_anchor_gdn_bytes());
-        let rollback = if self.aligned_need(worst_kv, worst_gdn) > self.vmm.max_kv_plus_gdn_bytes() {
+        let may_fail_slots = self.cfg.max_resident_slots > 0
+            && self.slot_table.slot_of(session_id).is_none()
+            && !self.slot_table.has_free_slot();
+        let may_fail_static_pages = self.vmm.config().kv_state_name.is_none()
+            && self.cfg.static_kv_pages > 0
+            && self.radix.bytes_per_page() > 0;
+        let rollback = if self.aligned_need(worst_kv, worst_gdn) > self.vmm.max_kv_plus_gdn_bytes()
+            || may_fail_slots
+            || may_fail_static_pages
+        {
             Some(self.clone())
         } else {
             None
@@ -779,6 +1066,16 @@ impl SessionPoolManager {
                 (pm, leaf, true, matched, pending, committed)
             };
 
+        let prev_slot = prev.as_ref().and_then(|p| p.slot_id);
+        let prev_pages = prev.as_ref().map(|p| p.page_table.clone()).unwrap_or_default();
+        let prev_matched_tokens = match prev.as_ref() {
+            Some(p) if !p.page_table.is_empty() && token_count > 0 => {
+                self.radix.shared_prefix_tokens(p.leaf_node, leaf_node).min(p.token_count).min(token_count)
+            }
+            _ => 0,
+        };
+
+        self.clear_released_binding(session_id);
         self.sessions.insert(
             session_id.to_string(),
             SessionEntry {
@@ -794,6 +1091,8 @@ impl SessionPoolManager {
                 dram_mirror_bytes: 0,
                 dram_has_gdn: false,
                 last_active_ms: now_ms,
+                slot_id: prev_slot,
+                page_table: prev_pages.clone(),
             },
         );
 
@@ -807,10 +1106,27 @@ impl SessionPoolManager {
             }
             return Err(err);
         }
+        let (binding, cow_copies) = match self.bind_session_physical_resources(
+            session_id,
+            token_count,
+            &prev_pages,
+            prev_matched_tokens,
+            now_ms,
+            &mut actions,
+            None,
+        ) {
+            Ok(res) => res,
+            Err(err) => {
+                if let Some(prev_state) = rollback {
+                    *self = prev_state;
+                }
+                return Err(err);
+            }
+        };
         self.enforce_nvme_and_session_limits(&mut actions);
         actions.extend(promote_actions);
 
-        Ok(ActivationResult { prefix_match, actions, pending_prefill_tokens })
+        Ok(ActivationResult { prefix_match, actions, pending_prefill_tokens, binding, cow_copies })
     }
 
     /// Downgrades an active prefill session's tracked reusable prefix to `new_prefix_tokens`
@@ -868,6 +1184,40 @@ impl SessionPoolManager {
             e.has_committed_state = has_committed;
             e.last_active_ms = now_ms;
         }
+        // Any pages at or past the downgraded prefix that were CoW-shared with another session
+        // must become uniquely writable before re-prefilling from the downgraded offset.
+        if self.radix.bytes_per_page() > 0 {
+            let start_idx = new_prefix_keys.len() / self.radix.page_tokens();
+            let shared_tail: Vec<(usize, u32)> = self
+                .sessions
+                .get(session_id)
+                .map(|e| {
+                    e.page_table
+                        .iter()
+                        .enumerate()
+                        .skip(start_idx)
+                        .filter(|&(_, &pid)| self.page_allocator.refcount(pid) > 1)
+                        .map(|(i, &pid)| (i, pid))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !shared_tail.is_empty() {
+                if self.vmm.config().kv_state_name.is_none()
+                    && self.cfg.static_kv_pages == 0
+                    && self.page_allocator.free_pages() < shared_tail.len()
+                {
+                    let need = shared_tail.len() - self.page_allocator.free_pages();
+                    self.page_allocator.grow_capacity(self.page_allocator.total_pages().saturating_add(need));
+                }
+                for (idx, old_pid) in shared_tail {
+                    if let Ok((new_pid, _)) = self.page_allocator.cow_writable_page(old_pid) {
+                        if let Some(e) = self.sessions.get_mut(session_id) {
+                            e.page_table[idx] = new_pid;
+                        }
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -889,7 +1239,9 @@ impl SessionPoolManager {
 
         let mut actions = Vec::new();
         if !has_committed || token_count == 0 {
-            self.sessions.remove(session_id);
+            if let Some(removed) = self.sessions.remove(session_id) {
+                self.release_physical_binding(session_id, removed.slot_id, removed.page_table);
+            }
             if was_pinned {
                 self.radix.unpin_node(leaf);
             }
@@ -927,16 +1279,26 @@ impl SessionPoolManager {
         now_ms: u64,
     ) -> Result<ActivationResult, PoolError> {
         let prev = self.sessions.get(session_id).cloned();
-        // Guard transactional atomicity if this activation might press against VRAM capacity.
-        let (cur_kv, cur_gdn) = self.live_vram_usage();
+        // Guard transactional atomicity if this activation might press against VRAM or slot capacity.
+        let (cur_kv, cur_gdn) = self.effective_vmm_demand();
         let prev_kv = prev.as_ref().map_or(0, |p| self.session_kv_bytes(p.token_count));
         let worst_kv = cur_kv
             .saturating_add(self.session_kv_bytes(keys.len().saturating_add(decode_headroom_tokens)))
-            .saturating_add(prev_kv);
+            .saturating_add(prev_kv)
+            .saturating_add(self.radix.bytes_per_page());
         let worst_gdn = cur_gdn
             .saturating_add(self.cfg.gdn_bytes_per_seq.saturating_mul(2))
             .saturating_add(self.non_vram_anchor_gdn_bytes());
-        let rollback = if self.aligned_need(worst_kv, worst_gdn) > self.vmm.max_kv_plus_gdn_bytes() {
+        let may_fail_slots = self.cfg.max_resident_slots > 0
+            && self.slot_table.slot_of(session_id).is_none()
+            && !self.slot_table.has_free_slot();
+        let may_fail_static_pages = self.vmm.config().kv_state_name.is_none()
+            && self.cfg.static_kv_pages > 0
+            && self.radix.bytes_per_page() > 0;
+        let rollback = if self.aligned_need(worst_kv, worst_gdn) > self.vmm.max_kv_plus_gdn_bytes()
+            || may_fail_slots
+            || may_fail_static_pages
+        {
             Some(self.clone())
         } else {
             None
@@ -997,7 +1359,19 @@ impl SessionPoolManager {
             self.radix.pin_node(prefix_match.leaf_node);
         }
 
+        let prev_slot = prev.as_ref().and_then(|p| p.slot_id);
+        let prev_pages = prev.as_ref().map(|p| p.page_table.clone()).unwrap_or_default();
+        let prev_matched_tokens = match prev.as_ref() {
+            Some(p) if !p.page_table.is_empty() && prefix_match.matched_tokens > 0 => self
+                .radix
+                .shared_prefix_tokens(p.leaf_node, prefix_match.leaf_node)
+                .min(p.token_count)
+                .min(prefix_match.matched_tokens),
+            _ => 0,
+        };
+
         let gdn_bytes = self.cfg.gdn_bytes_per_seq;
+        self.clear_released_binding(session_id);
         self.sessions.insert(
             session_id.to_string(),
             SessionEntry {
@@ -1013,6 +1387,8 @@ impl SessionPoolManager {
                 dram_mirror_bytes: 0,
                 dram_has_gdn: false,
                 last_active_ms: now_ms,
+                slot_id: prev_slot,
+                page_table: prev_pages.clone(),
             },
         );
 
@@ -1028,10 +1404,27 @@ impl SessionPoolManager {
             }
             return Err(err);
         }
+        let (binding, cow_copies) = match self.bind_session_physical_resources(
+            session_id,
+            prefix_match.matched_tokens,
+            &prev_pages,
+            prev_matched_tokens,
+            now_ms,
+            &mut actions,
+            None,
+        ) {
+            Ok(res) => res,
+            Err(err) => {
+                if let Some(prev_state) = rollback {
+                    *self = prev_state;
+                }
+                return Err(err);
+            }
+        };
         self.enforce_nvme_and_session_limits(&mut actions);
         actions.extend(promote_actions);
 
-        Ok(ActivationResult { prefix_match, actions, pending_prefill_tokens: 0 })
+        Ok(ActivationResult { prefix_match, actions, pending_prefill_tokens: 0, binding, cow_copies })
     }
 
     /// Ensures `kv_vram` covers at least `total_tokens` for an active/warming session during
@@ -1043,27 +1436,91 @@ impl SessionPoolManager {
         total_tokens: usize,
         now_ms: u64,
     ) -> Result<Vec<PoolAction>, PoolError> {
-        let needs_grow = {
+        let bytes_per_page = self.radix.bytes_per_page();
+        let page_tokens = self.radix.page_tokens();
+        let (needs_vmm_grow, needed_pages, cur_pages, needs_tail_cow) = {
             let entry =
                 self.sessions.get(session_id).ok_or_else(|| PoolError::UnknownSession(session_id.to_string()))?;
             let current_covered = entry
                 .token_count
                 .saturating_add(entry.pending_prefill_tokens)
                 .saturating_add(entry.decode_headroom_tokens);
-            total_tokens > current_covered
+            let needed_pages = if bytes_per_page > 0 { total_tokens.div_ceil(page_tokens) } else { 0 };
+            let cur_pages = entry.page_table.len();
+            let needs_tail_cow = bytes_per_page > 0
+                && entry.token_count % page_tokens != 0
+                && total_tokens > entry.token_count
+                && entry.page_table.last().is_some_and(|&pid| self.page_allocator.refcount(pid) > 1);
+            (total_tokens > current_covered, needed_pages, cur_pages, needs_tail_cow)
         };
-        if !needs_grow {
+        if !needs_vmm_grow && cur_pages >= needed_pages && !needs_tail_cow {
             return Ok(Vec::new());
         }
         let rollback = self.clone();
-        if let Some(entry) = self.sessions.get_mut(session_id) {
-            let base = entry.token_count.saturating_add(entry.pending_prefill_tokens);
-            entry.decode_headroom_tokens = total_tokens.saturating_sub(base);
+        if needs_vmm_grow {
+            if let Some(entry) = self.sessions.get_mut(session_id) {
+                let base = entry.token_count.saturating_add(entry.pending_prefill_tokens);
+                entry.decode_headroom_tokens = total_tokens.saturating_sub(base);
+            }
         }
         let mut actions = Vec::new();
         if let Err(err) = self.ensure_vram_fits_inner(now_ms, &mut actions, None) {
             *self = rollback;
             return Err(err);
+        }
+        if bytes_per_page > 0 {
+            let extra_pages = needed_pages.saturating_sub(cur_pages);
+            let total_new = extra_pages + usize::from(needs_tail_cow);
+            if total_new > self.page_allocator.free_pages() {
+                let shortfall = total_new - self.page_allocator.free_pages();
+                if self.vmm.config().kv_state_name.is_some() {
+                    let target_kv = (self.page_allocator.allocated_pages().saturating_add(total_new) as u64)
+                        .saturating_mul(bytes_per_page);
+                    if let Err(err) = self.ensure_vram_fits_with_min_kv(now_ms, &mut actions, None, target_kv) {
+                        *self = rollback;
+                        return Err(err);
+                    }
+                } else if self.cfg.static_kv_pages > 0 {
+                    *self = rollback;
+                    return Err(PoolError::OutOfCapacity {
+                        requested_bytes: (total_new as u64).saturating_mul(bytes_per_page),
+                        available_bytes: (self.page_allocator.free_pages() as u64).saturating_mul(bytes_per_page),
+                    });
+                } else {
+                    self.page_allocator.grow_capacity(self.page_allocator.total_pages().saturating_add(shortfall));
+                }
+            }
+            if needs_tail_cow {
+                let old_last = self.sessions.get(session_id).and_then(|e| e.page_table.last().copied());
+                if let Some(pid) = old_last {
+                    match self.page_allocator.cow_writable_page(pid) {
+                        Ok((new_pid, _)) => {
+                            if let Some(entry) = self.sessions.get_mut(session_id) {
+                                if let Some(last) = entry.page_table.last_mut() {
+                                    *last = new_pid;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            *self = rollback;
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+            if extra_pages > 0 {
+                match self.page_allocator.alloc_pages(extra_pages) {
+                    Ok(new_pages) => {
+                        if let Some(entry) = self.sessions.get_mut(session_id) {
+                            entry.page_table.extend(new_pages);
+                        }
+                    }
+                    Err(err) => {
+                        *self = rollback;
+                        return Err(err);
+                    }
+                }
+            }
         }
         Ok(actions)
     }
@@ -1124,6 +1581,36 @@ impl SessionPoolManager {
             e.vram_pinned = should_pin;
             e.has_committed_state = true;
             e.last_active_ms = now_ms;
+        }
+        // If tokens were committed past currently allocated pages (e.g. direct commit without prior
+        // `ensure_session_kv_capacity`), bind any additional free pages already covered by VMM.
+        if self.radix.bytes_per_page() > 0
+            && matches!(
+                state,
+                SessionState::Active
+                    | SessionState::ToolCallsPinned { .. }
+                    | SessionState::Warming { .. }
+                    | SessionState::VramIdle { .. }
+            )
+        {
+            let needed = full_keys.len().div_ceil(self.radix.page_tokens());
+            let cur_pages = self.sessions.get(session_id).map_or(0, |e| e.page_table.len());
+            if needed > cur_pages {
+                let extra = needed - cur_pages;
+                self.sync_page_allocator_capacity();
+                if self.vmm.config().kv_state_name.is_none()
+                    && self.cfg.static_kv_pages == 0
+                    && self.page_allocator.free_pages() < extra
+                {
+                    let grow = extra - self.page_allocator.free_pages();
+                    self.page_allocator.grow_capacity(self.page_allocator.total_pages().saturating_add(grow));
+                }
+                if let Ok(new_pages) = self.page_allocator.alloc_pages(extra) {
+                    if let Some(e) = self.sessions.get_mut(session_id) {
+                        e.page_table.extend(new_pages);
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -1188,6 +1675,7 @@ impl SessionPoolManager {
                     entry.dram_mirror_bytes = 0;
                     entry.dram_has_gdn = false;
                 }
+                self.trim_session_headroom_pages_inner(session_id);
                 self.reconcile_vmm(&mut actions)?;
                 self.enforce_dram_budget(now_ms, &mut actions);
             }
@@ -1296,6 +1784,7 @@ impl SessionPoolManager {
                 let (kv_p, _) = self.radix.promote_branch(entry.leaf_node, StorageTier::Vram, now_ms);
                 self.radix.pin_node(entry.leaf_node);
                 let kv_bytes = kv_p.max(self.session_kv_bytes(entry.token_count));
+                self.clear_released_binding(session_id);
                 if let Some(e) = self.sessions.get_mut(session_id) {
                     e.state = SessionState::Warming {
                         target_ready_by_ms: target_ready_by_ms.or(Some(now_ms.saturating_add(1_000))),
@@ -1310,6 +1799,18 @@ impl SessionPoolManager {
                     *self = rollback;
                     return Err(err);
                 }
+                if let Err(err) = self.bind_session_physical_resources(
+                    session_id,
+                    entry.token_count,
+                    &[],
+                    0,
+                    now_ms,
+                    &mut actions,
+                    Some(session_id),
+                ) {
+                    *self = rollback;
+                    return Err(err);
+                }
                 actions.push(PoolAction::PromoteFromDram {
                     session_id: session_id.to_string(),
                     kv_bytes,
@@ -1321,6 +1822,7 @@ impl SessionPoolManager {
                 let (kv_p, _) = self.radix.promote_branch(entry.leaf_node, StorageTier::Vram, now_ms);
                 self.radix.pin_node(entry.leaf_node);
                 let kv_bytes = kv_p.max(self.session_kv_bytes(entry.token_count));
+                self.clear_released_binding(session_id);
                 if let Some(e) = self.sessions.get_mut(session_id) {
                     e.state = SessionState::Warming {
                         target_ready_by_ms: target_ready_by_ms.or(Some(now_ms.saturating_add(3_000))),
@@ -1332,6 +1834,18 @@ impl SessionPoolManager {
                     e.last_active_ms = now_ms;
                 }
                 if let Err(err) = self.ensure_vram_fits_inner(now_ms, &mut actions, Some(session_id)) {
+                    *self = rollback;
+                    return Err(err);
+                }
+                if let Err(err) = self.bind_session_physical_resources(
+                    session_id,
+                    entry.token_count,
+                    &[],
+                    0,
+                    now_ms,
+                    &mut actions,
+                    Some(session_id),
+                ) {
                     *self = rollback;
                     return Err(err);
                 }
@@ -1425,7 +1939,9 @@ impl SessionPoolManager {
                     .map(|s| s.session_id.clone())
                     .collect();
                 for sid in removed_sids {
-                    self.sessions.remove(&sid);
+                    if let Some(removed) = self.sessions.remove(&sid) {
+                        self.release_physical_binding(&sid, removed.slot_id, removed.page_table);
+                    }
                     actions.push(PoolAction::DropColdSession {
                         session_id: sid,
                         freed_dram_bytes: 0,
@@ -1458,6 +1974,7 @@ impl SessionPoolManager {
         e.dram_mirror_bytes = 0;
         e.dram_has_gdn = false;
         e.last_active_ms = now_ms;
+        self.trim_session_headroom_pages_inner(session_id);
         Ok(())
     }
 
@@ -1468,6 +1985,7 @@ impl SessionPoolManager {
         if entry.vram_pinned {
             self.radix.unpin_node(entry.leaf_node);
         }
+        self.release_physical_binding(session_id, entry.slot_id, entry.page_table);
         let other_leaves: BTreeSet<NodeId> = self.sessions.values().map(|s| s.leaf_node).collect();
         let (removed, reclaimed) = self.radix.evict_exclusive_branch(entry.leaf_node, StorageTier::Vram, &other_leaves);
         if !removed.is_empty() && reclaimed > 0 {
@@ -1486,7 +2004,7 @@ impl SessionPoolManager {
         now_ms: u64,
         actions: &mut Vec<PoolAction>,
     ) -> Result<(), PoolError> {
-        let (leaf, gdn_bytes, already_written_through, token_count) = {
+        let (leaf, gdn_bytes, already_written_through, token_count, released_slot, released_pages) = {
             let e =
                 self.sessions.get_mut(session_id).ok_or_else(|| PoolError::UnknownSession(session_id.to_string()))?;
             let wt_done = matches!(e.state, SessionState::ToolCallsPinned { write_through_done: true, .. });
@@ -1500,8 +2018,12 @@ impl SessionPoolManager {
             e.dram_mirror_bytes = 0;
             e.dram_has_gdn = true;
             e.last_active_ms = now_ms;
-            (e.leaf_node, e.gdn_bytes, wt_done, e.token_count)
+            let released_slot = e.slot_id.take();
+            let released_pages = std::mem::take(&mut e.page_table);
+            (e.leaf_node, e.gdn_bytes, wt_done, e.token_count, released_slot, released_pages)
         };
+
+        self.release_physical_binding(session_id, released_slot, released_pages);
 
         let (demoted_kv, demoted_anchor_gdn) =
             self.radix.demote_exclusive_branch(leaf, StorageTier::Vram, StorageTier::Dram);
@@ -1515,18 +2037,330 @@ impl SessionPoolManager {
         Ok(())
     }
 
+    fn ensure_free_slot_inner(
+        &mut self,
+        now_ms: u64,
+        actions: &mut Vec<PoolAction>,
+        exclude_sid: Option<&str>,
+    ) -> Result<(), PoolError> {
+        if self.cfg.max_resident_slots == 0 || self.slot_table.has_free_slot() {
+            return Ok(());
+        }
+
+        let mut reclaimed_any = false;
+
+        // 1. Expire overdue ToolCallsPinned and Warming sessions.
+        let overdue: Vec<SessionId> = self
+            .sessions
+            .values()
+            .filter_map(|s| {
+                if exclude_sid == Some(s.session_id.as_str()) {
+                    return None;
+                }
+                match s.state {
+                    SessionState::ToolCallsPinned { ttl_until_ms, .. } if now_ms >= ttl_until_ms => {
+                        Some(s.session_id.clone())
+                    }
+                    SessionState::Warming { .. } => {
+                        self.warming_expires_at_ms(s).filter(|&d| now_ms >= d).map(|_| s.session_id.clone())
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        for sid in overdue {
+            if self.cfg.supports_device_state_demote {
+                self.demote_session_to_dram_inner(&sid, now_ms, actions)?;
+            } else {
+                self.evict_vram_session_inner(&sid, DropReason::VramEvicted, actions);
+            }
+            reclaimed_any = true;
+            if self.slot_table.has_free_slot() {
+                break;
+            }
+        }
+
+        // 2. Evict oldest VramIdle session.
+        if !self.slot_table.has_free_slot() {
+            let mut vram_idle: Vec<(u64, SessionId)> = self
+                .sessions
+                .values()
+                .filter_map(|s| {
+                    if exclude_sid == Some(s.session_id.as_str()) {
+                        return None;
+                    }
+                    match s.state {
+                        SessionState::VramIdle { idle_since_ms } => Some((idle_since_ms, s.session_id.clone())),
+                        _ => None,
+                    }
+                })
+                .collect();
+            vram_idle.sort();
+            for (_, sid) in vram_idle {
+                self.evict_vram_session_inner(&sid, DropReason::VramEvicted, actions);
+                reclaimed_any = true;
+                if self.slot_table.has_free_slot() {
+                    break;
+                }
+            }
+        }
+
+        // 3. Demote/evict oldest ToolCallsPinned session.
+        if !self.slot_table.has_free_slot() {
+            let mut pinned_idle: Vec<(u64, SessionId)> = self
+                .sessions
+                .values()
+                .filter_map(|s| {
+                    if exclude_sid == Some(s.session_id.as_str()) {
+                        return None;
+                    }
+                    match s.state {
+                        SessionState::ToolCallsPinned { ttl_until_ms, .. } => {
+                            Some((ttl_until_ms, s.session_id.clone()))
+                        }
+                        _ => None,
+                    }
+                })
+                .collect();
+            pinned_idle.sort();
+            for (_, sid) in pinned_idle {
+                if self.cfg.supports_device_state_demote {
+                    self.demote_session_to_dram_inner(&sid, now_ms, actions)?;
+                } else {
+                    self.evict_vram_session_inner(&sid, DropReason::VramEvicted, actions);
+                }
+                reclaimed_any = true;
+                if self.slot_table.has_free_slot() {
+                    break;
+                }
+            }
+        }
+
+        // 4. Preempt oldest Warming session.
+        if !self.slot_table.has_free_slot() {
+            let mut warming_idle: Vec<(u64, SessionId)> = self
+                .sessions
+                .values()
+                .filter_map(|s| {
+                    if exclude_sid == Some(s.session_id.as_str()) {
+                        return None;
+                    }
+                    match s.state {
+                        SessionState::Warming { .. } => Some((s.last_active_ms, s.session_id.clone())),
+                        _ => None,
+                    }
+                })
+                .collect();
+            warming_idle.sort();
+            for (_, sid) in warming_idle {
+                if self.cfg.supports_device_state_demote {
+                    self.demote_session_to_dram_inner(&sid, now_ms, actions)?;
+                } else {
+                    self.evict_vram_session_inner(&sid, DropReason::VramEvicted, actions);
+                }
+                reclaimed_any = true;
+                if self.slot_table.has_free_slot() {
+                    break;
+                }
+            }
+        }
+
+        if reclaimed_any {
+            self.reconcile_vmm(actions)?;
+            self.enforce_dram_budget(now_ms, actions);
+        }
+
+        if !self.slot_table.has_free_slot() {
+            return Err(PoolError::OutOfCapacity {
+                requested_bytes: self.cfg.gdn_bytes_per_seq.max(1),
+                available_bytes: 0,
+            });
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_session_physical_resources(
+        &mut self,
+        session_id: &str,
+        matched_tokens: usize,
+        prev_pages: &[u32],
+        prev_matched_tokens: usize,
+        now_ms: u64,
+        actions: &mut Vec<PoolAction>,
+        exclude_warming_sid: Option<&str>,
+    ) -> Result<(SessionPhysicalBinding, Vec<(u32, u32)>), PoolError> {
+        if self.cfg.max_resident_slots > 0 && self.slot_table.slot_of(session_id).is_none() {
+            self.ensure_free_slot_inner(now_ms, actions, exclude_warming_sid.or(Some(session_id)))?;
+        }
+
+        let bytes_per_page = self.radix.bytes_per_page();
+        if bytes_per_page == 0 {
+            let slot_id =
+                if self.cfg.max_resident_slots > 0 { Some(self.slot_table.allocate_slot(session_id)?) } else { None };
+            if let Some(e) = self.sessions.get_mut(session_id) {
+                e.slot_id = slot_id;
+                e.page_table.clear();
+            }
+            return Ok((SessionPhysicalBinding { slot_id, page_table: Vec::new() }, Vec::new()));
+        }
+
+        self.sync_page_allocator_capacity();
+
+        let page_tokens = self.radix.page_tokens();
+        let (leaf_node, total_tokens) = {
+            let e = self.sessions.get(session_id).ok_or_else(|| PoolError::UnknownSession(session_id.to_string()))?;
+            let total = e.token_count.saturating_add(e.pending_prefill_tokens).saturating_add(e.decode_headroom_tokens);
+            (e.leaf_node, total)
+        };
+        let needed_pages = total_tokens.div_ceil(page_tokens);
+
+        // Up to 2 passes: pass 1 may grow VMM / reclaim idle donors if a mid-page CoW boundary
+        // adds an extra physical page beyond Radix telescoping.
+        let mut selected_plan = None;
+        for pass in 0..2 {
+            let own_full = (prev_matched_tokens / page_tokens).min(prev_pages.len()).min(needed_pages);
+            let own_partial =
+                if prev_matched_tokens % page_tokens != 0 && own_full < prev_pages.len() && own_full < needed_pages {
+                    Some(prev_pages[own_full])
+                } else {
+                    None
+                };
+
+            let mut best_other_pages: Vec<u32> = Vec::new();
+            if matched_tokens >= page_tokens && leaf_node != self.radix.root() {
+                for other in self.sessions.values() {
+                    if other.session_id == session_id || other.page_table.is_empty() {
+                        continue;
+                    }
+                    if !matches!(
+                        other.state,
+                        SessionState::Active
+                            | SessionState::ToolCallsPinned { .. }
+                            | SessionState::Warming { .. }
+                            | SessionState::VramIdle { .. }
+                    ) {
+                        continue;
+                    }
+                    let shared_toks = self
+                        .radix
+                        .shared_prefix_tokens(leaf_node, other.leaf_node)
+                        .min(matched_tokens)
+                        .min(other.token_count);
+                    let other_full = (shared_toks / page_tokens).min(other.page_table.len()).min(needed_pages);
+                    if other_full > best_other_pages.len() {
+                        best_other_pages = other.page_table[..other_full].to_vec();
+                    }
+                }
+            }
+
+            let (shared_prefix, partial_reuse) = if best_other_pages.len() > own_full {
+                (best_other_pages, None)
+            } else {
+                (prev_pages[..own_full].to_vec(), own_partial)
+            };
+
+            let reused_count = shared_prefix.len() + usize::from(partial_reuse.is_some());
+            let fresh_needed = needed_pages.saturating_sub(reused_count);
+            let cow_needed = match partial_reuse {
+                Some(p) if self.page_allocator.refcount(p) > 1 => 1,
+                _ => 0,
+            };
+            let mut keep_set: BTreeSet<u32> = shared_prefix.iter().copied().collect();
+            if let Some(p) = partial_reuse {
+                keep_set.insert(p);
+            }
+            let freed_from_prev =
+                prev_pages.iter().filter(|&&p| !keep_set.contains(&p) && self.page_allocator.refcount(p) == 1).count();
+            let total_allocs_needed = fresh_needed + cow_needed;
+            let avail_free = self.page_allocator.free_pages() + freed_from_prev;
+
+            if total_allocs_needed <= avail_free {
+                selected_plan = Some((shared_prefix, partial_reuse, fresh_needed));
+                break;
+            }
+
+            let shortfall = total_allocs_needed - avail_free;
+            if self.vmm.config().kv_state_name.is_some() {
+                if pass == 0 {
+                    let target_pages = self
+                        .page_allocator
+                        .allocated_pages()
+                        .saturating_sub(freed_from_prev)
+                        .saturating_add(total_allocs_needed);
+                    let target_kv_bytes = (target_pages as u64).saturating_mul(bytes_per_page);
+                    self.ensure_vram_fits_with_min_kv(now_ms, actions, exclude_warming_sid, target_kv_bytes)?;
+                    continue;
+                }
+                return Err(PoolError::OutOfCapacity {
+                    requested_bytes: (total_allocs_needed as u64).saturating_mul(bytes_per_page),
+                    available_bytes: (avail_free as u64).saturating_mul(bytes_per_page),
+                });
+            } else if self.cfg.static_kv_pages > 0 {
+                return Err(PoolError::OutOfCapacity {
+                    requested_bytes: (total_allocs_needed as u64).saturating_mul(bytes_per_page),
+                    available_bytes: (avail_free as u64).saturating_mul(bytes_per_page),
+                });
+            } else {
+                self.page_allocator.grow_capacity(self.page_allocator.total_pages().saturating_add(shortfall));
+                selected_plan = Some((shared_prefix, partial_reuse, fresh_needed));
+                break;
+            }
+        }
+
+        let (shared_prefix, partial_reuse, fresh_needed) = selected_plan.ok_or(PoolError::OutOfCapacity {
+            requested_bytes: (needed_pages as u64).saturating_mul(bytes_per_page),
+            available_bytes: (self.page_allocator.free_pages() as u64).saturating_mul(bytes_per_page),
+        })?;
+
+        let mut keep_to_share = shared_prefix.clone();
+        if let Some(p) = partial_reuse {
+            keep_to_share.push(p);
+        }
+        self.page_allocator.share_pages(&keep_to_share)?;
+        self.page_allocator.release_pages(prev_pages);
+
+        let mut new_page_table = shared_prefix;
+        let mut cow_copies = Vec::new();
+        if let Some(p) = partial_reuse {
+            let (writable, copied) = self.page_allocator.cow_writable_page(p)?;
+            if copied {
+                cow_copies.push((p, writable));
+            }
+            new_page_table.push(writable);
+        }
+        let fresh = self.page_allocator.alloc_pages(fresh_needed)?;
+        new_page_table.extend(fresh);
+
+        let slot_id =
+            if self.cfg.max_resident_slots > 0 { Some(self.slot_table.allocate_slot(session_id)?) } else { None };
+
+        if let Some(e) = self.sessions.get_mut(session_id) {
+            e.slot_id = slot_id;
+            e.page_table = new_page_table.clone();
+        }
+        self.sync_page_allocator_capacity();
+
+        Ok((SessionPhysicalBinding { slot_id, page_table: new_page_table }, cow_copies))
+    }
+
     fn reconcile_vmm(&mut self, actions: &mut Vec<PoolAction>) -> Result<(), PoolError> {
-        let (vram_kv, vram_gdn) = self.live_vram_usage();
-        let resizes = self.vmm.reconcile(vram_kv, vram_gdn)?;
+        self.reconcile_vmm_with_min_kv(0, actions)
+    }
+
+    fn reconcile_vmm_with_min_kv(&mut self, min_kv_bytes: u64, actions: &mut Vec<PoolAction>) -> Result<(), PoolError> {
+        let (vram_kv, vram_gdn) = self.effective_vmm_demand();
+        let resizes = self.vmm.reconcile(vram_kv.max(min_kv_bytes), vram_gdn)?;
+        self.sync_page_allocator_capacity();
         for r in resizes {
             actions.push(PoolAction::VmmResize(r));
         }
         Ok(())
     }
 
-    fn vram_fits_budget(&self, max_state: u64) -> bool {
-        let (kv, gdn) = self.live_vram_usage();
-        self.aligned_need(kv, gdn) <= max_state
+    fn vram_fits_budget_with_min_kv(&self, max_state: u64, min_kv_bytes: u64) -> bool {
+        let (kv, gdn) = self.effective_vmm_demand();
+        self.aligned_need(kv.max(min_kv_bytes), gdn) <= max_state
     }
 
     fn ensure_vram_fits_inner(
@@ -1535,14 +2369,24 @@ impl SessionPoolManager {
         actions: &mut Vec<PoolAction>,
         exclude_warming_sid: Option<&str>,
     ) -> Result<(), PoolError> {
+        self.ensure_vram_fits_with_min_kv(now_ms, actions, exclude_warming_sid, 0)
+    }
+
+    fn ensure_vram_fits_with_min_kv(
+        &mut self,
+        now_ms: u64,
+        actions: &mut Vec<PoolAction>,
+        exclude_warming_sid: Option<&str>,
+        min_kv_bytes: u64,
+    ) -> Result<(), PoolError> {
         let max_state = self.vmm.max_kv_plus_gdn_bytes();
-        if self.vram_fits_budget(max_state) {
-            return self.reconcile_vmm(actions);
+        if self.vram_fits_budget_with_min_kv(max_state, min_kv_bytes) {
+            return self.reconcile_vmm_with_min_kv(min_kv_bytes, actions);
         }
         // Always allow preempting idle `Warming` pins so active generation requests never 409
         // behind abandoned `/v1/kv/warm` tabs (excluding the session currently being warmed).
-        self.reclaim_vram_to_budget(max_state, now_ms, actions, true, exclude_warming_sid)?;
-        self.reconcile_vmm(actions)?;
+        self.reclaim_vram_to_budget_with_min_kv(max_state, now_ms, actions, true, exclude_warming_sid, min_kv_bytes)?;
+        self.reconcile_vmm_with_min_kv(min_kv_bytes, actions)?;
         self.enforce_dram_budget(now_ms, actions);
         Ok(())
     }
@@ -1555,8 +2399,20 @@ impl SessionPoolManager {
         demote_warming: bool,
         exclude_warming_sid: Option<&str>,
     ) -> Result<(), PoolError> {
+        self.reclaim_vram_to_budget_with_min_kv(max_state, now_ms, actions, demote_warming, exclude_warming_sid, 0)
+    }
+
+    fn reclaim_vram_to_budget_with_min_kv(
+        &mut self,
+        max_state: u64,
+        now_ms: u64,
+        actions: &mut Vec<PoolAction>,
+        demote_warming: bool,
+        exclude_warming_sid: Option<&str>,
+        min_kv_bytes: u64,
+    ) -> Result<(), PoolError> {
         // Step 1: Already within budget.
-        if self.vram_fits_budget(max_state) {
+        if self.vram_fits_budget_with_min_kv(max_state, min_kv_bytes) {
             return Ok(());
         }
 
@@ -1581,7 +2437,7 @@ impl SessionPoolManager {
                 self.evict_vram_session_inner(&sid, DropReason::VramEvicted, actions);
             }
         }
-        if self.vram_fits_budget(max_state) {
+        if self.vram_fits_budget_with_min_kv(max_state, min_kv_bytes) {
             return Ok(());
         }
 
@@ -1597,13 +2453,14 @@ impl SessionPoolManager {
         vram_idle.sort();
         for (_, sid) in vram_idle {
             self.evict_vram_session_inner(&sid, DropReason::VramEvicted, actions);
-            if self.vram_fits_budget(max_state) {
+            if self.vram_fits_budget_with_min_kv(max_state, min_kv_bytes) {
                 return Ok(());
             }
         }
 
         // Step 4: Run Union-Find connected-component eviction on unpinned VRAM Radix subtrees.
-        let (kv1, gdn1) = self.live_vram_usage();
+        let (kv1, gdn1) = self.effective_vmm_demand();
+        let kv1 = kv1.max(min_kv_bytes);
         let kv_excess = self
             .vmm
             .config()
@@ -1623,7 +2480,7 @@ impl SessionPoolManager {
         let excess = total_excess.max(kv_excess).max(gdn_excess);
         let evict_actions = self.evict_radix_components(StorageTier::Vram, excess);
         actions.extend(evict_actions);
-        if self.vram_fits_budget(max_state) {
+        if self.vram_fits_budget_with_min_kv(max_state, min_kv_bytes) {
             return Ok(());
         }
 
@@ -1643,7 +2500,7 @@ impl SessionPoolManager {
             } else {
                 self.evict_vram_session_inner(&sid, DropReason::VramEvicted, actions);
             }
-            if self.vram_fits_budget(max_state) {
+            if self.vram_fits_budget_with_min_kv(max_state, min_kv_bytes) {
                 return Ok(());
             }
         }
@@ -1668,7 +2525,7 @@ impl SessionPoolManager {
                 } else {
                     self.evict_vram_session_inner(&sid, DropReason::VramEvicted, actions);
                 }
-                if self.vram_fits_budget(max_state) {
+                if self.vram_fits_budget_with_min_kv(max_state, min_kv_bytes) {
                     return Ok(());
                 }
             }
@@ -1694,6 +2551,7 @@ impl SessionPoolManager {
             if e.vram_pinned {
                 self.radix.unpin_node(e.leaf_node);
             }
+            self.release_physical_binding(&sid, e.slot_id, e.page_table);
             let other_leaves: BTreeSet<NodeId> = self.sessions.values().map(|s| s.leaf_node).collect();
             let (removed, reclaimed) = self.radix.evict_exclusive_branch(e.leaf_node, tier, &other_leaves);
             if !removed.is_empty() && reclaimed > 0 {

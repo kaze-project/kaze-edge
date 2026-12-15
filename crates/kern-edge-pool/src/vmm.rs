@@ -11,7 +11,7 @@
 //!   every MiB freed when a session demotes.
 
 use crate::{ElasticBudget, PoolError};
-use kern_edge_manifest::{align_up, MachineConfig, Protocol, SpillPolicy, StateInfo, StateKind};
+use kern_edge_manifest::{align_up, MachineConfig, Protocol, SpillPolicy};
 
 /// Default CUDA VMM granularity (`2 MiB`).
 pub const DEFAULT_VMM_GRANULARITY_BYTES: u64 = 2 * 1024 * 1024;
@@ -45,17 +45,6 @@ fn overlap_share_q16(pcie_gbps: f64, cpu_gbps: f64) -> Option<u32> {
     }
     let ratio = (pcie_gbps / (pcie_gbps + cpu_gbps)).clamp(0.0, 1.0);
     Some((ratio * 65_536.0).round() as u32)
-}
-
-fn estimate_secondary_vmm_bytes(info: &StateInfo, max_seqs: u64) -> u64 {
-    match info.kind {
-        StateKind::PagedTokens => info
-            .initial_pages_resolved
-            .and_then(|pages| info.page_bytes().and_then(|pb| pages.checked_mul(pb)))
-            .unwrap_or(0),
-        StateKind::PerSeq => info.bytes_per_seq.map(|bps| bps.saturating_mul(max_seqs.saturating_add(1))).unwrap_or(0),
-        StateKind::BytePool => info.min_bytes.unwrap_or(0),
-    }
 }
 
 /// Configuration for [`ElasticVmmLedger`].
@@ -173,8 +162,9 @@ impl VmmLedgerConfig {
     ///   elastic VMM pools.
     /// - Accounts for any secondary `vram_vmm` states in `secondary_vmm_state_names` and
     ///   `secondary_vmm_fixed_bytes`.
-    /// - Reads `expert_cache_max_bytes`, `min_bytes`, `shrink_tail_first`, `backing_arena`, and
-    ///   `spill_policy` directly from `proto.state_infos` (never re-scanning raw manifest JSON).
+    /// - Reads `min_bytes_resolved`, `initial_bytes_resolved`, `max_reserved_bytes_resolved`,
+    ///   `shrink_tail_first`, `backing_arena`, and `spill_policy` directly from `proto.state_infos`
+    ///   for `PagedTokens`, `PerSeq`, `BytePool`, and secondary elastic states (zero heuristics).
     /// - Sets `chunk_bytes = align_up(manifest_chunk.max(gran), gran)` across all elastic
     ///   `vram_vmm` states so ledger shrink/grow steps match GPU `VramVmmPool::chunk_bytes()`.
     pub fn from_protocol_with_machine(
@@ -206,13 +196,6 @@ impl VmmLedgerConfig {
             }
         }
 
-        let max_seqs = proto
-            .decode
-            .as_ref()
-            .map(|d| d.max_seqs)
-            .or_else(|| proto.num_seqs.as_ref().map(|ns| ns.max))
-            .unwrap_or(1)
-            .max(1);
         let mut secondary_vmm_state_names = Vec::new();
         let mut secondary_vmm_fixed_bytes = 0u64;
         for info in proto.state_infos.values().filter(|s| s.is_elastic()) {
@@ -223,13 +206,18 @@ impl VmmLedgerConfig {
                 continue;
             }
             secondary_vmm_state_names.push(info.name.clone());
-            secondary_vmm_fixed_bytes =
-                secondary_vmm_fixed_bytes.saturating_add(estimate_secondary_vmm_bytes(info, max_seqs));
+            secondary_vmm_fixed_bytes = secondary_vmm_fixed_bytes.saturating_add(info.initial_bytes_resolved);
         }
 
-        let expert_min = ep_info.and_then(|e| e.min_bytes).unwrap_or(0);
+        let kv_min_bytes = kv_info.map_or(0, |s| s.min_bytes_resolved);
+        let kv_initial_bytes = kv_info.map(|s| s.initial_bytes_resolved);
+        let kv_max_bytes = kv_info.and_then(|s| s.max_reserved_bytes_resolved);
+        let gdn_min_bytes = gdn_info.map_or(0, |s| s.min_bytes_resolved);
+        let gdn_initial_bytes = gdn_info.map(|s| s.initial_bytes_resolved);
+        let gdn_max_bytes = gdn_info.and_then(|s| s.max_reserved_bytes_resolved);
+        let expert_min = ep_info.map_or(0, |e| e.min_bytes_resolved);
         let expert_max = match ep_info {
-            Some(e) => e.max_bytes_resolved,
+            Some(e) => e.max_reserved_bytes_resolved,
             None => Some(0),
         };
         let shrink_tail_first = ep_info.is_none_or(|e| e.shrink_tail_first);
@@ -248,13 +236,13 @@ impl VmmLedgerConfig {
             chunk_bytes,
             expert_cache_min_bytes: expert_min,
             expert_cache_max_bytes: expert_max,
-            kv_min_bytes: 0,
-            kv_initial_bytes: None,
-            kv_max_bytes: None,
+            kv_min_bytes,
+            kv_initial_bytes,
+            kv_max_bytes,
             kv_has_dram_backing: kv_info.is_some_and(|s| s.backing_arena.is_some()),
-            gdn_min_bytes: 0,
-            gdn_initial_bytes: None,
-            gdn_max_bytes: None,
+            gdn_min_bytes,
+            gdn_initial_bytes,
+            gdn_max_bytes,
             gdn_has_dram_backing: gdn_info.is_some_and(|s| s.backing_arena.is_some()),
             kv_state_name: kv_info.map(|s| s.name.clone()),
             gdn_state_name: gdn_info.map(|s| s.name.clone()),

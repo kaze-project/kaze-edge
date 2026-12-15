@@ -15,10 +15,14 @@
 //!    speculative-round priority, shared-prefix subagent co-batching, full capacity unlock
 //!    at `residency >= 0.95`) and two-speed (`SparseHybrid` / `ChunkedStreaming`),
 //!    priority-aware (`Foreground` / `Background`) prefill time-slicer (never mixed batch).
+//! 5. [`page_table`]: Pure-CPU Copy-on-Write refcounted [`PhysicalPageAllocator`] for
+//!    physical KV pages (with tail-shrink compaction planning) and 1-based [`SlotTable`]
+//!    for `PerSeq` recurrent slots (slot `0` always reserved null).
 
 #![forbid(unsafe_code)]
 
 pub mod lifecycle;
+pub mod page_table;
 pub mod radix;
 pub mod scheduler;
 pub mod vmm;
@@ -28,6 +32,7 @@ pub use lifecycle::{
     SessionPoolManager, SessionState, SpillCostParams, DEFAULT_MAX_TRACKED_SESSIONS, DEFAULT_SPILL_COST_MIN_RATIO,
     DEFAULT_TOOL_CALLS_TTL_MS, DEFAULT_WARMING_TTL_MS,
 };
+pub use page_table::{PhysicalPageAllocator, SessionPhysicalBinding, SlotTable};
 pub use radix::{
     AnchorCheckpoint, EvictableComponent, EvictionScanStats, NodeId, PrefixKey, PrefixLookup, PrefixMatch,
     RadixPrefixTree, StorageTier,
@@ -234,12 +239,26 @@ mod tests {
         assert_eq!(cfg.chunk_bytes, 64 * MIB);
         assert_eq!(cfg.expert_cache_min_bytes, 2 * GIB);
         assert_eq!(cfg.expert_cache_max_bytes, Some(12_288 * 2 * MIB));
+        // Without `state_capacity`, `Protocol` resolves fixed floors from `StateInfo`:
+        // kv_cache = 1024 fallback pages * 64 KiB = 64 MiB; gdn_rec = (1 + 1) * 16 MiB = 32 MiB.
+        assert_eq!(cfg.kv_min_bytes, 64 * MIB);
+        assert_eq!(cfg.kv_initial_bytes, Some(64 * MIB));
+        assert_eq!(cfg.gdn_min_bytes, 32 * MIB);
+        assert_eq!(cfg.gdn_initial_bytes, Some(32 * MIB));
+        assert_eq!(cfg.gdn_max_bytes, Some(32 * MIB));
         assert_eq!(cfg.spill_policy, SpillPolicy::SpillCost);
         assert!(cfg.kv_has_dram_backing);
         assert!(!cfg.gdn_has_dram_backing);
         let ledger = ElasticVmmLedger::new(cfg).unwrap();
-        assert_eq!(ledger.expert_mapped_bytes(), 17 * GIB);
-        assert!((ledger.expert_residency_ratio(Some(12_288 * 2 * MIB)).unwrap() - (17.0 / 24.0)).abs() < 1e-4);
+        assert_eq!(ledger.kv_mapped_bytes(), 64 * MIB);
+        assert_eq!(ledger.gdn_mapped_bytes(), 32 * MIB);
+        assert_eq!(ledger.expert_mapped_bytes(), 17 * GIB - 128 * MIB);
+        assert!(
+            ledger.kv_mapped_bytes() + ledger.gdn_mapped_bytes() + ledger.expert_mapped_bytes()
+                <= ledger.total_aligned_bytes()
+        );
+        let expected_ratio = ((17 * GIB - 128 * MIB) as f64) / ((12_288 * 2 * MIB) as f64);
+        assert!((ledger.expert_residency_ratio(Some(12_288 * 2 * MIB)).unwrap() - expected_ratio).abs() < 1e-4);
         assert_eq!(ledger.expert_residency_ratio(None), None);
         assert_eq!(ledger.expert_residency_ratio(Some(0)), None);
 
@@ -856,8 +875,8 @@ mod tests {
             "elastic": { "tier": "vram_vmm", "chunk_mib": 2, "min_mib": 2 }
           },
           "states": {
-            "kv_vram":      { "arena": "elastic", "kind": "paged_tokens", "bytes_per_token": 4096, "page_tokens": 16 },
-            "gdn_rec":      { "arena": "elastic", "kind": "per_seq",      "bytes_per_seq": 16777216 },
+            "kv_vram":      { "arena": "elastic", "kind": "paged_tokens", "bytes_per_token": 4096, "page_tokens": 16, "min_pages": 0 },
+            "gdn_rec":      { "arena": "elastic", "kind": "per_seq",      "bytes_per_seq": 16777216, "initial_seqs": 1, "max_seqs": 1 },
             "expert_cache": { "arena": "elastic", "kind": "byte_pool",    "min_bytes": 1073741824, "max_bytes": { "mul": ["NUM_SLOTS", "SLOT_BYTES"] }, "shrink_tail_first": true }
           },
           "buffers": {},
@@ -2409,9 +2428,12 @@ EXPERT_SLOTS = 512
         assert_eq!(mix_vmm_cfg.expert_cache_state_name.as_deref(), Some("expert_cache"));
         assert_eq!(mix_vmm_cfg.secondary_vmm_state_names, vec!["kv_aux".to_string()]);
         assert_eq!(mix_vmm_cfg.secondary_vmm_fixed_bytes, 32 * MIB);
+        assert_eq!(mix_vmm_cfg.kv_min_bytes, 64 * MIB);
+        assert_eq!(mix_vmm_cfg.kv_initial_bytes, Some(64 * MIB));
         let mut mix_ledger = ElasticVmmLedger::new(mix_vmm_cfg).unwrap();
         assert_eq!(mix_ledger.total_aligned_bytes(), 992 * MIB);
-        assert_eq!(mix_ledger.expert_mapped_bytes(), 960 * MIB);
+        assert_eq!(mix_ledger.kv_mapped_bytes(), 64 * MIB);
+        assert_eq!(mix_ledger.expert_mapped_bytes(), 896 * MIB);
         let mix_acts = mix_ledger.reconcile(128 * MIB, 64 * MIB).unwrap();
         assert!(
             !mix_acts.iter().any(|a| match a {
@@ -2528,24 +2550,27 @@ EXPERT_SLOTS = 512
           "schema_version": "edge-1",
           "model": "synthetic-gdn-null-slot",
           "arenas": {
+            "vram":    { "tier": "vram_static" },
             "elastic": { "tier": "vram_vmm", "chunk_mib": 16, "min_mib": 16 }
           },
           "states": {
-            "kv_cache": { "arena": "elastic", "kind": "paged_tokens", "bytes_per_token": 4096, "page_tokens": 16 },
-            "gdn_rec":  { "arena": "elastic", "kind": "per_seq",      "bytes_per_seq": 16777216 }
+            "kv_cache": { "arena": "elastic", "kind": "paged_tokens", "bytes_per_token": 4096, "page_tokens": 16, "min_pages": 0 },
+            "gdn_rec":  { "arena": "elastic", "kind": "per_seq",      "bytes_per_seq": 16777216, "initial_seqs": 1, "max_seqs": 4 }
           },
-          "buffers": {},
+          "buffers": {
+            "gdn_cap": { "arena": "vram", "kind": "input", "dtype": "u64", "shape": [1], "fill": "state_capacity", "domain": { "capacity_of": "gdn_rec" } }
+          },
           "modules": {
             "m": { "target": "cubin", "source": "m.cubin", "sha256": "1111111111111111111111111111111111111111111111111111111111111111" }
           },
           "ops": {
             "op0": {
-              "params": ["inout state@elastic", "inout state@elastic"],
+              "params": ["inout state@elastic", "inout state@elastic", "in buffer<u64>@vram"],
               "impl": { "launches": [{ "module": "m", "entry": "k", "grid": [1,1,1], "block": [32,1,1] }] }
             }
           },
           "programs": {
-            "p": { "init": true, "calls": [{ "op": "op0", "args": [{ "state": "kv_cache" }, { "state": "gdn_rec" }] }] }
+            "p": { "init": true, "calls": [{ "op": "op0", "args": [{ "state": "kv_cache" }, { "state": "gdn_rec" }, { "buf": "gdn_cap" }] }] }
           }
         }"#;
         let verified = Verified::from_json_str(json, None).unwrap();
@@ -3056,5 +3081,558 @@ prefill_cpu_threshold = 256
         assert!(nvme_pool.session("nvme_0").is_none());
         assert!(nvme_pool.session("nvme_3").is_some());
         assert!(nvme_pool.session("nvme_4").is_some());
+    }
+
+    #[test]
+    fn physical_page_allocator_atomic_alloc_share_cow_release_grow_shrink_and_compaction() {
+        let mut alloc = PhysicalPageAllocator::new(8);
+        assert_eq!(alloc.total_pages(), 8);
+        assert_eq!(alloc.free_pages(), 8);
+        assert_eq!(alloc.allocated_pages(), 0);
+        assert_eq!(alloc.highest_allocated_page(), None);
+
+        // Lowest page ID allocated first deterministically.
+        assert_eq!(alloc.alloc_page(), Some(0));
+        assert_eq!(alloc.refcount(0), 1);
+        let batch = alloc.alloc_pages(3).unwrap();
+        assert_eq!(batch, vec![1, 2, 3]);
+        assert_eq!(alloc.allocated_pages(), 4);
+        assert_eq!(alloc.free_pages(), 4);
+        assert_eq!(alloc.highest_allocated_page(), Some(3));
+
+        // Atomic alloc_pages failure MUST leave zero partial leak!
+        assert!(matches!(alloc.alloc_pages(5), Err(PoolError::OutOfCapacity { .. })));
+        assert_eq!(alloc.allocated_pages(), 4);
+        assert_eq!(alloc.free_pages(), 4);
+
+        // Atomic share_pages: fails closed on free or out-of-range page without partial increment.
+        assert!(matches!(alloc.share_pages(&[0, 1, 7]), Err(PoolError::InvalidConfig(_))));
+        assert_eq!(alloc.refcount(0), 1);
+        assert_eq!(alloc.refcount(1), 1);
+        assert!(matches!(alloc.share_page(99), Err(PoolError::InvalidConfig(_))));
+        alloc.share_pages(&[0, 1, 2]).unwrap();
+        assert_eq!(alloc.refcount(0), 2);
+        assert_eq!(alloc.refcount(1), 2);
+        assert_eq!(alloc.refcount(2), 2);
+        assert_eq!(alloc.refcount(3), 1);
+
+        // cow_writable_page: refcount==1 returns in-place (false); refcount>1 forks unique page (true).
+        assert_eq!(alloc.cow_writable_page(3).unwrap(), (3, false));
+        assert_eq!(alloc.refcount(3), 1);
+        let (cow_page, copied) = alloc.cow_writable_page(2).unwrap();
+        assert!(copied);
+        assert_eq!(cow_page, 4);
+        assert_eq!(alloc.refcount(2), 1);
+        assert_eq!(alloc.refcount(4), 1);
+
+        // Fill remaining pages 5, 6, 7 -> OOM on CoW MUST NOT decrement old refcount!
+        assert_eq!(alloc.alloc_pages(3).unwrap(), vec![5, 6, 7]);
+        assert_eq!(alloc.free_pages(), 0);
+        assert!(matches!(alloc.cow_writable_page(0), Err(PoolError::OutOfCapacity { .. })));
+        assert_eq!(alloc.refcount(0), 2);
+
+        // Release decrements refcounts and returns pages to free set ONLY when refcount reaches 0.
+        alloc.release_page(0);
+        assert_eq!(alloc.refcount(0), 1);
+        assert_eq!(alloc.free_pages(), 0);
+        alloc.release_pages(&[0, 1, 2, 3]);
+        assert_eq!(alloc.refcount(0), 0);
+        assert_eq!(alloc.refcount(1), 1); // was 2 -> now 1
+        assert_eq!(alloc.refcount(2), 0);
+        assert_eq!(alloc.refcount(3), 0);
+        assert_eq!(alloc.free_pages(), 3); // pages 0, 2, 3 free; 1, 4, 5, 6, 7 allocated
+
+        // Tail shrink fails closed while high pages 4..=7 are allocated.
+        assert_eq!(alloc.highest_allocated_page(), Some(7));
+        assert!(matches!(alloc.shrink_capacity(5), Err(PoolError::OutOfCapacity { .. })));
+        assert_eq!(alloc.total_pages(), 8);
+
+        // Compaction into target_pages=4 is impossible while 5 pages (1, 4, 5, 6, 7) are allocated.
+        assert_eq!(alloc.plan_compaction_for_shrink(4), None);
+
+        // Compaction into target_pages=5 succeeds: moves high pages (5, 6, 7) into low free (0, 2, 3)!
+        let moves = alloc.plan_compaction_for_shrink(5).expect("compaction into 5 pages must succeed");
+        assert_eq!(moves, vec![(5, 0), (6, 2), (7, 3)]);
+        alloc.apply_compaction(&moves).unwrap();
+        assert_eq!(alloc.highest_allocated_page(), Some(4));
+        assert_eq!(alloc.refcount(0), 1);
+        assert_eq!(alloc.refcount(2), 1);
+        assert_eq!(alloc.refcount(3), 1);
+        assert_eq!(alloc.refcount(5), 0);
+        alloc.shrink_capacity(5).unwrap();
+        assert_eq!(alloc.total_pages(), 5);
+        assert_eq!(alloc.allocated_pages(), 5);
+        assert_eq!(alloc.free_pages(), 0);
+
+        // Grow capacity adds tail pages 5..10 into free list deterministically.
+        alloc.grow_capacity(10);
+        assert_eq!(alloc.total_pages(), 10);
+        assert_eq!(alloc.free_pages(), 5);
+        assert_eq!(alloc.alloc_page(), Some(5));
+    }
+
+    #[test]
+    fn slot_table_one_based_allocation_slot0_exclusion_release_reuse_and_compaction() {
+        // Zero-capacity table never allocates slot 0.
+        let mut empty = SlotTable::new(0);
+        assert_eq!(empty.max_slots(), 0);
+        assert!(!empty.has_free_slot());
+        assert!(matches!(empty.allocate_slot("s0"), Err(PoolError::OutOfCapacity { .. })));
+
+        let mut table = SlotTable::new(4);
+        assert_eq!(table.max_slots(), 4);
+        assert_eq!(table.active_count(), 0);
+        assert!(table.has_free_slot());
+
+        // Allocates 1..=4 deterministically (never 0).
+        let s1 = table.allocate_slot("sess_a").unwrap();
+        let s2 = table.allocate_slot("sess_b").unwrap();
+        let s3 = table.allocate_slot("sess_c").unwrap();
+        let s4 = table.allocate_slot("sess_d").unwrap();
+        assert_eq!([s1, s2, s3, s4], [1, 2, 3, 4]);
+        assert!(!table.has_free_slot());
+        assert_eq!(table.active_count(), 4);
+        assert_eq!(table.slot_of("sess_b"), Some(2));
+        // Idempotent re-allocation returns existing slot without consuming another.
+        assert_eq!(table.allocate_slot("sess_b").unwrap(), 2);
+        // 5th distinct session fails closed.
+        assert!(matches!(table.allocate_slot("sess_e"), Err(PoolError::OutOfCapacity { .. })));
+
+        // Releasing slot 2 frees slot 2; next allocation reuses lowest free slot 2.
+        assert_eq!(table.release_slot("sess_b"), Some(2));
+        assert_eq!(table.slot_of("sess_b"), None);
+        assert_eq!(table.release_slot("sess_b"), None);
+        assert!(table.has_free_slot());
+        assert_eq!(table.active_count(), 3);
+        assert_eq!(table.allocate_slot("sess_e").unwrap(), 2);
+        assert_eq!(table.slot_of("sess_e"), Some(2));
+
+        // Release slots 1 and 2 -> slots 3 and 4 remain active; compaction into target_slots=2 moves 3->1, 4->2!
+        assert_eq!(table.release_slot("sess_a"), Some(1));
+        assert_eq!(table.release_slot("sess_e"), Some(2));
+        assert_eq!(table.plan_compaction_for_shrink(1), None);
+        let moves = table.plan_compaction_for_shrink(2).unwrap();
+        assert_eq!(moves, vec![("sess_c".to_string(), 3, 1), ("sess_d".to_string(), 4, 2)]);
+        table.apply_compaction(&moves).unwrap();
+        assert_eq!(table.slot_of("sess_c"), Some(1));
+        assert_eq!(table.slot_of("sess_d"), Some(2));
+        assert_eq!(table.highest_active_slot(), Some(2));
+    }
+
+    #[test]
+    fn b4_concurrent_sessions_cow_shared_8k_prefix_demote_and_promote_roundtrip() {
+        // B=4 concurrent Active sessions sharing an 8K prefix (512 pages @ 16 tok/page, 64 KiB/page = 32 MiB),
+        // diverging on distinct 1K suffixes (64 pages = 4 MiB each), with PerSeq 16 MiB/slot (`max_resident_slots = 4`).
+        let vmm_cfg = test_vmm_cfg(8 * GIB, 64 * MIB, 4 * GIB);
+        let lc_cfg = LifecycleConfig {
+            bytes_per_kv_token: 4096,
+            page_tokens: 16,
+            gdn_bytes_per_seq: 16 * MIB,
+            max_resident_slots: 4,
+            ..LifecycleConfig::default()
+        };
+        let mut pool = SessionPoolManager::new(vmm_cfg, lc_cfg).unwrap();
+        assert_eq!(pool.max_resident_slots(), 4);
+        assert_eq!(pool.slot_table().active_count(), 0);
+        assert_eq!(pool.page_allocator().allocated_pages(), 0);
+
+        let shared_8k: Vec<u32> = (1..=8_192).collect();
+        let make_seq = |tag: u32| -> Vec<u32> {
+            let mut v = shared_8k.clone();
+            v.extend((tag * 100_000)..(tag * 100_000 + 1_024));
+            v
+        };
+        let toks_a = make_seq(1);
+        let toks_b = make_seq(2);
+        let toks_c = make_seq(3);
+        let toks_d = make_seq(4);
+
+        let r_a = pool.activate_session("A", &toks_a, 100).unwrap();
+        let r_b = pool.activate_session("B", &toks_b, 200).unwrap();
+        let r_c = pool.activate_session("C", &toks_c, 300).unwrap();
+        let r_d = pool.activate_session("D", &toks_d, 400).unwrap();
+
+        // Distinct 1-based physical slots 1..=4 (slot 0 never allocated).
+        assert_eq!(pool.session_slot("A"), Some(1));
+        assert_eq!(pool.session_slot("B"), Some(2));
+        assert_eq!(pool.session_slot("C"), Some(3));
+        assert_eq!(pool.session_slot("D"), Some(4));
+        assert_eq!(r_a.binding.slot_id, Some(1));
+        assert_eq!(r_d.binding.slot_id, Some(4));
+        assert_eq!(pool.slot_table().active_count(), 4);
+        assert!(!pool.slot_table().has_free_slot());
+
+        // Accurate `(B + 1) * gdn_bytes_per_seq = 5 * 16 MiB = 80 MiB` VRAM accounting.
+        assert_eq!(pool.live_vram_usage().1, 5 * 16 * MIB);
+
+        // All 4 sessions share the EXACT same 512 physical pages `0..512` (refcount == 4),
+        // and own disjoint 64-page suffixes (`512..576`, `576..640`, `640..704`, `704..768`) with refcount == 1!
+        let pt_a = pool.session_page_table("A").unwrap().to_vec();
+        let pt_b = pool.session_page_table("B").unwrap().to_vec();
+        let pt_c = pool.session_page_table("C").unwrap().to_vec();
+        let pt_d = pool.session_page_table("D").unwrap().to_vec();
+        assert_eq!(pt_a.len(), 576);
+        assert_eq!(pt_b.len(), 576);
+        assert_eq!(pt_c.len(), 576);
+        assert_eq!(pt_d.len(), 576);
+        assert_eq!(&pt_a[..512], &(0u32..512).collect::<Vec<_>>()[..]);
+        assert_eq!(&pt_b[..512], &pt_a[..512]);
+        assert_eq!(&pt_c[..512], &pt_a[..512]);
+        assert_eq!(&pt_d[..512], &pt_a[..512]);
+        assert_eq!(&pt_a[512..], &(512u32..576).collect::<Vec<_>>()[..]);
+        assert_eq!(&pt_b[512..], &(576u32..640).collect::<Vec<_>>()[..]);
+        assert_eq!(&pt_c[512..], &(640u32..704).collect::<Vec<_>>()[..]);
+        assert_eq!(&pt_d[512..], &(704u32..768).collect::<Vec<_>>()[..]);
+        assert_eq!(pool.page_allocator().allocated_pages(), 512 + 4 * 64);
+        for p in 0u32..512 {
+            assert_eq!(pool.page_allocator().refcount(p), 4);
+        }
+        for p in 512u32..768 {
+            assert_eq!(pool.page_allocator().refcount(p), 1);
+        }
+        assert_eq!(r_b.prefix_match.matched_tokens, 8_192);
+        assert_eq!(r_c.prefix_match.matched_tokens, 8_192);
+        assert_eq!(r_d.prefix_match.matched_tokens, 8_192);
+
+        // ConcurrencyGate selects all B=4 ready sequences when capacity/residency permits.
+        let gate = ConcurrencyGate::new(ConcurrencyGateConfig {
+            num_experts_per_layer: 256,
+            top_k: 8,
+            hard_max_batch: 4,
+            max_resident_seqs: Some(4),
+            ..ConcurrencyGateConfig::default()
+        });
+        let cands: Vec<DecodeCandidate> = ["A", "B", "C", "D"]
+            .iter()
+            .enumerate()
+            .map(|(i, sid)| DecodeCandidate {
+                session_id: (*sid).to_string(),
+                speculative_draft_tokens: 1,
+                priority: 10 - i as u32,
+                waiting_ms: 0,
+                token_count: 9_216,
+            })
+            .collect();
+        let batch = gate.select_decode_batch(&cands, Some(0.96), |a, b| pool.shared_prefix_tokens(a, b));
+        assert_eq!(batch.selected_sessions, vec!["A", "B", "C", "D"]);
+        assert!(batch.deferred_sessions.is_empty());
+
+        // 5th concurrent Active session E MUST fail closed (all 4 slots Active) and roll back atomically!
+        let toks_e = make_seq(5);
+        assert!(matches!(pool.activate_session("E", &toks_e, 450), Err(PoolError::OutOfCapacity { .. })));
+        assert!(pool.session("E").is_none());
+        assert_eq!(pool.slot_table().active_count(), 4);
+        assert_eq!(pool.page_allocator().allocated_pages(), 768);
+
+        // Demote Session A while B/C/D remain Active:
+        // - Exposes A's exact pre-release slot + page_table via `last_released_binding("A")`
+        // - Frees ONLY A's 64 unique suffix pages (512..576 -> refcount 0)
+        // - Keeps ALL 512 shared prefix pages pinned at refcount == 3!
+        // - Shrinks `gdn_rec` (128 MiB -> 64 MiB = slots 0..=3), compacting D (slot 4 -> slot 1)!
+        let demote_a = pool.on_finish("A", FinishReason::Stop, 500).unwrap();
+        assert!(demote_a.iter().any(|a| matches!(a, PoolAction::DemoteToDram { session_id, .. } if session_id == "A")));
+        let released_a = pool.take_released_binding("A").expect("must expose pre-release binding for D2H serialize");
+        assert_eq!(released_a.slot_id, Some(1));
+        assert_eq!(released_a.page_table, pt_a);
+        assert_eq!(pool.take_slot_compaction_moves(), vec![("D".to_string(), 4, 1)]);
+        assert_eq!(pool.session_slot("D"), Some(1));
+        assert_eq!(pool.session_slot("B"), Some(2));
+        assert_eq!(pool.session_slot("C"), Some(3));
+        assert_eq!(pool.session_slot("A"), None);
+        assert_eq!(pool.session_page_table("A"), Some(&[][..]));
+        assert_eq!(pool.slot_table().active_count(), 3);
+        assert!(pool.slot_table().has_free_slot());
+        assert_eq!(pool.live_vram_usage().1, 4 * 16 * MIB); // (3 + 1) * 16 MiB
+        assert_eq!(pool.page_allocator().allocated_pages(), 512 + 3 * 64);
+        for p in 0u32..512 {
+            assert_eq!(pool.page_allocator().refcount(p), 3, "shared prefix page {p} must stay pinned by B/C/D");
+        }
+        for p in 512u32..576 {
+            assert_eq!(pool.page_allocator().refcount(p), 0, "A unique suffix page {p} must be freed");
+        }
+        for p in 576u32..768 {
+            assert_eq!(pool.page_allocator().refcount(p), 1, "B/C/D suffix page {p} must remain intact");
+        }
+
+        // Promote Session A back cleanly via `on_kv_warm`:
+        // - Reclaims free slot `4` (D compacted into 1 when gdn_rec shrank to 64 MiB)
+        // - Re-shares `0..512` (refcount 3 -> 4) and allocates fresh suffix pages `512..576` for H2D restore!
+        let warm_a = pool.on_kv_warm("A", 600).unwrap();
+        assert!(warm_a
+            .iter()
+            .any(|a| matches!(a, PoolAction::PromoteFromDram { session_id, .. } if session_id == "A")));
+        assert_eq!(pool.session_slot("A"), Some(4));
+        let restored_pt_a = pool.session_page_table("A").unwrap().to_vec();
+        assert_eq!(restored_pt_a.len(), 576);
+        assert_eq!(&restored_pt_a[..512], &(0u32..512).collect::<Vec<_>>()[..]);
+        assert_eq!(&restored_pt_a[512..], &(512u32..576).collect::<Vec<_>>()[..]);
+        for p in 0u32..512 {
+            assert_eq!(pool.page_allocator().refcount(p), 4);
+        }
+        for p in 512u32..576 {
+            assert_eq!(pool.page_allocator().refcount(p), 1);
+        }
+
+        // Activate A (already Warming in slot 4) and grow across VMM chunk boundary during decode!
+        let react_a = pool.activate_session("A", &toks_a, 700).unwrap();
+        assert_eq!(react_a.binding.slot_id, Some(4));
+        assert_eq!(react_a.binding.page_table, restored_pt_a);
+        // Crossing 1024 total mapped pages (64 MiB -> 128 MiB): grow A from 9_216 -> 16_384 tokens (+448 pages).
+        let grow_acts = pool.ensure_session_kv_capacity("A", 16_384, 800).unwrap();
+        assert!(grow_acts.iter().any(|a| matches!(
+            a,
+            PoolAction::VmmResize(VmmResizeAction::GrowState { state_name, target_bytes, .. })
+                if state_name == "kv_cache" && *target_bytes == 128 * MIB
+        )));
+        assert_eq!(pool.page_allocator().total_pages(), 2048);
+        assert_eq!(pool.session_page_table("A").unwrap().len(), 1024);
+    }
+
+    #[test]
+    fn declarative_vmm_bounds_paged_tokens_and_per_seq_protocol_projection() {
+        let json = r#"{
+          "schema_version": "edge-1",
+          "model": "synthetic-declarative-bounds",
+          "vars": {
+            "t": { "role": "total_tokens", "max": 2048 },
+            "b": { "role": "num_seqs", "max": 8 }
+          },
+          "arenas": {
+            "vram":    { "tier": "vram_static" },
+            "elastic": { "tier": "vram_vmm", "chunk_mib": 16, "min_mib": 16 }
+          },
+          "states": {
+            "kv_cache": {
+              "arena": "elastic",
+              "kind": "paged_tokens",
+              "bytes_per_token": 4096,
+              "page_tokens": 16,
+              "min_pages": 64,
+              "initial_pages": 256,
+              "max_pages": 4096
+            },
+            "gdn_rec": {
+              "arena": "elastic",
+              "kind": "per_seq",
+              "bytes_per_seq": 16777216,
+              "initial_seqs": 2,
+              "max_seqs": 8
+            },
+            "expert_cache": {
+              "arena": "elastic",
+              "kind": "byte_pool",
+              "min_bytes": 268435456,
+              "max_bytes": 2147483648,
+              "shrink_tail_first": true
+            },
+            "vision_ws": {
+              "arena": "elastic",
+              "kind": "byte_pool",
+              "min_bytes": 0,
+              "max_bytes": 67108864,
+              "shrink_tail_first": true
+            }
+          },
+          "buffers": {
+            "gdn_cap": { "arena": "vram", "kind": "input", "dtype": "u64", "shape": [1], "fill": "state_capacity", "domain": { "capacity_of": "gdn_rec" } },
+            "tok_in":  { "arena": "vram", "kind": "input", "dtype": "u32", "shape": ["t"], "fill": "input_tokens" },
+            "tok_out": { "arena": "vram", "kind": "output", "dtype": "u32", "shape": ["b"], "fill": "output_tokens" }
+          },
+          "modules": {
+            "m": { "target": "cubin", "source": "m.cubin", "sha256": "1111111111111111111111111111111111111111111111111111111111111111" }
+          },
+          "ops": {
+            "step_op": {
+              "params": ["in buffer<u32>@vram", "out buffer<u32>@vram", "in buffer<u64>@vram", "inout state@elastic", "inout state@elastic", "inout state@elastic"],
+              "impl": { "launches": [{ "module": "m", "entry": "k", "grid": [1,1,1], "block": [32,1,1] }] }
+            },
+            "vis_op": {
+              "params": ["inout state@elastic"],
+              "impl": { "launches": [{ "module": "m", "entry": "k", "grid": [1,1,1], "block": [32,1,1] }] }
+            }
+          },
+          "programs": {
+            "decode": {
+              "step": { "max_seqs": 8, "tokens_per_seq": 1 },
+              "calls": [{ "op": "step_op", "args": [{ "buf": "tok_in" }, { "buf": "tok_out" }, { "buf": "gdn_cap" }, { "state": "kv_cache" }, { "state": "gdn_rec" }, { "state": "expert_cache" }] }]
+            },
+            "encode_vision": {
+              "role": "encode_vision",
+              "transient_vmm_states": ["vision_ws"],
+              "calls": [{ "op": "vis_op", "args": [{ "state": "vision_ws" }] }]
+            }
+          }
+        }"#;
+        let verified = Verified::from_json_str(json, None).unwrap();
+        let proto = Protocol::check(&verified).unwrap();
+
+        let vmm_cfg = VmmLedgerConfig::from_protocol(&proto, 2 * GIB, DEFAULT_VMM_GRANULARITY_BYTES);
+        // Declarative PagedTokens bounds: 64 * 64 KiB = 4 MiB min, 256 * 64 KiB = 16 MiB init, 4096 * 64 KiB = 256 MiB max.
+        assert_eq!(vmm_cfg.kv_min_bytes, 4 * MIB);
+        assert_eq!(vmm_cfg.kv_initial_bytes, Some(16 * MIB));
+        assert_eq!(vmm_cfg.kv_max_bytes, Some(256 * MIB));
+        // Declarative PerSeq bounds (with state_capacity): 0 min, (2 + 1) * 16 MiB = 48 MiB init, (8 + 1) * 16 MiB = 144 MiB max.
+        assert_eq!(vmm_cfg.gdn_min_bytes, 0);
+        assert_eq!(vmm_cfg.gdn_initial_bytes, Some(48 * MIB));
+        assert_eq!(vmm_cfg.gdn_max_bytes, Some(144 * MIB));
+        // Declarative BytePool bounds + transient secondary state = 0 fixed bytes.
+        assert_eq!(vmm_cfg.expert_cache_min_bytes, 256 * MIB);
+        assert_eq!(vmm_cfg.expert_cache_max_bytes, Some(2 * GIB));
+        assert_eq!(vmm_cfg.secondary_vmm_state_names, vec!["vision_ws".to_string()]);
+        assert_eq!(vmm_cfg.secondary_vmm_fixed_bytes, 0);
+
+        let lc_cfg = LifecycleConfig::from_protocol(&proto);
+        assert_eq!(lc_cfg.max_resident_slots, 8);
+        assert_eq!(lc_cfg.bytes_per_kv_token, 4096);
+        assert_eq!(lc_cfg.page_tokens, 16);
+        assert_eq!(lc_cfg.gdn_bytes_per_seq, 16 * MIB);
+
+        let pool = SessionPoolManager::new(vmm_cfg, lc_cfg).unwrap();
+        let vmm = pool.vmm();
+        // Startup invariant: kv + gdn + secondary + expert <= total_aligned!
+        assert_eq!(vmm.kv_mapped_bytes(), 16 * MIB);
+        assert_eq!(vmm.gdn_mapped_bytes(), 48 * MIB);
+        assert!(
+            vmm.kv_mapped_bytes()
+                + vmm.gdn_mapped_bytes()
+                + vmm.secondary_vmm_fixed_bytes()
+                + vmm.expert_mapped_bytes()
+                <= vmm.total_aligned_bytes()
+        );
+        // PhysicalPageAllocator initialized directly from `kv_mapped_bytes / page_bytes` = 16 MiB / 64 KiB = 256 pages!
+        assert_eq!(pool.page_allocator().total_pages(), 256);
+        assert_eq!(pool.page_allocator().free_pages(), 256);
+        assert_eq!(pool.slot_table().max_slots(), 8);
+
+        // Fail-closed ceiling checks on declarative max_pages (256 MiB) and max_seqs (144 MiB).
+        let mut ledger = vmm.clone();
+        assert!(matches!(ledger.reconcile(256 * MIB + 64 * 1024, 0), Err(PoolError::OutOfCapacity { .. })));
+        assert!(matches!(ledger.reconcile(0, 144 * MIB + MIB), Err(PoolError::OutOfCapacity { .. })));
+        ledger.reconcile(256 * MIB, 144 * MIB).unwrap();
+        assert_eq!(ledger.kv_mapped_bytes(), 256 * MIB);
+        assert_eq!(ledger.gdn_mapped_bytes(), 144 * MIB);
+    }
+
+    #[test]
+    fn mid_page_cow_fork_and_fragmented_vmm_shrink_compaction() {
+        // 1. Mid-page divergence (24 shared tokens @ page_tokens=16):
+        //    Page 0 (full) is shared (refcount=2); page 1 vs page 2 are distinct writable boundary pages!
+        let vmm_cfg = test_vmm_cfg(2 * GIB, 2 * MIB, 512 * MIB);
+        let lc_cfg = LifecycleConfig {
+            bytes_per_kv_token: 4096,
+            page_tokens: 16,
+            gdn_bytes_per_seq: 16 * MIB,
+            max_resident_slots: 4,
+            ..LifecycleConfig::default()
+        };
+        let mut pool = SessionPoolManager::new(vmm_cfg, lc_cfg).unwrap();
+
+        let mut seq_a: Vec<u32> = (1..=24).collect();
+        seq_a.extend(100..108); // 32 tokens = 2 pages
+        let mut seq_b: Vec<u32> = (1..=24).collect();
+        seq_b.extend(200..208); // 32 tokens = 2 pages, diverges at token 24 (mid-page 1!)
+
+        pool.activate_session("A", &seq_a, 100).unwrap();
+        pool.activate_session("B", &seq_b, 200).unwrap();
+        let pt_a = pool.session_page_table("A").unwrap().to_vec();
+        let pt_b = pool.session_page_table("B").unwrap().to_vec();
+        assert_eq!(pt_a, vec![0, 1]);
+        assert_eq!(pt_b, vec![0, 2], "diverging partial page MUST NOT alias session A's page 1");
+        assert_eq!(pool.page_allocator().refcount(0), 2);
+        assert_eq!(pool.page_allocator().refcount(1), 1);
+        assert_eq!(pool.page_allocator().refcount(2), 1);
+        // Live VRAM usage accounts for all 3 physical pages even though Radix telescoping reports 2!
+        assert_eq!(pool.live_vram_usage().0, 3 * 64 * 1024);
+
+        // 2. Fragmented tail shrink automatically compacts high live KV pages & high live GDN slots!
+        let frag_vmm = test_vmm_cfg(6 * GIB, 64 * MIB, 4 * GIB);
+        let frag_lc = LifecycleConfig {
+            bytes_per_kv_token: 4096,
+            page_tokens: 16,
+            gdn_bytes_per_seq: 64 * MIB,
+            max_resident_slots: 4,
+            ..LifecycleConfig::default()
+        };
+        let mut fpool = SessionPoolManager::new(frag_vmm, frag_lc).unwrap();
+        let toks_low: Vec<u32> = (1..=16_384).collect(); // 64 MiB KV = 1024 pages (0..1024), slot 1
+        let toks_high: Vec<u32> = (50_000..66_384).collect(); // 64 MiB KV = 1024 pages (1024..2048), slot 2
+        fpool.activate_session("low", &toks_low, 100).unwrap();
+        fpool.activate_session("high", &toks_high, 200).unwrap();
+        assert_eq!(fpool.session_slot("low"), Some(1));
+        assert_eq!(fpool.session_slot("high"), Some(2));
+        assert_eq!(fpool.session_page_table("high").unwrap(), &(1024u32..2048).collect::<Vec<_>>()[..]);
+
+        // Demoting `low` shrinks kv_cache (128 MiB -> 64 MiB) and gdn_rec (192 MiB -> 128 MiB):
+        // `high` compacts seamlessly from pages 1024..2048 -> 0..1024 and slot 2 -> slot 1!
+        fpool.on_finish("low", FinishReason::Stop, 300).unwrap();
+        let kv_moves = fpool.take_kv_compaction_moves();
+        assert_eq!(kv_moves.len(), 1024);
+        assert_eq!(kv_moves[0], (1024, 0));
+        assert_eq!(kv_moves[1023], (2047, 1023));
+        let slot_moves = fpool.take_slot_compaction_moves();
+        assert_eq!(slot_moves, vec![("high".to_string(), 2, 1)]);
+        assert_eq!(fpool.session_slot("high"), Some(1));
+        assert_eq!(fpool.session_page_table("high").unwrap(), &(0u32..1024).collect::<Vec<_>>()[..]);
+        assert_eq!(fpool.page_allocator().total_pages(), 1024);
+        assert_eq!(fpool.page_allocator().allocated_pages(), 1024);
+    }
+
+    #[test]
+    fn static_kv_page_capacity_and_slot_reclamation_preemption() {
+        // 1. Slot preemption: max_resident_slots=2 with plenty of VRAM; 3rd session preempts oldest ToolCallsPinned slot!
+        let vmm_cfg = test_vmm_cfg(8 * GIB, 64 * MIB, 4 * GIB);
+        let lc_cfg = LifecycleConfig {
+            bytes_per_kv_token: 4096,
+            page_tokens: 16,
+            gdn_bytes_per_seq: 16 * MIB,
+            max_resident_slots: 2,
+            ..LifecycleConfig::default()
+        };
+        let mut pool = SessionPoolManager::new(vmm_cfg, lc_cfg).unwrap();
+        let a: Vec<u32> = (1..=32).collect();
+        let b: Vec<u32> = (100..132).collect();
+        let c: Vec<u32> = (200..232).collect();
+        pool.activate_session("s1", &a, 100).unwrap();
+        pool.on_finish("s1", FinishReason::ToolCalls, 150).unwrap();
+        pool.activate_session("s2", &b, 200).unwrap();
+        assert_eq!(pool.session_slot("s1"), Some(1));
+        assert_eq!(pool.session_slot("s2"), Some(2));
+        // s3 needs a slot -> preempts ToolCallsPinned s1 and claims slot 1!
+        let act_s3 = pool.activate_session("s3", &c, 300).unwrap();
+        assert!(act_s3
+            .actions
+            .iter()
+            .any(|a| matches!(a, PoolAction::DemoteToDram { session_id, .. } if session_id == "s1")));
+        assert_eq!(pool.session_slot("s1"), None);
+        assert_eq!(pool.session_slot("s2"), Some(2));
+        assert_eq!(pool.session_slot("s3"), Some(1));
+
+        // 2. vram_static KV enforces `static_kv_pages` strictly without elastic VMM kv_state_name!
+        let static_vmm = VmmLedgerConfig {
+            total_vmm_bytes: GIB,
+            chunk_bytes: 64 * MIB,
+            kv_state_name: None,
+            gdn_state_name: None,
+            expert_cache_state_name: None,
+            ..VmmLedgerConfig::default()
+        };
+        let static_lc = LifecycleConfig {
+            bytes_per_kv_token: 4096,
+            page_tokens: 16,
+            gdn_bytes_per_seq: 0,
+            max_resident_slots: 4,
+            static_kv_pages: 4,
+            ..LifecycleConfig::default()
+        };
+        let mut spool = SessionPoolManager::new(static_vmm, static_lc).unwrap();
+        assert_eq!(spool.page_allocator().total_pages(), 4);
+        let t32: Vec<u32> = (1..=32).collect(); // 2 pages
+        let t48: Vec<u32> = (1000..1048).collect(); // 3 pages
+        spool.activate_session("st1", &t32, 100).unwrap();
+        assert_eq!(spool.page_allocator().free_pages(), 2);
+        // 3 pages needed > 2 free -> fails closed and rolls back atomically!
+        assert!(matches!(spool.activate_session("st2", &t48, 200), Err(PoolError::OutOfCapacity { .. })));
+        assert!(spool.session("st2").is_none());
+        assert_eq!(spool.page_allocator().free_pages(), 2);
     }
 }
