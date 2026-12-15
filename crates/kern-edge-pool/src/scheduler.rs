@@ -671,6 +671,35 @@ impl PrefillTimeSlicer {
         }))
     }
 
+    /// Emits the next prefill chunk strictly for `session_id` (used by single-slot backends
+    /// that execute one active request run-to-completion without cross-session preemption).
+    pub fn next_chunk_for_session(&mut self, session_id: &str) -> Option<PrefillChunkPlan> {
+        let idx = self.jobs.iter().position(|j| j.session_id == session_id)?;
+        let chunk_cap = self.chunk_tokens(false);
+        let job = &mut self.jobs[idx];
+        let token_offset = job.completed_tokens;
+        let take = job.remaining_tokens().min(chunk_cap);
+        job.completed_tokens += take;
+        let remaining_after = job.remaining_tokens();
+        let is_final_chunk = remaining_after == 0;
+        let sid = job.session_id.clone();
+        let request_priority = job.request_priority;
+        let mode = self.cfg.classify_prefill_mode(take);
+        if is_final_chunk {
+            self.jobs.remove(idx);
+        }
+        self.consecutive_decode_steps = 0;
+        Some(PrefillChunkPlan {
+            session_id: sid,
+            token_offset,
+            chunk_tokens: take,
+            remaining_after,
+            is_final_chunk,
+            mode,
+            request_priority,
+        })
+    }
+
     /// Emits the next interleaved execution step (`Decode` or bounded `Prefill`), delegating
     /// to [`Self::decide_with_priority`] with `background_budget_permits = false`.
     pub fn next_step(&mut self, active_decode_sessions: &[SessionId]) -> Option<ScheduledStep> {
