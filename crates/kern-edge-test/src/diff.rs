@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Range;
 
 use kern_edge_manifest::{
-    parse_memop, BufferKind, BufferSpec, Call, CallArg, Dir, Launch, LaunchArg, Manifest, OpSpec, ParamType,
-    ProgramSpec, WorkerArg,
+    parse_memop, Arena, BufferKind, BufferSpec, Call, CallArg, Dir, Launch, LaunchArg, Manifest, ModuleSpec,
+    ModuleTarget, OpSpec, ParamType, ProgramSpec, WorkerArg,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -75,6 +75,28 @@ pub struct AccessSet {
     pub state_writes: BTreeSet<String>,
 }
 
+pub(crate) type ModuleSig = (ModuleTarget, String, BTreeMap<String, (String, String)>);
+
+pub(crate) fn module_signature(md: &ModuleSpec) -> ModuleSig {
+    let arch_sigs = md
+        .arch_sources
+        .iter()
+        .map(|(arch, src)| (arch.clone(), (src.source.clone(), src.sha256.to_ascii_lowercase())))
+        .collect();
+    (md.target, md.sha256.to_ascii_lowercase(), arch_sigs)
+}
+
+fn same_primary_module_sigs(ma: &Manifest, x: &OpSpec, mb: &Manifest, y: &OpSpec) -> bool {
+    let primary_sig = |m: &Manifest, l: &Launch| {
+        l.module().and_then(|name| m.modules.get(name)).map(|md| (md.target, md.sha256.to_ascii_lowercase()))
+    };
+    x.implementation
+        .launches
+        .iter()
+        .zip(&y.implementation.launches)
+        .all(|(a, b)| primary_sig(ma, a) == primary_sig(mb, b))
+}
+
 fn same_op_impl(ma: &Manifest, x: &OpSpec, mb: &Manifest, y: &OpSpec) -> bool {
     if x.scratch != y.scratch {
         return false;
@@ -82,9 +104,7 @@ fn same_op_impl(ma: &Manifest, x: &OpSpec, mb: &Manifest, y: &OpSpec) -> bool {
     if json!(x.implementation) != json!(y.implementation) {
         return false;
     }
-    let module_sig = |m: &Manifest, l: &Launch| {
-        l.module().and_then(|name| m.modules.get(name)).map(|md| (md.target, md.sha256.to_ascii_lowercase()))
-    };
+    let module_sig = |m: &Manifest, l: &Launch| l.module().and_then(|name| m.modules.get(name)).map(module_signature);
     x.implementation
         .launches
         .iter()
@@ -130,30 +150,94 @@ pub fn worker_changes(
         .collect()
 }
 
+fn is_pure_peer_copy_op(op: &OpSpec) -> bool {
+    !op.implementation.launches.is_empty()
+        && op.implementation.launches.iter().all(|l| matches!(l, Launch::Builtin(b) if b.entry == "extern:peer_copy"))
+}
+
+fn peer_copy_call_args<'a>(m: &'a Manifest, c: &'a Call) -> Vec<(Option<&'a CallArg>, Option<&'a CallArg>)> {
+    let mut pairs = Vec::new();
+    if c.op == "extern:peer_copy" {
+        pairs.push((c.args.first(), c.args.get(1)));
+        return pairs;
+    }
+    let Some(op) = m.ops.get(&c.op) else {
+        return pairs;
+    };
+    for launch in &op.implementation.launches {
+        let Launch::Builtin(b) = launch else { continue };
+        if b.entry != "extern:peer_copy" {
+            continue;
+        }
+        let resolve = |slot: usize| -> Option<&'a CallArg> {
+            match &b.args {
+                Some(largs) => match largs.get(slot) {
+                    Some(LaunchArg::Param { param }) => c.args.get(*param),
+                    _ => None,
+                },
+                None => c.args.get(slot),
+            }
+        };
+        pairs.push((resolve(0), resolve(1)));
+    }
+    pairs
+}
+
+fn record_call_arg_access(acc: &mut AccessSet, arg: &CallArg, is_write: bool) {
+    match arg {
+        CallArg::Buf { buf, .. } => {
+            if is_write {
+                acc.writes.insert(buf.clone());
+            } else {
+                acc.reads.insert(buf.clone());
+            }
+        }
+        CallArg::State { state, .. } => {
+            if is_write {
+                acc.state_writes.insert(state.clone());
+            } else {
+                acc.state_reads.insert(state.clone());
+            }
+        }
+        _ => {}
+    }
+}
+
 fn calls_access(m: &Manifest, calls: &[Call]) -> AccessSet {
     let mut acc = AccessSet::default();
     for c in calls {
-        if let Some(op) = m.ops.get(&c.op) {
-            for (arg, param) in c.args.iter().zip(&op.params) {
-                match (arg, param) {
-                    (CallArg::Buf { buf, .. }, ParamType::Buf { dir, .. }) => {
-                        if matches!(dir, Dir::In | Dir::InOut) {
-                            acc.reads.insert(buf.clone());
+        let pure_peer_copy = m.ops.get(&c.op).is_some_and(is_pure_peer_copy_op);
+        if !pure_peer_copy {
+            if let Some(op) = m.ops.get(&c.op) {
+                for (arg, param) in c.args.iter().zip(&op.params) {
+                    match (arg, param) {
+                        (CallArg::Buf { buf, .. }, ParamType::Buf { dir, .. }) => {
+                            if matches!(dir, Dir::In | Dir::InOut) {
+                                acc.reads.insert(buf.clone());
+                            }
+                            if matches!(dir, Dir::Out | Dir::InOut) {
+                                acc.writes.insert(buf.clone());
+                            }
                         }
-                        if matches!(dir, Dir::Out | Dir::InOut) {
-                            acc.writes.insert(buf.clone());
+                        (CallArg::State { state, .. }, ParamType::State { dir, .. }) => {
+                            if matches!(dir, Dir::In | Dir::InOut) {
+                                acc.state_reads.insert(state.clone());
+                            }
+                            if matches!(dir, Dir::Out | Dir::InOut) {
+                                acc.state_writes.insert(state.clone());
+                            }
                         }
+                        _ => {}
                     }
-                    (CallArg::State { state, .. }, ParamType::State { dir, .. }) => {
-                        if matches!(dir, Dir::In | Dir::InOut) {
-                            acc.state_reads.insert(state.clone());
-                        }
-                        if matches!(dir, Dir::Out | Dir::InOut) {
-                            acc.state_writes.insert(state.clone());
-                        }
-                    }
-                    _ => {}
                 }
+            }
+        }
+        for (src, dst) in peer_copy_call_args(m, c) {
+            if let Some(arg) = src {
+                record_call_arg_access(&mut acc, arg, false);
+            }
+            if let Some(arg) = dst {
+                record_call_arg_access(&mut acc, arg, true);
             }
         }
         if let Some(wname) = c.triggers_worker.as_deref() {
@@ -177,7 +261,14 @@ fn calls_access(m: &Manifest, calls: &[Call]) -> AccessSet {
                         acc.writes.insert(name.clone());
                     }
                 }
-                if let Some(wop) = m.ops.get(&w.op) {
+                if w.op == "extern:peer_copy" {
+                    if let Some(WorkerArg::Call(arg)) = w.args.first() {
+                        record_call_arg_access(&mut acc, arg, false);
+                    }
+                    if let Some(WorkerArg::Call(arg)) = w.args.get(1) {
+                        record_call_arg_access(&mut acc, arg, true);
+                    }
+                } else if let Some(wop) = m.ops.get(&w.op) {
                     for (warg, param) in w.args.iter().zip(&wop.params) {
                         match (warg, param) {
                             (WorkerArg::Call(CallArg::State { state, .. }), ParamType::State { dir, .. }) => {
@@ -231,35 +322,60 @@ pub fn frontier_inputs(m: &Manifest, prog: &str, range: Range<usize>) -> BTreeSe
         }
     };
     for c in &p.calls[start..end] {
-        if let Some(op) = m.ops.get(&c.op) {
-            for (arg, param) in c.args.iter().zip(&op.params) {
-                if let (CallArg::Buf { buf, .. }, ParamType::Buf { dir, .. }) = (arg, param) {
-                    if matches!(dir, Dir::In | Dir::InOut) {
-                        record_buf_read(buf, &written, &mut inputs);
-                    }
-                    if matches!(dir, Dir::Out | Dir::InOut) {
-                        written.insert(buf.clone());
+        let mut op_writes: Vec<String> = Vec::new();
+        let pure_peer_copy = m.ops.get(&c.op).is_some_and(is_pure_peer_copy_op);
+        if !pure_peer_copy {
+            if let Some(op) = m.ops.get(&c.op) {
+                for (arg, param) in c.args.iter().zip(&op.params) {
+                    if let (CallArg::Buf { buf, .. }, ParamType::Buf { dir, .. }) = (arg, param) {
+                        if matches!(dir, Dir::In | Dir::InOut) {
+                            record_buf_read(buf, &written, &mut inputs);
+                        }
+                        if matches!(dir, Dir::Out | Dir::InOut) {
+                            op_writes.push(buf.clone());
+                        }
                     }
                 }
             }
         }
+        for (src, dst) in peer_copy_call_args(m, c) {
+            if let Some(CallArg::Buf { buf, .. }) = src {
+                record_buf_read(buf, &written, &mut inputs);
+            }
+            if let Some(CallArg::Buf { buf, .. }) = dst {
+                op_writes.push(buf.clone());
+            }
+        }
+        written.extend(op_writes);
+
+        // Triggered worker wakes after the triggering op writes its doorbell and payload buffers.
         if let Some(wname) = c.triggers_worker.as_deref() {
             if let Some(w) = m.workers.get(wname) {
+                let mut worker_writes: Vec<String> = Vec::new();
                 record_buf_read(&w.watch.buf, &written, &mut inputs);
                 for name in &w.reads {
                     if !m.states.contains_key(name) {
                         record_buf_read(name, &written, &mut inputs);
                     }
                 }
-                if w.watch.clear_on_ack {
-                    written.insert(w.watch.buf.clone());
-                }
-                written.insert(w.signal.buf.clone());
-                for name in &w.writes {
-                    if !m.states.contains_key(name) {
-                        written.insert(name.clone());
+                if w.op == "extern:peer_copy" {
+                    if let Some(WorkerArg::Call(CallArg::Buf { buf, .. })) = w.args.first() {
+                        record_buf_read(buf, &written, &mut inputs);
+                    }
+                    if let Some(WorkerArg::Call(CallArg::Buf { buf, .. })) = w.args.get(1) {
+                        worker_writes.push(buf.clone());
                     }
                 }
+                if w.watch.clear_on_ack {
+                    worker_writes.push(w.watch.buf.clone());
+                }
+                worker_writes.push(w.signal.buf.clone());
+                for name in &w.writes {
+                    if !m.states.contains_key(name) {
+                        worker_writes.push(name.clone());
+                    }
+                }
+                written.extend(worker_writes);
             }
         }
     }
@@ -466,12 +582,22 @@ fn call_writes_observable_buffer(m: &Manifest, call: &Call) -> bool {
         .and_then(|wname| m.workers.get(wname))
         .map(|w| (w.watch.buf.as_str(), w.signal.buf.as_str()));
 
-    if let Some(op) = m.ops.get(&call.op) {
-        for (arg, param) in call.args.iter().zip(&op.params) {
-            if let (CallArg::Buf { buf, .. }, ParamType::Buf { dir: Dir::Out | Dir::InOut, .. }) = (arg, param) {
-                if worker_doorbells.is_none_or(|(watch, sig)| buf != watch && buf != sig) {
-                    return true;
+    let pure_peer_copy = m.ops.get(&call.op).is_some_and(is_pure_peer_copy_op);
+    if !pure_peer_copy {
+        if let Some(op) = m.ops.get(&call.op) {
+            for (arg, param) in call.args.iter().zip(&op.params) {
+                if let (CallArg::Buf { buf, .. }, ParamType::Buf { dir: Dir::Out | Dir::InOut, .. }) = (arg, param) {
+                    if worker_doorbells.is_none_or(|(watch, sig)| buf != watch && buf != sig) {
+                        return true;
+                    }
                 }
+            }
+        }
+    }
+    for (_, dst) in peer_copy_call_args(m, call) {
+        if let Some(CallArg::Buf { buf, .. }) = dst {
+            if worker_doorbells.is_none_or(|(watch, sig)| buf != watch && buf != sig) {
+                return true;
             }
         }
     }
@@ -479,6 +605,13 @@ fn call_writes_observable_buffer(m: &Manifest, call: &Call) -> bool {
         if let Some(w) = m.workers.get(wname) {
             if w.writes.iter().any(|name| !m.states.contains_key(name)) {
                 return true;
+            }
+            if w.op == "extern:peer_copy" {
+                if let Some(WorkerArg::Call(CallArg::Buf { buf, .. })) = w.args.get(1) {
+                    if buf != &w.watch.buf && buf != &w.signal.buf {
+                        return true;
+                    }
+                }
             }
         }
     }
@@ -698,7 +831,63 @@ fn program_metadata_diffs(pa: &ProgramSpec, pb: &ProgramSpec) -> Vec<NamedDiff> 
             detail: format!("{wa:?} -> {wb:?}"),
         });
     }
+    let ta: BTreeSet<&str> = pa.transient_vmm_states.iter().map(String::as_str).collect();
+    let tb: BTreeSet<&str> = pb.transient_vmm_states.iter().map(String::as_str).collect();
+    if ta != tb {
+        out.push(NamedDiff {
+            name: "transient_vmm_states".to_string(),
+            kind: "changed".to_string(),
+            detail: format!("{ta:?} -> {tb:?}"),
+        });
+    }
     out
+}
+
+fn arena_diff_detail(a: &Arena, b: &Arena) -> String {
+    let mut parts = Vec::new();
+    if a.tier() != b.tier() {
+        parts.push(format!("tier: {} -> {}", a.tier(), b.tier()));
+    }
+    if a.device() != b.device() {
+        let fmt_dev = |d: Option<u32>| d.map_or_else(|| "none".to_string(), |idx| idx.to_string());
+        parts.push(format!("device: {} -> {}", fmt_dev(a.device()), fmt_dev(b.device())));
+    }
+    if a.uma_fold() != b.uma_fold() {
+        parts.push(format!("uma_fold: {} -> {}", a.uma_fold(), b.uma_fold()));
+    }
+    let ja = json!(a);
+    let jb = json!(b);
+    if parts.is_empty() {
+        format!("{ja} -> {jb}")
+    } else {
+        format!("{} ({ja} -> {jb})", parts.join(", "))
+    }
+}
+
+fn diff_arenas(a: &BTreeMap<String, Arena>, b: &BTreeMap<String, Arena>, out: &mut Vec<NamedDiff>) {
+    let keys: BTreeSet<&String> = a.keys().chain(b.keys()).collect();
+    for k in keys {
+        match (a.get(k), b.get(k)) {
+            (Some(va), Some(vb)) if va != vb => {
+                out.push(NamedDiff {
+                    name: format!("arenas.{k}"),
+                    kind: "changed".to_string(),
+                    detail: arena_diff_detail(va, vb),
+                });
+            }
+            (Some(_), None) => out.push(NamedDiff {
+                name: format!("arenas.{k}"),
+                kind: "removed".to_string(),
+                detail: "only in ref".to_string(),
+            }),
+            (None, Some(_)) => out.push(NamedDiff {
+                name: format!("arenas.{k}"),
+                kind: "added".to_string(),
+                detail: "only in cand".to_string(),
+            }),
+            _ => {}
+        }
+    }
 }
 
 fn diff_named_map<T: Serialize>(
@@ -794,7 +983,7 @@ pub fn diff_manifests(reference: &Manifest, candidate: &Manifest) -> SpanDiff {
     diff_named_map("calib", &reference.calib, &candidate.calib, &mut diff.global_diffs);
     diff_named_map("vars", &reference.vars, &candidate.vars, &mut diff.global_diffs);
     diff_named_map("states", &reference.states, &candidate.states, &mut diff.global_diffs);
-    diff_named_map("arenas", &reference.arenas, &candidate.arenas, &mut diff.global_diffs);
+    diff_arenas(&reference.arenas, &candidate.arenas, &mut diff.global_diffs);
 
     for (name, kind) in &changed {
         let detail = match *kind {
@@ -806,6 +995,11 @@ pub fn diff_manifests(reference: &Manifest, candidate: &Manifest) -> SpanDiff {
                 let rb = &candidate.ops[name];
                 if ra.scratch != rb.scratch && json!(ra.implementation) == json!(rb.implementation) {
                     "scratch".to_string()
+                } else if ra.scratch == rb.scratch
+                    && json!(ra.implementation) == json!(rb.implementation)
+                    && same_primary_module_sigs(reference, ra, candidate, rb)
+                {
+                    "arch_sources".to_string()
                 } else {
                     "impl".to_string()
                 }

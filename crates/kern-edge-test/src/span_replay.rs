@@ -7,15 +7,18 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use kern_edge_manifest::{
     derive_written_buffers, program_reads_buffer, program_written_buffers, resolve_arena_tier, resolve_buffer_bytes,
-    ArenaTier, BufferKind, Call, DType, EvalEnv, Fill, Launch, Manifest,
+    ArenaTier, BufferKind, Call, DType, EvalEnv, EvalError, Fill, Launch, Manifest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::compare::{compare_f64_slices, compare_tensors_bytes, decode_int_to_i128, decode_to_f64, TensorMetrics};
+use crate::compare::{
+    checked_bytes_for_elems_usize, checked_elems_from_bytes, compare_f64_slices, compare_tensors_bytes,
+    decode_int_to_i128, decode_to_f64, TensorMetrics,
+};
 use crate::diff::{
-    call_access, diff_manifests, frontier_inputs, frontier_outputs, unverified_state_writes, worker_mailbox_buffers,
-    ProgramSpanDiff, Span, SpanDiff,
+    call_access, diff_manifests, frontier_inputs, frontier_outputs, module_signature, unverified_state_writes,
+    worker_mailbox_buffers, ProgramSpanDiff, Span, SpanDiff,
 };
 use crate::{BufferAccess, ReplayTarget, TestError};
 
@@ -138,11 +141,9 @@ pub fn evaluate_span_output(
     cos_tol: f64,
     noise_multiplier: f64,
 ) -> SpanOutputComparison {
-    let wa = dtype_a.bytes() as usize;
-    let wb = dtype_b.bytes() as usize;
-    let elems_a = ref_bytes.len() / wa;
-    let elems_b = cand_bytes.len() / wb;
-    let len_ok = elems_a == elems_b && ref_bytes.len() % wa == 0 && cand_bytes.len() % wb == 0;
+    let elems_a = checked_elems_from_bytes(dtype_a, ref_bytes.len());
+    let elems_b = checked_elems_from_bytes(dtype_b, cand_bytes.len());
+    let len_ok = matches!((elems_a, elems_b), (Some(ea), Some(eb)) if ea == eb);
 
     let mut metrics = if dtype_a == dtype_b {
         compare_tensors_bytes(dtype_a, ref_bytes, cand_bytes)
@@ -302,22 +303,23 @@ fn live_buffer_bytes<T: ReplayTarget + ?Sized>(
     buf_name: &str,
     vars: &BTreeMap<String, u64>,
     allocated: usize,
-) -> usize {
+) -> Result<usize, String> {
     let manifest = target.manifest();
     let Some(spec) = manifest.buffers.get(buf_name) else {
-        return allocated;
+        return Ok(allocated);
     };
     let env = EvalEnv { constants: &manifest.constants, vars, calib: target.resolved_calib() };
-    let Ok(live_u64) = resolve_buffer_bytes(spec, &env) else {
-        return allocated;
-    };
-    let Ok(live) = usize::try_from(live_u64) else {
-        return allocated;
-    };
-    if live == 0 {
-        allocated
-    } else {
-        live.min(allocated)
+    match resolve_buffer_bytes(spec, &env) {
+        Ok(live_u64) => {
+            let live = usize::try_from(live_u64)
+                .map_err(|_| format!("buffer `{buf_name}` resolved byte size {live_u64} overflows usize"))?;
+            Ok(if live == 0 { allocated } else { live.min(allocated) })
+        }
+        Err(EvalError::UnknownIdent(_)) => Ok(allocated),
+        Err(err) if spec.dtype.is_sub_byte() => {
+            Err(format!("buffer `{buf_name}` has invalid packed shape for `{}`: {err}", spec.dtype))
+        }
+        Err(_) => Ok(allocated),
     }
 }
 
@@ -341,7 +343,7 @@ fn check_reference_buffer<A: ReplayTarget + ?Sized>(
     let alloc_a = target_a
         .buffer_size(buf_name)
         .map_err(|e| format!("{role} buffer `{buf_name}` missing in reference target ({e})"))?;
-    let live_a = live_buffer_bytes(target_a, buf_name, vars, alloc_a);
+    let live_a = live_buffer_bytes(target_a, buf_name, vars, alloc_a)?;
     if live_a == 0 {
         return Err(format!("{role} buffer `{buf_name}` has zero live byte size in reference target"));
     }
@@ -371,7 +373,7 @@ fn check_candidate_buffer<B: ReplayTarget + ?Sized>(
     let alloc_b = target_b
         .buffer_size(buf_name)
         .map_err(|e| format!("{role} buffer `{buf_name}` missing in candidate target ({e})"))?;
-    let live_b = live_buffer_bytes(target_b, buf_name, vars, alloc_b);
+    let live_b = live_buffer_bytes(target_b, buf_name, vars, alloc_b)?;
     if live_b == 0 || live_b != input.bytes {
         return Err(format!(
             "{role} buffer `{buf_name}` live byte size mismatch: ref={} B, cand={live_b} B",
@@ -402,14 +404,21 @@ fn check_candidate_output_buffer<B: ReplayTarget + ?Sized>(
     let alloc_b = target_b
         .buffer_size(&out.name)
         .map_err(|e| format!("written output buffer `{}` missing in candidate target ({e})", out.name))?;
-    let live_b = live_buffer_bytes(target_b, &out.name, vars, alloc_b);
-    let wa = out.dtype_a.bytes() as usize;
-    let wb = out.dtype_b.bytes() as usize;
-    let expected_elems = out.bytes_a / wa;
-    let actual_elems = live_b / wb;
-    if live_b == 0 || live_b % wb != 0 || live_b != out.bytes_b || actual_elems != expected_elems {
+    let live_b = live_buffer_bytes(target_b, &out.name, vars, alloc_b)?;
+    let Some(expected_elems) = checked_elems_from_bytes(out.dtype_a, out.bytes_a) else {
         return Err(format!(
-            "written output buffer `{}` live byte size mismatch: expected {} B ({expected_elems} elems x `{}` from ref {} B `{}`), cand={live_b} B ({actual_elems} elems x `{}`)",
+            "written output buffer `{}` planned reference byte size {} B is not aligned to `{}` ({} bits)",
+            out.name,
+            out.bytes_a,
+            out.dtype_a,
+            out.dtype_a.bits()
+        ));
+    };
+    let actual_elems = checked_elems_from_bytes(out.dtype_b, live_b);
+    if live_b == 0 || live_b != out.bytes_b || actual_elems != Some(expected_elems) {
+        let actual_str = actual_elems.map_or_else(|| "misaligned".to_string(), |n| n.to_string());
+        return Err(format!(
+            "written output buffer `{}` live byte size mismatch: expected {} B ({expected_elems} elems x `{}` from ref {} B `{}`), cand={live_b} B ({actual_str} elems x `{}`)",
             out.name, out.bytes_b, out.dtype_b, out.bytes_a, out.dtype_a, spec_b.dtype
         ));
     }
@@ -429,7 +438,7 @@ fn launch_active_for_vars(launch: &Launch, vars: &BTreeMap<String, u64>) -> bool
 fn active_launch_signature(m: &Manifest, launch: &Launch) -> serde_json::Value {
     match launch {
         Launch::Module(ml) => {
-            let mod_sig = m.modules.get(&ml.module).map(|md| (md.target, md.sha256.to_ascii_lowercase()));
+            let mod_sig = m.modules.get(&ml.module).map(module_signature);
             json!({
                 "kind": "module",
                 "module": ml.module,
@@ -605,10 +614,10 @@ fn plan_span_reference<A: ReplayTarget + ?Sized>(
                         "frontier input buffer `{buf}` dtype mismatch: ref=`{dt_a}`, cand=`{dt_b}` (cannot inject raw frontier bytes across dtypes)"
                     ));
                 }
-                let wa = dt_a.bytes() as usize;
-                if wa == 0 || bytes % wa != 0 {
+                if checked_elems_from_bytes(dt_a, bytes).is_none() {
                     return inconclusive(format!(
-                        "frontier input buffer `{buf}` reference live byte size {bytes} B is not aligned to dtype `{dt_a}` ({wa} B)"
+                        "frontier input buffer `{buf}` reference live byte size {bytes} B is not aligned to dtype `{dt_a}` ({} bits)",
+                        dt_a.bits()
                     ));
                 }
                 inputs.push(PlannedInput { name: buf.clone(), bytes, dtype: dt_a });
@@ -621,17 +630,15 @@ fn plan_span_reference<A: ReplayTarget + ?Sized>(
     for buf in &writes {
         match check_reference_buffer(target_a, cand_manifest, buf, "written output", vars) {
             Ok((bytes_a, dt_a, dt_b)) => {
-                let wa = dt_a.bytes() as usize;
-                let wb = dt_b.bytes() as usize;
-                if wa == 0 || wb == 0 || bytes_a % wa != 0 {
+                let Some(elems) = checked_elems_from_bytes(dt_a, bytes_a) else {
                     return inconclusive(format!(
-                        "written output buffer `{buf}` reference live byte size {bytes_a} B is not aligned to dtype `{dt_a}` ({wa} B)"
+                        "written output buffer `{buf}` reference live byte size {bytes_a} B is not aligned to dtype `{dt_a}` ({} bits)",
+                        dt_a.bits()
                     ));
-                }
-                let elems = bytes_a / wa;
-                let Some(bytes_b) = elems.checked_mul(wb) else {
+                };
+                let Some(bytes_b) = checked_bytes_for_elems_usize(dt_b, elems) else {
                     return inconclusive(format!(
-                        "written output buffer `{buf}` candidate byte size overflow ({elems} elems x {wb} B for `{dt_b}`)"
+                        "written output buffer `{buf}` cannot represent {elems} elements in candidate dtype `{dt_b}` (odd packed element count or byte size overflow)"
                     ));
                 };
                 outputs.push(PlannedOutput { name: buf.clone(), bytes_a, bytes_b, dtype_a: dt_a, dtype_b: dt_b });

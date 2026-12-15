@@ -20,8 +20,8 @@ pub mod span_replay;
 
 pub use compare::{
     bf16_to_f32, compare_f64_slices, compare_logits_bytes, compare_logits_f64, compare_tensors_bytes, compute_median,
-    compute_percentile, decode_int_to_i128, decode_to_f64, f16_to_f32, f32_to_bf16, fp8_e4m3_to_f32, fp8_e5m2_to_f32,
-    LogitsMetrics, TensorMetrics,
+    compute_percentile, decode_int_to_i128, decode_to_f64, f16_to_f32, f32_to_bf16, fp4_e2m1_to_f32, fp8_e4m3_to_f32,
+    fp8_e5m2_to_f32, fp8_e8m0_to_f32, i4_to_i8, u4_to_u8, LogitsMetrics, TensorMetrics,
 };
 pub use diff::{
     align_calls, align_program_calls, call_access, diff_manifests, frontier_inputs, frontier_outputs, op_changes,
@@ -1462,7 +1462,8 @@ mod tests {
             let mut buffers = BTreeMap::new();
             buffers.insert("x".into(), f32_bytes(&[1.0, 2.0, 3.0, 4.0]));
             buffers.insert("mid".into(), vec![0u8; 16]);
-            buffers.insert("y".into(), vec![0u8; y_len * (y_dtype.bytes() as usize)]);
+            let y_bytes = usize::try_from(y_dtype.checked_bytes_for_elems(y_len as u64).unwrap()).unwrap();
+            buffers.insert("y".into(), vec![0u8; y_bytes]);
             Self { manifest, calib: BTreeMap::new(), buffers, y_dtype, y_len, op_b_bias }
         }
 
@@ -1559,7 +1560,8 @@ mod tests {
 
         fn reset_sequence_state(&mut self, _preserve_expert_cache: bool) -> Result<(), TestError> {
             self.buffers.insert("mid".into(), vec![0u8; 16]);
-            self.buffers.insert("y".into(), vec![0u8; self.y_len * (self.y_dtype.bytes() as usize)]);
+            let y_bytes = usize::try_from(self.y_dtype.checked_bytes_for_elems(self.y_len as u64).unwrap()).unwrap();
+            self.buffers.insert("y".into(), vec![0u8; y_bytes]);
             Ok(())
         }
 
@@ -3723,5 +3725,734 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fp4_e2m1_exact_lut_and_nibble_packing_decode_and_compare() {
+        // Exact IEEE/OCP MXFP4 E2M1 table across all 16 nibble values (0x0..=0xF).
+        let expected: [f32; 16] =
+            [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0];
+        for (nib, &exp) in expected.iter().enumerate() {
+            let got = fp4_e2m1_to_f32(nib as u8);
+            assert_eq!(
+                got.to_bits(),
+                exp.to_bits(),
+                "nibble 0x{nib:x}: expected {exp} ({:#x}), got {got} ({:#x})",
+                exp.to_bits(),
+                got.to_bits()
+            );
+            // Upper bits must be masked off cleanly.
+            assert_eq!(fp4_e2m1_to_f32((nib as u8) | 0xf0).to_bits(), exp.to_bits());
+        }
+        assert!(fp4_e2m1_to_f32(0x0).is_sign_positive());
+        assert!(fp4_e2m1_to_f32(0x8).is_sign_negative());
+
+        // Packed bytes: low nibble = element 2i, high nibble = element 2i+1.
+        let packed: Vec<u8> = (0u8..8).map(|i| (2 * i) | ((2 * i + 1) << 4)).collect();
+        let decoded = decode_to_f64(DType::Fp4E2m1, &packed);
+        assert_eq!(decoded.len(), 16);
+        for (i, (&got, &exp)) in decoded.iter().zip(&expected).enumerate() {
+            assert_eq!(got.to_bits(), (exp as f64).to_bits(), "elem {i} bit mismatch");
+        }
+        // Fp4E2m1 is floating-point, never integer.
+        assert_eq!(decode_int_to_i128(DType::Fp4E2m1, &packed), None);
+
+        // Signed-zero (+0.0 = 0x0 vs -0.0 = 0x8) in low nibble counts as signed_zero=1, max_abs_diff=0.
+        let pos_zero_byte = [0x20u8]; // [+0.0, +1.0]
+        let neg_zero_byte = [0x28u8]; // [-0.0, +1.0]
+        let sz = compare_tensors_bytes(DType::Fp4E2m1, &pos_zero_byte, &neg_zero_byte);
+        assert_eq!(sz.n_elems, 2);
+        assert_eq!(sz.n_diff, 1);
+        assert_eq!(sz.signed_zero, 1);
+        assert_eq!(sz.max_abs_diff, 0.0);
+        assert_eq!(sz.rel_l2_error, 0.0);
+        assert!((sz.cosine_similarity - 1.0).abs() < 1e-12);
+
+        // Float grading in evaluate_span_output: Fp4E2m1 passes on exact / signed-zero / small float diff,
+        // and fails on large float diff or cross-dtype odd element length mismatch.
+        let sz_cmp = evaluate_span_output(
+            "w".into(),
+            DType::Fp4E2m1,
+            DType::Fp4E2m1,
+            &pos_zero_byte,
+            &neg_zero_byte,
+            None,
+            1e-2,
+            0.999,
+            4.0,
+        );
+        assert!(sz_cmp.pass, "signed-zero fp4e2m1 should pass float tolerance: {sz_cmp:?}");
+
+        // [6.0, 4.0, 3.0, 2.0] (nibbles 7, 6, 5, 4) vs [6.0, 4.0, 3.0, 1.5] (nibbles 7, 6, 5, 3).
+        let fp4_a = [0x67u8, 0x45u8];
+        let fp4_b = [0x67u8, 0x35u8];
+        let fp4_diff = compare_tensors_bytes(DType::Fp4E2m1, &fp4_a, &fp4_b);
+        assert_eq!(fp4_diff.n_elems, 4);
+        assert_eq!(fp4_diff.n_diff, 1);
+        assert_eq!(fp4_diff.signed_zero, 0);
+        assert!((fp4_diff.max_abs_diff - 0.5).abs() < 1e-12);
+        let fp4_loose =
+            evaluate_span_output("w".into(), DType::Fp4E2m1, DType::Fp4E2m1, &fp4_a, &fp4_b, None, 0.1, 0.99, 4.0);
+        assert!(fp4_loose.pass, "fp4e2m1 within float rel_l2/cos must pass: {fp4_loose:?}");
+        let fp4_tight =
+            evaluate_span_output("w".into(), DType::Fp4E2m1, DType::Fp4E2m1, &fp4_a, &fp4_b, None, 0.01, 0.9999, 4.0);
+        assert!(!fp4_tight.pass, "fp4e2m1 outside tight float tol must fail: {fp4_tight:?}");
+
+        // Cross-dtype float comparison: Fp4E2m1 [4 elems = 2 B] vs F32 [4 elems = 16 B].
+        let f32_ref = f32_bytes(&[6.0, 4.0, 3.0, 2.0]);
+        let cross_ok =
+            evaluate_span_output("w".into(), DType::Fp4E2m1, DType::F32, &fp4_a, &f32_ref, None, 1e-6, 0.9999, 4.0);
+        assert!(cross_ok.pass, "exact fp4e2m1 -> f32 must pass: {cross_ok:?}");
+        // Odd F32 element count (3 elems = 12 B) vs Fp4E2m1 (4 elems = 2 B) must fail length check.
+        let f32_odd = f32_bytes(&[6.0, 4.0, 3.0]);
+        let cross_odd =
+            evaluate_span_output("w".into(), DType::Fp4E2m1, DType::F32, &fp4_a, &f32_odd, None, 1.0, 0.0, 4.0);
+        assert!(!cross_odd.pass, "mismatched element count (4 vs 3) must fail");
+    }
+
+    #[test]
+    fn i4_and_u4_exact_decoding_and_exact_integer_span_grading() {
+        // Verify all 16 nibble values for I4 (-8..=7) and U4 (0..=15).
+        let packed: Vec<u8> = (0u8..8).map(|i| (2 * i) | ((2 * i + 1) << 4)).collect();
+        let expected_i4: Vec<i128> = vec![0, 1, 2, 3, 4, 5, 6, 7, -8, -7, -6, -5, -4, -3, -2, -1];
+        let expected_u4: Vec<i128> = (0..16).collect();
+
+        for nib in 0u8..16 {
+            assert_eq!(i4_to_i8(nib) as i128, expected_i4[nib as usize]);
+            assert_eq!(u4_to_u8(nib) as i128, expected_u4[nib as usize]);
+        }
+
+        assert_eq!(decode_int_to_i128(DType::I4, &packed), Some(expected_i4.clone()));
+        assert_eq!(decode_int_to_i128(DType::U4, &packed), Some(expected_u4.clone()));
+        assert_eq!(decode_to_f64(DType::I4, &packed), expected_i4.iter().map(|&v| v as f64).collect::<Vec<f64>>());
+        assert_eq!(decode_to_f64(DType::U4, &packed), expected_u4.iter().map(|&v| v as f64).collect::<Vec<f64>>());
+
+        // Exact integer grading for I4: identical bytes pass; single nibble off-by-1 fails despite high cosine.
+        let i4_ref = [0x76u8, 0x87u8]; // [6, 7, 7, -8]
+        let i4_off1 = [0x76u8, 0x86u8]; // [6, 7, 6, -8] (elem 2 off by 1)
+        let i4_ok = evaluate_span_output("q".into(), DType::I4, DType::I4, &i4_ref, &i4_ref, None, 0.5, 0.5, 4.0);
+        assert!(i4_ok.pass, "identical I4 must pass: {i4_ok:?}");
+        assert_eq!(i4_ok.metrics.n_elems, 4);
+        assert_eq!(i4_ok.metrics.n_diff, 0);
+
+        let i4_fail = evaluate_span_output("q".into(), DType::I4, DType::I4, &i4_ref, &i4_off1, None, 0.5, 0.5, 4.0);
+        assert!(!i4_fail.pass, "1-nibble diff in I4 must FAIL exact integer grading even with loose tol");
+        assert_eq!(i4_fail.metrics.n_diff, 1);
+
+        // Exact integer grading for U4.
+        let u4_ref = [0xf0u8, 0xbau8]; // [0, 15, 10, 11]
+        let u4_off1 = [0xe0u8, 0xbau8]; // [0, 14, 10, 11]
+        assert!(evaluate_span_output("u".into(), DType::U4, DType::U4, &u4_ref, &u4_ref, None, 0.0, 1.0, 0.0).pass);
+        let u4_fail = evaluate_span_output("u".into(), DType::U4, DType::U4, &u4_ref, &u4_off1, None, 0.5, 0.5, 4.0);
+        assert!(!u4_fail.pass, "1-nibble diff in U4 must FAIL exact integer grading");
+        assert_eq!(u4_fail.metrics.n_diff, 1);
+
+        // Cross-dtype integer comparison: I4 vs I8 with matching values passes; I4 vs U4 with same raw bits
+        // representing -1 vs 15 MUST fail; I4 vs Fp4E2m1 (int vs float) MUST fail closed.
+        let i8_matching: Vec<u8> = [6i8, 7, 7, -8].iter().map(|&v| v as u8).collect();
+        let i4_to_i8 =
+            evaluate_span_output("q".into(), DType::I4, DType::I8, &i4_ref, &i8_matching, None, 0.0, 1.0, 0.0);
+        assert!(i4_to_i8.pass, "exact I4->I8 integer equality must pass: {i4_to_i8:?}");
+        assert_eq!(i4_to_i8.metrics.n_diff, 0);
+
+        let neg_one_bits = [0x0fu8]; // I4: [-1, 0], U4: [15, 0]
+        let i4_vs_u4 =
+            evaluate_span_output("q".into(), DType::I4, DType::U4, &neg_one_bits, &neg_one_bits, None, 1.0, 0.0, 0.0);
+        assert!(!i4_vs_u4.pass, "I4(-1) vs U4(15) must fail exact integer equality");
+        assert_eq!(i4_vs_u4.metrics.n_diff, 1);
+
+        let i4_vs_fp4 =
+            evaluate_span_output("q".into(), DType::I4, DType::Fp4E2m1, &[0x21], &[0x42], None, 1.0, 0.0, 0.0);
+        assert!(!i4_vs_fp4.pass, "int (I4) vs float (Fp4E2m1) must fail closed");
+    }
+
+    #[test]
+    fn sub_byte_dump_recording_invariants_and_span_replay_fail_closed_on_odd_counts_and_mismatches() {
+        let root = temp_dir("sub-byte-e2e");
+
+        // 1. Dump validation: valid even FP4 dump roundtrips and compares; odd shape fails closed.
+        let dir_a = root.join("ref");
+        let dir_b = root.join("cand");
+        let fp4_raw = [0x21u8, 0x64u8]; // [0.5, 1.0, 2.0, 4.0]
+        assert!(
+            write_tensor_dump(&dir_a, "odd_fp4", DType::Fp4E2m1, vec![3], &fp4_raw, None, false).is_err(),
+            "odd shape for fp4e2m1 must fail closed"
+        );
+        assert!(
+            write_tensor_dump(&dir_a, "odd_i4", DType::I4, vec![2, 3], &[0u8; 3], None, false).is_err(),
+            "odd innermost dim for i4 must fail closed"
+        );
+        assert!(
+            write_tensor_dump(&dir_a, "bad_len_u4", DType::U4, vec![4], &[0u8; 3], None, false).is_err(),
+            "byte length mismatch for u4 shape [4] must fail closed"
+        );
+
+        let ea = write_tensor_dump(&dir_a, "act", DType::Fp4E2m1, vec![4], &fp4_raw, None, false).unwrap();
+        let eb = write_tensor_dump(&dir_b, "act", DType::Fp4E2m1, vec![4], &fp4_raw, None, false).unwrap();
+        write_dump_index(
+            &dir_a,
+            &DumpIndex { model: "m".into(), prompt_tokens: vec![1], generated_tokens: vec![], tensors: vec![ea] },
+        )
+        .unwrap();
+        write_dump_index(
+            &dir_b,
+            &DumpIndex { model: "m".into(), prompt_tokens: vec![1], generated_tokens: vec![], tensors: vec![eb] },
+        )
+        .unwrap();
+        let drep = compare_dump_dirs(&dir_a, &dir_b).unwrap();
+        assert!(!drep.length_mismatch);
+        assert!(drep.passes_thresholds(0.9999, 1e-4));
+        assert_eq!(load_named_tensor_f64(&dir_a, "act", None).unwrap(), Some(vec![0.5, 1.0, 2.0, 4.0]));
+
+        // 2. LogitsRecording rejects odd vocab_size for packed sub-byte dtype, accepts even vocab_size.
+        let mut odd_steps = BTreeMap::new();
+        odd_steps.insert("step_0_logits".to_string(), vec![0x21, 0x64]);
+        assert!(
+            LogitsRecording::new("m", None, vec![1], vec![0], 3, DType::Fp4E2m1, odd_steps.clone()).is_err(),
+            "odd vocab_size for fp4e2m1 recording must fail closed"
+        );
+        let rec = LogitsRecording::new("m", None, vec![1], vec![0], 4, DType::Fp4E2m1, odd_steps).unwrap();
+        assert_eq!(rec.decode_step("step_0_logits"), Some(vec![0.5, 1.0, 2.0, 4.0]));
+
+        // 3. Invariants comparator works on Fp4E2m1 and fails on byte length mismatch.
+        let inv_ok = check_prefill_chunk_invariance(DType::Fp4E2m1, &fp4_raw, &fp4_raw, 0.9999, 1e-4);
+        assert_eq!(inv_ok.status, InvariantStatus::Pass, "{inv_ok:?}");
+        let inv_bad_len = check_prefill_chunk_invariance(DType::Fp4E2m1, &fp4_raw, &fp4_raw[..1], 0.9999, 1e-4);
+        assert_eq!(inv_bad_len.status, InvariantStatus::Fail);
+
+        // 4. Span replay with sub-byte outputs (Fp4E2m1 / I4 / U4) and odd-element failure.
+        let make_subbyte_manifest = |b_entry: &str, y_dtype: &str, y_len: u64| {
+            let s = format!(
+                r#"{{
+              "schema_version": "edge-1",
+              "model": "subbyte-{b_entry}",
+              "arenas": {{ "vram": {{ "tier": "vram_static" }} }},
+              "buffers": {{
+                "x":   {{ "arena": "vram", "dtype": "f32", "shape": [4], "kind": "input" }},
+                "mid": {{ "arena": "vram", "dtype": "f32", "shape": [4], "kind": "workspace" }},
+                "y":   {{ "arena": "vram", "dtype": "{y_dtype}", "shape": [{y_len}], "kind": "output" }}
+              }},
+              "modules": {{
+                "m": {{
+                  "target": "cubin",
+                  "source": "a.cubin",
+                  "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+                }}
+              }},
+              "ops": {{
+                "op_a": {{
+                  "params": ["in buffer<f32>@vram", "out buffer<f32>@vram"],
+                  "impl": {{ "launches": [{{ "module": "m", "entry": "a_k", "grid": [1,1,1], "block": [32,1,1] }}] }}
+                }},
+                "op_b": {{
+                  "params": ["in buffer<f32>@vram", "out buffer<{y_dtype}>@vram"],
+                  "impl": {{ "launches": [{{ "module": "m", "entry": "{b_entry}", "grid": [1,1,1], "block": [32,1,1] }}] }}
+                }}
+              }},
+              "programs": {{
+                "decode": {{
+                  "step": {{ "max_seqs": 1, "tokens_per_seq": 1 }},
+                  "graph": true,
+                  "calls": [
+                    {{ "op": "op_a", "args": [{{ "buf": "x" }}, {{ "buf": "mid" }}] }},
+                    {{ "op": "op_b", "args": [{{ "buf": "mid" }}, {{ "buf": "y" }}] }}
+                  ]
+                }}
+              }}
+            }}"#
+            );
+            Manifest::from_json_str(&s).unwrap()
+        };
+
+        struct SubByteMockTarget {
+            manifest: Manifest,
+            calib: BTreeMap<String, ConstValue>,
+            buffers: BTreeMap<String, Vec<u8>>,
+            y_out: Vec<u8>,
+        }
+        impl SubByteMockTarget {
+            fn new(manifest: Manifest, y_out: Vec<u8>) -> Self {
+                let mut buffers = BTreeMap::new();
+                buffers.insert("x".into(), f32_bytes(&[1.0, 2.0, 3.0, 4.0]));
+                buffers.insert("mid".into(), vec![0u8; 16]);
+                buffers.insert("y".into(), vec![0u8; y_out.len()]);
+                Self { manifest, calib: BTreeMap::new(), buffers, y_out }
+            }
+            fn eval_call(&mut self, call: &Call) {
+                match call.op.as_str() {
+                    "op_a" => {
+                        let x = self.buffers["x"].clone();
+                        self.buffers.insert("mid".into(), x);
+                    }
+                    "op_b" => {
+                        self.buffers.insert("y".into(), self.y_out.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        impl BufferAccess for SubByteMockTarget {
+            fn copy_d2h(&self, buf_name: &str, dst: &mut [u8]) -> Result<(), TestError> {
+                let src = &self.buffers[buf_name];
+                dst.copy_from_slice(&src[..dst.len()]);
+                Ok(())
+            }
+            fn copy_h2d(&mut self, buf_name: &str, src: &[u8]) -> Result<(), TestError> {
+                let dst = self.buffers.get_mut(buf_name).unwrap();
+                dst[..src.len()].copy_from_slice(src);
+                Ok(())
+            }
+        }
+        impl ReplayTarget for SubByteMockTarget {
+            fn manifest(&self) -> &Manifest {
+                &self.manifest
+            }
+            fn resolved_calib(&self) -> &BTreeMap<String, ConstValue> {
+                &self.calib
+            }
+            fn buffer_size(&self, name: &str) -> Result<usize, TestError> {
+                Ok(self.buffers[name].len())
+            }
+            fn set_force_eager(&mut self, _force: bool) {}
+            fn run_program(&mut self, name: &str, _vars: &BTreeMap<String, u64>) -> Result<(), TestError> {
+                for c in self.manifest.programs[name].calls.clone() {
+                    self.eval_call(&c);
+                }
+                Ok(())
+            }
+            fn run_program_with_hook(
+                &mut self,
+                name: &str,
+                _vars: &BTreeMap<String, u64>,
+                hook: &mut dyn FnMut(usize, &Call, &mut dyn BufferAccess) -> Result<(), TestError>,
+            ) -> Result<(), TestError> {
+                for (i, c) in self.manifest.programs[name].calls.clone().iter().enumerate() {
+                    self.eval_call(c);
+                    hook(i, c, self)?;
+                }
+                Ok(())
+            }
+            fn reset_sequence_state(&mut self, _preserve_expert_cache: bool) -> Result<(), TestError> {
+                self.buffers.insert("mid".into(), vec![0u8; 16]);
+                self.buffers.insert("y".into(), vec![0u8; self.y_out.len()]);
+                Ok(())
+            }
+            fn state_info(&self, _state_name: &str) -> Option<(u64, u64)> {
+                None
+            }
+            fn set_state_active_bytes(&mut self, state_name: &str, _target_bytes: u64) -> Result<u64, TestError> {
+                Err(TestError::Invalid(format!("unknown state `{state_name}`")))
+            }
+            fn graph_stats(&self) -> (u64, u64, u64) {
+                (0, 0, 0)
+            }
+        }
+
+        let cfg = SpanReplayConfig { program: "decode".into(), vars: BTreeMap::new(), ..SpanReplayConfig::default() };
+
+        // I4 exact replay: passes on identical bytes, FAILS on 1-nibble change.
+        let i4_ref_m = make_subbyte_manifest("b_v1", "i4", 4);
+        let i4_cand_m = make_subbyte_manifest("b_v2", "i4", 4);
+        verify(&i4_ref_m, None).expect("i4 manifest verifies");
+        verify(&i4_cand_m, None).expect("i4 cand verifies");
+        let mut ta = SubByteMockTarget::new(i4_ref_m.clone(), vec![0x76, 0x87]);
+        let mut tb_ok = SubByteMockTarget::new(i4_cand_m.clone(), vec![0x76, 0x87]);
+        assert_eq!(run_span_replay(&mut ta, &mut tb_ok, &cfg).unwrap().verdict, SpanReplayVerdict::Pass);
+        let mut ta2 = SubByteMockTarget::new(i4_ref_m, vec![0x76, 0x87]);
+        let mut tb_bad = SubByteMockTarget::new(i4_cand_m, vec![0x76, 0x86]);
+        assert_eq!(run_span_replay(&mut ta2, &mut tb_bad, &cfg).unwrap().verdict, SpanReplayVerdict::Fail);
+
+        // Odd F32 output (3 elems = 12 B) vs Fp4E2m1 candidate MUST fail closed as Inconclusive!
+        let f32_odd_m = make_subbyte_manifest("b_v1", "f32", 3);
+        let fp4_cand_m = make_subbyte_manifest("b_v2", "fp4e2m1", 4);
+        let mut ta_odd = SubByteMockTarget::new(f32_odd_m, f32_bytes(&[1.0, 2.0, 3.0]));
+        let mut tb_fp4 = SubByteMockTarget::new(fp4_cand_m, vec![0x21, 0x64]);
+        let rep_odd = run_span_replay(&mut ta_odd, &mut tb_fp4, &cfg).unwrap();
+        assert_eq!(rep_odd.verdict, SpanReplayVerdict::Inconclusive, "{rep_odd:?}");
+        assert!(rep_odd.spans[0].reason.contains("odd packed element count"), "reason: {}", rep_odd.spans[0].reason);
+
+        // Unverified odd sub-byte shape [3] in manifest MUST fail closed in both span_replay and invariants!
+        let fp4_odd_m = make_subbyte_manifest("b_v1", "fp4e2m1", 3);
+        let fp4_odd_cand_m = make_subbyte_manifest("b_v2", "fp4e2m1", 3);
+        let mut ta_odd_fp4 = SubByteMockTarget::new(fp4_odd_m.clone(), vec![0x21, 0x64]);
+        let mut tb_odd_fp4 = SubByteMockTarget::new(fp4_odd_cand_m, vec![0x21, 0x64]);
+        let rep_odd_fp4 = run_span_replay(&mut ta_odd_fp4, &mut tb_odd_fp4, &cfg).unwrap();
+        assert_eq!(rep_odd_fp4.verdict, SpanReplayVerdict::Inconclusive, "{rep_odd_fp4:?}");
+
+        let mut inv_t = SubByteMockTarget::new(fp4_odd_m, vec![0x21, 0x64]);
+        assert!(
+            check_eager_vs_graph_invariance(
+                &mut inv_t,
+                "decode",
+                &BTreeMap::new(),
+                "y",
+                DType::Fp4E2m1,
+                0.999,
+                1e-4,
+                &mut |_| Ok(())
+            )
+            .is_err(),
+            "odd fp4e2m1 output shape must fail closed in invariants"
+        );
+        // Mismatched dtype between manifest (`i4`) and invariant (`fp4e2m1`) must fail closed.
+        let i4_m = make_subbyte_manifest("b_v1", "i4", 4);
+        let mut inv_mismatch = SubByteMockTarget::new(i4_m, vec![0x21, 0x64]);
+        assert!(
+            check_eager_vs_graph_invariance(
+                &mut inv_mismatch,
+                "decode",
+                &BTreeMap::new(),
+                "y",
+                DType::Fp4E2m1,
+                0.999,
+                1e-4,
+                &mut |_| Ok(())
+            )
+            .is_err(),
+            "dtype mismatch between manifest and invariant must fail closed"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn diff_manifests_tracks_peer_copy_transient_vmm_arch_sources_and_arena_device_uma_fold() {
+        let base_json = r#"{
+          "schema_version": "edge-1",
+          "model": "multi-gpu-diff-ref",
+          "arenas": {
+            "vram0": { "tier": "vram_static", "device": 0 },
+            "vram1": { "tier": "vram_static", "device": 1 },
+            "vmm0":  { "tier": "vram_vmm", "chunk_mib": 2, "min_mib": 0, "device": 0 },
+            "host0": { "tier": "host_pinned", "uma_fold": false }
+          },
+          "states": {
+            "vision_ws": { "arena": "vmm0", "kind": "byte_pool", "min_bytes": 0, "max_bytes": 2097152 }
+          },
+          "buffers": {
+            "x0":   { "arena": "vram0", "dtype": "f32", "shape": [4], "kind": "input" },
+            "h0":   { "arena": "host0", "dtype": "f32", "shape": [4], "kind": "input" },
+            "mid0": { "arena": "vram0", "dtype": "f32", "shape": [4], "kind": "workspace" },
+            "mid1": { "arena": "vram1", "dtype": "f32", "shape": [4], "kind": "workspace" },
+            "y1":   { "arena": "vram1", "dtype": "f32", "shape": [4], "kind": "output" }
+          },
+          "modules": {
+            "m0": {
+              "target": "cubin",
+              "source": "a.cubin",
+              "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+              "arch_sources": {
+                "sm_120": {
+                  "source": "a_sm120.cubin",
+                  "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                }
+              }
+            }
+          },
+          "ops": {
+            "op0": {
+              "params": ["in buffer<f32>@vram0", "in buffer<f32>@host0", "inout state@vmm0", "out buffer<f32>@vram0"],
+              "impl": { "launches": [{ "module": "m0", "entry": "k0", "grid": [1,1,1], "block": [32,1,1] }] }
+            },
+            "p2p_send": {
+              "params": ["inout buffer<f32>@vram0", "inout buffer<f32>@vram1", "u64"],
+              "impl": {
+                "launches": [{
+                  "entry": "extern:peer_copy",
+                  "args": [{ "param": 0 }, { "param": 1 }, { "param": 2 }]
+                }]
+              }
+            },
+            "op1": {
+              "params": ["in buffer<f32>@vram1", "out buffer<f32>@vram1"],
+              "impl": { "launches": [{ "module": "m0", "entry": "k1", "grid": [1,1,1], "block": [32,1,1] }] }
+            }
+          },
+          "programs": {
+            "decode": {
+              "step": { "max_seqs": 1, "tokens_per_seq": 1 },
+              "graph": false,
+              "transient_vmm_states": ["vision_ws"],
+              "calls": [
+                { "op": "op0", "args": [{ "buf": "x0" }, { "buf": "h0" }, { "state": "vision_ws" }, { "buf": "mid0" }] },
+                { "op": "p2p_send", "args": [{ "buf": "mid0" }, { "buf": "mid1" }, { "u64": 16 }] },
+                { "op": "op1", "args": [{ "buf": "mid1" }, { "buf": "y1" }] }
+              ]
+            }
+          }
+        }"#;
+
+        let ref_m = Manifest::from_json_str(base_json).unwrap();
+        verify(&ref_m, None).expect("multi-gpu manifest must verify");
+
+        // 1. `extern:peer_copy` read (arg 0 = mid0) & write (arg 1 = mid1) tracking in span analysis:
+        //    Even though `p2p_send` declared `inout` params, pure `extern:peer_copy` marks ONLY arg 0 as read
+        //    and ONLY arg 1 as write!
+        let p2p_acc = call_access(&ref_m, "decode", 1..2);
+        assert_eq!(p2p_acc.reads, ["mid0".to_string()].into_iter().collect());
+        assert_eq!(p2p_acc.writes, ["mid1".to_string()].into_iter().collect());
+        assert_eq!(frontier_inputs(&ref_m, "decode", 1..2), ["mid0".to_string()].into_iter().collect());
+        assert_eq!(frontier_outputs(&ref_m, "decode", 0..1), ["mid0".to_string()].into_iter().collect());
+        assert_eq!(frontier_outputs(&ref_m, "decode", 1..2), ["mid1".to_string()].into_iter().collect());
+
+        // Also verify direct `Call { op: "extern:peer_copy", args: [src, dst, bytes] }` without an op entry,
+        // plus State -> Buf observable consumer behavior (`peer_copy(vision_ws, y1, 16)` observes `vision_ws`).
+        let mut direct_m = ref_m.clone();
+        direct_m.programs.get_mut("decode").unwrap().calls[1].op = "extern:peer_copy".to_string();
+        let direct_acc = call_access(&direct_m, "decode", 1..2);
+        assert_eq!(direct_acc.reads, ["mid0".to_string()].into_iter().collect());
+        assert_eq!(direct_acc.writes, ["mid1".to_string()].into_iter().collect());
+        assert_eq!(frontier_inputs(&direct_m, "decode", 1..2), ["mid0".to_string()].into_iter().collect());
+        assert_eq!(frontier_outputs(&direct_m, "decode", 0..1), ["mid0".to_string()].into_iter().collect());
+        assert_eq!(frontier_outputs(&direct_m, "decode", 1..2), ["mid1".to_string()].into_iter().collect());
+
+        let mut state_p2p_m = direct_m.clone();
+        state_p2p_m.programs.get_mut("decode").unwrap().calls[1].args = vec![
+            kern_edge_manifest::CallArg::State { state: "vision_ws".into(), offset: 0 },
+            kern_edge_manifest::CallArg::Buf { buf: "y1".into(), offset: 0 },
+            kern_edge_manifest::CallArg::U64 { u64: 16 },
+        ];
+        let sp_acc = call_access(&state_p2p_m, "decode", 1..2);
+        assert_eq!(sp_acc.state_reads, ["vision_ws".to_string()].into_iter().collect());
+        assert_eq!(sp_acc.writes, ["y1".to_string()].into_iter().collect());
+        assert!(
+            unverified_state_writes(&state_p2p_m, "decode", 0..2).is_empty(),
+            "peer_copy(state -> buf) must observe prior state write"
+        );
+
+        // 2. `ProgramSpec::transient_vmm_states` diff appears in `metadata_diffs`.
+        let mut cand_tvmm = ref_m.clone();
+        cand_tvmm.programs.get_mut("decode").unwrap().transient_vmm_states.clear();
+        let d_tvmm = diff_manifests(&ref_m, &cand_tvmm);
+        let dec_tvmm = d_tvmm.programs.iter().find(|p| p.program == "decode").unwrap();
+        assert!(
+            dec_tvmm.metadata_diffs.iter().any(|d| d.name == "transient_vmm_states" && d.kind == "changed"),
+            "expected transient_vmm_states metadata diff: {:?}",
+            dec_tvmm.metadata_diffs
+        );
+
+        // 3. `ModuleSpec::arch_sources` diff caught in `same_op_impl` / `op_changes` & produces spans.
+        let mut cand_arch = ref_m.clone();
+        cand_arch.modules.get_mut("m0").unwrap().arch_sources.get_mut("sm_120").unwrap().sha256 =
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string();
+        let d_arch = diff_manifests(&ref_m, &cand_arch);
+        let changed_arch = op_changes(&ref_m, &cand_arch);
+        assert_eq!(changed_arch.get("op0"), Some(&"impl"));
+        assert_eq!(changed_arch.get("op1"), Some(&"impl"));
+        assert!(!changed_arch.contains_key("p2p_send"));
+        assert!(
+            d_arch.op_diffs.iter().any(|d| d.name == "op0" && d.kind == "impl" && d.detail == "arch_sources"),
+            "expected arch_sources op_diff: {:?}",
+            d_arch.op_diffs
+        );
+        let dec_arch = d_arch.programs.iter().find(|p| p.program == "decode").unwrap();
+        assert_eq!(dec_arch.spans.len(), 2, "op0 (0..1) and op1 (2..3) must each produce a span: {:?}", dec_arch.spans);
+        assert_eq!(dec_arch.spans[0].a_range(), 0..1);
+        assert_eq!(dec_arch.spans[1].a_range(), 2..3);
+
+        // Hex-case-only change in `arch_sources.sha256` produces 0 diffs.
+        let mut cand_case = ref_m.clone();
+        cand_case.modules.get_mut("m0").unwrap().arch_sources.get_mut("sm_120").unwrap().sha256 =
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string();
+        assert!(op_changes(&ref_m, &cand_case).is_empty());
+
+        // Adding a new arch override also triggers op_changes.
+        let mut cand_arch_add = ref_m.clone();
+        cand_arch_add.modules.get_mut("m0").unwrap().arch_sources.insert(
+            "sm_89".into(),
+            kern_edge_manifest::ArchModuleSource {
+                source: "a_sm89.cubin".into(),
+                sha256: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc".into(),
+            },
+        );
+        assert_eq!(op_changes(&ref_m, &cand_arch_add).get("op0"), Some(&"impl"));
+
+        // 4. `Arena::{device, uma_fold}` diffs appear in `global_diffs` with clear details,
+        //    and prevent vacuous `Pass` in `capture_span_reference`.
+        let mut cand_dev = ref_m.clone();
+        if let kern_edge_manifest::Arena::VramStatic { ref mut device, .. } = cand_dev.arenas.get_mut("vram1").unwrap()
+        {
+            *device = 2;
+        }
+        let d_dev = diff_manifests(&ref_m, &cand_dev);
+        let dev_entry = d_dev.global_diffs.iter().find(|d| d.name == "arenas.vram1").expect("arenas.vram1 global_diff");
+        assert_eq!(dev_entry.kind, "changed");
+        assert!(dev_entry.detail.contains("device: 1 -> 2"), "unexpected detail: {}", dev_entry.detail);
+
+        let mut cand_uma = ref_m.clone();
+        if let kern_edge_manifest::Arena::HostPinned { ref mut uma_fold, .. } =
+            cand_uma.arenas.get_mut("host0").unwrap()
+        {
+            *uma_fold = true;
+        }
+        let d_uma = diff_manifests(&ref_m, &cand_uma);
+        let uma_entry = d_uma.global_diffs.iter().find(|d| d.name == "arenas.host0").expect("arenas.host0 global_diff");
+        assert_eq!(uma_entry.kind, "changed");
+        assert!(uma_entry.detail.contains("uma_fold: false -> true"), "unexpected detail: {}", uma_entry.detail);
+
+        // Neither `transient_vmm_states` nor `Arena.{device, uma_fold}` may return vacuous `Pass`.
+        let cfg = SpanReplayConfig { program: "decode".into(), vars: BTreeMap::new(), ..SpanReplayConfig::default() };
+        for (label, cand) in
+            [("transient_vmm_states", cand_tvmm), ("arena.device", cand_dev), ("arena.uma_fold", cand_uma)]
+        {
+            let mut ta = MockTarget::new(ref_m.clone(), 0.0);
+            let cap = capture_span_reference(&mut ta, &cand, &cfg).unwrap();
+            let rep = cap.finish_without_candidate().expect("metadata/global-only diff needs no candidate replay");
+            assert_eq!(rep.verdict, SpanReplayVerdict::Inconclusive, "{label} must be Inconclusive: {rep:?}");
+            assert_eq!(rep.exit_code(), 2);
+        }
+
+        // 5. `extern:peer_copy` DMA worker tracks arg 0 read and arg 1 write accurately,
+        //    and `arch_sources` changes on an active `when`-guarded branch are NOT treated as unexercised.
+        let p2p_worker_json = r#"{
+          "schema_version": "edge-1",
+          "model": "p2p-worker-ref",
+          "arenas": {
+            "vram0":   { "tier": "vram_static", "device": 0 },
+            "vram1":   { "tier": "vram_static", "device": 1 },
+            "mailbox": { "tier": "host_mapped", "numa": "gpu_local", "coherent": true }
+          },
+          "vars": {
+            "mode": { "max": 2, "graph_mode": "bucket", "buckets": [1, 2] }
+          },
+          "buffers": {
+            "x0":    { "arena": "vram0", "dtype": "f32", "shape": [4], "kind": "input" },
+            "mid0":  { "arena": "vram0", "dtype": "f32", "shape": [4], "kind": "workspace" },
+            "mid1":  { "arena": "vram1", "dtype": "f32", "shape": [4], "kind": "workspace" },
+            "y1":    { "arena": "vram1", "dtype": "f32", "shape": [4], "kind": "output" },
+            "mb.go": { "arena": "mailbox", "dtype": "u64", "shape": [1], "align": 64, "reset_before_exec": 0, "kind": "workspace" },
+            "mb.ok": { "arena": "mailbox", "dtype": "u64", "shape": [1], "align": 64, "reset_before_exec": 0, "kind": "workspace" }
+          },
+          "modules": {
+            "m0": {
+              "target": "cubin",
+              "source": "a.cubin",
+              "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+            },
+            "m1": {
+              "target": "cubin",
+              "source": "b.cubin",
+              "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+              "arch_sources": {
+                "sm_120": {
+                  "source": "b_sm120.cubin",
+                  "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                }
+              }
+            }
+          },
+          "ops": {
+            "kick": {
+              "params": ["in buffer<f32>@vram0", "out buffer<f32>@vram0", "out buffer<u64>@mailbox", "out buffer<u64>@mailbox"],
+              "impl": {
+                "launches": [{ "module": "m0", "entry": "kick_k", "grid": [1,1,1], "block": [32,1,1] }]
+              }
+            },
+            "wait_ok": {
+              "params": ["in buffer<u64>@mailbox"],
+              "impl": { "launches": [{ "entry": "memop:wait_u64_ge", "args": [{ "param": 0 }, { "u64": 1 }] }] }
+            },
+            "post": {
+              "params": ["in buffer<f32>@vram1", "out buffer<f32>@vram1"],
+              "impl": {
+                "launches": [
+                  {
+                    "module": "m0",
+                    "entry": "post_fast",
+                    "grid": [1,1,1],
+                    "block": [32,1,1],
+                    "when": { "var": "mode", "min": 1, "max": 1 }
+                  },
+                  {
+                    "module": "m1",
+                    "entry": "post_alt",
+                    "grid": [1,1,1],
+                    "block": [32,1,1],
+                    "when": { "var": "mode", "min": 2, "max": 2 }
+                  }
+                ]
+              }
+            }
+          },
+          "workers": {
+            "p2p_w": {
+              "device": "dma",
+              "watch": { "buf": "mb.go", "mode": "monotonic_u64", "clear_on_ack": false },
+              "reads": ["mid0"],
+              "writes": ["mid1"],
+              "op": "extern:peer_copy",
+              "args": [{ "buf": "mid0" }, { "buf": "mid1" }, { "u64": 16 }],
+              "signal": { "buf": "mb.ok", "mode": "store_release_u64", "value": 1 }
+            }
+          },
+          "programs": {
+            "decode": {
+              "step": { "max_seqs": 1, "tokens_per_seq": 1 },
+              "graph": false,
+              "active_workers": ["p2p_w"],
+              "calls": [
+                {
+                  "op": "kick",
+                  "triggers_worker": "p2p_w",
+                  "bypass_signals": ["mb.ok"],
+                  "args": [{ "buf": "x0" }, { "buf": "mid0" }, { "buf": "mb.go" }, { "buf": "mb.ok" }]
+                },
+                { "op": "wait_ok", "args": [{ "buf": "mb.ok" }] },
+                { "op": "post", "args": [{ "buf": "mid1" }, { "buf": "y1" }] }
+              ]
+            }
+          }
+        }"#;
+        let pw_m = Manifest::from_json_str(p2p_worker_json).unwrap();
+        verify(&pw_m, None).expect("p2p worker manifest must verify");
+        // Even if `worker.reads`/`worker.writes` are stripped in an unverified manifest, `extern:peer_copy`
+        // worker args still record arg 0 (`mid0`) as read and arg 1 (`mid1`) as write.
+        let mut pw_stripped = pw_m.clone();
+        pw_stripped.workers.get_mut("p2p_w").unwrap().reads.clear();
+        pw_stripped.workers.get_mut("p2p_w").unwrap().writes.clear();
+        let pw_acc = call_access(&pw_stripped, "decode", 0..1);
+        assert!(pw_acc.reads.contains("mid0"), "p2p worker arg 0 read missing: {pw_acc:?}");
+        assert!(pw_acc.writes.contains("mid1"), "p2p worker arg 1 write missing: {pw_acc:?}");
+        assert_eq!(frontier_outputs(&pw_stripped, "decode", 0..2), ["mid1".to_string()].into_iter().collect());
+
+        // Changing `m1.arch_sources` on the active `when` branch (`mode == 2`) is planned for replay
+        // (not falsely flagged as unexercised `when`), whereas `mode == 1` IS unexercised -> Inconclusive.
+        let mut pw_cand = pw_m.clone();
+        pw_cand.modules.get_mut("m1").unwrap().arch_sources.get_mut("sm_120").unwrap().sha256 =
+            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".into();
+        let mut ta_when = MockTarget::new(pw_m.clone(), 0.0);
+        ta_when.buffers.insert("x0".into(), vec![0u8; 16]);
+        ta_when.buffers.insert("mid0".into(), vec![0u8; 16]);
+        ta_when.buffers.insert("mid1".into(), vec![0u8; 16]);
+        ta_when.buffers.insert("y1".into(), vec![0u8; 16]);
+        ta_when.buffers.insert("mb.go".into(), vec![0u8; 8]);
+        ta_when.buffers.insert("mb.ok".into(), vec![0u8; 8]);
+
+        let cfg_active = SpanReplayConfig {
+            program: "decode".into(),
+            vars: [("mode".into(), 2)].into_iter().collect(),
+            measure_self_noise: false,
+            ..SpanReplayConfig::default()
+        };
+        let cap_active = capture_span_reference(&mut ta_when, &pw_cand, &cfg_active).unwrap();
+        assert!(
+            cap_active.has_replayable_spans(),
+            "active when branch with arch_sources diff must be planned for replay"
+        );
+
+        let cfg_inactive = SpanReplayConfig {
+            program: "decode".into(),
+            vars: [("mode".into(), 1)].into_iter().collect(),
+            measure_self_noise: false,
+            ..SpanReplayConfig::default()
+        };
+        let cap_inactive = capture_span_reference(&mut ta_when, &pw_cand, &cfg_inactive).unwrap();
+        assert!(
+            !cap_inactive.has_replayable_spans(),
+            "inactive when branch with arch_sources diff must be Inconclusive"
+        );
+        let rep_inactive = cap_inactive.finish_without_candidate().unwrap();
+        assert_eq!(rep_inactive.verdict, SpanReplayVerdict::Inconclusive);
+        assert!(rep_inactive.spans[0].reason.contains("unexercised `when`"));
     }
 }

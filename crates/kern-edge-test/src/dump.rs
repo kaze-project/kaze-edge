@@ -7,8 +7,8 @@ use kern_edge_manifest::{sha256_hex, DType};
 use serde::{Deserialize, Serialize};
 
 use crate::compare::{
-    compare_logits_bytes, compare_logits_f64, compare_tensors_bytes, compute_median, compute_percentile, decode_to_f64,
-    LogitsMetrics, TensorMetrics,
+    checked_bytes_for_elems_usize, checked_elems_from_bytes, compare_logits_bytes, compare_logits_f64,
+    compare_tensors_bytes, compute_median, compute_percentile, decode_to_f64, LogitsMetrics, TensorMetrics,
 };
 use crate::TestError;
 
@@ -52,6 +52,16 @@ pub fn write_tensor_dump(
     step: Option<usize>,
     is_logits: bool,
 ) -> Result<TensorDumpEntry, TestError> {
+    if dtype.is_sub_byte() && !shape.is_empty() {
+        let expected =
+            dtype.checked_bytes_for_shape(&shape).map_err(|e| TestError::Invalid(format!("tensor `{name}`: {e}")))?;
+        if bytes.len() as u64 != expected {
+            return Err(TestError::Invalid(format!(
+                "tensor `{name}` byte length {} does not match packed shape {shape:?} ({expected} B for `{dtype}`)",
+                bytes.len()
+            )));
+        }
+    }
     std::fs::create_dir_all(dir).map_err(|e| TestError::Io(format!("create dump dir `{}`: {e}", dir.display())))?;
     let safe_file = format!("{}.bin", name.replace(['/', ':', ' '], "_"));
     let path = dir.join(&safe_file);
@@ -172,6 +182,23 @@ fn verify_dump_entry_bytes(role: &str, entry: &TensorDumpEntry, raw: &[u8]) -> R
     Ok(())
 }
 
+fn validate_sub_byte_entry_shape(role: &str, dt: DType, entry: &TensorDumpEntry, raw: &[u8]) -> Result<(), TestError> {
+    if dt.is_sub_byte() && !entry.shape.is_empty() {
+        let expected = dt
+            .checked_bytes_for_shape(&entry.shape)
+            .map_err(|e| TestError::Invalid(format!("{role} tensor `{}`: {e}", entry.name)))?;
+        if raw.len() as u64 != expected {
+            return Err(TestError::Invalid(format!(
+                "{role} tensor `{}` packed byte length {} does not match shape {:?} ({expected} B for `{dt}`)",
+                entry.name,
+                raw.len(),
+                entry.shape
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Compares all tensors listed in `ref_dir/metadata.json` against `cand_dir`, verifying
 /// `TensorDumpEntry` byte sizes and SHA-256 digests on both sides fail-closed.
 pub fn compare_dump_dirs(ref_dir: &Path, cand_dir: &Path) -> Result<DirCompareReport, TestError> {
@@ -199,26 +226,26 @@ pub fn compare_dump_dirs(ref_dir: &Path, cand_dir: &Path) -> Result<DirCompareRe
         let rbytes = std::fs::read(ref_dir.join(&rentry.file))
             .map_err(|e| TestError::Io(format!("read ref `{}`: {e}", rentry.file)))?;
         verify_dump_entry_bytes("ref", rentry, &rbytes)?;
+        validate_sub_byte_entry_shape("ref", dt_ref, rentry, &rbytes)?;
         let cbytes = std::fs::read(cand_dir.join(&centry.file))
             .map_err(|e| TestError::Io(format!("read cand `{}`: {e}", centry.file)))?;
         verify_dump_entry_bytes("cand", centry, &cbytes)?;
+        validate_sub_byte_entry_shape("cand", dt_cand, centry, &cbytes)?;
 
-        let ref_w = dt_ref.bytes() as usize;
-        let cand_w = dt_cand.bytes() as usize;
-        let ref_elems = rbytes.len() / ref_w;
-        let cand_elems = cbytes.len() / cand_w;
-        let has_len_mismatch = ref_elems != cand_elems
-            || rbytes.len() % ref_w != 0
-            || cbytes.len() % cand_w != 0
-            || (dt_ref == dt_cand && rbytes.len() != cbytes.len());
+        let ref_elems_opt = checked_elems_from_bytes(dt_ref, rbytes.len());
+        let cand_elems_opt = checked_elems_from_bytes(dt_cand, cbytes.len());
+        let has_len_mismatch = match (ref_elems_opt, cand_elems_opt) {
+            (Some(re), Some(ce)) => re != ce || (dt_ref == dt_cand && rbytes.len() != cbytes.len()),
+            _ => true,
+        };
         if has_len_mismatch {
+            let ref_elems = ref_elems_opt.map_or_else(|| "misaligned".to_string(), |n| n.to_string());
+            let cand_elems = cand_elems_opt.map_or_else(|| "misaligned".to_string(), |n| n.to_string());
             length_mismatches.push(format!(
-                "{} (ref={} elems / {} B [{}], cand={} elems / {} B [{}])",
+                "{} (ref={ref_elems} elems / {} B [{}], cand={cand_elems} elems / {} B [{}])",
                 rentry.name,
-                ref_elems,
                 rbytes.len(),
                 dt_ref,
-                cand_elems,
                 cbytes.len(),
                 dt_cand
             ));
@@ -463,10 +490,12 @@ pub fn load_named_tensor_f64(
         if meta.vocab_size == 0 {
             return Err(TestError::Invalid(format!("logits recording in `{}` has vocab_size == 0", dir.display())));
         }
-        let expected_bytes = meta
-            .vocab_size
-            .checked_mul(meta.dtype.bytes() as usize)
-            .ok_or_else(|| TestError::Invalid("vocab_size * dtype bytes overflow".into()))?;
+        let expected_bytes = checked_bytes_for_elems_usize(meta.dtype, meta.vocab_size).ok_or_else(|| {
+            TestError::Invalid(format!(
+                "invalid vocab_size {} for dtype `{}` (odd packed element count or byte size overflow)",
+                meta.vocab_size, meta.dtype
+            ))
+        })?;
         if let Some(step) = meta.steps.iter().find(|s| s.name == name) {
             validate_safe_rel_file(&step.file)?;
             let path = dir.join(&step.file);
@@ -501,13 +530,13 @@ pub fn load_named_tensor_f64(
             let path = dir.join(&entry.file);
             let raw = std::fs::read(&path).map_err(|e| TestError::Io(format!("read `{}`: {e}", path.display())))?;
             verify_dump_entry_bytes("dump", entry, &raw)?;
-            let elem_bytes = dt.bytes() as usize;
-            if raw.len() % elem_bytes != 0 {
+            validate_sub_byte_entry_shape("dump", dt, entry, &raw)?;
+            if checked_elems_from_bytes(dt, raw.len()).is_none() {
                 return Err(TestError::Invalid(format!(
-                    "tensor `{}` byte length {} is not a multiple of {} ({dt})",
+                    "tensor `{}` byte length {} is not aligned to dtype `{dt}` ({} bits)",
                     entry.name,
                     raw.len(),
-                    elem_bytes
+                    dt.bits()
                 )));
             }
             return Ok(Some(decode_to_f64(dt, &raw)));
@@ -665,12 +694,20 @@ fn decode_recording_step_checked(rec: &LogitsRecording, name: &str) -> Result<Op
     let Some(raw) = rec.step_bytes.get(name) else {
         return Ok(None);
     };
-    let elem_bytes = rec.meta.dtype.bytes() as usize;
-    if raw.len() % elem_bytes != 0 {
+    if rec.meta.vocab_size == 0 {
+        return Err(TestError::Invalid(format!("recorded step `{name}` has vocab_size == 0")));
+    }
+    let expected_bytes = checked_bytes_for_elems_usize(rec.meta.dtype, rec.meta.vocab_size).ok_or_else(|| {
+        TestError::Invalid(format!(
+            "recorded step `{name}` has invalid vocab_size {} for dtype `{}` (odd packed element count or overflow)",
+            rec.meta.vocab_size, rec.meta.dtype
+        ))
+    })?;
+    if checked_elems_from_bytes(rec.meta.dtype, raw.len()).is_none() || raw.len() != expected_bytes {
         return Err(TestError::Invalid(format!(
-            "recorded step `{name}` byte length {} is not a multiple of {} ({})",
+            "recorded step `{name}` byte length {} does not match expected {expected_bytes} B ({} x {})",
             raw.len(),
-            elem_bytes,
+            rec.meta.vocab_size,
             rec.meta.dtype
         )));
     }
@@ -942,9 +979,11 @@ fn build_recording_step_meta(
     vocab_size: usize,
     raw: &[u8],
 ) -> Result<LogitsRecordingStepMeta, TestError> {
-    let expected_bytes = vocab_size
-        .checked_mul(dtype.bytes() as usize)
-        .ok_or_else(|| TestError::Invalid("vocab_size * dtype bytes overflow".into()))?;
+    let expected_bytes = checked_bytes_for_elems_usize(dtype, vocab_size).ok_or_else(|| {
+        TestError::Invalid(format!(
+            "invalid vocab_size {vocab_size} for dtype `{dtype}` (odd packed element count or byte size overflow)"
+        ))
+    })?;
     if raw.len() != expected_bytes {
         return Err(TestError::Invalid(format!(
             "recorded step `{name}` has {} bytes, expected {expected_bytes} ({vocab_size} x {dtype})",
@@ -1103,10 +1142,12 @@ pub fn read_logits_recording(dir: &Path) -> Result<LogitsRecording, TestError> {
     if meta.steps.is_empty() {
         return Err(TestError::Invalid("logits recording contains no steps".into()));
     }
-    let expected_bytes = meta
-        .vocab_size
-        .checked_mul(meta.dtype.bytes() as usize)
-        .ok_or_else(|| TestError::Invalid("vocab_size * dtype bytes overflow".into()))?;
+    let expected_bytes = checked_bytes_for_elems_usize(meta.dtype, meta.vocab_size).ok_or_else(|| {
+        TestError::Invalid(format!(
+            "invalid vocab_size {} for dtype `{}` (odd packed element count or byte size overflow)",
+            meta.vocab_size, meta.dtype
+        ))
+    })?;
 
     let mut step_bytes = BTreeMap::new();
     for step in &meta.steps {

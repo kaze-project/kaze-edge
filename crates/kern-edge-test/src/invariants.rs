@@ -8,11 +8,13 @@
 
 use std::collections::BTreeMap;
 
-use kern_edge_manifest::{resolve_buffer_bytes, DType, EvalEnv};
+use kern_edge_manifest::{resolve_buffer_bytes, DType, EvalEnv, EvalError};
 use kern_edge_pool::{SpillCostParams, DEFAULT_SPILL_COST_MIN_RATIO};
 use serde::{Deserialize, Serialize};
 
-use crate::compare::{compare_logits_bytes, compare_tensors_bytes, LogitsMetrics, TensorMetrics};
+use crate::compare::{
+    checked_elems_from_bytes, compare_logits_bytes, compare_tensors_bytes, LogitsMetrics, TensorMetrics,
+};
 use crate::{ReplayTarget, TestError};
 
 /// Default minimum cosine similarity for same-kernel mathematical invariant checks.
@@ -139,11 +141,10 @@ fn evaluate_logits_pair(
     cos_tol: f64,
     kl_tol: f64,
 ) -> InvariantResult {
-    let elem_bytes = dtype.bytes() as usize;
     if ref_bytes.is_empty()
         || cand_bytes.is_empty()
         || ref_bytes.len() != cand_bytes.len()
-        || ref_bytes.len() % elem_bytes != 0
+        || checked_elems_from_bytes(dtype, ref_bytes.len()).is_none()
     {
         return InvariantResult {
             name: name.to_string(),
@@ -194,29 +195,51 @@ fn live_and_last_row_bytes<T: ReplayTarget + ?Sized>(
     vars: &BTreeMap<String, u64>,
 ) -> Result<(usize, usize), TestError> {
     let total_bytes = target.buffer_size(output_buf)?;
-    let elem_bytes = dtype.bytes() as usize;
+    let min_unit_bytes = dtype.byte_width_if_whole().unwrap_or(1) as usize;
     let manifest = target.manifest();
-    let live_bytes = manifest
-        .buffers
-        .get(output_buf)
-        .and_then(|spec| {
-            let env = EvalEnv { constants: &manifest.constants, vars, calib: target.resolved_calib() };
-            resolve_buffer_bytes(spec, &env).ok().and_then(|b| usize::try_from(b).ok())
-        })
-        .map_or(total_bytes, |b| b.clamp(elem_bytes, total_bytes));
-    let row_bytes = manifest
-        .buffers
-        .get(output_buf)
-        .and_then(|spec| {
-            let env = EvalEnv { constants: &manifest.constants, vars, calib: target.resolved_calib() };
-            spec.shape
-                .last()
-                .and_then(|d| d.eval(&env).ok())
-                .and_then(|v| usize::try_from(v).ok())
-                .map(|v| v.saturating_mul(elem_bytes))
-        })
-        .filter(|&rb| rb > 0 && rb <= live_bytes)
-        .unwrap_or(live_bytes);
+    let live_bytes = if let Some(spec) = manifest.buffers.get(output_buf) {
+        if spec.dtype != dtype {
+            return Err(TestError::Invalid(format!(
+                "output buffer `{output_buf}` dtype mismatch: manifest has `{}`, invariant expects `{dtype}`",
+                spec.dtype
+            )));
+        }
+        let env = EvalEnv { constants: &manifest.constants, vars, calib: target.resolved_calib() };
+        match resolve_buffer_bytes(spec, &env) {
+            Ok(b) => {
+                let b_usize = usize::try_from(b).map_err(|_| {
+                    TestError::Invalid(format!("output buffer `{output_buf}` resolved byte size {b} overflows usize"))
+                })?;
+                b_usize.min(total_bytes).max(min_unit_bytes.min(total_bytes))
+            }
+            Err(EvalError::UnknownIdent(_)) => total_bytes,
+            Err(err) if spec.dtype.is_sub_byte() => {
+                return Err(TestError::Invalid(format!(
+                    "output buffer `{output_buf}` has invalid packed shape for `{dtype}`: {err}"
+                )));
+            }
+            Err(_) => total_bytes,
+        }
+    } else {
+        total_bytes
+    };
+    let row_bytes = if let Some(spec) = manifest.buffers.get(output_buf) {
+        let env = EvalEnv { constants: &manifest.constants, vars, calib: target.resolved_calib() };
+        match spec.shape.last().and_then(|d| d.eval(&env).ok()) {
+            Some(v) => match dtype.checked_bytes_for_elems(v).and_then(|b| usize::try_from(b).ok()) {
+                Some(rb) if rb > 0 && rb <= live_bytes => rb,
+                None if dtype.is_sub_byte() => {
+                    return Err(TestError::Invalid(format!(
+                        "output buffer `{output_buf}` innermost dimension {v} is not valid for packed dtype `{dtype}`"
+                    )));
+                }
+                _ => live_bytes,
+            },
+            None => live_bytes,
+        }
+    } else {
+        live_bytes
+    };
     Ok((live_bytes, row_bytes))
 }
 

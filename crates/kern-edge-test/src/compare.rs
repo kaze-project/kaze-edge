@@ -59,51 +59,140 @@ pub struct LogitsMetrics {
     pub inf_mismatch: usize,
 }
 
+/// Converts a raw byte length into an exact logical element count for `dtype`,
+/// returning `None` if `byte_len` is misaligned for a whole-byte dtype or the
+/// resulting element count overflows `usize`.
+#[inline]
+pub(crate) fn checked_elems_from_bytes(dtype: DType, byte_len: usize) -> Option<usize> {
+    if let Some(bw) = dtype.byte_width_if_whole() {
+        let w = usize::try_from(bw).ok()?;
+        if w == 0 || byte_len % w != 0 {
+            return None;
+        }
+        Some(byte_len / w)
+    } else {
+        let bits = dtype.bits();
+        if bits == 0 || 8 % bits != 0 {
+            return None;
+        }
+        let elems_per_byte = usize::try_from(8 / bits).ok()?;
+        byte_len.checked_mul(elems_per_byte)
+    }
+}
+
+/// Converts a logical element count into exact packed storage bytes for `dtype`,
+/// returning `None` if `elems` is not divisible by `dtype.packing_divisor()`
+/// (e.g. odd element count for 4-bit dtypes) or the byte count overflows `usize`.
+#[inline]
+pub(crate) fn checked_bytes_for_elems_usize(dtype: DType, elems: usize) -> Option<usize> {
+    let elems_u64 = u64::try_from(elems).ok()?;
+    let bytes_u64 = dtype.checked_bytes_for_elems(elems_u64)?;
+    usize::try_from(bytes_u64).ok()
+}
+
+/// Decodes a signed 4-bit two's-complement nibble (`nibble & 0x0f`) to `i8` in `[-8, 7]`.
+#[inline]
+pub fn i4_to_i8(nibble: u8) -> i8 {
+    (((nibble & 0x0f) as i8) << 4) >> 4
+}
+
+/// Decodes an unsigned 4-bit nibble (`nibble & 0x0f`) to `u8` in `[0, 15]`.
+#[inline]
+pub fn u4_to_u8(nibble: u8) -> u8 {
+    nibble & 0x0f
+}
+
 /// Decodes an integer byte buffer into exact `i128` values (lossless for all `DType::is_integer()`
-/// types, including `i64`/`u64` values beyond `f64`'s 53-bit mantissa). Returns `None` for
+/// types, including 4-bit packed `i4`/`u4` where low nibble = element `2i` and high nibble =
+/// element `2i+1`, and `i64`/`u64` values beyond `f64`'s 53-bit mantissa). Returns `None` for
 /// floating-point dtypes.
 pub fn decode_int_to_i128(dtype: DType, bytes: &[u8]) -> Option<Vec<i128>> {
     if !dtype.is_integer() {
         return None;
     }
-    let w = dtype.bytes() as usize;
-    let mut out = Vec::with_capacity(bytes.len() / w);
-    for chunk in bytes.chunks_exact(w) {
-        let v = match dtype {
-            DType::I8 => (chunk[0] as i8) as i128,
-            DType::U8 => chunk[0] as i128,
-            DType::I32 => i32::from_le_bytes(chunk.try_into().unwrap()) as i128,
-            DType::U32 => u32::from_le_bytes(chunk.try_into().unwrap()) as i128,
-            DType::I64 => i64::from_le_bytes(chunk.try_into().unwrap()) as i128,
-            DType::U64 => u64::from_le_bytes(chunk.try_into().unwrap()) as i128,
-            _ => return None,
-        };
-        out.push(v);
+    if let Some(w) = dtype.byte_width_if_whole().map(|b| b as usize) {
+        let mut out = Vec::with_capacity(bytes.len() / w);
+        for chunk in bytes.chunks_exact(w) {
+            let v = match dtype {
+                DType::I8 => (chunk[0] as i8) as i128,
+                DType::U8 => chunk[0] as i128,
+                DType::I32 => i32::from_le_bytes(chunk.try_into().unwrap()) as i128,
+                DType::U32 => u32::from_le_bytes(chunk.try_into().unwrap()) as i128,
+                DType::I64 => i64::from_le_bytes(chunk.try_into().unwrap()) as i128,
+                DType::U64 => u64::from_le_bytes(chunk.try_into().unwrap()) as i128,
+                _ => return None,
+            };
+            out.push(v);
+        }
+        return Some(out);
+    }
+    let mut out = Vec::with_capacity(bytes.len().saturating_mul(2));
+    match dtype {
+        DType::I4 => {
+            for &b in bytes {
+                out.push(i4_to_i8(b) as i128);
+                out.push(i4_to_i8(b >> 4) as i128);
+            }
+        }
+        DType::U4 => {
+            for &b in bytes {
+                out.push(u4_to_u8(b) as i128);
+                out.push(u4_to_u8(b >> 4) as i128);
+            }
+        }
+        _ => return None,
     }
     Some(out)
 }
 
 /// Decodes a raw little-endian tensor byte slice of `dtype` into `Vec<f64>`.
+/// For 4-bit packed dtypes (`fp4e2m1`, `i4`, `u4`), each byte stores element `2i` in the
+/// low nibble (`b & 0x0f`) and element `2i+1` in the high nibble (`(b >> 4) & 0x0f`).
 pub fn decode_to_f64(dtype: DType, bytes: &[u8]) -> Vec<f64> {
-    let w = dtype.bytes() as usize;
-    let n = bytes.len() / w;
-    let mut out = Vec::with_capacity(n);
-    for chunk in bytes.chunks_exact(w) {
-        let v = match dtype {
-            DType::F32 => f32::from_le_bytes(chunk.try_into().unwrap()) as f64,
-            DType::Bf16 => bf16_to_f32(u16::from_le_bytes(chunk.try_into().unwrap())) as f64,
-            DType::F16 => f16_to_f32(u16::from_le_bytes(chunk.try_into().unwrap())) as f64,
-            DType::Fp8E4m3 => fp8_e4m3_to_f32(chunk[0]) as f64,
-            DType::Fp8E5m2 => fp8_e5m2_to_f32(chunk[0]) as f64,
-            DType::Fp8E8m0 => fp8_e8m0_to_f32(chunk[0]) as f64,
-            DType::I8 => (chunk[0] as i8) as f64,
-            DType::U8 => chunk[0] as f64,
-            DType::I32 => i32::from_le_bytes(chunk.try_into().unwrap()) as f64,
-            DType::U32 => u32::from_le_bytes(chunk.try_into().unwrap()) as f64,
-            DType::I64 => i64::from_le_bytes(chunk.try_into().unwrap()) as f64,
-            DType::U64 => u64::from_le_bytes(chunk.try_into().unwrap()) as f64,
-        };
-        out.push(v);
+    if let Some(w) = dtype.byte_width_if_whole().map(|b| b as usize) {
+        let n = bytes.len() / w;
+        let mut out = Vec::with_capacity(n);
+        for chunk in bytes.chunks_exact(w) {
+            let v = match dtype {
+                DType::F32 => f32::from_le_bytes(chunk.try_into().unwrap()) as f64,
+                DType::Bf16 => bf16_to_f32(u16::from_le_bytes(chunk.try_into().unwrap())) as f64,
+                DType::F16 => f16_to_f32(u16::from_le_bytes(chunk.try_into().unwrap())) as f64,
+                DType::Fp8E4m3 => fp8_e4m3_to_f32(chunk[0]) as f64,
+                DType::Fp8E5m2 => fp8_e5m2_to_f32(chunk[0]) as f64,
+                DType::Fp8E8m0 => fp8_e8m0_to_f32(chunk[0]) as f64,
+                DType::I8 => (chunk[0] as i8) as f64,
+                DType::U8 => chunk[0] as f64,
+                DType::I32 => i32::from_le_bytes(chunk.try_into().unwrap()) as f64,
+                DType::U32 => u32::from_le_bytes(chunk.try_into().unwrap()) as f64,
+                DType::I64 => i64::from_le_bytes(chunk.try_into().unwrap()) as f64,
+                DType::U64 => u64::from_le_bytes(chunk.try_into().unwrap()) as f64,
+                DType::Fp4E2m1 | DType::I4 | DType::U4 => unreachable!("sub-byte dtype handled below"),
+            };
+            out.push(v);
+        }
+        return out;
+    }
+    let mut out = Vec::with_capacity(bytes.len().saturating_mul(2));
+    match dtype {
+        DType::Fp4E2m1 => {
+            for &b in bytes {
+                out.push(fp4_e2m1_to_f32(b) as f64);
+                out.push(fp4_e2m1_to_f32(b >> 4) as f64);
+            }
+        }
+        DType::I4 => {
+            for &b in bytes {
+                out.push(i4_to_i8(b) as f64);
+                out.push(i4_to_i8(b >> 4) as f64);
+            }
+        }
+        DType::U4 => {
+            for &b in bytes {
+                out.push(u4_to_u8(b) as f64);
+                out.push(u4_to_u8(b >> 4) as f64);
+            }
+        }
+        _ => unreachable!("whole-byte dtype handled above"),
     }
     out
 }
@@ -203,20 +292,47 @@ pub fn fp8_e8m0_to_f32(bits: u8) -> f32 {
     }
 }
 
+/// IEEE/OCP MXFP4 E2M1 (`S=1, E=2, M=1`, bias=1, no inf/NaN) single-nibble decoder.
+///
+/// Decodes the low 4 bits (`nibble & 0x0f`) using the exact E2M1 lookup table
+/// `±{0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0}`, preserving `-0.0` for `0x8`.
+#[inline]
+pub fn fp4_e2m1_to_f32(nibble: u8) -> f32 {
+    const LUT: [f32; 16] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0];
+    LUT[(nibble & 0x0f) as usize]
+}
+
 /// Compares two typed byte buffers element-by-element.
 pub fn compare_tensors_bytes(dtype: DType, ref_bytes: &[u8], cand_bytes: &[u8]) -> TensorMetrics {
     let a = decode_to_f64(dtype, ref_bytes);
     let b = decode_to_f64(dtype, cand_bytes);
-    let w = dtype.bytes() as usize;
     let mut m = compare_f64_slices(&a, &b);
-    // Refine signed-zero vs exact-byte diff counts from raw bytes.
+    // Refine signed-zero vs exact-encoding diff counts from raw bytes/nibbles.
     let mut n_diff = 0usize;
     let mut signed_zero = 0usize;
-    for ((xb, yb), (&fx, &fy)) in ref_bytes.chunks_exact(w).zip(cand_bytes.chunks_exact(w)).zip(a.iter().zip(&b)) {
-        if xb != yb {
-            n_diff += 1;
-            if fx == fy && fx == 0.0 {
-                signed_zero += 1;
+    if let Some(w) = dtype.byte_width_if_whole().map(|b| b as usize) {
+        for ((xb, yb), (&fx, &fy)) in ref_bytes.chunks_exact(w).zip(cand_bytes.chunks_exact(w)).zip(a.iter().zip(&b)) {
+            if xb != yb {
+                n_diff += 1;
+                if fx == fy && fx == 0.0 {
+                    signed_zero += 1;
+                }
+            }
+        }
+    } else {
+        debug_assert_eq!(dtype.bits(), 4);
+        for (i, (&xb, &yb)) in ref_bytes.iter().zip(cand_bytes.iter()).enumerate() {
+            if (xb & 0x0f) != (yb & 0x0f) {
+                n_diff += 1;
+                if a[2 * i] == b[2 * i] && a[2 * i] == 0.0 {
+                    signed_zero += 1;
+                }
+            }
+            if (xb >> 4) != (yb >> 4) {
+                n_diff += 1;
+                if a[2 * i + 1] == b[2 * i + 1] && a[2 * i + 1] == 0.0 {
+                    signed_zero += 1;
+                }
             }
         }
     }
