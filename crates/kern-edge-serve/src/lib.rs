@@ -5756,4 +5756,127 @@ mod tests {
         );
         server_nvme.shutdown();
     }
+
+    #[test]
+    fn post_promotion_uses_live_reusable_prefix_len_to_prevent_cached_tokens_overreport() {
+        /// Backend whose cold metadata reports a 256-token match (`reusable_prefix_len`), while
+        /// live VRAM residency remains 0 (`live_reusable_prefix_len == 0`) — e.g. when a hybrid
+        /// cold checkpoint donor was not promoted into VRAM.
+        struct ColdOnlyMismatchBackend {
+            inner: SimBackend,
+        }
+        impl ServeBackend for ColdOnlyMismatchBackend {
+            fn model_name(&self) -> &str {
+                self.inner.model_name()
+            }
+            fn total_routed_expert_bytes(&self) -> Option<u64> {
+                self.inner.total_routed_expert_bytes()
+            }
+            fn capabilities(&self) -> BackendCapabilities {
+                self.inner.capabilities()
+            }
+            fn tokenize(&self, text: &str) -> Result<Vec<u32>, ServeError> {
+                self.inner.tokenize(text)
+            }
+            fn detokenize(&self, token_id: u32) -> String {
+                self.inner.detokenize(token_id)
+            }
+            fn resize_vmm_state(&self, s: &str, b: u64, t: bool) -> Result<u64, ServeError> {
+                self.inner.resize_vmm_state(s, b, t)
+            }
+            fn sync_state_capacity_scalar(&self, s: &str, b: u64) -> Result<(), ServeError> {
+                self.inner.sync_state_capacity_scalar(s, b)
+            }
+            fn schedule_dram_write_through(&self, sid: &str, k: u64, g: u64) -> Result<(), ServeError> {
+                self.inner.schedule_dram_write_through(sid, k, g)
+            }
+            fn demote_session_to_dram(&self, sid: &str, k: u64, g: u64, wt: bool) -> Result<(), ServeError> {
+                self.inner.demote_session_to_dram(sid, k, g, wt)
+            }
+            fn promote_session_to_vram(&self, sid: &str, k: u64, g: u64) -> Result<(), ServeError> {
+                self.inner.promote_session_to_vram(sid, k, g)
+            }
+            fn spill_session_to_nvme(&self, sid: &str, p: &std::path::Path, b: u64) -> Result<u64, ServeError> {
+                self.inner.spill_session_to_nvme(sid, p, b)
+            }
+            fn restore_session_from_nvme(&self, sid: &str, p: &std::path::Path, b: u64) -> Result<u64, ServeError> {
+                self.inner.restore_session_from_nvme(sid, p, b)
+            }
+            fn reusable_prefix_len(&self, _sid: &str, prefix_tokens: &[u32]) -> usize {
+                prefix_tokens.len().min(256)
+            }
+            fn live_reusable_prefix_len(&self, _sid: &str, _prefix_tokens: &[u32]) -> usize {
+                0
+            }
+            fn prefill_chunk(
+                &self,
+                sid: &str,
+                exp: &[u32],
+                toks: &[u32],
+                off: usize,
+                fin: bool,
+                s: SamplingRequest,
+                c: &std::sync::atomic::AtomicBool,
+            ) -> Result<(), ServeError> {
+                self.inner.prefill_chunk(sid, exp, toks, off, fin, s, c)
+            }
+            fn decode_step(
+                &self,
+                sid: &str,
+                step: usize,
+                max_t: usize,
+                s: SamplingRequest,
+            ) -> Result<DecodeStepOutput, ServeError> {
+                self.inner.decode_step(sid, step, max_t, s)
+            }
+        }
+
+        let mut cfg = test_cfg();
+        cfg.lifecycle_config.supports_device_state_demote = true;
+        cfg.lifecycle_config.max_resident_slots = 4;
+        let backend = Arc::new(ColdOnlyMismatchBackend {
+            inner: SimBackend::new("live-check").with_default_reply_tokens(2).with_capabilities(BackendCapabilities {
+                max_resident_slots: 4,
+                supports_batched_decode: true,
+                supports_device_state_demote: true,
+                supports_vision: false,
+            }),
+        });
+        let server = ServeHandle::start(cfg, backend as Arc<dyn ServeBackend>).expect("start server");
+        let addr = server.local_addr();
+
+        // Turn 1 populates Radix tree `[prefix:256]`.
+        let (st1, _) = http_json(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[],
+            Some(serde_json::json!({
+                "model": "live-check",
+                "messages": [{"role": "user", "content": "[prefix:256] [tokens:4] turn_one"}],
+                "max_tokens": 2,
+                "stream": false
+            })),
+        );
+        assert_eq!(st1, 200);
+
+        // Turn 2: `reusable_prefix_len` reports 256 (cold) while `live_reusable_prefix_len` reports 0 ->
+        // post-promotion verification MUST downgrade `cached_tokens` to 0 instead of over-reporting 256!
+        let (st2, resp2) = http_json(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[],
+            Some(serde_json::json!({
+                "model": "live-check",
+                "messages": [{"role": "user", "content": "[prefix:256] [tokens:4] turn_two"}],
+                "max_tokens": 2,
+                "stream": false
+            })),
+        );
+        assert_eq!(st2, 200, "turn 2 failed: {resp2}");
+        let cached2 = resp2["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap();
+        assert_eq!(cached2, 0, "cached_tokens must NEVER over-report unpromoted cold snapshots (got {cached2})");
+        server.shutdown();
+    }
 }

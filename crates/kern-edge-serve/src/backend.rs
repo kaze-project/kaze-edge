@@ -258,12 +258,24 @@ pub trait ServeBackend: Send + Sync {
     }
 
     /// Return how many tokens of `prefix_tokens` (`0..=prefix_tokens.len()`) are physically
-    /// resident or restorable for `session_id` without re-prefilling from token 0.
-    ///
-    /// Single-slot backends that do not share physical KV/recurrent pages across sessions
-    /// override this so the scheduler never skips tokens absent from device state.
+    /// resident or restorable for `session_id` without re-prefilling from token 0 (spanning live
+    /// VRAM residency, live checkpoints, cold DRAM snapshots, and NVMe spill metadata).
     fn reusable_prefix_len(&self, _session_id: &str, prefix_tokens: &[u32]) -> usize {
         prefix_tokens.len()
+    }
+
+    /// Return how many tokens of `prefix_tokens` are currently reusable from live VRAM residency
+    /// (or inline-restorable carry-only snapshots) WITHOUT performing another cold DRAM/NVMe
+    /// restore. Used post-promotion so `cached_tokens` never over-reports unpromoted cold state.
+    fn live_reusable_prefix_len(&self, session_id: &str, prefix_tokens: &[u32]) -> usize {
+        self.reusable_prefix_len(session_id, prefix_tokens)
+    }
+
+    /// Returns the `session_id` of the cold (`DramCold` / `NvmeSpilled`) donor holding the
+    /// snapshot or embedded recurrent checkpoint matching `prefix_tokens` when live VRAM does not
+    /// already cover `prefix_tokens`.
+    fn preferred_cold_prefix_donor(&self, _session_id: &str, _prefix_tokens: &[u32]) -> Option<String> {
+        None
     }
 
     /// Executes one decode step for `session_id` and returns the sampled token + optional stop reason.

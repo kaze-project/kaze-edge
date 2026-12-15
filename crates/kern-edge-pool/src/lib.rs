@@ -3761,4 +3761,71 @@ prefill_cpu_threshold = 256
             "nvme_donor must stay in NvmeSpilled after anonymous read"
         );
     }
+
+    #[test]
+    fn preferred_cold_donor_overrides_live_vram_session_without_checkpoint() {
+        let vmm_cfg = test_vmm_cfg(8 * GIB, 64 * MIB, 4 * GIB);
+        let lc_cfg = LifecycleConfig {
+            bytes_per_kv_token: 4096,
+            page_tokens: 16,
+            gdn_bytes_per_seq: 16 * MIB,
+            max_resident_slots: 4,
+            dram_budget_bytes: 1024,
+            spill_policy: SpillPolicy::Always,
+            supports_device_state_demote: true,
+            ..LifecycleConfig::default()
+        };
+        let mut pool = SessionPoolManager::new(vmm_cfg, lc_cfg).unwrap();
+
+        // Session B has 64 tokens [1..=64] and spills to NVMe (carrying a `<think>` checkpoint at 32).
+        let shared_64: Vec<u32> = (1..=64).collect();
+        pool.activate_session("sess_b", &shared_64, 100).unwrap();
+        let fin_b = pool.on_finish("sess_b", FinishReason::Stop, 150).unwrap();
+        let b_path = fin_b
+            .iter()
+            .find_map(|a| match a {
+                PoolAction::SpillToNvme { session_id, path, .. } if session_id == "sess_b" => Some(path.clone()),
+                _ => None,
+            })
+            .expect("sess_b spills to NVMe");
+
+        // Session A is LIVE in VRAM (`ToolCallsPinned`) with the same 64 tokens [1..=64],
+        // representing a hybrid session with NO checkpoint at token 32!
+        pool.activate_session("sess_a", &shared_64, 200).unwrap();
+        pool.on_finish("sess_a", FinishReason::ToolCalls, 250).unwrap();
+
+        // Session C arrives with `[1..=32, 900..908]` and backend identifies `preferred_cold_donor = Some("sess_b")`.
+        // Pool MUST emit `PromoteFromNvme(sess_b)` + `PromoteFromDram(gdn_bytes > 0)` even though
+        // live VRAM `sess_a` shares `[1..=32]` on the Radix tree!
+        let mut prompt_c: Vec<u32> = (1..=32).collect();
+        prompt_c.extend(900..908);
+        let keys_c: Vec<PrefixKey> = prompt_c.iter().copied().map(PrefixKey::text).collect();
+        let act_c = pool
+            .activate_session_keys_for_prefill_with_reusable_and_donor(
+                "sess_c",
+                &keys_c,
+                0,
+                Some(32),
+                Some("sess_b"),
+                300,
+            )
+            .unwrap();
+        assert_eq!(act_c.prefix_match.matched_tokens, 32);
+        assert!(
+            act_c.actions.iter().any(|a| matches!(
+                a,
+                PoolAction::PromoteFromNvme { session_id, path, .. } if session_id == "sess_c" && path == &b_path
+            )),
+            "preferred cold donor sess_b must emit PromoteFromNvme despite live VRAM sess_a: {:?}",
+            act_c.actions
+        );
+        assert!(
+            act_c.actions.iter().any(|a| matches!(
+                a,
+                PoolAction::PromoteFromDram { session_id, gdn_bytes, .. } if session_id == "sess_c" && *gdn_bytes > 0
+            )),
+            "preferred cold donor sess_b must emit PromoteFromDram with GDN bytes: {:?}",
+            act_c.actions
+        );
+    }
 }

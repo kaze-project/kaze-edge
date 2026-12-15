@@ -486,6 +486,9 @@ struct CheckpointRestoreData {
 struct SnapshotRestoreData {
     kv_pages: Vec<(String, Vec<u8>)>,
     kv_page_count: usize,
+    /// Per-state sliced KV page counts (`state_name -> pages`) so multi-`PagedTokens` manifests
+    /// with distinct `page_tokens` slice and upload each state with its own exact page geometry.
+    kv_state_page_counts: BTreeMap<String, usize>,
     per_seq_slots: Vec<(String, Vec<u8>)>,
     carry_buffers: Vec<(String, Vec<u8>)>,
     token_history: Vec<i64>,
@@ -512,6 +515,9 @@ struct SessionStore {
     /// Optional target prompt prefix tokens supplied ahead of cold DRAM/NVMe promotion so
     /// promotion selects the exact matching donor snapshot or embedded recurrent checkpoint.
     pending_prefix_hints: BTreeMap<String, Vec<u32>>,
+    /// Per-`PagedTokens` state geometry (`state_name -> (page_tokens, page_bytes)`) so
+    /// multi-state snapshots slice each KV state with its own exact `page_tokens` / `page_bytes`.
+    kv_state_geometry: BTreeMap<String, (usize, usize)>,
     checkpoints: Vec<RecurrentCheckpoint>,
     checkpoint_bytes: u64,
     dram_budget_bytes: u64,
@@ -542,6 +548,7 @@ impl SessionStore {
             dram_snapshot_bytes: 0,
             nvme_spills: BTreeMap::new(),
             pending_prefix_hints: BTreeMap::new(),
+            kv_state_geometry: BTreeMap::new(),
             checkpoints: Vec::new(),
             checkpoint_bytes: 0,
             dram_budget_bytes,
@@ -1422,15 +1429,18 @@ impl SessionStore {
         best
     }
 
-    /// Slices `kv_pages` down to the exact leading pages covering `restore_len` tokens and
-    /// packages either the terminal recurrent state or an embedded checkpoint plus all surviving
-    /// checkpoints (`len <= restore_len`).
+    /// Slices each `PagedTokens` entry in `kv_pages` down to the exact leading pages covering
+    /// `restore_len` tokens using its per-state `(page_tokens, page_bytes)` from
+    /// `kv_state_geometry` (falling back to `(snap.kv_page_tokens, snap.kv_page_count)` when
+    /// absent), and packages either the terminal recurrent state or an embedded checkpoint plus
+    /// all surviving checkpoints (`len <= restore_len`).
     fn build_snapshot_restore_data(
         snap: &DramSessionSnapshot,
         restore_len: usize,
         chosen_cp_idx: Option<usize>,
+        kv_state_geometry: &BTreeMap<String, (usize, usize)>,
     ) -> SnapshotRestoreData {
-        let restore_kv_pages = if snap.kv_page_count == 0 {
+        let fallback_kv_pages = if snap.kv_page_count == 0 {
             0
         } else if restore_len >= snap.token_history.len() || snap.kv_page_tokens == 0 {
             snap.kv_page_count
@@ -1438,22 +1448,39 @@ impl SessionStore {
             restore_len.div_ceil(snap.kv_page_tokens).min(snap.kv_page_count)
         };
 
-        let kv_pages = snap
+        let mut kv_state_page_counts = BTreeMap::new();
+        let kv_pages: Vec<(String, Vec<u8>)> = snap
             .kv_pages
             .iter()
             .map(|(sname, data)| {
-                if restore_kv_pages < snap.kv_page_count
+                if let Some(&(pt, pb)) = kv_state_geometry.get(sname) {
+                    if pt > 0 && pb > 0 && data.len() % pb == 0 {
+                        let captured_pages = data.len() / pb;
+                        let state_pages = if restore_len >= snap.token_history.len() {
+                            captured_pages
+                        } else {
+                            restore_len.div_ceil(pt).min(captured_pages)
+                        };
+                        let keep_bytes = state_pages.saturating_mul(pb).min(data.len());
+                        kv_state_page_counts.insert(sname.clone(), state_pages);
+                        return (sname.clone(), data[..keep_bytes].to_vec());
+                    }
+                }
+                kv_state_page_counts.insert(sname.clone(), fallback_kv_pages);
+                if fallback_kv_pages < snap.kv_page_count
                     && snap.kv_page_count > 0
                     && data.len() % snap.kv_page_count == 0
                 {
                     let page_bytes = data.len() / snap.kv_page_count;
-                    let keep_bytes = restore_kv_pages.saturating_mul(page_bytes).min(data.len());
+                    let keep_bytes = fallback_kv_pages.saturating_mul(page_bytes).min(data.len());
                     (sname.clone(), data[..keep_bytes].to_vec())
                 } else {
                     (sname.clone(), data.clone())
                 }
             })
             .collect();
+        let primary_kv_page_count =
+            kv_pages.first().and_then(|(n, _)| kv_state_page_counts.get(n).copied()).unwrap_or(fallback_kv_pages);
 
         let (per_seq_slots, carry_buffers, token_history) = if let Some(cp_idx) = chosen_cp_idx {
             let cp = &snap.checkpoints[cp_idx];
@@ -1477,7 +1504,8 @@ impl SessionStore {
 
         SnapshotRestoreData {
             kv_pages,
-            kv_page_count: restore_kv_pages,
+            kv_page_count: primary_kv_page_count,
+            kv_state_page_counts,
             per_seq_slots,
             carry_buffers,
             token_history,
@@ -1531,13 +1559,15 @@ impl SessionStore {
 
         if should_remove {
             let snap = self.remove_snapshot(&matched_key)?;
-            return Some(Self::build_snapshot_restore_data(&snap, restore_len, chosen_cp_idx));
+            return Some(Self::build_snapshot_restore_data(&snap, restore_len, chosen_cp_idx, &self.kv_state_geometry));
         }
 
         let lru_seq = self.next_lru_seq();
         let snap = self.dram_snapshots.get_mut(&matched_key)?;
         snap.last_used_seq = lru_seq;
-        Some(Self::build_snapshot_restore_data(snap, restore_len, chosen_cp_idx))
+        let geom = &self.kv_state_geometry;
+        let snap_ref = self.dram_snapshots.get(&matched_key)?;
+        Some(Self::build_snapshot_restore_data(snap_ref, restore_len, chosen_cp_idx, geom))
     }
 
     /// Records that `session_id`'s snapshot was restored into GPU `slot_id` / `page_table`.
@@ -1570,15 +1600,10 @@ impl SessionStore {
         cur.last_used_seq = lru_seq;
     }
 
-    /// Exact reusable prefix length for `session_id` against `prefix_tokens`, supporting:
-    /// 1. Live GPU residency across all active slots (own slot + pure-KV CoW LCP sharing +
-    ///    exact recurrent prefix adoption/cloning),
-    /// 2. Live GPU KV-backed [`RecurrentCheckpoint`] rewind on any unbroken slot generation,
-    /// 3. Restorable [`DramSessionSnapshot`]s across own session and anonymous cross-session
-    ///    donors (including embedded [`SnapshotRecurrentCheckpoint`] rewind points),
-    /// 4. Restorable NVMe-spilled session metadata (`nvme_spills`) across own session and
-    ///    anonymous cross-session donors (including embedded `checkpoint_prefixes`).
-    fn reusable_prefix_len(&self, _session_id: &str, prefix_tokens: &[u32]) -> usize {
+    /// Exact reusable prefix length currently resident in live VRAM slots or unbroken live GPU
+    /// [`RecurrentCheckpoint`]s (plus carry-only DRAM snapshots for manifests without device
+    /// sequence states), NEVER counting unpromoted device-state DRAM/NVMe cold snapshots.
+    fn live_reusable_prefix_len(&self, _session_id: &str, prefix_tokens: &[u32]) -> usize {
         if prefix_tokens.is_empty() {
             return 0;
         }
@@ -1598,8 +1623,6 @@ impl SessionStore {
         };
 
         let mut best_live = 0usize;
-
-        // 1. Live GPU residency across active slots.
         for slot in self.active_slots.values() {
             if !slot.resident {
                 continue;
@@ -1612,8 +1635,6 @@ impl SessionStore {
             let m = if self.is_pure_kv { matches_lcp(resident) } else { matches_exact(resident) };
             best_live = best_live.max(m);
         }
-
-        // 2. Live GPU KV-backed `RecurrentCheckpoint` rewind.
         for cp in &self.checkpoints {
             if self.slot_generation(cp.slot_id) == cp.kv_generation
                 && cp.token_history.len() <= self.slot_valid_tokens(cp.slot_id)
@@ -1621,6 +1642,112 @@ impl SessionStore {
                 best_live = best_live.max(matches_exact(&cp.token_history));
             }
         }
+        if !self.has_device_sequence_states {
+            for snap in self.dram_snapshots.values() {
+                if !snap.covers_full_sequence_state {
+                    continue;
+                }
+                best_live = best_live.max(matches_exact(&snap.token_history));
+                for cp in &snap.checkpoints {
+                    best_live = best_live.max(matches_exact(&cp.token_history));
+                }
+            }
+        }
+        best_live
+    }
+
+    /// Selects the cold (`DramCold` / `NvmeSpilled`) donor session achieving the longest exact or
+    /// pure-KV LCP match against `prefix_tokens` (including embedded recurrent checkpoints),
+    /// preferring `DramCold` over `NvmeSpilled` and own `session_id` on ties.
+    fn preferred_cold_prefix_donor(&self, session_id: &str, prefix_tokens: &[u32]) -> Option<String> {
+        if prefix_tokens.is_empty() {
+            return None;
+        }
+        let matches_exact = |stored: &[i64]| -> usize {
+            let r = stored.len();
+            if r == 0 || prefix_tokens.len() < r {
+                return 0;
+            }
+            if stored.iter().zip(prefix_tokens.iter()).all(|(&h, &t)| h == i64::from(t)) {
+                r
+            } else {
+                0
+            }
+        };
+        let matches_lcp = |stored: &[i64]| -> usize {
+            stored.iter().zip(prefix_tokens.iter()).take_while(|&(&h, &t)| h == i64::from(t)).count()
+        };
+
+        let mut best: Option<((usize, bool, bool, u64), String)> = None;
+        for (sid, snap) in &self.dram_snapshots {
+            if !snap.covers_full_sequence_state {
+                continue;
+            }
+            let mut m =
+                if self.is_pure_kv { matches_lcp(&snap.token_history) } else { matches_exact(&snap.token_history) };
+            if !self.is_pure_kv {
+                for cp in &snap.checkpoints {
+                    m = m.max(matches_exact(&cp.token_history));
+                }
+            }
+            if m > 0 {
+                let rank = (m, true, sid == session_id, snap.last_used_seq);
+                if best.as_ref().is_none_or(|(br, _)| rank > *br) {
+                    best = Some((rank, sid.clone()));
+                }
+            }
+        }
+        for (sid, spilled) in &self.nvme_spills {
+            if !spilled.covers_full_sequence_state {
+                continue;
+            }
+            let mut m = if self.is_pure_kv {
+                matches_lcp(&spilled.token_history)
+            } else {
+                matches_exact(&spilled.token_history)
+            };
+            if !self.is_pure_kv {
+                for cp_prefix in &spilled.checkpoint_prefixes {
+                    m = m.max(matches_exact(cp_prefix));
+                }
+            }
+            if m > 0 {
+                let rank = (m, false, sid == session_id, 0u64);
+                if best.as_ref().is_none_or(|(br, _)| rank > *br) {
+                    best = Some((rank, sid.clone()));
+                }
+            }
+        }
+        best.map(|(_, sid)| sid)
+    }
+
+    /// Exact reusable prefix length for `session_id` against `prefix_tokens`, supporting:
+    /// 1. Live GPU residency across all active slots (own slot + pure-KV CoW LCP sharing +
+    ///    exact recurrent prefix adoption/cloning),
+    /// 2. Live GPU KV-backed [`RecurrentCheckpoint`] rewind on any unbroken slot generation,
+    /// 3. Restorable [`DramSessionSnapshot`]s across own session and anonymous cross-session
+    ///    donors (including embedded [`SnapshotRecurrentCheckpoint`] rewind points),
+    /// 4. Restorable NVMe-spilled session metadata (`nvme_spills`) across own session and
+    ///    anonymous cross-session donors (including embedded `checkpoint_prefixes`).
+    fn reusable_prefix_len(&self, session_id: &str, prefix_tokens: &[u32]) -> usize {
+        if prefix_tokens.is_empty() {
+            return 0;
+        }
+        let best_live = self.live_reusable_prefix_len(session_id, prefix_tokens);
+        let matches_exact = |stored: &[i64]| -> usize {
+            let r = stored.len();
+            if r == 0 || prefix_tokens.len() < r {
+                return 0;
+            }
+            if stored.iter().zip(prefix_tokens.iter()).all(|(&h, &t)| h == i64::from(t)) {
+                r
+            } else {
+                0
+            }
+        };
+        let matches_lcp = |stored: &[i64]| -> usize {
+            stored.iter().zip(prefix_tokens.iter()).take_while(|&(&h, &t)| h == i64::from(t)).count()
+        };
 
         // 3. Complete restorable DRAM snapshots (own session + anonymous cold donors + checkpoints).
         let mut best_cold = 0usize;
@@ -2192,7 +2319,17 @@ impl CliServeBackend {
         let now_nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0x5A5A_5A5A, |d| d.as_nanos() as u64);
         let seed_base = splitmix64_mix(now_nanos ^ (u64::from(std::process::id()) << 32));
 
-        let store = SessionStore::new(dram_budget_bytes, ram_budget, has_device_sequence_states, is_pure_kv);
+        let mut store = SessionStore::new(dram_budget_bytes, ram_budget, has_device_sequence_states, is_pure_kv);
+        for sname in &kv_states {
+            if let Some(info) = protocol.state_info(sname) {
+                if let (Some(pt), Some(pb)) = (
+                    info.page_tokens.and_then(|v| usize::try_from(v).ok()).filter(|&v| v > 0),
+                    info.page_bytes().and_then(|v| usize::try_from(v).ok()).filter(|&v| v > 0),
+                ) {
+                    store.kv_state_geometry.insert(sname.clone(), (pt, pb));
+                }
+            }
+        }
 
         Ok(Self {
             manifest,
@@ -2620,20 +2757,20 @@ impl CliServeBackend {
             .unwrap_or_default();
 
         for (sname, data) in &restored.kv_pages {
-            if data.is_empty() || restored.kv_page_count == 0 {
+            let state_pages = restored.kv_state_page_counts.get(sname).copied().unwrap_or(restored.kv_page_count);
+            if data.is_empty() || state_pages == 0 {
                 continue;
             }
             let page_ids: Vec<u32> = if !target_page_table.is_empty() {
-                if target_page_table.len() < restored.kv_page_count {
+                if target_page_table.len() < state_pages {
                     return Err(ServeError::Backend(format!(
-                        "promote session `{session_id}` state `{sname}`: target page_table ({}) < snapshot pages ({})",
+                        "promote session `{session_id}` state `{sname}`: target page_table ({}) < snapshot pages ({state_pages})",
                         target_page_table.len(),
-                        restored.kv_page_count
                     )));
                 }
-                target_page_table[..restored.kv_page_count].to_vec()
+                target_page_table[..state_pages].to_vec()
             } else {
-                (0..restored.kv_page_count as u32).collect()
+                (0..state_pages as u32).collect()
             };
             st.engine.copy_state_pages_h2d(sname, &page_ids, data).map_err(|e| ServeError::Backend(e.to_string()))?;
         }
@@ -3778,6 +3915,20 @@ impl ServeBackend for CliServeBackend {
             return 0;
         };
         st.store.reusable_prefix_len(session_id, prefix_tokens)
+    }
+
+    fn live_reusable_prefix_len(&self, session_id: &str, prefix_tokens: &[u32]) -> usize {
+        let Ok(st) = self.state.lock() else {
+            return 0;
+        };
+        st.store.live_reusable_prefix_len(session_id, prefix_tokens)
+    }
+
+    fn preferred_cold_prefix_donor(&self, session_id: &str, prefix_tokens: &[u32]) -> Option<String> {
+        let Ok(st) = self.state.lock() else {
+            return None;
+        };
+        st.store.preferred_cold_prefix_donor(session_id, prefix_tokens)
     }
 
     fn prefill_chunk(
@@ -5748,5 +5899,83 @@ mod tests {
         assert_eq!(restored_kv.kv_page_count, 1);
         assert_eq!(restored_kv.kv_pages[0].1, vec![0xA0u8; 32]);
         assert!(pure_kv.dram_snapshots.contains_key("kv_donor"));
+    }
+
+    #[test]
+    fn live_reusable_prefix_len_excludes_cold_snapshots_and_multi_paged_kv_slices_per_state() {
+        // 1. Live VRAM session A has `[1..=12]` with NO checkpoint at 6, while NVMe-spilled
+        //    session B carries a `<think>` checkpoint at `[1..=6]`:
+        //    - `reusable_prefix_len` discovers 6 from B,
+        //    - `live_reusable_prefix_len` strictly returns 0 (never counts unpromoted cold state),
+        //    - `preferred_cold_prefix_donor` pinpoints `"sess_b"`.
+        let mut store = SessionStore::new(8192, None, true, false);
+        store.kv_state_geometry.insert("kv_main".into(), (4, 32));
+        store.kv_state_geometry.insert("kv_sparse".into(), (8, 16));
+
+        let slot_a = store.ensure_slot_entry("sess_a", 42, None);
+        slot_a.slot_id = 1;
+        slot_a.resident = true;
+        slot_a.resident_tokens = 12;
+        slot_a.token_history = (1..=12).collect();
+        store.slot_owners.insert(1, "sess_a".into());
+        store.set_slot_valid_tokens(1, 12);
+
+        let mut kv_main = Vec::with_capacity(96);
+        kv_main.extend_from_slice(&[0x10u8; 32]); // page 0 (tokens 1..=4)
+        kv_main.extend_from_slice(&[0x11u8; 32]); // page 1 (tokens 5..=8)
+        kv_main.extend_from_slice(&[0x12u8; 32]); // page 2 (tokens 9..=12)
+
+        let mut kv_sparse = Vec::with_capacity(32);
+        kv_sparse.extend_from_slice(&[0x20u8; 16]); // page 0 (tokens 1..=8)
+        kv_sparse.extend_from_slice(&[0x21u8; 16]); // page 1 (tokens 9..=16)
+
+        let cp6 = SnapshotRecurrentCheckpoint {
+            token_history: vec![1, 2, 3, 4, 5, 6],
+            per_seq_states: BTreeMap::from([("gdn_rec".into(), vec![0x77u8; 32])]),
+            carry_buffers: BTreeMap::new(),
+            is_anchor: true,
+        };
+        let snap_b = DramSessionSnapshot {
+            kv_pages: BTreeMap::from([("kv_main".into(), kv_main), ("kv_sparse".into(), kv_sparse)]),
+            kv_page_count: 3,
+            kv_page_tokens: 4,
+            per_seq_slots: BTreeMap::from([("gdn_rec".into(), vec![0xEEu8; 32])]),
+            carry_buffers: BTreeMap::new(),
+            checkpoints: vec![cp6],
+            token_history: (1..=12).collect(),
+            prompt_len: 6,
+            positions_3d: None,
+            mrope_pos_delta: 0,
+            covers_full_sequence_state: true,
+            bytes: 192,
+            last_used_seq: 0,
+            _budget_guard: None,
+        };
+
+        let spill_b = std::env::temp_dir().join(format!("kern-edge-multi-paged-{}.spill", std::process::id()));
+        store.record_nvme_spill("sess_b", &snap_b, spill_b);
+
+        assert_eq!(store.reusable_prefix_len("sess_c", &[1, 2, 3, 4, 5, 6, 99]), 6);
+        assert_eq!(
+            store.live_reusable_prefix_len("sess_c", &[1, 2, 3, 4, 5, 6, 99]),
+            0,
+            "live_reusable_prefix_len must ignore unpromoted NVMe checkpoint"
+        );
+        assert_eq!(store.preferred_cold_prefix_donor("sess_c", &[1, 2, 3, 4, 5, 6]).as_deref(), Some("sess_b"));
+
+        // 2. Multi-`PagedTokens` checkpoint restore slices each KV state independently by its own
+        //    `(page_tokens, page_bytes)` geometry (`restore_len = 6`: `kv_main` -> 2 pages = 64 B,
+        //    `kv_sparse` -> 1 page = 16 B, NOT 2 pages!).
+        assert!(store.insert_dram_snapshot("sess_b", snap_b));
+        store.set_pending_prefix_hint("sess_c", &[1, 2, 3, 4, 5, 6]);
+        let restored = store.prepare_restore_snapshot_u32("sess_c", None, true).expect("restore multi-paged");
+        assert_eq!(restored.kv_state_page_counts.get("kv_main").copied(), Some(2));
+        assert_eq!(restored.kv_state_page_counts.get("kv_sparse").copied(), Some(1));
+        let restored_map: BTreeMap<String, Vec<u8>> = restored.kv_pages.into_iter().collect();
+        let mut expected_main = Vec::with_capacity(64);
+        expected_main.extend_from_slice(&[0x10u8; 32]);
+        expected_main.extend_from_slice(&[0x11u8; 32]);
+        assert_eq!(restored_map["kv_main"], expected_main);
+        assert_eq!(restored_map["kv_sparse"], vec![0x20u8; 16]);
     }
 }

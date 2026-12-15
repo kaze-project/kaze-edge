@@ -765,11 +765,11 @@ impl SchedulerActor {
         }
         self.backend.clear_pending_prefix_hint(session_id);
 
-        // Re-verify physical residency NOW that async `PromoteFromNvme` (+ `PromoteFromDram`) completed.
+        // Re-verify LIVE physical VRAM residency NOW that async `PromoteFromNvme` (+ `PromoteFromDram`) completed.
         if cached_tokens > 0 {
             let post_physical = {
                 let req = &self.prefill_reqs[session_id];
-                self.backend.reusable_prefix_len(session_id, &req.tokens[..cached_tokens]).min(cached_tokens)
+                self.backend.live_reusable_prefix_len(session_id, &req.tokens[..cached_tokens]).min(cached_tokens)
             };
             if post_physical < cached_tokens {
                 let keys_to_keep = self.prefill_reqs[session_id].prefix_keys[..post_physical].to_vec();
@@ -1479,20 +1479,31 @@ impl SchedulerActor {
         }
 
         // Query physical residency BEFORE pool activation so `token_count`, `pending_prefill_tokens`,
-        // and incremental commits match physical device state from Chunk 0.
-        let pre_physical = if max_prefix_cap > 0 {
-            self.backend.reusable_prefix_len(&req.session_id, &req.tokens[..max_prefix_cap]).min(max_prefix_cap)
+        // and incremental commits match physical device state from Chunk 0. When a cold donor
+        // (e.g. NVMe `<think>` checkpoint) beats live VRAM residency, pass its session_id so the
+        // pool promotes the exact donor carrying that checkpoint.
+        let (pre_physical, preferred_cold_donor) = if max_prefix_cap > 0 {
+            let slice = &req.tokens[..max_prefix_cap];
+            let total = self.backend.reusable_prefix_len(&req.session_id, slice).min(max_prefix_cap);
+            let live = self.backend.live_reusable_prefix_len(&req.session_id, slice).min(max_prefix_cap);
+            let donor = if total > live {
+                self.backend.preferred_cold_prefix_donor(&req.session_id, &req.tokens[..total])
+            } else {
+                None
+            };
+            (total, donor)
         } else {
-            0
+            (0, None)
         };
 
         let decode_headroom =
             self.compute_initial_decode_headroom(prompt_tokens, req.max_tokens, req.speculative_draft_tokens);
-        let act = self.pool.activate_session_keys_for_prefill_with_reusable(
+        let act = self.pool.activate_session_keys_for_prefill_with_reusable_and_donor(
             &req.session_id,
             &req.prefix_keys,
             decode_headroom,
             Some(pre_physical),
+            preferred_cold_donor.as_deref(),
             now,
         )?;
 
@@ -1514,13 +1525,14 @@ impl SchedulerActor {
             self.backend.clear_pending_prefix_hint(&req.session_id);
         }
 
-        // Re-verify physical residency AFTER pool actions in case a VMM shrink invalidated slot 1.
+        // Re-verify LIVE physical VRAM residency AFTER pool actions so `cached_tokens` never
+        // over-reports an unpromoted cold snapshot or a VMM-shrink-invalidated slot.
         // When async `PromoteFromNvme` is in flight, defer this check until `IoCompletion::Promote`
         // finishes so `cached_tokens` is never prematurely downgraded to 0.
         let mut cached_tokens = act.prefix_match.matched_tokens.min(max_prefix_cap);
         if cached_tokens > 0 && !awaiting_promote {
             let post_physical =
-                self.backend.reusable_prefix_len(&req.session_id, &req.tokens[..cached_tokens]).min(cached_tokens);
+                self.backend.live_reusable_prefix_len(&req.session_id, &req.tokens[..cached_tokens]).min(cached_tokens);
             if post_physical < cached_tokens {
                 let _ = self.pool.downgrade_session_prefix(&req.session_id, &req.prefix_keys[..post_physical], now);
                 cached_tokens = post_physical;

@@ -966,6 +966,28 @@ impl SessionPoolManager {
         max_reusable_prefix: Option<usize>,
         now_ms: u64,
     ) -> Result<ActivationResult, PoolError> {
+        self.activate_session_keys_for_prefill_with_reusable_and_donor(
+            session_id,
+            prompt_keys,
+            headroom_tokens,
+            max_reusable_prefix,
+            None,
+            now_ms,
+        )
+    }
+
+    /// Multimodal prefill activation accepting both `max_reusable_prefix` and an optional
+    /// backend-selected `preferred_cold_donor` (`DramCold` / `NvmeSpilled`) holding the exact
+    /// recurrent checkpoint or snapshot needed when live VRAM slots do not cover `matched`.
+    pub fn activate_session_keys_for_prefill_with_reusable_and_donor(
+        &mut self,
+        session_id: &str,
+        prompt_keys: &[PrefixKey],
+        headroom_tokens: usize,
+        max_reusable_prefix: Option<usize>,
+        preferred_cold_donor: Option<&str>,
+        now_ms: u64,
+    ) -> Result<ActivationResult, PoolError> {
         let prev = self.sessions.get(session_id).cloned();
         let (cur_kv, cur_gdn) = self.effective_vmm_demand();
         let prev_kv = prev.as_ref().map_or(0, |p| self.session_kv_bytes(p.token_count));
@@ -1042,56 +1064,105 @@ impl SessionPoolManager {
                                     | SessionState::VramIdle { .. }
                             )
                         });
-                    match prev.as_ref().filter(|_| prev_covers_matched).map(|p| (&p.state, p.token_count, p.gdn_bytes))
-                    {
-                        Some((SessionState::NvmeSpilled { path, bytes, .. }, prev_toks, prev_gdn)) => {
-                            promote_actions.push(PoolAction::PromoteFromNvme {
-                                session_id: session_id.to_string(),
-                                path: path.clone(),
-                                total_bytes: *bytes,
-                            });
-                            promote_actions.push(PoolAction::PromoteFromDram {
-                                session_id: session_id.to_string(),
-                                kv_bytes: promoted_kv.max(self.session_kv_bytes(matched.min(prev_toks))),
-                                gdn_bytes: if matched > 0 { prev_gdn } else { 0 },
-                            });
+                    let preferred_cold_entry = preferred_cold_donor.and_then(|dsid| {
+                        let s = self.sessions.get(dsid)?;
+                        if !matches!(s.state, SessionState::DramCold { .. } | SessionState::NvmeSpilled { .. }) {
+                            return None;
                         }
-                        Some((SessionState::DramCold { .. }, prev_toks, prev_gdn)) => {
-                            promote_actions.push(PoolAction::PromoteFromDram {
-                                session_id: session_id.to_string(),
-                                kv_bytes: promoted_kv.max(self.session_kv_bytes(matched.min(prev_toks))),
-                                gdn_bytes: if matched > 0 { prev_gdn } else { 0 },
-                            });
+                        let shared = self.radix.shared_prefix_tokens(s.leaf_node, pm.leaf_node).min(s.token_count);
+                        (shared >= matched).then_some(s)
+                    });
+                    if let Some(donor) = preferred_cold_entry {
+                        let donor_kv = promoted_kv.max(self.session_kv_bytes(matched.min(donor.token_count)));
+                        let donor_gdn = if matched > 0 { donor.gdn_bytes.max(self.cfg.gdn_bytes_per_seq) } else { 0 };
+                        match &donor.state {
+                            SessionState::NvmeSpilled { path, bytes, .. } => {
+                                promote_actions.push(PoolAction::PromoteFromNvme {
+                                    session_id: session_id.to_string(),
+                                    path: path.clone(),
+                                    total_bytes: *bytes,
+                                });
+                                promote_actions.push(PoolAction::PromoteFromDram {
+                                    session_id: session_id.to_string(),
+                                    kv_bytes: donor_kv,
+                                    gdn_bytes: donor_gdn,
+                                });
+                            }
+                            SessionState::DramCold { .. } => {
+                                promote_actions.push(PoolAction::PromoteFromDram {
+                                    session_id: session_id.to_string(),
+                                    kv_bytes: donor_kv,
+                                    gdn_bytes: donor_gdn,
+                                });
+                            }
+                            _ => {}
                         }
-                        _ => {
-                            if !prev_live_covers && !self.has_live_vram_prefix_donor(session_id, pm.leaf_node, matched)
-                            {
-                                if let Some(donor) = self.find_cold_prefix_donor(session_id, pm.leaf_node, matched) {
-                                    let donor_kv =
-                                        promoted_kv.max(self.session_kv_bytes(matched.min(donor.token_count)));
-                                    let donor_gdn =
-                                        if matched > 0 { donor.gdn_bytes.max(self.cfg.gdn_bytes_per_seq) } else { 0 };
-                                    match &donor.state {
-                                        SessionState::NvmeSpilled { path, bytes, .. } => {
-                                            promote_actions.push(PoolAction::PromoteFromNvme {
-                                                session_id: session_id.to_string(),
-                                                path: path.clone(),
-                                                total_bytes: *bytes,
-                                            });
-                                            promote_actions.push(PoolAction::PromoteFromDram {
-                                                session_id: session_id.to_string(),
-                                                kv_bytes: donor_kv,
-                                                gdn_bytes: donor_gdn,
-                                            });
+                    } else {
+                        match prev
+                            .as_ref()
+                            .filter(|_| prev_covers_matched)
+                            .map(|p| (&p.state, p.token_count, p.gdn_bytes))
+                        {
+                            Some((SessionState::NvmeSpilled { path, bytes, .. }, prev_toks, prev_gdn)) => {
+                                promote_actions.push(PoolAction::PromoteFromNvme {
+                                    session_id: session_id.to_string(),
+                                    path: path.clone(),
+                                    total_bytes: *bytes,
+                                });
+                                promote_actions.push(PoolAction::PromoteFromDram {
+                                    session_id: session_id.to_string(),
+                                    kv_bytes: promoted_kv.max(self.session_kv_bytes(matched.min(prev_toks))),
+                                    gdn_bytes: if matched > 0 { prev_gdn } else { 0 },
+                                });
+                            }
+                            Some((SessionState::DramCold { .. }, prev_toks, prev_gdn)) => {
+                                promote_actions.push(PoolAction::PromoteFromDram {
+                                    session_id: session_id.to_string(),
+                                    kv_bytes: promoted_kv.max(self.session_kv_bytes(matched.min(prev_toks))),
+                                    gdn_bytes: if matched > 0 { prev_gdn } else { 0 },
+                                });
+                            }
+                            _ => {
+                                if !prev_live_covers
+                                    && !self.has_live_vram_prefix_donor(session_id, pm.leaf_node, matched)
+                                {
+                                    if let Some(donor) = self.find_cold_prefix_donor(session_id, pm.leaf_node, matched)
+                                    {
+                                        let donor_kv =
+                                            promoted_kv.max(self.session_kv_bytes(matched.min(donor.token_count)));
+                                        let donor_gdn = if matched > 0 {
+                                            donor.gdn_bytes.max(self.cfg.gdn_bytes_per_seq)
+                                        } else {
+                                            0
+                                        };
+                                        match &donor.state {
+                                            SessionState::NvmeSpilled { path, bytes, .. } => {
+                                                promote_actions.push(PoolAction::PromoteFromNvme {
+                                                    session_id: session_id.to_string(),
+                                                    path: path.clone(),
+                                                    total_bytes: *bytes,
+                                                });
+                                                promote_actions.push(PoolAction::PromoteFromDram {
+                                                    session_id: session_id.to_string(),
+                                                    kv_bytes: donor_kv,
+                                                    gdn_bytes: donor_gdn,
+                                                });
+                                            }
+                                            SessionState::DramCold { .. } => {
+                                                promote_actions.push(PoolAction::PromoteFromDram {
+                                                    session_id: session_id.to_string(),
+                                                    kv_bytes: donor_kv,
+                                                    gdn_bytes: donor_gdn,
+                                                });
+                                            }
+                                            _ => {}
                                         }
-                                        SessionState::DramCold { .. } => {
-                                            promote_actions.push(PoolAction::PromoteFromDram {
-                                                session_id: session_id.to_string(),
-                                                kv_bytes: donor_kv,
-                                                gdn_bytes: donor_gdn,
-                                            });
-                                        }
-                                        _ => {}
+                                    } else if promoted_kv > 0 {
+                                        promote_actions.push(PoolAction::PromoteFromDram {
+                                            session_id: session_id.to_string(),
+                                            kv_bytes: promoted_kv,
+                                            gdn_bytes: 0,
+                                        });
                                     }
                                 } else if promoted_kv > 0 {
                                     promote_actions.push(PoolAction::PromoteFromDram {
@@ -1100,12 +1171,6 @@ impl SessionPoolManager {
                                         gdn_bytes: 0,
                                     });
                                 }
-                            } else if promoted_kv > 0 {
-                                promote_actions.push(PoolAction::PromoteFromDram {
-                                    session_id: session_id.to_string(),
-                                    kv_bytes: promoted_kv,
-                                    gdn_bytes: 0,
-                                });
                             }
                         }
                     }
