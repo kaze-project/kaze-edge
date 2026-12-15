@@ -16,7 +16,7 @@ use crate::common::{
     find_prefill_program, find_spec_decode_program, find_spec_decode_programs, kv_page_tokens, load_tokenizer_and_chat,
     load_verified_manifest, manifest_vocab_size, max_context_limit, max_total_tokens, program_tokens_per_seq,
     read_int_buffer, read_logits_last_row_into, read_proc_rss_hwm_mib, round2, round3, run_engine_spill_cost_check,
-    CliPinMode, EngineLoadOpts, HistoryTail, LoadTelemetry, SpecDecodeStep, StepFillPlan,
+    CliPinMode, ElasticCliVmmController, EngineLoadOpts, HistoryTail, LoadTelemetry, SpecDecodeStep, StepFillPlan,
 };
 use crate::sampler::{sample_logits_with_scratch, Rng, SamplerScratch, SamplingContext, SamplingParams};
 
@@ -848,6 +848,7 @@ fn execute_scenarios(
     let tokenizer = if needs_tok { load_tokenizer_and_chat(opts.tokenizer.as_deref(), side_weights)?.0 } else { None };
 
     let mut fill_plan = StepFillPlan::new(&manifest, protocol.as_ref(), engine.memory());
+    let mut vmm_ctrl = ElasticCliVmmController::try_from_engine(engine, opts.kv_resident.is_some());
     let ngram_width = fill_plan.ngram_width();
     let mut logits_scratch: Vec<u8> = Vec::new();
     let mut sampler_scratch = SamplerScratch::new();
@@ -919,6 +920,24 @@ fn execute_scenarios(
         let (prefill_rows, prefill_prefix_len, prefill_eff_ctx) =
             if phase == "prefill" { plan_prefill_window(rows, context, max_context_var) } else { (rows, 0, context) };
         let num_chunks = if phase == "prefill" { prefill_rows.div_ceil(max_rows_per_seq_chunk) } else { 1 };
+
+        // Reconcile elastic VMM (`KV/GDN <-> ExpertCache` Shrink-Before-Grow) per scenario BEFORE
+        // warmup and strictly OUTSIDE timed iterations whenever `--kv-resident` is not pinned.
+        if let Some(ref mut ctrl) = vmm_ctrl {
+            let total_steps = sc_warmup.saturating_add(sc_iters);
+            let sc_required_ctx = if phase == "prefill" {
+                prefill_eff_ctx
+            } else if phase == "spec_decode" {
+                let block_k = program_tokens_per_seq(&manifest, &prog_name) as u64;
+                decode_step_window(context, max_context_var, block_k, total_steps, 0).2
+            } else {
+                let eff_rows = rows.min(max_rows_per_seq_chunk);
+                decode_step_window(context, max_context_var, eff_rows, total_steps, 0).2
+            };
+            if ctrl.ensure_capacity(engine, sc_required_ctx, seqs)? {
+                fill_plan.invalidate_cache();
+            }
+        }
 
         let st_before = engine.stats().clone();
         let mut latencies_us = Vec::with_capacity(sc_iters);

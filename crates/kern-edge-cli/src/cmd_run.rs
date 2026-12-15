@@ -17,7 +17,8 @@ use crate::common::{
     find_slot_owner_buffer, is_eos_token, load_tokenizer_and_chat, max_context_limit, max_total_tokens,
     parse_after_hooks, parse_i64_csv, program_supports_device_sampling, program_tokens_per_seq, read_int_buffer,
     read_logits_last_row_into, read_proc_rss_hwm_mib, round2, round3, run_engine_spill_cost_check,
-    run_program_with_after_hooks, CliPinMode, EngineLoadOpts, HistoryTail, LoadTelemetry, SpecDecodeStep, StepFillPlan,
+    run_program_with_after_hooks, CliPinMode, ElasticCliVmmController, EngineLoadOpts, HistoryTail, LoadTelemetry,
+    SpecDecodeStep, StepFillPlan,
 };
 use crate::sampler::{sample_logits_with_scratch, Rng, SamplerScratch, SamplingContext, SamplingParams};
 
@@ -1050,8 +1051,30 @@ fn run_single_turn(
     let logits_buf = find_logits_buffer(manifest, protocol);
     let mut rng = Rng::new(opts.sampling.seed);
     let mut fill_plan = StepFillPlan::new(manifest, protocol, engine.memory());
+    let mut vmm_ctrl = ElasticCliVmmController::try_from_engine(engine, opts.kv_resident.is_some());
     let mut logits_scratch: Vec<u8> = Vec::new();
     let mut sampler_scratch = SamplerScratch::new();
+
+    let context_sweep_vals: Vec<u64> = match &opts.context_sweep {
+        Some(csv) => parse_i64_csv(csv)?.into_iter().filter(|&v| v > 0).map(|v| v as u64).collect(),
+        None => Vec::new(),
+    };
+
+    let mut active_vmm_target_tokens = prompt_tokens.len().saturating_add(opts.steps);
+    if let Some(ov) = opts.context_override {
+        active_vmm_target_tokens = active_vmm_target_tokens.max(ov as usize);
+    }
+    if let Some(&max_sw) = context_sweep_vals.iter().max() {
+        active_vmm_target_tokens = active_vmm_target_tokens.max(max_sw as usize);
+    }
+    if let Some(mc) = max_context_limit(manifest, protocol) {
+        active_vmm_target_tokens = active_vmm_target_tokens.min(mc);
+    }
+    if let Some(ref mut ctrl) = vmm_ctrl {
+        if ctrl.ensure_capacity(engine, active_vmm_target_tokens as u64, 1)? {
+            fill_plan.invalidate_cache();
+        }
+    }
 
     let mut token_history: Vec<i64> = Vec::new();
     let mut next_token: i64 = forced_decode.first().copied().unwrap_or(0);
@@ -1122,11 +1145,6 @@ fn run_single_turn(
     let mut decode_step_us: Vec<f64> = Vec::new();
     let teacher_forcing = !forced_decode.is_empty();
     let has_second_turn = opts.second_prompt.is_some() || opts.second_tokens.is_some();
-
-    let context_sweep_vals: Vec<u64> = match &opts.context_sweep {
-        Some(csv) => parse_i64_csv(csv)?.into_iter().filter(|&v| v > 0).map(|v| v as u64).collect(),
-        None => Vec::new(),
-    };
 
     let want_speculative = (opts.speculative || opts.draft_weights.is_some() || decode_name.is_none())
         && !spec_steps.is_empty()
@@ -1257,6 +1275,8 @@ fn run_single_turn(
             turn1_gpu_overshot,
             &mut token_history,
             &mut rng,
+            vmm_ctrl.as_mut(),
+            &mut active_vmm_target_tokens,
         )?;
         (Some(st_json), cp_json)
     } else {
@@ -1311,6 +1331,8 @@ fn run_two_turn_cache_check(
     turn1_gpu_overshot: bool,
     token_history: &mut Vec<i64>,
     rng: &mut Rng,
+    vmm_ctrl: Option<&mut ElasticCliVmmController>,
+    active_vmm_target_tokens: &mut usize,
 ) -> Result<(serde_json::Value, Option<serde_json::Value>), String> {
     let slot_owner_buf = find_slot_owner_buffer(manifest, protocol);
     let pre_turn2_owners = slot_owner_buf.as_deref().and_then(|b| read_int_buffer(manifest, engine.memory(), b).ok());
@@ -1337,6 +1359,21 @@ fn run_two_turn_cache_check(
         turn2_tokens.push(tail);
     }
     turn2_tokens.extend_from_slice(&turn2_raw);
+
+    if let Some(ctrl) = vmm_ctrl {
+        let mut needed = token_history
+            .len()
+            .saturating_add(turn2_tokens.len())
+            .saturating_add(opts.second_steps)
+            .max(*active_vmm_target_tokens);
+        if let Some(mc) = max_context_limit(manifest, protocol) {
+            needed = needed.min(mc);
+        }
+        *active_vmm_target_tokens = needed;
+        if ctrl.ensure_capacity(engine, needed as u64, 1)? {
+            fill_plan.invalidate_cache();
+        }
+    }
 
     let mut turn2_prefill_ms = 0.0f64;
     if let Some(prefill_prog) = prefill_name {
@@ -1549,6 +1586,7 @@ fn run_batch(opts: RunOpts) -> Result<(), String> {
         (opts.speculative || opts.draft_weights.is_some() || decode_name.is_none()) && !spec_steps.is_empty();
 
     let mut fill_plan = StepFillPlan::new(&manifest, protocol.as_ref(), engine.memory());
+    let mut vmm_ctrl = ElasticCliVmmController::try_from_engine(&engine, opts.kv_resident.is_some());
     let mut logits_scratch: Vec<u8> = Vec::new();
     let mut sampler_scratch = SamplerScratch::new();
 
@@ -1640,6 +1678,15 @@ fn run_batch(opts: RunOpts) -> Result<(), String> {
         };
 
         let mut token_history: Vec<i64> = Vec::with_capacity(prompt_tokens.len() + item_max_tokens);
+        if let Some(ref mut ctrl) = vmm_ctrl {
+            let mut item_target = prompt_tokens.len().saturating_add(item_max_tokens);
+            if let Some(mc) = max_context_limit(&manifest, protocol.as_ref()) {
+                item_target = item_target.min(mc);
+            }
+            if ctrl.ensure_capacity(&mut engine, item_target as u64, 1)? {
+                fill_plan.invalidate_cache();
+            }
+        }
         let mut next_token: i64 = 0;
         let mut prefill_ms = 0.0f64;
         let mut prefill_sampled_first = false;
