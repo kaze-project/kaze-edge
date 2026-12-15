@@ -20,12 +20,13 @@ pub mod span_replay;
 
 pub use compare::{
     bf16_to_f32, compare_f64_slices, compare_logits_bytes, compare_logits_f64, compare_tensors_bytes, compute_median,
-    compute_percentile, decode_to_f64, f16_to_f32, f32_to_bf16, fp8_e4m3_to_f32, fp8_e5m2_to_f32, LogitsMetrics,
-    TensorMetrics,
+    compute_percentile, decode_int_to_i128, decode_to_f64, f16_to_f32, f32_to_bf16, fp8_e4m3_to_f32, fp8_e5m2_to_f32,
+    LogitsMetrics, TensorMetrics,
 };
 pub use diff::{
-    align_calls, align_program_calls, call_access, diff_manifests, frontier_inputs, op_changes, worker_changes,
-    AccessSet, NamedDiff, ProgramSpanDiff, Span, SpanDiff,
+    align_calls, align_program_calls, call_access, diff_manifests, frontier_inputs, frontier_outputs, op_changes,
+    unverified_state_writes, worker_changes, worker_mailbox_buffers, AccessSet, NamedDiff, ProgramSpanDiff, Span,
+    SpanDiff,
 };
 pub use dump::{
     check_logits_recording, compare_dump_dirs, evaluate_e2e_logits_gate, evaluate_e2e_logits_gate_in_memory,
@@ -35,13 +36,15 @@ pub use dump::{
     LOGITS_RECORDING_VERSION,
 };
 pub use invariants::{
-    check_eager_vs_graph_invariance, check_forced_lru_eviction_invariance, check_prefill_chunk_invariance,
-    check_ram_budget_overflow_invariance, check_spill_cost_admissibility_invariant, check_vmm_resize_invariance,
-    InvariantResult, InvariantStatus, InvariantsReport,
+    check_eager_vs_graph_invariance, check_eager_vs_graph_sequence_invariance, check_forced_lru_eviction_invariance,
+    check_prefill_chunk_invariance, check_ram_budget_overflow_invariance, check_spill_cost_admissibility_invariant,
+    check_vmm_resize_invariance, InvariantResult, InvariantStatus, InvariantTolerances, InvariantsReport,
+    DEFAULT_INVARIANT_COS_TOL, DEFAULT_INVARIANT_KL_TOL,
 };
 pub use span_replay::{
-    aggregate_verdicts, capture_span_reference, evaluate_span_output, replay_span_candidate, run_span_replay,
-    CapturedSpanReference, SpanOutputComparison, SpanReplayConfig, SpanReplayItem, SpanReplayReport, SpanReplayVerdict,
+    aggregate_verdicts, capture_span_reference, capture_span_reference_with_setup, evaluate_span_output,
+    replay_span_candidate, run_span_replay, CapturedSpanReference, SpanOutputComparison, SpanReplayConfig,
+    SpanReplayItem, SpanReplayReport, SpanReplayVerdict,
 };
 
 use kern_edge_manifest::{Call, ConstValue, Manifest};
@@ -65,6 +68,17 @@ pub trait BufferAccess {
     fn copy_d2h(&self, buf_name: &str, dst: &mut [u8]) -> Result<(), TestError>;
     /// Copies `src` bytes into buffer `buf_name`.
     fn copy_h2d(&mut self, buf_name: &str, src: &[u8]) -> Result<(), TestError>;
+    /// Returns `true` if this target supports direct host-side snapshots of persistent state
+    /// `state_name` via [`Self::copy_state_d2h`]. Defaults to `false`.
+    fn supports_state_capture(&self, _state_name: &str) -> bool {
+        false
+    }
+    /// Optionally copies the active bytes of persistent state `state_name` to host memory for
+    /// direct verification of unconsumed `state_writes` during span replay. Returns `Ok(None)`
+    /// when direct state capture is not supported.
+    fn copy_state_d2h(&self, _state_name: &str) -> Result<Option<Vec<u8>>, TestError> {
+        Ok(None)
+    }
 }
 
 /// Pure-CPU execution abstraction consumed by [`span_replay`] and [`invariants`],
@@ -313,24 +327,90 @@ mod tests {
         std::fs::create_dir_all(&cdir).unwrap();
 
         // Step 0: margin_ref = 0.03 (< 0.05), candidate flips -> regret = 0.03 (not a confident flip)
+        let mut cand_entries = Vec::new();
         std::fs::write(rdir.join("step_0_logits.npy"), make_npy_f32(&[2.03, 2.00, 0.0, -1.0])).unwrap();
-        std::fs::write(cdir.join("step_0_logits.bin"), f32_bytes(&[1.99, 2.02, 0.0, -1.0])).unwrap();
+        cand_entries.push(
+            write_tensor_dump(
+                &cdir,
+                "step_0_logits",
+                DType::F32,
+                vec![4],
+                &f32_bytes(&[1.99, 2.02, 0.0, -1.0]),
+                Some(0),
+                true,
+            )
+            .unwrap(),
+        );
 
         // Step 1: margin_ref = 0.07 (>= 0.05, < 0.10), candidate flips -> regret = 0.07
         std::fs::write(rdir.join("step_1_logits.npy"), make_npy_f32(&[2.07, 2.00, 0.0, -1.0])).unwrap();
-        std::fs::write(cdir.join("step_1_logits.bin"), f32_bytes(&[1.98, 2.04, 0.0, -1.0])).unwrap();
+        cand_entries.push(
+            write_tensor_dump(
+                &cdir,
+                "step_1_logits",
+                DType::F32,
+                vec![4],
+                &f32_bytes(&[1.98, 2.04, 0.0, -1.0]),
+                Some(1),
+                true,
+            )
+            .unwrap(),
+        );
 
         // Step 2: margin_ref = 0.15 (>= 0.10, < 0.20), candidate flips -> regret = 0.15
         std::fs::write(rdir.join("step_2_logits.npy"), make_npy_f32(&[2.15, 2.00, 0.0, -1.0])).unwrap();
-        std::fs::write(cdir.join("step_2_logits.bin"), f32_bytes(&[1.95, 2.10, 0.0, -1.0])).unwrap();
+        cand_entries.push(
+            write_tensor_dump(
+                &cdir,
+                "step_2_logits",
+                DType::F32,
+                vec![4],
+                &f32_bytes(&[1.95, 2.10, 0.0, -1.0]),
+                Some(2),
+                true,
+            )
+            .unwrap(),
+        );
 
         // Step 3: margin_ref = 0.30 (>= 0.20), candidate flips -> regret = 0.30
         std::fs::write(rdir.join("step_3_logits.npy"), make_npy_f32(&[2.30, 2.00, 0.0, -1.0])).unwrap();
-        std::fs::write(cdir.join("step_3_logits.bin"), f32_bytes(&[1.95, 2.15, 0.0, -1.0])).unwrap();
+        cand_entries.push(
+            write_tensor_dump(
+                &cdir,
+                "step_3_logits",
+                DType::F32,
+                vec![4],
+                &f32_bytes(&[1.95, 2.15, 0.0, -1.0]),
+                Some(3),
+                true,
+            )
+            .unwrap(),
+        );
 
         // Step 4: margin_ref = 2.00 (>= 0.20), candidate matches -> regret = 0.0
         std::fs::write(rdir.join("step_4_logits.npy"), make_npy_f32(&[4.00, 2.00, 0.0, -1.0])).unwrap();
-        std::fs::write(cdir.join("step_4_logits.bin"), f32_bytes(&[3.99, 2.01, 0.0, -1.0])).unwrap();
+        cand_entries.push(
+            write_tensor_dump(
+                &cdir,
+                "step_4_logits",
+                DType::F32,
+                vec![4],
+                &f32_bytes(&[3.99, 2.01, 0.0, -1.0]),
+                Some(4),
+                true,
+            )
+            .unwrap(),
+        );
+        write_dump_index(
+            &cdir,
+            &DumpIndex {
+                model: "cand".into(),
+                prompt_tokens: vec![1],
+                generated_tokens: vec![0, 1, 2, 3, 4],
+                tensors: cand_entries.clone(),
+            },
+        )
+        .unwrap();
 
         let rep = evaluate_e2e_logits_gate(&rdir, &cdir, 0.99, 0.10).unwrap();
         assert!(rep.pass, "expected PASS under relaxed thresholds: {rep:?}");
@@ -346,8 +426,27 @@ mod tests {
         assert!(rep.median_kl_sym <= rep.p95_kl_sym);
         assert!(rep.p95_kl_sym <= rep.max_kl_sym);
 
-        // Corrupt step 4 so the gate fails closed.
-        std::fs::write(cdir.join("step_4_logits.bin"), f32_bytes(&[-5.0, 8.0, 0.0, -1.0])).unwrap();
+        // Divergent step 4 logits (with valid metadata SHA-256) must fail the numerical gate.
+        cand_entries[4] = write_tensor_dump(
+            &cdir,
+            "step_4_logits",
+            DType::F32,
+            vec![4],
+            &f32_bytes(&[-5.0, 8.0, 0.0, -1.0]),
+            Some(4),
+            true,
+        )
+        .unwrap();
+        write_dump_index(
+            &cdir,
+            &DumpIndex {
+                model: "cand".into(),
+                prompt_tokens: vec![1],
+                generated_tokens: vec![0, 1, 2, 3, 4],
+                tensors: cand_entries,
+            },
+        )
+        .unwrap();
         let bad = evaluate_e2e_logits_gate(&rdir, &cdir, 0.999, 0.05).unwrap();
         assert!(!bad.pass, "corrupted logits must FAIL gate");
 
@@ -399,11 +498,10 @@ mod tests {
         assert_eq!(ok.confident_flips_05, 0);
         assert_eq!(ok.max_top1_regret, 0.0);
 
-        // Directory gate also accepts recording.json directly as ref_dir.
-        for (name, vals) in &cand {
-            let f32s: Vec<f32> = vals.iter().map(|&x| x as f32).collect();
-            std::fs::write(cand_dir.join(format!("{name}.bin")), f32_bytes(&f32s)).unwrap();
-        }
+        // Directory gate also accepts recording.json directly as ref_dir and cand_dir.
+        let cand_rec =
+            LogitsRecording::from_f64_steps("synthetic-cand", None, vec![10, 20, 30], vec![0, 1, 2], 4, &cand).unwrap();
+        write_logits_recording(&cand_dir, &cand_rec).unwrap();
         let dir_ok = evaluate_e2e_logits_gate(&rec_dir, &cand_dir, 0.999, 0.05).unwrap();
         assert!(dir_ok.pass);
         assert_eq!(dir_ok.steps_compared, 3);
@@ -433,7 +531,7 @@ mod tests {
             "mailbox": { "tier": "host_mapped", "numa": "gpu_local", "coherent": true }
           },
           "buffers": {
-            "src_w": { "arena": "vram", "dtype": "f32", "shape": [4], "kind": "source" },
+            "src_w": { "arena": "vram", "dtype": "f32", "shape": [4], "kind": "source", "bind": [{ "tensor": "src.w" }] },
             "w":     { "arena": "vram", "dtype": "f32", "shape": [4], "kind": "weight" },
             "x":     { "arena": "vram", "dtype": "f32", "shape": [4], "kind": "input" },
             "mid":   { "arena": "vram", "dtype": "f32", "shape": [4], "kind": "workspace" },
@@ -556,6 +654,7 @@ mod tests {
         let drv_diff = diff.programs.iter().find(|p| p.program == "derive_w").unwrap();
         assert!(drv_diff.metadata_diffs.iter().any(|d| d.name == "derive"));
         assert!(drv_diff.metadata_diffs.iter().any(|d| d.name == "init"));
+        assert!(diff.program_diffs.iter().any(|d| d.name == "derive_w"));
 
         let summary = summarize_pair(&ref_m, &cand_m);
         assert_eq!(summary.total_spans, 1);
@@ -1540,7 +1639,7 @@ mod tests {
           },
           "buffers": {
             "x":        { "arena": "vram", "dtype": "f32", "shape": [4], "kind": "input" },
-            "host_w":   { "arena": "host_w", "dtype": "f32", "shape": [4], "kind": "weight" },
+            "host_w":   { "arena": "host_w", "dtype": "f32", "shape": [4], "kind": "weight", "bind": [{ "tensor": "host.w" }] },
             "dma_plan": { "arena": "mailbox", "dtype": "u64", "shape": [4], "align": 64, "kind": "workspace" },
             "y":        { "arena": "vram", "dtype": "f32", "shape": [4], "kind": "output" },
             "mb.go":    { "arena": "mailbox", "dtype": "u64", "shape": [1], "align": 64, "reset_before_exec": 0, "kind": "workspace" },
@@ -1555,7 +1654,7 @@ mod tests {
           },
           "ops": {
             "plan_and_kick": {
-              "params": ["in buffer<f32>@vram", "out buffer<u64>@mailbox", "out buffer<u64>@mailbox"],
+              "params": ["in buffer<f32>@vram", "out buffer<u64>@mailbox", "out buffer<u64>@mailbox", "out buffer<u64>@mailbox"],
               "impl": { "launches": [{ "module": "m_gpu", "entry": "kick_k", "grid": [1,1,1], "block": [32,1,1] }] }
             },
             "wait_ok": {
@@ -1588,7 +1687,7 @@ mod tests {
                   "op": "plan_and_kick",
                   "triggers_worker": "dma_w",
                   "bypass_signals": ["mb.ok"],
-                  "args": [{ "buf": "x" }, { "buf": "dma_plan" }, { "buf": "mb.go" }]
+                  "args": [{ "buf": "x" }, { "buf": "dma_plan" }, { "buf": "mb.go" }, { "buf": "mb.ok" }]
                 },
                 {
                   "op": "wait_ok",
@@ -1620,8 +1719,9 @@ mod tests {
         let finputs = frontier_inputs(&ref_m, "decode", 0..2);
         assert_eq!(finputs, ["x".to_string()].into_iter().collect(), "unexpected frontier_inputs: {finputs:?}");
 
-        // Candidate modifies `plan_and_kick` -> expanded span covers `0..2` (`plan_and_kick..=wait_ok`)
-        // and `frontier_match` must hold cleanly.
+        // Candidate modifies `plan_and_kick` -> expanded span covers `0..3` (`plan_and_kick..=consume_cache`)
+        // because `dma_w` writes `expert_cache` (a State) and `consume_cache` is its downstream
+        // observable buffer-writing consumer (mixed buffer+State verification).
         let mut cand_m = ref_m.clone();
         cand_m.model = "worker-state-cand".into();
         if let kern_edge_manifest::Launch::Module(ref mut ml) =
@@ -1634,18 +1734,20 @@ mod tests {
         let diff = diff_manifests(&ref_m, &cand_m);
         assert!(!diff.frontier_mismatch);
         assert_eq!(diff.programs[0].spans.len(), 1);
-        assert_eq!(diff.programs[0].spans[0].a_range(), 0..2);
+        assert_eq!(diff.programs[0].spans[0].a_range(), 0..3);
         assert!(diff.programs[0].spans[0].frontier_match);
 
-        // Verify `plan_span_reference` + `run_span_replay` succeed (never fail with
-        // "written output buffer `expert_cache` missing from reference manifest").
+        // Verify `plan_span_reference` + `run_span_replay` succeed AND actually catch `expert_cache` corruption
+        // via downstream `consume_cache` (`y`).
         struct WorkerMockTarget {
             manifest: Manifest,
             calib: BTreeMap<String, ConstValue>,
             buffers: BTreeMap<String, Vec<u8>>,
+            expert_cache: Vec<f32>,
+            corrupt_state: bool,
         }
         impl WorkerMockTarget {
-            fn new(manifest: Manifest) -> Self {
+            fn new(manifest: Manifest, corrupt_state: bool) -> Self {
                 let mut buffers = BTreeMap::new();
                 buffers.insert("x".into(), f32_bytes(&[1.0, 2.0, 3.0, 4.0]));
                 buffers.insert("host_w".into(), f32_bytes(&[1.0, 1.0, 1.0, 1.0]));
@@ -1653,15 +1755,28 @@ mod tests {
                 buffers.insert("y".into(), vec![0u8; 16]);
                 buffers.insert("mb.go".into(), vec![0u8; 8]);
                 buffers.insert("mb.ok".into(), vec![0u8; 8]);
-                Self { manifest, calib: BTreeMap::new(), buffers }
+                Self { manifest, calib: BTreeMap::new(), buffers, expert_cache: vec![0.0; 4], corrupt_state }
             }
             fn eval(&mut self, call: &Call) {
-                if call.op == "plan_and_kick" {
-                    self.buffers
-                        .insert("dma_plan".into(), [1u64, 2, 3, 4].iter().flat_map(|v| v.to_le_bytes()).collect());
-                    self.buffers.insert("mb.go".into(), 1u64.to_le_bytes().to_vec());
-                    // Simulate resident DMA worker completing and signaling `mb.ok`.
-                    self.buffers.insert("mb.ok".into(), 1u64.to_le_bytes().to_vec());
+                match call.op.as_str() {
+                    "plan_and_kick" => {
+                        self.buffers
+                            .insert("dma_plan".into(), [1u64, 2, 3, 4].iter().flat_map(|v| v.to_le_bytes()).collect());
+                        self.buffers.insert("mb.go".into(), 1u64.to_le_bytes().to_vec());
+                        // Simulate resident DMA worker populating `expert_cache` and signaling `mb.ok`.
+                        self.expert_cache =
+                            if self.corrupt_state { vec![99.0, -99.0, 42.0, -42.0] } else { vec![2.0, 3.0, 4.0, 5.0] };
+                        self.buffers.insert("mb.ok".into(), 1u64.to_le_bytes().to_vec());
+                    }
+                    "consume_cache" => {
+                        let x: Vec<f32> = self.buffers["x"]
+                            .chunks_exact(4)
+                            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                            .collect();
+                        let y: Vec<f32> = x.iter().zip(&self.expert_cache).map(|(a, b)| a + b).collect();
+                        self.buffers.insert("y".into(), f32_bytes(&y));
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1716,6 +1831,8 @@ mod tests {
                 self.buffers.insert("dma_plan".into(), vec![0u8; 32]);
                 self.buffers.insert("mb.go".into(), vec![0u8; 8]);
                 self.buffers.insert("mb.ok".into(), vec![0u8; 8]);
+                self.buffers.insert("y".into(), vec![0u8; 16]);
+                self.expert_cache.fill(0.0);
                 Ok(())
             }
             fn state_info(&self, _state_name: &str) -> Option<(u64, u64)> {
@@ -1730,12 +1847,23 @@ mod tests {
         }
 
         let cfg = SpanReplayConfig { program: "decode".into(), vars: BTreeMap::new(), ..SpanReplayConfig::default() };
-        let mut ref_t = WorkerMockTarget::new(ref_m.clone());
-        let mut cand_t = WorkerMockTarget::new(cand_m);
+        let mut ref_t = WorkerMockTarget::new(ref_m.clone(), false);
+        let mut cand_t = WorkerMockTarget::new(cand_m.clone(), false);
         let rep = run_span_replay(&mut ref_t, &mut cand_t, &cfg).unwrap();
         assert_eq!(rep.verdict, SpanReplayVerdict::Pass, "worker state span must replay cleanly: {rep:?}");
         assert_eq!(rep.spans[0].input_buffers, vec!["x".to_string()]);
+        assert!(rep.spans[0].outputs.iter().any(|o| o.buffer == "y"));
         assert!(!rep.spans[0].outputs.iter().any(|o| o.buffer == "expert_cache"));
+
+        // Corrupting `expert_cache` while keeping `dma_plan`/`mb.go`/`mb.ok` identical MUST FAIL via `y`!
+        let mut ref_t2 = WorkerMockTarget::new(ref_m.clone(), false);
+        let mut cand_bad_t = WorkerMockTarget::new(cand_m, true);
+        let rep_bad = run_span_replay(&mut ref_t2, &mut cand_bad_t, &cfg).unwrap();
+        assert_eq!(
+            rep_bad.verdict,
+            SpanReplayVerdict::Fail,
+            "corrupted expert_cache must fail via consume_cache: {rep_bad:?}"
+        );
 
         // (b) Also verify `w.reads` referencing a `State` routes into `state_reads` (not buffer `reads`
         //     or `frontier_inputs`) and `clear_on_ack` toggles `w.watch.buf` in `acc.writes`.
@@ -2237,5 +2365,1363 @@ mod tests {
         assert_eq!(diff_e.programs[0].spans.len(), 1);
         assert_eq!((diff_e.programs[0].spans[0].a_start, diff_e.programs[0].spans[0].a_end), (0, 1));
         assert_eq!((diff_e.programs[0].spans[0].b_start, diff_e.programs[0].spans[0].b_end), (0, 1));
+    }
+
+    #[test]
+    fn static_diff_and_span_replay_cover_scratch_globals_buffers_metadata_and_derive_init() {
+        let base_json = r#"{
+          "schema_version": "edge-1",
+          "model": "completeness-ref",
+          "constants": { "DIM": 4 },
+          "calib": {
+            "TILE": { "dtype": "u32", "default": 4, "min": 1, "max": 8 }
+          },
+          "arenas": {
+            "vram": { "tier": "vram_static" },
+            "vmm":  { "tier": "vram_vmm", "chunk_mib": 2 }
+          },
+          "vars": {
+            "tokens": { "max": 4, "role": "total_tokens", "graph_mode": "update_node" }
+          },
+          "states": {
+            "cache": { "arena": "vmm", "kind": "byte_pool", "min_bytes": 4096 }
+          },
+          "buffers": {
+            "src_w": { "arena": "vram", "dtype": "f32", "shape": ["DIM"], "kind": "source", "bind": [{ "tensor": "w.src" }] },
+            "w":     { "arena": "vram", "dtype": "f32", "shape": ["DIM"], "kind": "weight" },
+            "x":     { "arena": "vram", "dtype": "f32", "shape": ["DIM"], "kind": "input" },
+            "mid":   { "arena": "vram", "dtype": "f32", "shape": ["DIM"], "kind": "workspace" },
+            "y":     { "arena": "vram", "dtype": "f32", "shape": ["DIM"], "kind": "output" }
+          },
+          "modules": {
+            "m": {
+              "target": "cubin",
+              "source": "a.cubin",
+              "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+            }
+          },
+          "ops": {
+            "pack_w": {
+              "params": ["in buffer<f32>@vram", "out buffer<f32>@vram"],
+              "impl": {
+                "launches": [{
+                  "module": "m",
+                  "entry": "pack_k",
+                  "grid": [1,1,1],
+                  "block": [32,1,1],
+                  "params": ["in buffer<f32>@vram", "out buffer<f32>@vram", "u32"],
+                  "args": [{ "param": 0 }, { "param": 1 }, { "calib": "TILE" }]
+                }]
+              }
+            },
+            "init_op": {
+              "params": ["out state@vmm"],
+              "impl": { "launches": [{ "module": "m", "entry": "init_k", "grid": [1,1,1], "block": [32,1,1] }] }
+            },
+            "op_a": {
+              "params": ["in buffer<f32>@vram", "in buffer<f32>@vram", "out buffer<f32>@vram"],
+              "impl": {
+                "launches": [{
+                  "module": "m",
+                  "entry": "a_k",
+                  "grid": [1,1,1],
+                  "block": [32,1,1],
+                  "params": ["in buffer<f32>@vram", "in buffer<f32>@vram", "out buffer<f32>@vram", "u64"],
+                  "args": [{ "param": 0 }, { "param": 1 }, { "param": 2 }, { "var": "tokens" }]
+                }]
+              }
+            },
+            "op_b": {
+              "params": ["in buffer<f32>@vram", "out buffer<f32>@vram"],
+              "scratch": {
+                "tmp": { "arena": "vram", "dtype": "f32", "shape": [4] }
+              },
+              "impl": {
+                "launches": [{
+                  "module": "m",
+                  "entry": "b_k",
+                  "grid": [1,1,1],
+                  "block": [32,1,1],
+                  "params": ["in buffer<f32>@vram", "out buffer<f32>@vram", "inout buffer<f32>@vram"],
+                  "args": [{ "param": 0 }, { "param": 1 }, { "scratch": "tmp" }]
+                }]
+              }
+            }
+          },
+          "programs": {
+            "derive_w": {
+              "derive": true,
+              "calls": [{ "op": "pack_w", "args": [{ "buf": "src_w" }, { "buf": "w" }] }]
+            },
+            "init_state": {
+              "init": true,
+              "calls": [{ "op": "init_op", "args": [{ "state": "cache" }] }]
+            },
+            "decode": {
+              "step": { "max_seqs": 1, "tokens_per_seq": 1 },
+              "graph": true,
+              "calls": [
+                { "op": "op_a", "update_on": ["tokens"], "args": [{ "buf": "x" }, { "buf": "w" }, { "buf": "mid" }] },
+                { "op": "op_b", "args": [{ "buf": "mid" }, { "buf": "y" }] }
+              ]
+            }
+          }
+        }"#;
+
+        let ref_m = Manifest::from_json_str(base_json).unwrap();
+        verify(&ref_m, None).expect("completeness manifest verifies");
+
+        let cfg = SpanReplayConfig {
+            program: "decode".into(),
+            vars: [("tokens".into(), 1)].into_iter().collect(),
+            ..SpanReplayConfig::default()
+        };
+
+        // 0. Truly identical manifests return Pass without loading candidate.
+        let id_cap = {
+            let mut ta = MockTarget::new(ref_m.clone(), 0.0);
+            capture_span_reference(&mut ta, &ref_m, &cfg).unwrap()
+        };
+        let id_rep = id_cap.finish_without_candidate().expect("no replayable spans for identical manifests");
+        assert_eq!(id_rep.verdict, SpanReplayVerdict::Pass);
+        assert!(id_rep.inconclusive_reasons.is_empty());
+
+        // 1. Mutating `op.scratch` MUST be caught by `same_op_impl` and produce a differing span!
+        let mut cand_scratch = ref_m.clone();
+        cand_scratch.ops.get_mut("op_b").unwrap().scratch.get_mut("tmp").unwrap().shape =
+            vec![kern_edge_manifest::Dim::Const(8)];
+        let d_scratch = diff_manifests(&ref_m, &cand_scratch);
+        assert_eq!(d_scratch.op_diffs.len(), 1);
+        assert_eq!(d_scratch.op_diffs[0].name, "op_b");
+        assert_eq!(d_scratch.op_diffs[0].detail, "scratch");
+        let dec_scratch = d_scratch.programs.iter().find(|p| p.program == "decode").unwrap();
+        assert_eq!(dec_scratch.spans.len(), 1);
+        assert_eq!(dec_scratch.spans[0].a_range(), 1..2);
+
+        // 2. Mutating any global section, buffer spec, program metadata, skipped program, or derive/init
+        //    program MUST NEVER produce a vacuous `Pass` (must return `Inconclusive`, exit code 2).
+        let mut mutations: Vec<(&str, Manifest)> = Vec::new();
+
+        let mut m_const = ref_m.clone();
+        m_const.constants.insert("DIM".into(), ConstValue::Int(8));
+        mutations.push(("constants", m_const));
+
+        let mut m_calib = ref_m.clone();
+        m_calib.calib.get_mut("TILE").unwrap().default = ConstValue::Int(2);
+        mutations.push(("calib", m_calib));
+
+        let mut m_var = ref_m.clone();
+        m_var.vars.get_mut("tokens").unwrap().max = 8;
+        mutations.push(("vars", m_var));
+
+        let mut m_state = ref_m.clone();
+        if let kern_edge_manifest::StateSpec::BytePool { ref mut min_bytes, .. } =
+            m_state.states.get_mut("cache").unwrap()
+        {
+            *min_bytes = 8192;
+        }
+        mutations.push(("states", m_state));
+
+        let mut m_arena = ref_m.clone();
+        if let kern_edge_manifest::Arena::VramVmm { ref mut chunk_mib, .. } = m_arena.arenas.get_mut("vmm").unwrap() {
+            *chunk_mib = 4;
+        }
+        mutations.push(("arenas", m_arena));
+
+        let mut m_bind = ref_m.clone();
+        m_bind.buffers.get_mut("src_w").unwrap().bind = vec![kern_edge_manifest::BindEntry::Tensor("w.src_v2".into())];
+        mutations.push(("buffer.bind", m_bind));
+
+        let mut m_buf_fill = ref_m.clone();
+        m_buf_fill.buffers.get_mut("y").unwrap().fill = Some(kern_edge_manifest::Fill::Logits);
+        mutations.push(("buffer.fill", m_buf_fill));
+
+        let mut m_meta = ref_m.clone();
+        m_meta.programs.get_mut("decode").unwrap().graph = false;
+        mutations.push(("program.metadata", m_meta));
+
+        let mut m_skip = ref_m.clone();
+        let extra = m_skip.programs["decode"].clone();
+        m_skip.programs.insert("extra_prog".into(), extra);
+        mutations.push(("skipped_programs", m_skip));
+
+        let mut m_derive = ref_m.clone();
+        if let kern_edge_manifest::Launch::Module(ref mut ml) =
+            m_derive.ops.get_mut("pack_w").unwrap().implementation.launches[0]
+        {
+            ml.entry = "pack_k_v2".into();
+        }
+        mutations.push(("derive_program", m_derive));
+
+        let mut m_init = ref_m.clone();
+        if let kern_edge_manifest::Launch::Module(ref mut ml) =
+            m_init.ops.get_mut("init_op").unwrap().implementation.launches[0]
+        {
+            ml.entry = "init_k_v2".into();
+        }
+        mutations.push(("init_program", m_init));
+
+        for (label, cand) in mutations {
+            let cap = {
+                let mut ta = MockTarget::new(ref_m.clone(), 0.0);
+                capture_span_reference(&mut ta, &cand, &cfg).unwrap()
+            };
+            let rep = cap.finish_without_candidate().unwrap_or_else(|| {
+                let mut tb = MockTarget::new(cand.clone(), 0.0);
+                replay_span_candidate(&cap, &mut tb).unwrap()
+            });
+            assert_eq!(
+                rep.verdict,
+                SpanReplayVerdict::Inconclusive,
+                "mutation `{label}` must NEVER return vacuous Pass: {rep:?}"
+            );
+            assert_eq!(rep.exit_code(), 2, "mutation `{label}` must exit 2");
+            assert!(
+                !rep.inconclusive_reasons.is_empty(),
+                "mutation `{label}` must record explicit inconclusive_reasons"
+            );
+        }
+
+        // 3. Legitimate 2->1 op fusion removing a purely span-internal `Workspace` buffer (`mid`)
+        //    IS covered by the replayed span and still passes when candidate matches numerically.
+        let ref_fuse = simple_two_op_manifest("b_k");
+        let cand_fuse_json = r#"{
+          "schema_version": "edge-1",
+          "model": "mock-fused",
+          "arenas": { "vram": { "tier": "vram_static" } },
+          "buffers": {
+            "x": { "arena": "vram", "dtype": "f32", "shape": [4], "kind": "input" },
+            "y": { "arena": "vram", "dtype": "f32", "shape": [4], "kind": "output" }
+          },
+          "modules": {
+            "m": {
+              "target": "cubin",
+              "source": "a.cubin",
+              "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+            }
+          },
+          "ops": {
+            "op_ab": {
+              "params": ["in buffer<f32>@vram", "out buffer<f32>@vram"],
+              "impl": { "launches": [{ "module": "m", "entry": "ab_k", "grid": [1,1,1], "block": [32,1,1] }] }
+            }
+          },
+          "programs": {
+            "decode": {
+              "step": { "max_seqs": 1, "tokens_per_seq": 1 },
+              "graph": true,
+              "calls": [
+                { "op": "op_ab", "args": [{ "buf": "x" }, { "buf": "y" }] }
+              ]
+            }
+          }
+        }"#;
+        let cand_fuse = Manifest::from_json_str(cand_fuse_json).unwrap();
+        verify(&cand_fuse, None).expect("fused manifest verifies");
+        struct FusedMockTarget {
+            manifest: Manifest,
+            calib: BTreeMap<String, ConstValue>,
+            buffers: BTreeMap<String, Vec<u8>>,
+        }
+        impl BufferAccess for FusedMockTarget {
+            fn copy_d2h(&self, buf_name: &str, dst: &mut [u8]) -> Result<(), TestError> {
+                dst.copy_from_slice(&self.buffers[buf_name][..dst.len()]);
+                Ok(())
+            }
+            fn copy_h2d(&mut self, buf_name: &str, src: &[u8]) -> Result<(), TestError> {
+                self.buffers.get_mut(buf_name).unwrap()[..src.len()].copy_from_slice(src);
+                Ok(())
+            }
+        }
+        impl ReplayTarget for FusedMockTarget {
+            fn manifest(&self) -> &Manifest {
+                &self.manifest
+            }
+            fn resolved_calib(&self) -> &BTreeMap<String, ConstValue> {
+                &self.calib
+            }
+            fn buffer_size(&self, name: &str) -> Result<usize, TestError> {
+                Ok(self.buffers[name].len())
+            }
+            fn set_force_eager(&mut self, _force: bool) {}
+            fn run_program(&mut self, _name: &str, _vars: &BTreeMap<String, u64>) -> Result<(), TestError> {
+                Ok(())
+            }
+            fn run_program_with_hook(
+                &mut self,
+                name: &str,
+                _vars: &BTreeMap<String, u64>,
+                hook: &mut dyn FnMut(usize, &Call, &mut dyn BufferAccess) -> Result<(), TestError>,
+            ) -> Result<(), TestError> {
+                let calls = self.manifest.programs[name].calls.clone();
+                for (cidx, c) in calls.iter().enumerate() {
+                    if c.op == "op_ab" {
+                        let x: Vec<f32> = self.buffers["x"]
+                            .chunks_exact(4)
+                            .map(|ch| f32::from_le_bytes(ch.try_into().unwrap()))
+                            .collect();
+                        let y: Vec<f32> = x.iter().map(|v| v * 2.0 + 1.0).collect();
+                        self.buffers.insert("y".into(), f32_bytes(&y));
+                    }
+                    hook(cidx, c, self)?;
+                }
+                Ok(())
+            }
+            fn reset_sequence_state(&mut self, _preserve_expert_cache: bool) -> Result<(), TestError> {
+                self.buffers.insert("y".into(), vec![0u8; 16]);
+                Ok(())
+            }
+            fn state_info(&self, _state_name: &str) -> Option<(u64, u64)> {
+                None
+            }
+            fn set_state_active_bytes(&mut self, state_name: &str, _target_bytes: u64) -> Result<u64, TestError> {
+                Err(TestError::Invalid(state_name.into()))
+            }
+            fn graph_stats(&self) -> (u64, u64, u64) {
+                (0, 0, 0)
+            }
+        }
+        let mut ref_t = MockTarget::new(ref_fuse, 0.0);
+        let mut cand_t = FusedMockTarget {
+            manifest: cand_fuse,
+            calib: BTreeMap::new(),
+            buffers: [("x".into(), f32_bytes(&[1.0, 2.0, 3.0, 4.0])), ("y".into(), vec![0u8; 16])]
+                .into_iter()
+                .collect(),
+        };
+        let fuse_cfg =
+            SpanReplayConfig { program: "decode".into(), vars: BTreeMap::new(), ..SpanReplayConfig::default() };
+        let fuse_rep = run_span_replay(&mut ref_t, &mut cand_t, &fuse_cfg).unwrap();
+        assert_eq!(
+            fuse_rep.verdict,
+            SpanReplayVerdict::Pass,
+            "2->1 fusion removing internal workspace must Pass: {fuse_rep:?}"
+        );
+        assert!(fuse_rep.inconclusive_reasons.is_empty());
+    }
+
+    #[test]
+    fn span_diff_expands_trigger_wait_bidirectionally_and_excludes_mailboxes_from_preimages() {
+        let base_json = r#"{
+          "schema_version": "edge-1",
+          "model": "bidir-worker-ref",
+          "arenas": {
+            "vram":    { "tier": "vram_static" },
+            "mailbox": { "tier": "host_mapped", "numa": "gpu_local", "coherent": true }
+          },
+          "buffers": {
+            "x":       { "arena": "vram", "dtype": "f32", "shape": [4], "kind": "input" },
+            "mid":     { "arena": "vram", "dtype": "f32", "shape": [4], "kind": "workspace" },
+            "side":    { "arena": "vram", "dtype": "f32", "shape": [4], "kind": "workspace" },
+            "cpu_out": { "arena": "mailbox", "dtype": "f32", "shape": [4], "kind": "workspace" },
+            "y":       { "arena": "vram", "dtype": "f32", "shape": [4], "kind": "output" },
+            "mb.go":   { "arena": "mailbox", "dtype": "u64", "shape": [1], "align": 64, "reset_before_exec": 0, "kind": "workspace" },
+            "mb.ok":   { "arena": "mailbox", "dtype": "u64", "shape": [1], "align": 64, "reset_before_exec": 0, "kind": "workspace" }
+          },
+          "modules": {
+            "m_gpu": {
+              "target": "cubin",
+              "source": "a.cubin",
+              "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+            },
+            "m_cpu": {
+              "target": "cpu_cabi",
+              "source": "a.so",
+              "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+            }
+          },
+          "ops": {
+            "publish": {
+              "params": ["in buffer<f32>@vram", "out buffer<f32>@vram", "inout buffer<u64>@mailbox", "out buffer<u64>@mailbox"],
+              "impl": { "launches": [{ "module": "m_gpu", "entry": "pub_k", "grid": [1,1,1], "block": [32,1,1] }] }
+            },
+            "overlap": {
+              "params": ["in buffer<f32>@vram", "out buffer<f32>@vram"],
+              "impl": { "launches": [{ "module": "m_gpu", "entry": "ov_k", "grid": [1,1,1], "block": [32,1,1] }] }
+            },
+            "wait_ok": {
+              "params": ["in buffer<u64>@mailbox"],
+              "impl": { "launches": [{ "entry": "memop:wait_u64_ge", "args": [{ "param": 0 }, { "u64": 1 }] }] }
+            },
+            "combine": {
+              "params": ["in buffer<f32>@vram", "in buffer<f32>@vram", "in buffer<f32>@mailbox", "out buffer<f32>@vram"],
+              "impl": { "launches": [{ "module": "m_gpu", "entry": "comb_k", "grid": [1,1,1], "block": [32,1,1] }] }
+            },
+            "cpu_op": {
+              "params": ["in buffer<u64>@mailbox", "out buffer<f32>@mailbox"],
+              "impl": {
+                "launches": [{
+                  "module": "m_cpu",
+                  "entry": "cpu_op_k",
+                  "params": ["bytes<16>"],
+                  "args": [{ "pack": { "size": 16, "fields": [{ "at": 0, "param": 0 }, { "at": 8, "param": 1 }] } }]
+                }]
+              }
+            }
+          },
+          "workers": {
+            "w0": {
+              "device": "cpu",
+              "watch": { "buf": "mb.go", "mode": "monotonic_u64", "clear_on_ack": false },
+              "reads": ["mb.go"],
+              "writes": ["cpu_out"],
+              "op": "cpu_op",
+              "args": [{ "buf": "mb.go" }, { "buf": "cpu_out" }],
+              "signal": { "buf": "mb.ok", "mode": "store_release_u64", "value": 1 }
+            }
+          },
+          "programs": {
+            "decode": {
+              "step": { "max_seqs": 1, "tokens_per_seq": 1 },
+              "graph": true,
+              "active_workers": ["w0"],
+              "calls": [
+                {
+                  "op": "publish",
+                  "lane": 0,
+                  "triggers_worker": "w0",
+                  "bypass_signals": ["mb.ok"],
+                  "args": [{ "buf": "x" }, { "buf": "mid" }, { "buf": "mb.go" }, { "buf": "mb.ok" }]
+                },
+                { "op": "overlap", "lane": 1, "after": [0], "args": [{ "buf": "x" }, { "buf": "side" }] },
+                { "op": "wait_ok", "lane": 0, "after": [0], "args": [{ "buf": "mb.ok" }] },
+                { "op": "combine", "lane": 0, "after": [1, 2], "args": [{ "buf": "mid" }, { "buf": "side" }, { "buf": "cpu_out" }, { "buf": "y" }] }
+              ]
+            }
+          }
+        }"#;
+        let ref_m = Manifest::from_json_str(base_json).unwrap();
+        verify(&ref_m, None).expect("bidir worker manifest verifies");
+
+        // 1. Modifying ONLY `wait_ok` (call 2) MUST expand backward to cover `publish..=wait_ok` (0..3).
+        let mut cand_wait = ref_m.clone();
+        if let kern_edge_manifest::Launch::Builtin(ref mut bl) =
+            cand_wait.ops.get_mut("wait_ok").unwrap().implementation.launches[0]
+        {
+            bl.entry = "memop:wait_u64_eq".into();
+        }
+        verify(&cand_wait, None).expect("cand_wait verifies");
+        let diff_wait = diff_manifests(&ref_m, &cand_wait);
+        assert_eq!(diff_wait.programs[0].spans.len(), 1);
+        assert_eq!(diff_wait.programs[0].spans[0].a_range(), 0..3);
+        assert_eq!(diff_wait.programs[0].spans[0].b_range(), 0..3);
+
+        // 2. Modifying ONLY interior `overlap` (call 1) MUST expand bidirectionally to `publish..=wait_ok` (0..3).
+        let mut cand_ov = ref_m.clone();
+        if let kern_edge_manifest::Launch::Module(ref mut ml) =
+            cand_ov.ops.get_mut("overlap").unwrap().implementation.launches[0]
+        {
+            ml.entry = "ov_k_v2".into();
+        }
+        verify(&cand_ov, None).expect("cand_ov verifies");
+        let diff_ov = diff_manifests(&ref_m, &cand_ov);
+        assert_eq!(diff_ov.programs[0].spans.len(), 1);
+        assert_eq!(diff_ov.programs[0].spans[0].a_range(), 0..3);
+        assert_eq!(diff_ov.programs[0].spans[0].b_range(), 0..3);
+
+        // 3. Worker mailboxes (`mb.go`, `mb.ok`) MUST be excluded from frontier pre-image injection even
+        //    when `publish` takes `inout mb.go` (monotonic read-modify-write).
+        let mailboxes = worker_mailbox_buffers(&ref_m, "decode");
+        assert!(mailboxes.contains("mb.go"));
+        assert!(mailboxes.contains("mb.ok"));
+
+        struct MailboxGuardTarget {
+            manifest: Manifest,
+            calib: BTreeMap<String, ConstValue>,
+            buffers: BTreeMap<String, Vec<u8>>,
+        }
+        impl MailboxGuardTarget {
+            fn new(manifest: Manifest) -> Self {
+                let mut buffers = BTreeMap::new();
+                buffers.insert("x".into(), f32_bytes(&[1.0, 2.0, 3.0, 4.0]));
+                buffers.insert("mid".into(), vec![0u8; 16]);
+                buffers.insert("side".into(), vec![0u8; 16]);
+                buffers.insert("cpu_out".into(), vec![0u8; 16]);
+                buffers.insert("y".into(), vec![0u8; 16]);
+                buffers.insert("mb.go".into(), vec![0u8; 8]);
+                buffers.insert("mb.ok".into(), vec![0u8; 8]);
+                Self { manifest, calib: BTreeMap::new(), buffers }
+            }
+        }
+        impl BufferAccess for MailboxGuardTarget {
+            fn copy_d2h(&self, buf_name: &str, dst: &mut [u8]) -> Result<(), TestError> {
+                dst.copy_from_slice(&self.buffers[buf_name][..dst.len()]);
+                Ok(())
+            }
+            fn copy_h2d(&mut self, buf_name: &str, src: &[u8]) -> Result<(), TestError> {
+                assert!(
+                    buf_name != "mb.go" && buf_name != "mb.ok",
+                    "mailbox `{buf_name}` must NEVER be overwritten via frontier copy_h2d!"
+                );
+                self.buffers.get_mut(buf_name).unwrap()[..src.len()].copy_from_slice(src);
+                Ok(())
+            }
+        }
+        impl ReplayTarget for MailboxGuardTarget {
+            fn manifest(&self) -> &Manifest {
+                &self.manifest
+            }
+            fn resolved_calib(&self) -> &BTreeMap<String, ConstValue> {
+                &self.calib
+            }
+            fn buffer_size(&self, name: &str) -> Result<usize, TestError> {
+                Ok(self.buffers[name].len())
+            }
+            fn set_force_eager(&mut self, _force: bool) {}
+            fn run_program(&mut self, _name: &str, _vars: &BTreeMap<String, u64>) -> Result<(), TestError> {
+                Ok(())
+            }
+            fn run_program_with_hook(
+                &mut self,
+                name: &str,
+                _vars: &BTreeMap<String, u64>,
+                hook: &mut dyn FnMut(usize, &Call, &mut dyn BufferAccess) -> Result<(), TestError>,
+            ) -> Result<(), TestError> {
+                let calls = self.manifest.programs[name].calls.clone();
+                for (cidx, c) in calls.iter().enumerate() {
+                    match c.op.as_str() {
+                        "publish" => {
+                            self.buffers.insert("mid".into(), self.buffers["x"].clone());
+                            self.buffers.insert("mb.go".into(), 1u64.to_le_bytes().to_vec());
+                            self.buffers.insert("cpu_out".into(), f32_bytes(&[2.0, 2.0, 2.0, 2.0]));
+                            self.buffers.insert("mb.ok".into(), 1u64.to_le_bytes().to_vec());
+                        }
+                        "overlap" => {
+                            self.buffers.insert("side".into(), f32_bytes(&[3.0, 3.0, 3.0, 3.0]));
+                        }
+                        _ => {}
+                    }
+                    hook(cidx, c, self)?;
+                }
+                Ok(())
+            }
+            fn reset_sequence_state(&mut self, _preserve_expert_cache: bool) -> Result<(), TestError> {
+                for b in ["mid", "side", "cpu_out", "y"] {
+                    self.buffers.insert(b.into(), vec![0u8; 16]);
+                }
+                self.buffers.insert("mb.go".into(), vec![0u8; 8]);
+                self.buffers.insert("mb.ok".into(), vec![0u8; 8]);
+                Ok(())
+            }
+            fn state_info(&self, _state_name: &str) -> Option<(u64, u64)> {
+                None
+            }
+            fn set_state_active_bytes(&mut self, state_name: &str, _target_bytes: u64) -> Result<u64, TestError> {
+                Err(TestError::Invalid(state_name.into()))
+            }
+            fn graph_stats(&self) -> (u64, u64, u64) {
+                (0, 0, 0)
+            }
+        }
+
+        let cfg = SpanReplayConfig { program: "decode".into(), vars: BTreeMap::new(), ..SpanReplayConfig::default() };
+        let mut ta = MailboxGuardTarget::new(ref_m);
+        let mut tb = MailboxGuardTarget::new(cand_ov);
+        let rep = run_span_replay(&mut ta, &mut tb, &cfg).unwrap();
+        assert_eq!(rep.verdict, SpanReplayVerdict::Pass, "{rep:?}");
+        assert_eq!(rep.spans[0].input_buffers, vec!["x".to_string()]);
+    }
+
+    #[test]
+    fn mixed_buffer_and_state_span_verifies_state_or_marks_inconclusive() {
+        let make_fused = |entry: &str| {
+            let raw = format!(
+                r#"{{
+                  "schema_version": "edge-1",
+                  "model": "fused-state-{entry}",
+                  "arenas": {{
+                    "vram": {{ "tier": "vram_static" }},
+                    "vmm":  {{ "tier": "vram_vmm" }}
+                  }},
+                  "states": {{
+                    "kv": {{ "arena": "vmm", "kind": "byte_pool", "min_bytes": 4096 }}
+                  }},
+                  "buffers": {{
+                    "x":   {{ "arena": "vram", "dtype": "f32", "shape": [4], "kind": "input" }},
+                    "mid": {{ "arena": "vram", "dtype": "f32", "shape": [4], "kind": "workspace" }},
+                    "y":   {{ "arena": "vram", "dtype": "f32", "shape": [4], "kind": "output" }}
+                  }},
+                  "modules": {{
+                    "m": {{
+                      "target": "cubin",
+                      "source": "a.cubin",
+                      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+                    }}
+                  }},
+                  "ops": {{
+                    "fused_attn": {{
+                      "params": ["in buffer<f32>@vram", "inout state@vmm", "out buffer<f32>@vram"],
+                      "impl": {{ "launches": [{{ "module": "m", "entry": "{entry}", "grid": [1,1,1], "block": [32,1,1] }}] }}
+                    }},
+                    "proj": {{
+                      "params": ["in buffer<f32>@vram", "out buffer<f32>@vram"],
+                      "impl": {{ "launches": [{{ "module": "m", "entry": "proj_k", "grid": [1,1,1], "block": [32,1,1] }}] }}
+                    }}
+                  }},
+                  "programs": {{
+                    "decode": {{
+                      "step": {{ "max_seqs": 1, "tokens_per_seq": 1 }},
+                      "graph": true,
+                      "calls": [
+                        {{ "op": "fused_attn", "args": [{{ "buf": "x" }}, {{ "state": "kv" }}, {{ "buf": "mid" }}] }},
+                        {{ "op": "proj", "args": [{{ "buf": "mid" }}, {{ "buf": "y" }}] }}
+                      ]
+                    }}
+                  }}
+                }}"#
+            );
+            let m = Manifest::from_json_str(&raw).unwrap();
+            verify(&m, None).expect("fused attention manifest verifies");
+            m
+        };
+
+        struct FusedStateTarget {
+            manifest: Manifest,
+            calib: BTreeMap<String, ConstValue>,
+            buffers: BTreeMap<String, Vec<u8>>,
+            kv_bytes: Vec<u8>,
+            capture_state: bool,
+            corrupt_buf: bool,
+            corrupt_kv: bool,
+        }
+        impl FusedStateTarget {
+            fn new(manifest: Manifest, capture_state: bool, corrupt_buf: bool, corrupt_kv: bool) -> Self {
+                let mut buffers = BTreeMap::new();
+                buffers.insert("x".into(), f32_bytes(&[1.0, 2.0, 3.0, 4.0]));
+                buffers.insert("mid".into(), vec![0u8; 16]);
+                buffers.insert("y".into(), vec![0u8; 16]);
+                Self {
+                    manifest,
+                    calib: BTreeMap::new(),
+                    buffers,
+                    kv_bytes: vec![0u8; 16],
+                    capture_state,
+                    corrupt_buf,
+                    corrupt_kv,
+                }
+            }
+        }
+        impl BufferAccess for FusedStateTarget {
+            fn copy_d2h(&self, buf_name: &str, dst: &mut [u8]) -> Result<(), TestError> {
+                dst.copy_from_slice(&self.buffers[buf_name][..dst.len()]);
+                Ok(())
+            }
+            fn copy_h2d(&mut self, buf_name: &str, src: &[u8]) -> Result<(), TestError> {
+                self.buffers.get_mut(buf_name).unwrap()[..src.len()].copy_from_slice(src);
+                Ok(())
+            }
+            fn supports_state_capture(&self, state_name: &str) -> bool {
+                self.capture_state && state_name == "kv"
+            }
+            fn copy_state_d2h(&self, state_name: &str) -> Result<Option<Vec<u8>>, TestError> {
+                if self.capture_state && state_name == "kv" {
+                    Ok(Some(self.kv_bytes.clone()))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+        impl ReplayTarget for FusedStateTarget {
+            fn manifest(&self) -> &Manifest {
+                &self.manifest
+            }
+            fn resolved_calib(&self) -> &BTreeMap<String, ConstValue> {
+                &self.calib
+            }
+            fn buffer_size(&self, name: &str) -> Result<usize, TestError> {
+                Ok(self.buffers[name].len())
+            }
+            fn set_force_eager(&mut self, _force: bool) {}
+            fn run_program(&mut self, _name: &str, _vars: &BTreeMap<String, u64>) -> Result<(), TestError> {
+                Ok(())
+            }
+            fn run_program_with_hook(
+                &mut self,
+                name: &str,
+                _vars: &BTreeMap<String, u64>,
+                hook: &mut dyn FnMut(usize, &Call, &mut dyn BufferAccess) -> Result<(), TestError>,
+            ) -> Result<(), TestError> {
+                let calls = self.manifest.programs[name].calls.clone();
+                for (cidx, c) in calls.iter().enumerate() {
+                    if c.op == "fused_attn" {
+                        let mid_vals = if self.corrupt_buf { [9.0, 9.0, 9.0, 9.0] } else { [2.0, 4.0, 6.0, 8.0] };
+                        self.buffers.insert("mid".into(), f32_bytes(&mid_vals));
+                        let kv_vals = if self.corrupt_kv { [0.0, 0.0, 0.0, 0.0] } else { [1.0, 2.0, 3.0, 4.0] };
+                        self.kv_bytes = f32_bytes(&kv_vals);
+                    }
+                    hook(cidx, c, self)?;
+                }
+                Ok(())
+            }
+            fn reset_sequence_state(&mut self, _preserve_expert_cache: bool) -> Result<(), TestError> {
+                self.buffers.insert("mid".into(), vec![0u8; 16]);
+                self.buffers.insert("y".into(), vec![0u8; 16]);
+                self.kv_bytes.fill(0);
+                Ok(())
+            }
+            fn state_info(&self, _state_name: &str) -> Option<(u64, u64)> {
+                None
+            }
+            fn set_state_active_bytes(&mut self, state_name: &str, _target_bytes: u64) -> Result<u64, TestError> {
+                Err(TestError::Invalid(state_name.into()))
+            }
+            fn graph_stats(&self) -> (u64, u64, u64) {
+                (0, 0, 0)
+            }
+        }
+
+        let ref_m = make_fused("attn_v1");
+        let cand_m = make_fused("attn_v2");
+        let cfg = SpanReplayConfig { program: "decode".into(), vars: BTreeMap::new(), ..SpanReplayConfig::default() };
+
+        // 1. Without direct state capture: matching buffer `mid` MUST return Inconclusive (never silent Pass!).
+        let mut ref_nocap = FusedStateTarget::new(ref_m.clone(), false, false, false);
+        let mut cand_nocap = FusedStateTarget::new(cand_m.clone(), false, false, true);
+        let rep_inc = run_span_replay(&mut ref_nocap, &mut cand_nocap, &cfg).unwrap();
+        assert_eq!(rep_inc.verdict, SpanReplayVerdict::Inconclusive, "{rep_inc:?}");
+        assert!(rep_inc.spans[0].reason.contains("kv"), "reason: {}", rep_inc.spans[0].reason);
+
+        // 2. Without direct state capture: broken buffer `mid` still surfaces Fail (`Fail > Inconclusive`).
+        let mut ref_nocap2 = FusedStateTarget::new(ref_m.clone(), false, false, false);
+        let mut cand_badbuf = FusedStateTarget::new(cand_m.clone(), false, true, false);
+        let rep_fail_buf = run_span_replay(&mut ref_nocap2, &mut cand_badbuf, &cfg).unwrap();
+        assert_eq!(rep_fail_buf.verdict, SpanReplayVerdict::Fail, "{rep_fail_buf:?}");
+
+        // 3. With direct state capture: matching `mid` + matching `kv` -> Pass; corrupted `kv` -> Fail!
+        let mut ref_cap = FusedStateTarget::new(ref_m.clone(), true, false, false);
+        let mut cand_cap_ok = FusedStateTarget::new(cand_m.clone(), true, false, false);
+        let rep_ok = run_span_replay(&mut ref_cap, &mut cand_cap_ok, &cfg).unwrap();
+        assert_eq!(rep_ok.verdict, SpanReplayVerdict::Pass, "{rep_ok:?}");
+        assert!(rep_ok.spans[0].outputs.iter().any(|o| o.buffer == "state:kv" && o.pass));
+
+        let mut ref_cap2 = FusedStateTarget::new(ref_m, true, false, false);
+        let mut cand_cap_badkv = FusedStateTarget::new(cand_m, true, false, true);
+        let rep_bad_kv = run_span_replay(&mut ref_cap2, &mut cand_cap_badkv, &cfg).unwrap();
+        assert_eq!(rep_bad_kv.verdict, SpanReplayVerdict::Fail, "{rep_bad_kv:?}");
+        assert!(rep_bad_kv.spans[0].outputs.iter().any(|o| o.buffer == "state:kv" && !o.pass));
+    }
+
+    #[test]
+    fn span_replay_exact_integer_grading_frontier_dtype_lcs_after_reset_symmetry_and_when_guards() {
+        // (1) Integer buffer outputs MUST require exact equality (`n_diff == 0`), never float cosine.
+        let i32_ref: Vec<u8> = [100i32, 200, 300, 400].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let i32_off1: Vec<u8> = [101i32, 200, 300, 400].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let cmp_off1 = evaluate_span_output(
+            "topk_ids".into(),
+            DType::I32,
+            DType::I32,
+            &i32_ref,
+            &i32_off1,
+            Some(&i32_off1), // even non-zero self-noise must NEVER relax exact integer equality
+            0.5,
+            0.9,
+            4.0,
+        );
+        assert!(!cmp_off1.pass, "off-by-one i32 IDs must FAIL exact equality: {cmp_off1:?}");
+        assert_eq!(cmp_off1.metrics.n_diff, 1);
+        assert_eq!(cmp_off1.effective_rel_l2_tol, 0.0);
+
+        let cmp_exact =
+            evaluate_span_output("topk_ids".into(), DType::I32, DType::I32, &i32_ref, &i32_ref, None, 1e-2, 0.999, 4.0);
+        assert!(cmp_exact.pass);
+
+        // 64-bit integer values beyond f64's 2^53 mantissa must still be graded losslessly.
+        let big_a: Vec<u8> = [(1u64 << 54), 7].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let big_b: Vec<u8> = [(1u64 << 54) + 1, 7].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let cmp_u64 =
+            evaluate_span_output("ids64".into(), DType::U64, DType::U64, &big_a, &big_b, None, 1e-2, 0.999, 4.0);
+        assert!(!cmp_u64.pass, "u64 values differing by 1 above 2^53 must FAIL");
+        assert_eq!(cmp_u64.metrics.n_diff, 1);
+        let big_b_i64: Vec<u8> = [((1i64 << 54) + 1), 7].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let cmp_cross_int =
+            evaluate_span_output("ids64".into(), DType::U64, DType::I64, &big_a, &big_b_i64, None, 1e-2, 0.999, 4.0);
+        assert!(!cmp_cross_int.pass, "cross-dtype u64 vs i64 differing by 1 above 2^53 must FAIL");
+        assert_eq!(cmp_cross_int.metrics.n_diff, 1);
+
+        // (2) Frontier input dtype mismatch (`bf16` vs `f16`, both 8 B) MUST be rejected as Inconclusive.
+        let make_frontier_m = |mid_dtype: &str, op_b_entry: &str| {
+            let raw = format!(
+                r#"{{
+                  "schema_version": "edge-1",
+                  "model": "frontier-{mid_dtype}",
+                  "arenas": {{ "vram": {{ "tier": "vram_static" }} }},
+                  "buffers": {{
+                    "x":   {{ "arena": "vram", "dtype": "f32", "shape": [4], "kind": "input" }},
+                    "mid": {{ "arena": "vram", "dtype": "{mid_dtype}", "shape": [4], "kind": "workspace" }},
+                    "y":   {{ "arena": "vram", "dtype": "f32", "shape": [4], "kind": "output" }}
+                  }},
+                  "modules": {{
+                    "m": {{
+                      "target": "cubin",
+                      "source": "a.cubin",
+                      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+                    }}
+                  }},
+                  "ops": {{
+                    "op_a": {{
+                      "params": ["in buffer<f32>@vram", "out buffer<{mid_dtype}>@vram"],
+                      "impl": {{ "launches": [{{ "module": "m", "entry": "a_k", "grid": [1,1,1], "block": [32,1,1] }}] }}
+                    }},
+                    "op_b": {{
+                      "params": ["in buffer<{mid_dtype}>@vram", "out buffer<f32>@vram"],
+                      "impl": {{ "launches": [{{ "module": "m", "entry": "{op_b_entry}", "grid": [1,1,1], "block": [32,1,1] }}] }}
+                    }}
+                  }},
+                  "programs": {{
+                    "decode": {{
+                      "step": {{ "max_seqs": 1, "tokens_per_seq": 1 }},
+                      "graph": true,
+                      "calls": [
+                        {{ "op": "op_a", "args": [{{ "buf": "x" }}, {{ "buf": "mid" }}] }},
+                        {{ "op": "op_b", "args": [{{ "buf": "mid" }}, {{ "buf": "y" }}] }}
+                      ]
+                    }}
+                  }}
+                }}"#
+            );
+            let m = Manifest::from_json_str(&raw).unwrap();
+            verify(&m, None).expect("frontier manifest verifies");
+            m
+        };
+        // Keep op_a identical in interface by changing ONLY mid's dtype in a direct single-span setup:
+        // span is `1..2` (`op_b` reads `mid` bf16 vs f16). Here `op_a` also changes interface so span is `0..2`,
+        // therefore test direct frontier mismatch where `x` itself changes `bf16 -> f16` while `op_b` is `0..1`!
+        let make_input_dt = |x_dtype: &str, entry: &str| {
+            let raw = format!(
+                r#"{{
+                  "schema_version": "edge-1",
+                  "model": "inp-{x_dtype}",
+                  "arenas": {{ "vram": {{ "tier": "vram_static" }} }},
+                  "buffers": {{
+                    "x": {{ "arena": "vram", "dtype": "{x_dtype}", "shape": [4], "kind": "input" }},
+                    "y": {{ "arena": "vram", "dtype": "f32", "shape": [4], "kind": "output" }}
+                  }},
+                  "modules": {{
+                    "m": {{
+                      "target": "cubin",
+                      "source": "a.cubin",
+                      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+                    }}
+                  }},
+                  "ops": {{
+                    "op_b": {{
+                      "params": ["in buffer<{x_dtype}>@vram", "out buffer<f32>@vram"],
+                      "impl": {{ "launches": [{{ "module": "m", "entry": "{entry}", "grid": [1,1,1], "block": [32,1,1] }}] }}
+                    }}
+                  }},
+                  "programs": {{
+                    "decode": {{
+                      "step": {{ "max_seqs": 1, "tokens_per_seq": 1 }},
+                      "graph": true,
+                      "calls": [{{ "op": "op_b", "args": [{{ "buf": "x" }}, {{ "buf": "y" }}] }}]
+                    }}
+                  }}
+                }}"#
+            );
+            let m = Manifest::from_json_str(&raw).unwrap();
+            verify(&m, None).unwrap();
+            m
+        };
+        let _ = make_frontier_m("bf16", "b_v1");
+        let ref_bf16_in = make_input_dt("bf16", "b_v1");
+        let cand_f16_in = make_input_dt("f16", "b_v2");
+        let mut ta_bf16 = TypedMockTarget::new(ref_bf16_in, DType::F32, 4, 0.0);
+        ta_bf16.buffers.insert("x".into(), bf16_bytes(&[1.0, 2.0, 3.0, 4.0]));
+        let cfg = SpanReplayConfig { program: "decode".into(), vars: BTreeMap::new(), ..SpanReplayConfig::default() };
+        let cap_dt = capture_span_reference(&mut ta_bf16, &cand_f16_in, &cfg).unwrap();
+        assert!(!cap_dt.has_replayable_spans(), "bf16 vs f16 frontier must NOT be scheduled for raw byte injection");
+        let rep_dt = cap_dt.finish_without_candidate().unwrap();
+        assert_eq!(rep_dt.verdict, SpanReplayVerdict::Inconclusive);
+        assert!(rep_dt.spans[0].reason.contains("dtype mismatch"), "reason: {}", rep_dt.spans[0].reason);
+
+        // (3) LCS relative-`after` alignment: upstream Layer-0 2->1 fusion MUST NOT collapse Layers 1..2!
+        let mk_call = |op: &str, lane: u8, after: Vec<usize>| Call {
+            op: op.into(),
+            args: vec![],
+            lane,
+            after,
+            update_on: vec![],
+            triggers_worker: None,
+            bypass_signals: vec![],
+            preserve_on_reset: false,
+            label: None,
+        };
+        let ref_calls = vec![
+            mk_call("l0_norm", 0, vec![]),
+            mk_call("l0_proj", 0, vec![0]),
+            // Layer 1 (starts at idx 2)
+            mk_call("l1_a", 0, vec![1]),
+            mk_call("l1_b", 1, vec![2]),
+            mk_call("l1_c", 0, vec![2, 3]),
+            // Layer 2 (starts at idx 5)
+            mk_call("l2_a", 0, vec![4]),
+            mk_call("l2_b", 1, vec![5]),
+            mk_call("l2_c", 0, vec![5, 6]),
+        ];
+        let cand_calls = vec![
+            mk_call("l0_fused", 0, vec![]),
+            // Layer 1 (shifted to idx 1, identical relative offsets!)
+            mk_call("l1_a", 0, vec![0]),
+            mk_call("l1_b", 1, vec![1]),
+            mk_call("l1_c", 0, vec![1, 2]),
+            // Layer 2 (shifted to idx 4, identical relative offsets!)
+            mk_call("l2_a", 0, vec![3]),
+            mk_call("l2_b", 1, vec![4]),
+            mk_call("l2_c", 0, vec![4, 5]),
+        ];
+        let spans_lcs = align_calls(&ref_calls, &cand_calls, &BTreeMap::new());
+        assert_eq!(spans_lcs, vec![(0..2, 0..1)], "upstream 2->1 fusion must keep Layers 1..2 aligned");
+
+        // Changing a downstream `after` relative offset in Layer 2 is still detected accurately.
+        let mut cand_bad_after = cand_calls;
+        cand_bad_after[6].after = vec![3, 5]; // changed dep 4 -> 3
+        let spans_bad_after = align_calls(&ref_calls, &cand_bad_after, &BTreeMap::new());
+        assert_eq!(spans_bad_after, vec![(0..2, 0..1), (7..8, 6..7)]);
+
+        // (4) Self-noise capture reset symmetry: reference and self-noise MUST use identical reset semantics.
+        struct ResetAuditTarget {
+            inner: MockTarget,
+            resets: Vec<bool>,
+            warm_bias: f32,
+        }
+        impl BufferAccess for ResetAuditTarget {
+            fn copy_d2h(&self, buf_name: &str, dst: &mut [u8]) -> Result<(), TestError> {
+                self.inner.copy_d2h(buf_name, dst)
+            }
+            fn copy_h2d(&mut self, buf_name: &str, src: &[u8]) -> Result<(), TestError> {
+                self.inner.copy_h2d(buf_name, src)
+            }
+        }
+        impl ReplayTarget for ResetAuditTarget {
+            fn manifest(&self) -> &Manifest {
+                self.inner.manifest()
+            }
+            fn resolved_calib(&self) -> &BTreeMap<String, ConstValue> {
+                self.inner.resolved_calib()
+            }
+            fn buffer_size(&self, name: &str) -> Result<usize, TestError> {
+                self.inner.buffer_size(name)
+            }
+            fn set_force_eager(&mut self, force: bool) {
+                self.inner.set_force_eager(force);
+            }
+            fn run_program(&mut self, name: &str, vars: &BTreeMap<String, u64>) -> Result<(), TestError> {
+                self.inner.run_program(name, vars)
+            }
+            fn run_program_with_hook(
+                &mut self,
+                name: &str,
+                vars: &BTreeMap<String, u64>,
+                hook: &mut dyn FnMut(usize, &Call, &mut dyn BufferAccess) -> Result<(), TestError>,
+            ) -> Result<(), TestError> {
+                self.inner.op_b_bias = self.warm_bias;
+                self.inner.run_program_with_hook(name, vars, hook)
+            }
+            fn reset_sequence_state(&mut self, preserve_expert_cache: bool) -> Result<(), TestError> {
+                self.resets.push(preserve_expert_cache);
+                // Simulate warm-vs-cold cache drift if preserve_expert_cache == true!
+                self.warm_bias = if preserve_expert_cache { 5.0 } else { 0.0 };
+                self.inner.reset_sequence_state(preserve_expert_cache)
+            }
+            fn state_info(&self, state_name: &str) -> Option<(u64, u64)> {
+                self.inner.state_info(state_name)
+            }
+            fn set_state_active_bytes(&mut self, state_name: &str, target_bytes: u64) -> Result<u64, TestError> {
+                self.inner.set_state_active_bytes(state_name, target_bytes)
+            }
+            fn graph_stats(&self) -> (u64, u64, u64) {
+                self.inner.graph_stats()
+            }
+        }
+
+        let ref_m2 = simple_two_op_manifest("b_k_v1");
+        let cand_m2 = simple_two_op_manifest("b_k_v2");
+        let mut audit_a =
+            ResetAuditTarget { inner: MockTarget::new(ref_m2.clone(), 0.0), resets: Vec::new(), warm_bias: 0.0 };
+        let cap_sym = capture_span_reference(&mut audit_a, &cand_m2, &cfg).unwrap();
+        assert_eq!(audit_a.resets, vec![false, false], "ref and self-noise captures must both reset with false");
+        let mut tb_small_bug = MockTarget::new(cand_m2.clone(), 0.5); // clearly exceeds base 1e-2 tol
+        let rep_sym = replay_span_candidate(&cap_sym, &mut tb_small_bug).unwrap();
+        assert_eq!(rep_sym.verdict, SpanReplayVerdict::Fail, "zero self-noise must not mask 0.5 bias");
+        assert_eq!(rep_sym.spans[0].outputs[0].noise_floor_rel_l2, Some(0.0));
+
+        // Also test `capture_span_reference_with_setup` calls setup symmetrically twice.
+        let mut setup_calls = 0usize;
+        let mut audit_a2 = MockTarget::new(ref_m2, 0.0);
+        let _ = capture_span_reference_with_setup(&mut audit_a2, &cand_m2, &cfg, &mut |t| {
+            setup_calls += 1;
+            t.reset_sequence_state(false)?;
+            t.copy_h2d("x", &f32_bytes(&[1.0, 2.0, 3.0, 4.0]))
+        })
+        .unwrap();
+        assert_eq!(setup_calls, 2);
+
+        // (5) `Launch::when` guards: diff living exclusively in an unexercised `when` branch -> Inconclusive!
+        let make_when_manifest = |prefill_entry: &str| {
+            let raw = format!(
+                r#"{{
+                  "schema_version": "edge-1",
+                  "model": "when-test-{prefill_entry}",
+                  "arenas": {{ "vram": {{ "tier": "vram_static" }} }},
+                  "vars": {{
+                    "tokens": {{ "max": 8, "role": "total_tokens" }}
+                  }},
+                  "buffers": {{
+                    "x": {{ "arena": "vram", "dtype": "f32", "shape": [4], "kind": "input" }},
+                    "y": {{ "arena": "vram", "dtype": "f32", "shape": [4], "kind": "output" }}
+                  }},
+                  "modules": {{
+                    "m": {{
+                      "target": "cubin",
+                      "source": "a.cubin",
+                      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+                    }}
+                  }},
+                  "ops": {{
+                    "op_b": {{
+                      "params": ["in buffer<f32>@vram", "out buffer<f32>@vram"],
+                      "impl": {{
+                        "launches": [
+                          {{
+                            "module": "m",
+                            "entry": "decode_k",
+                            "grid": [1,1,1],
+                            "block": [32,1,1],
+                            "when": {{ "var": "tokens", "min": 1, "max": 1 }}
+                          }},
+                          {{
+                            "module": "m",
+                            "entry": "{prefill_entry}",
+                            "grid": [1,1,1],
+                            "block": [32,1,1],
+                            "when": {{ "var": "tokens", "min": 2, "max": 8 }}
+                          }}
+                        ]
+                      }}
+                    }}
+                  }},
+                  "programs": {{
+                    "decode": {{
+                      "step": {{ "max_seqs": 1, "tokens_per_seq": "var" }},
+                      "graph": false,
+                      "calls": [{{ "op": "op_b", "args": [{{ "buf": "x" }}, {{ "buf": "y" }}] }}]
+                    }}
+                  }}
+                }}"#
+            );
+            let m = Manifest::from_json_str(&raw).unwrap();
+            verify(&m, None).expect("when manifest verifies");
+            m
+        };
+        let ref_when = make_when_manifest("prefill_k_v1");
+        let cand_when = make_when_manifest("prefill_k_v2");
+
+        // With `tokens = 1`, ONLY the unchanged `decode_k` branch is active -> MUST be Inconclusive!
+        let cfg_t1 = SpanReplayConfig {
+            program: "decode".into(),
+            vars: [("tokens".into(), 1)].into_iter().collect(),
+            ..SpanReplayConfig::default()
+        };
+        let mut tw_a = MockTarget::new(ref_when.clone(), 0.0);
+        let cap_t1 = capture_span_reference(&mut tw_a, &cand_when, &cfg_t1).unwrap();
+        assert!(!cap_t1.has_replayable_spans());
+        let rep_t1 = cap_t1.finish_without_candidate().unwrap();
+        assert_eq!(rep_t1.verdict, SpanReplayVerdict::Inconclusive, "{rep_t1:?}");
+        assert!(rep_t1.spans[0].reason.contains("unexercised `when`"), "reason: {}", rep_t1.spans[0].reason);
+
+        // With `tokens = 4`, the modified `prefill_k_v1 -> prefill_k_v2` branch IS active -> replays!
+        let cfg_t4 = SpanReplayConfig {
+            program: "decode".into(),
+            vars: [("tokens".into(), 4)].into_iter().collect(),
+            ..SpanReplayConfig::default()
+        };
+        let mut tw_a4 = MockTarget::new(ref_when, 0.0);
+        let mut tw_b4 = MockTarget::new(cand_when, 0.0);
+        let rep_t4 = run_span_replay(&mut tw_a4, &mut tw_b4, &cfg_t4).unwrap();
+        assert_eq!(rep_t4.verdict, SpanReplayVerdict::Pass, "{rep_t4:?}");
+    }
+
+    #[test]
+    fn invariants_not_applicable_tolerances_multi_step_and_diagnostic_hygiene() {
+        // Tightened same-kernel default tolerances.
+        let tols = InvariantTolerances::default();
+        assert!((DEFAULT_INVARIANT_COS_TOL - 0.9999).abs() < 1e-12);
+        assert!((DEFAULT_INVARIANT_KL_TOL - 1e-4).abs() < 1e-12);
+        assert_eq!(tols.cos_tol, DEFAULT_INVARIANT_COS_TOL);
+        assert_eq!(tols.kl_tol, DEFAULT_INVARIANT_KL_TOL);
+
+        // `NotApplicable` yields exit 0 when paired with >= 1 Pass, and exit 2 if 0 checks passed.
+        let pass_sc = check_spill_cost_admissibility_invariant();
+        let na_vmm = InvariantResult::not_applicable("vmm_resize_invariance", "dense model has no byte_pool state");
+        let rep_dense = InvariantsReport::from_results(vec![pass_sc.clone(), na_vmm.clone()]);
+        assert!(rep_dense.pass);
+        assert_eq!(rep_dense.passed, 1);
+        assert_eq!(rep_dense.not_applicable, 1);
+        assert_eq!(rep_dense.skipped, 0);
+        assert_eq!(rep_dense.exit_code(), 0);
+
+        let rep_only_na = InvariantsReport::from_results(vec![na_vmm.clone()]);
+        assert!(!rep_only_na.pass);
+        assert_eq!(rep_only_na.exit_code(), 2);
+
+        let rep_skip_na = InvariantsReport::from_results(vec![
+            pass_sc.clone(),
+            na_vmm.clone(),
+            InvariantResult::skipped("eager_vs_graph", "forced skip"),
+        ]);
+        assert!(!rep_skip_na.pass);
+        assert_eq!(rep_skip_na.exit_code(), 2);
+
+        let rep_fail_na = InvariantsReport::from_results(vec![
+            na_vmm,
+            InvariantResult {
+                name: "eager_vs_graph".into(),
+                status: InvariantStatus::Fail,
+                detail: "mismatch".into(),
+                logits_metrics: None,
+                tensor_metrics: None,
+            },
+        ]);
+        assert!(!rep_fail_na.pass);
+        assert_eq!(rep_fail_na.exit_code(), 1);
+
+        // Multi-step eager-vs-graph sequence invariance catches step-2 CUDA Graph divergence.
+        let ref_m = simple_two_op_manifest("b_k_v1");
+        let steps = vec![
+            [("step".into(), 1)].into_iter().collect(),
+            [("step".into(), 2)].into_iter().collect(),
+            [("step".into(), 3)].into_iter().collect(),
+        ];
+        let mut clean = MockTarget::new(ref_m.clone(), 0.0);
+        let seq_ok = check_eager_vs_graph_sequence_invariance(
+            &mut clean,
+            "decode",
+            &steps,
+            "y",
+            DType::F32,
+            DEFAULT_INVARIANT_COS_TOL,
+            DEFAULT_INVARIANT_KL_TOL,
+            &mut |t, idx| {
+                let s = (idx + 1) as f32;
+                t.copy_h2d("x", &f32_bytes(&[s, s + 1.0, s + 2.0, s + 3.0]))
+            },
+        )
+        .unwrap();
+        assert_eq!(seq_ok.status, InvariantStatus::Pass, "{seq_ok:?}");
+        assert_eq!(clean.graph_stats(), (1, 3, 0));
+
+        let mut buggy = MockTarget::new(ref_m.clone(), 0.0);
+        buggy.corrupt_second_graph_launch = true;
+        let seq_bad = check_eager_vs_graph_sequence_invariance(
+            &mut buggy,
+            "decode",
+            &steps,
+            "y",
+            DType::F32,
+            DEFAULT_INVARIANT_COS_TOL,
+            DEFAULT_INVARIANT_KL_TOL,
+            &mut |t, idx| {
+                let s = (idx + 1) as f32;
+                t.copy_h2d("x", &f32_bytes(&[s, s + 1.0, s + 2.0, s + 3.0]))
+            },
+        )
+        .unwrap();
+        assert_eq!(seq_bad.status, InvariantStatus::Fail, "{seq_bad:?}");
+
+        // VMM unshrinkable diagnostic must not contain hardcoded private `67108864` threshold string.
+        let mut vmm_t = MockTarget::new(ref_m, 0.0);
+        let vmm_skip = check_vmm_resize_invariance(
+            &mut vmm_t,
+            "cache",
+            8 * 1024 * 1024,
+            &mut |t| {
+                let mut out = vec![0u8; 16];
+                t.copy_d2h("y", &mut out)?;
+                Ok(out)
+            },
+            DType::F32,
+            DEFAULT_INVARIANT_COS_TOL,
+            DEFAULT_INVARIANT_KL_TOL,
+        )
+        .unwrap();
+        assert_eq!(vmm_skip.status, InvariantStatus::Skipped);
+        assert!(
+            !vmm_skip.detail.contains("67108864"),
+            "diagnostic must not hardcode private memory threshold: {}",
+            vmm_skip.detail
+        );
+    }
+
+    #[test]
+    fn dump_comparator_scale_gate_sha256_untyped_bin_fortran_npy_and_linear_logits_equivalence() {
+        let root = temp_dir("dump-hardening");
+
+        // 1. Scale bug (`1000.0 * x`) on a non-logits intermediate tensor has `cos == 1.0` yet MUST FAIL!
+        let scale_ref = root.join("scale_ref");
+        let scale_cand = root.join("scale_cand");
+        let ea = write_tensor_dump(
+            &scale_ref,
+            "layer0_hidden",
+            DType::F32,
+            vec![4],
+            &f32_bytes(&[1.0, -2.0, 3.0, 0.5]),
+            None,
+            false,
+        )
+        .unwrap();
+        let eb = write_tensor_dump(
+            &scale_cand,
+            "layer0_hidden",
+            DType::F32,
+            vec![4],
+            &f32_bytes(&[1000.0, -2000.0, 3000.0, 500.0]),
+            None,
+            false,
+        )
+        .unwrap();
+        write_dump_index(
+            &scale_ref,
+            &DumpIndex { model: "m".into(), prompt_tokens: vec![1], generated_tokens: vec![], tensors: vec![ea] },
+        )
+        .unwrap();
+        write_dump_index(
+            &scale_cand,
+            &DumpIndex { model: "m".into(), prompt_tokens: vec![1], generated_tokens: vec![], tensors: vec![eb] },
+        )
+        .unwrap();
+        let rep_scale = compare_dump_dirs(&scale_ref, &scale_cand).unwrap();
+        assert!((rep_scale.tensors["layer0_hidden"].cosine_similarity - 1.0).abs() < 1e-12);
+        assert!(!rep_scale.passes_thresholds(0.999, 0.05), "1000x scaled tensor must FAIL passes_thresholds");
+        assert!(!rep_scale.passes_thresholds_with_rel_l2(0.999, 0.05, 0.01));
+
+        // 2. Tampering with a `.bin` payload after writing `metadata.json` MUST fail SHA-256 verification.
+        std::fs::write(scale_cand.join("layer0_hidden.bin"), f32_bytes(&[1.0, -2.0, 3.0, 0.5])).unwrap();
+        let err_sha = compare_dump_dirs(&scale_ref, &scale_cand).unwrap_err();
+        assert!(err_sha.to_string().contains("SHA-256 mismatch"), "unexpected err: {err_sha}");
+
+        // 3. `evaluate_e2e_logits_gate` validates `cand_dir/recording.json` SHA-256 and `format_version`.
+        let rrec_dir = root.join("rec_ref");
+        let crec_dir = root.join("rec_cand");
+        let mut steps = BTreeMap::new();
+        steps.insert("step_0_logits".to_string(), vec![4.0, 1.0, 0.0, -1.0]);
+        let rec = LogitsRecording::from_f64_steps("m", None, vec![1], vec![0], 4, &steps).unwrap();
+        write_logits_recording(&rrec_dir, &rec).unwrap();
+        write_logits_recording(&crec_dir, &rec).unwrap();
+        assert!(evaluate_e2e_logits_gate(&rrec_dir, &crec_dir, 0.999, 0.05).unwrap().pass);
+
+        // Tamper candidate `.bin` without updating `recording.json` -> MUST error!
+        std::fs::write(crec_dir.join("step_0_logits.bin"), f32_bytes(&[4.0, 1.0, 0.0, -0.9])).unwrap();
+        let err_cand_sha = evaluate_e2e_logits_gate(&rrec_dir, &crec_dir, 0.999, 0.05).unwrap_err();
+        assert!(err_cand_sha.to_string().contains("SHA-256 mismatch"), "unexpected err: {err_cand_sha}");
+
+        // Restore bytes but tamper `format_version` in candidate `recording.json` -> MUST error!
+        write_logits_recording(&crec_dir, &rec).unwrap();
+        let meta_path = crec_dir.join(LOGITS_RECORDING_META_FILE);
+        let meta_text =
+            std::fs::read_to_string(&meta_path).unwrap().replace("\"format_version\": 1", "\"format_version\": 99");
+        std::fs::write(&meta_path, meta_text).unwrap();
+        let err_ver = evaluate_e2e_logits_gate(&rrec_dir, &crec_dir, 0.999, 0.05).unwrap_err();
+        assert!(err_ver.to_string().contains("format_version"), "unexpected err: {err_ver}");
+
+        // 4. Untyped raw `.bin` (e.g. raw 2-byte F16 without `recording.json` / `metadata.json`) MUST be rejected!
+        let untyped_dir = root.join("untyped_bin");
+        std::fs::create_dir_all(&untyped_dir).unwrap();
+        std::fs::write(untyped_dir.join("step_0_logits.bin"), [0u8; 8]).unwrap();
+        let err_untyped = load_named_tensor_f64(&untyped_dir, "step_0_logits", Some(4)).unwrap_err();
+        assert!(err_untyped.to_string().contains("lacks explicit dtype metadata"), "unexpected err: {err_untyped}");
+        let err_gate_untyped = evaluate_e2e_logits_gate(&rrec_dir, &untyped_dir, 0.999, 0.05).unwrap_err();
+        assert!(err_gate_untyped.to_string().contains("lacks explicit dtype metadata"));
+
+        // 5. `.npy` with `fortran_order: True` on >= 2D arrays MUST be rejected; 1D and C-order 2D succeed.
+        let make_custom_npy = |fortran: bool, shape: &str, vals: &[f32]| -> Vec<u8> {
+            let f_str = if fortran { "True" } else { "False" };
+            let hdr_dict = format!("{{'descr': '<f4', 'fortran_order': {f_str}, 'shape': {shape}, }}");
+            let pad_len = (16 - ((10 + hdr_dict.len() + 1) % 16)) % 16;
+            let hdr = format!("{hdr_dict}{}\n", " ".repeat(pad_len));
+            let mut npy = Vec::new();
+            npy.extend_from_slice(b"\x93NUMPY\x01\x00");
+            npy.extend_from_slice(&(hdr.len() as u16).to_le_bytes());
+            npy.extend_from_slice(hdr.as_bytes());
+            for v in vals {
+                npy.extend_from_slice(&v.to_le_bytes());
+            }
+            npy
+        };
+        let npy_2d_f = root.join("f2d.npy");
+        std::fs::write(&npy_2d_f, make_custom_npy(true, "(2, 3)", &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0])).unwrap();
+        let err_f2d = load_npy_to_f64(&npy_2d_f).unwrap_err();
+        assert!(err_f2d.to_string().contains("fortran_order=True"), "unexpected err: {err_f2d}");
+
+        let npy_3d_f = root.join("f3d.npy");
+        std::fs::write(&npy_3d_f, make_custom_npy(true, "(2, 2, 2)", &[0.0; 8])).unwrap();
+        assert!(load_npy_to_f64(&npy_3d_f).is_err());
+
+        let npy_1d_f = root.join("f1d.npy");
+        std::fs::write(&npy_1d_f, make_custom_npy(true, "(4,)", &[1.0, 2.0, 3.0, 4.0])).unwrap();
+        assert_eq!(load_npy_to_f64(&npy_1d_f).unwrap(), vec![1.0, 2.0, 3.0, 4.0]);
+
+        let npy_2d_c = root.join("c2d.npy");
+        std::fs::write(&npy_2d_c, make_custom_npy(false, "(2, 3)", &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0])).unwrap();
+        assert_eq!(load_npy_to_f64(&npy_2d_c).unwrap(), vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+
+        // 6. Bit-for-bit equivalence between O(V) `compare_logits_f64` and reference O(V log V) sort oracle.
+        let oracle_sort_metrics = |a: &[f64], b: &[f64]| -> (usize, usize, f64, f64, usize, usize, usize) {
+            let v = a.len().min(b.len());
+            let order = |s: &[f64]| {
+                let mut idx: Vec<usize> = (0..s.len()).collect();
+                idx.sort_by(|&i, &j| s[j].total_cmp(&s[i]).then(i.cmp(&j)));
+                idx
+            };
+            let oa = order(&a[..v]);
+            let ob = order(&b[..v]);
+            let argmax_ref = oa.first().copied().unwrap_or(0);
+            let argmax_cand = ob.first().copied().unwrap_or(0);
+            let ref_top1 = a.get(argmax_ref).copied().unwrap_or(f64::NEG_INFINITY);
+            let ref_top2 = oa.get(1).map_or(f64::NEG_INFINITY, |&i| a[i]);
+            let cand_top1 = b.get(argmax_cand).copied().unwrap_or(f64::NEG_INFINITY);
+            let cand_top2 = ob.get(1).map_or(f64::NEG_INFINITY, |&i| b[i]);
+            let k5 = 5.min(v);
+            let top5 = oa[..k5].iter().filter(|i| ob[..k5].contains(i)).count();
+            let k20 = 20.min(v);
+            let top20 = oa[..k20].iter().filter(|i| ob[..k20].contains(i)).count();
+            let rank = ob.iter().position(|&i| i == argmax_ref).map_or(0, |r| r + 1);
+            (argmax_ref, argmax_cand, ref_top1 - ref_top2, cand_top1 - cand_top2, top5, top20, rank)
+        };
+
+        let mut cases: Vec<(Vec<f64>, Vec<f64>)> = vec![
+            (vec![], vec![]),
+            (vec![3.5], vec![3.25]),
+            (vec![0.0, -0.0], vec![-0.0, 0.0]),
+            (vec![1.0, 1.0, 1.0, 1.0, 1.0, 1.0], vec![1.0, 1.0, 1.0, 1.0, 1.0, 1.0]),
+            (
+                vec![5.0, f64::NEG_INFINITY, 2.0, f64::NEG_INFINITY],
+                vec![4.5, f64::NEG_INFINITY, 2.5, f64::NEG_INFINITY],
+            ),
+            (vec![f64::NAN, 2.0, 3.0], vec![1.0, f64::INFINITY, 3.0]),
+        ];
+        // Deterministic pseudo-random vocab sizes covering boundary lengths (5, 19, 20, 21, 512) with ties.
+        for &n in &[5usize, 19, 20, 21, 512] {
+            let mut s = (n as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x1234_5678;
+            let mut next_val = || {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((s >> 56) as i8) as f64 * 0.25 // intentionally creates frequent ties!
+            };
+            let a: Vec<f64> = (0..n).map(|_| next_val()).collect();
+            let b: Vec<f64> = (0..n).map(|_| next_val()).collect();
+            cases.push((a, b));
+        }
+        for (a, b) in cases {
+            let m = compare_logits_f64(&a, &b);
+            let (ar, ac, mr, mc, t5, t20, rk) = oracle_sort_metrics(&a, &b);
+            assert_eq!(m.argmax_ref, ar);
+            assert_eq!(m.argmax_cand, ac);
+            assert_eq!(m.margin_ref.to_bits(), mr.to_bits());
+            assert_eq!(m.margin_cand.to_bits(), mc.to_bits());
+            assert_eq!(m.top5_overlap, t5);
+            assert_eq!(m.top20_overlap, t20);
+            assert_eq!(m.rank_of_ref_argmax_in_cand, rk);
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

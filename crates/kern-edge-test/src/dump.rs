@@ -99,18 +99,34 @@ pub struct DirCompareReport {
 
 impl DirCompareReport {
     /// Returns `true` iff no tensors are missing or length-mismatched and every compared
-    /// tensor and logits entry satisfies finite non-NaN/non-inf-mismatch `cos_threshold`
-    /// and `kl_threshold`.
-    pub fn passes_thresholds(&self, cos_threshold: f64, kl_threshold: f64) -> bool {
-        if !self.missing_in_cand.is_empty() || self.length_mismatch || self.tensors.is_empty() {
+    /// tensor and logits entry satisfies finite non-NaN/non-inf-mismatch `cos_threshold`,
+    /// `rel_l2_threshold` (on non-logits tensors, catching pure scale bugs like `1000.0 * x`),
+    /// and `kl_threshold` (on logits tensors).
+    pub fn passes_thresholds_with_rel_l2(&self, cos_threshold: f64, kl_threshold: f64, rel_l2_threshold: f64) -> bool {
+        if !cos_threshold.is_finite()
+            || !kl_threshold.is_finite()
+            || !rel_l2_threshold.is_finite()
+            || rel_l2_threshold < 0.0
+            || !self.missing_in_cand.is_empty()
+            || self.length_mismatch
+            || self.tensors.is_empty()
+        {
             return false;
         }
-        let tensors_ok = self.tensors.values().all(|t| {
-            t.nan_only_one_side == 0
+        let tensors_ok = self.tensors.iter().all(|(name, t)| {
+            let base_ok = t.nan_only_one_side == 0
                 && t.nan_both_sides == 0
                 && t.inf_mismatch == 0
                 && t.cosine_similarity.is_finite()
-                && t.cosine_similarity >= cos_threshold
+                && t.cosine_similarity >= cos_threshold;
+            if !base_ok {
+                return false;
+            }
+            if !self.logits.contains_key(name) {
+                t.rel_l2_error.is_finite() && t.rel_l2_error <= rel_l2_threshold
+            } else {
+                true
+            }
         });
         let logits_ok = self.logits.values().all(|l| {
             l.nan_only_one_side == 0
@@ -123,9 +139,41 @@ impl DirCompareReport {
         });
         tensors_ok && logits_ok
     }
+
+    /// Returns `true` iff no tensors are missing or length-mismatched and every compared
+    /// tensor and logits entry satisfies finite non-NaN/non-inf-mismatch `cos_threshold`,
+    /// the corresponding relative L2 threshold on non-logits tensors
+    /// (`sqrt(2 * (1 - cos_threshold)).min(0.15)`), and `kl_threshold` on logits.
+    pub fn passes_thresholds(&self, cos_threshold: f64, kl_threshold: f64) -> bool {
+        if !cos_threshold.is_finite() || !kl_threshold.is_finite() {
+            return false;
+        }
+        let rel_l2_threshold = (2.0 * (1.0 - cos_threshold).max(0.0)).sqrt().min(0.15);
+        self.passes_thresholds_with_rel_l2(cos_threshold, kl_threshold, rel_l2_threshold)
+    }
 }
 
-/// Compares all tensors listed in `ref_dir/metadata.json` against `cand_dir`.
+fn verify_dump_entry_bytes(role: &str, entry: &TensorDumpEntry, raw: &[u8]) -> Result<(), TestError> {
+    if raw.len() != entry.bytes {
+        return Err(TestError::Invalid(format!(
+            "{role} tensor `{}` size mismatch: file has {} B, metadata expects {} B",
+            entry.name,
+            raw.len(),
+            entry.bytes
+        )));
+    }
+    let actual_sha = sha256_hex(raw);
+    if actual_sha != entry.sha256.to_ascii_lowercase() {
+        return Err(TestError::Invalid(format!(
+            "{role} tensor `{}` SHA-256 mismatch: expected {}, got {actual_sha}",
+            entry.name, entry.sha256
+        )));
+    }
+    Ok(())
+}
+
+/// Compares all tensors listed in `ref_dir/metadata.json` against `cand_dir`, verifying
+/// `TensorDumpEntry` byte sizes and SHA-256 digests on both sides fail-closed.
 pub fn compare_dump_dirs(ref_dir: &Path, cand_dir: &Path) -> Result<DirCompareReport, TestError> {
     let ref_idx = read_dump_index(ref_dir)?;
     let cand_idx = read_dump_index(cand_dir)?;
@@ -141,6 +189,8 @@ pub fn compare_dump_dirs(ref_dir: &Path, cand_dir: &Path) -> Result<DirCompareRe
             missing.push(rentry.name.clone());
             continue;
         };
+        validate_safe_rel_file(&rentry.file)?;
+        validate_safe_rel_file(&centry.file)?;
         let dt_ref: DType =
             rentry.dtype.parse().map_err(|e: String| TestError::Invalid(format!("tensor `{}`: {e}", rentry.name)))?;
         let dt_cand: DType =
@@ -148,8 +198,10 @@ pub fn compare_dump_dirs(ref_dir: &Path, cand_dir: &Path) -> Result<DirCompareRe
 
         let rbytes = std::fs::read(ref_dir.join(&rentry.file))
             .map_err(|e| TestError::Io(format!("read ref `{}`: {e}", rentry.file)))?;
+        verify_dump_entry_bytes("ref", rentry, &rbytes)?;
         let cbytes = std::fs::read(cand_dir.join(&centry.file))
             .map_err(|e| TestError::Io(format!("read cand `{}`: {e}", centry.file)))?;
+        verify_dump_entry_bytes("cand", centry, &cbytes)?;
 
         let ref_w = dt_ref.bytes() as usize;
         let cand_w = dt_cand.bytes() as usize;
@@ -203,37 +255,88 @@ pub fn compare_dump_dirs(ref_dir: &Path, cand_dir: &Path) -> Result<DirCompareRe
     })
 }
 
-/// Extracts the exact value of the `'descr'` / `"descr"` entry from a NumPy `.npy` header dict.
-fn parse_npy_descr(hdr: &str) -> Result<&str, TestError> {
+/// Finds the substring immediately following `'key':` / `"key":` in a NumPy `.npy` header dict.
+fn find_npy_dict_value<'a>(hdr: &'a str, key: &str) -> Option<&'a str> {
     let mut search = hdr;
-    while let Some(pos) = search.find("descr") {
+    while let Some(pos) = search.find(key) {
         let before = &search[..pos];
-        let after_key = &search[pos + "descr".len()..];
-        let quote = before.chars().next_back();
-        if let Some(q @ ('\'' | '"')) = quote {
+        let after_key = &search[pos + key.len()..];
+        if let Some(q @ ('\'' | '"')) = before.chars().next_back() {
             if let Some(rest) = after_key.strip_prefix(q) {
                 let rest = rest.trim_start();
                 if let Some(rest) = rest.strip_prefix(':') {
-                    let rest = rest.trim_start();
-                    let Some(val_quote @ ('\'' | '"')) = rest.chars().next() else {
-                        return Err(TestError::Invalid(format!("malformed .npy descr value in header: {hdr}")));
-                    };
-                    let inner = &rest[1..];
-                    let Some(end) = inner.find(val_quote) else {
-                        return Err(TestError::Invalid(format!("unterminated .npy descr string in header: {hdr}")));
-                    };
-                    return Ok(&inner[..end]);
+                    return Some(rest.trim_start());
                 }
             }
         }
         search = after_key;
     }
-    Err(TestError::Invalid(format!("missing `descr` field in .npy header: {hdr}")))
+    None
+}
+
+/// Extracts the exact value of the `'descr'` / `"descr"` entry from a NumPy `.npy` header dict.
+fn parse_npy_descr(hdr: &str) -> Result<&str, TestError> {
+    let rest = find_npy_dict_value(hdr, "descr")
+        .ok_or_else(|| TestError::Invalid(format!("missing `descr` field in .npy header: {hdr}")))?;
+    let Some(val_quote @ ('\'' | '"')) = rest.chars().next() else {
+        return Err(TestError::Invalid(format!("malformed .npy descr value in header: {hdr}")));
+    };
+    let inner = &rest[1..];
+    let Some(end) = inner.find(val_quote) else {
+        return Err(TestError::Invalid(format!("unterminated .npy descr string in header: {hdr}")));
+    };
+    Ok(&inner[..end])
+}
+
+/// Extracts `'fortran_order'` (`True` / `False`) from a NumPy `.npy` header dict.
+fn parse_npy_fortran_order(hdr: &str) -> Result<bool, TestError> {
+    let rest = find_npy_dict_value(hdr, "fortran_order")
+        .ok_or_else(|| TestError::Invalid(format!("missing `fortran_order` field in .npy header: {hdr}")))?;
+    if let Some(after) = rest.strip_prefix("True") {
+        if after.is_empty() || after.starts_with([',', '}', ' ', '\t', '\n', '\r']) {
+            return Ok(true);
+        }
+    }
+    if let Some(after) = rest.strip_prefix("False") {
+        if after.is_empty() || after.starts_with([',', '}', ' ', '\t', '\n', '\r']) {
+            return Ok(false);
+        }
+    }
+    Err(TestError::Invalid(format!("malformed `fortran_order` value in .npy header: {hdr}")))
+}
+
+/// Extracts `'shape'` tuple (`()`, `(N,)`, `(M, N)`, ...) from a NumPy `.npy` header dict.
+fn parse_npy_shape(hdr: &str) -> Result<Vec<usize>, TestError> {
+    let rest = find_npy_dict_value(hdr, "shape")
+        .ok_or_else(|| TestError::Invalid(format!("missing `shape` field in .npy header: {hdr}")))?;
+    let Some(inner_start) = rest.strip_prefix('(') else {
+        return Err(TestError::Invalid(format!("malformed `shape` tuple in .npy header: {hdr}")));
+    };
+    let Some(end) = inner_start.find(')') else {
+        return Err(TestError::Invalid(format!("unterminated `shape` tuple in .npy header: {hdr}")));
+    };
+    let inner = inner_start[..end].trim();
+    if inner.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut dims = Vec::new();
+    for part in inner.split(',') {
+        let tok = part.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        let d = tok
+            .parse::<usize>()
+            .map_err(|_| TestError::Invalid(format!("invalid dimension `{tok}` in .npy shape: {hdr}")))?;
+        dims.push(d);
+    }
+    Ok(dims)
 }
 
 /// Decodes a NumPy `.npy` file (v1.0/v2.0/v3.0, explicit little-endian `<f4`, `<f8`, `<f2`,
 /// `<u2` (bf16), `<i4`, `<i8`) into `Vec<f64>` (zero external crates). Rejects big-endian
-/// (`>f4`, `>f8`, etc.) and ambiguous native-endian descriptors fail-closed.
+/// (`>f4`, `>f8`, etc.), ambiguous native-endian descriptors, and Fortran-order (`fortran_order: True`)
+/// arrays with rank `>= 2` fail-closed.
 pub fn load_npy_to_f64(path: &Path) -> Result<Vec<f64>, TestError> {
     let raw = std::fs::read(path).map_err(|e| TestError::Io(format!("read npy `{}`: {e}", path.display())))?;
     if raw.len() < 10 || &raw[0..6] != b"\x93NUMPY" {
@@ -271,10 +374,33 @@ pub fn load_npy_to_f64(path: &Path) -> Result<Vec<f64>, TestError> {
         )));
     }
 
-    let check_multiple = |elem_bytes: usize| -> Result<(), TestError> {
+    let fortran_order = parse_npy_fortran_order(hdr)?;
+    let shape = parse_npy_shape(hdr)?;
+    if fortran_order && shape.len() >= 2 {
+        return Err(TestError::Invalid(format!(
+            "fortran_order=True on {}D .npy array (shape {shape:?}) is not supported in `{}`",
+            shape.len(),
+            path.display()
+        )));
+    }
+    let shape_elems = shape.iter().try_fold(1usize, |acc, &d| acc.checked_mul(d)).ok_or_else(|| {
+        TestError::Invalid(format!(".npy shape {shape:?} element count overflow in `{}`", path.display()))
+    })?;
+
+    let check_payload = |elem_bytes: usize| -> Result<(), TestError> {
         if payload.len() % elem_bytes != 0 {
             return Err(TestError::Invalid(format!(
                 ".npy payload size {} B in `{}` is not a multiple of {elem_bytes} B for descr `{descr}`",
+                payload.len(),
+                path.display()
+            )));
+        }
+        let expected_bytes = shape_elems.checked_mul(elem_bytes).ok_or_else(|| {
+            TestError::Invalid(format!(".npy byte size overflow for shape {shape:?} in `{}`", path.display()))
+        })?;
+        if payload.len() != expected_bytes {
+            return Err(TestError::Invalid(format!(
+                ".npy payload size {} B in `{}` does not match shape {shape:?} ({expected_bytes} B for `{descr}`)",
                 payload.len(),
                 path.display()
             )));
@@ -284,85 +410,120 @@ pub fn load_npy_to_f64(path: &Path) -> Result<Vec<f64>, TestError> {
 
     match descr {
         "<f4" => {
-            check_multiple(4)?;
+            check_payload(4)?;
             Ok(crate::compare::decode_to_f64(DType::F32, payload))
         }
         "<f8" => {
-            check_multiple(8)?;
+            check_payload(8)?;
             Ok(payload.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap())).collect())
         }
         "<f2" => {
-            check_multiple(2)?;
+            check_payload(2)?;
             Ok(crate::compare::decode_to_f64(DType::F16, payload))
         }
         "<u2" => {
-            check_multiple(2)?;
+            check_payload(2)?;
             Ok(crate::compare::decode_to_f64(DType::Bf16, payload))
         }
         "<i4" => {
-            check_multiple(4)?;
+            check_payload(4)?;
             Ok(crate::compare::decode_to_f64(DType::I32, payload))
         }
         "<i8" => {
-            check_multiple(8)?;
+            check_payload(8)?;
             Ok(crate::compare::decode_to_f64(DType::I64, payload))
         }
         _ => Err(TestError::Invalid(format!("unsupported .npy descr `{descr}` in `{}`", path.display()))),
     }
 }
 
-/// Loads a named tensor from `dir` supporting `<name>.npy`, `<name>.bin` (dtype resolved from
-/// `recording.json`, `metadata.json`, or `expected_len` with `f32` fallback), or a flat
-/// sanitized filename mapped in `recording.json`.
+/// Loads a named tensor from `dir` supporting `<name>.npy` or metadata-typed `.bin` entries
+/// verified against `recording.json` (format_version + SHA-256) or `metadata.json` (dtype + SHA-256).
+/// Untyped raw `.bin` files without explicit dtype metadata are rejected fail-closed.
 pub fn load_named_tensor_f64(
     dir: &Path,
     name: &str,
-    expected_len: Option<usize>,
+    _expected_len: Option<usize>,
 ) -> Result<Option<Vec<f64>>, TestError> {
     let npy = dir.join(format!("{name}.npy"));
     if npy.is_file() {
         return Ok(Some(load_npy_to_f64(&npy)?));
     }
 
-    let bin = dir.join(format!("{name}.bin"));
-    if bin.is_file() {
-        let raw = std::fs::read(&bin).map_err(|e| TestError::Io(format!("read `{}`: {e}", bin.display())))?;
-        // Check recording.json if present for exact dtype.
-        if let Ok(meta) = read_recording_meta(dir) {
-            if meta.steps.iter().any(|s| s.name == name) {
-                return Ok(Some(decode_to_f64(meta.dtype, &raw)));
-            }
+    // 1. Check `recording.json` if present: validate format_version, size, and SHA-256 fail-closed.
+    if dir.join(LOGITS_RECORDING_META_FILE).is_file() {
+        let meta = read_recording_meta(dir)?;
+        if meta.format_version != LOGITS_RECORDING_VERSION {
+            return Err(TestError::Invalid(format!(
+                "unsupported logits recording format_version {} in `{}` (expected {LOGITS_RECORDING_VERSION})",
+                meta.format_version,
+                dir.display()
+            )));
         }
-        // Check metadata.json if present for exact dtype.
-        if let Ok(idx) = read_dump_index(dir) {
-            if let Some(entry) = idx.tensors.iter().find(|t| t.name == name) {
-                if let Ok(dt) = entry.dtype.parse::<DType>() {
-                    return Ok(Some(decode_to_f64(dt, &raw)));
-                }
-            }
+        if meta.vocab_size == 0 {
+            return Err(TestError::Invalid(format!("logits recording in `{}` has vocab_size == 0", dir.display())));
         }
-        if let Some(exp) = expected_len {
-            if raw.len() == exp * 4 {
-                return Ok(Some(decode_to_f64(DType::F32, &raw)));
-            }
-            if raw.len() == exp * 2 {
-                return Ok(Some(decode_to_f64(DType::Bf16, &raw)));
-            }
-        }
-        return Ok(Some(decode_to_f64(DType::F32, &raw)));
-    }
-
-    // Fallback: if recording.json maps `name` to a custom sanitized filename, load it directly.
-    if let Ok(meta) = read_recording_meta(dir) {
+        let expected_bytes = meta
+            .vocab_size
+            .checked_mul(meta.dtype.bytes() as usize)
+            .ok_or_else(|| TestError::Invalid("vocab_size * dtype bytes overflow".into()))?;
         if let Some(step) = meta.steps.iter().find(|s| s.name == name) {
             validate_safe_rel_file(&step.file)?;
             let path = dir.join(&step.file);
-            if path.is_file() {
-                let raw = std::fs::read(&path).map_err(|e| TestError::Io(format!("read `{}`: {e}", path.display())))?;
-                return Ok(Some(decode_to_f64(meta.dtype, &raw)));
+            let raw = std::fs::read(&path)
+                .map_err(|e| TestError::Io(format!("read recorded logits `{}`: {e}", path.display())))?;
+            if raw.len() != step.bytes || raw.len() != expected_bytes {
+                return Err(TestError::Invalid(format!(
+                    "recorded step `{}` size mismatch: got {} B, meta={} B, expected={expected_bytes} B",
+                    step.name,
+                    raw.len(),
+                    step.bytes
+                )));
             }
+            let actual_sha = sha256_hex(&raw);
+            if actual_sha != step.sha256.to_ascii_lowercase() {
+                return Err(TestError::Invalid(format!(
+                    "recorded step `{}` SHA-256 mismatch: expected {}, got {actual_sha}",
+                    step.name, step.sha256
+                )));
+            }
+            return Ok(Some(decode_to_f64(meta.dtype, &raw)));
         }
     }
+
+    // 2. Check `metadata.json` (`DumpIndex`) if present: validate dtype, size, and SHA-256 fail-closed.
+    if dir.join("metadata.json").is_file() {
+        let idx = read_dump_index(dir)?;
+        if let Some(entry) = idx.tensors.iter().find(|t| t.name == name) {
+            validate_safe_rel_file(&entry.file)?;
+            let dt: DType =
+                entry.dtype.parse().map_err(|e: String| TestError::Invalid(format!("tensor `{}`: {e}", entry.name)))?;
+            let path = dir.join(&entry.file);
+            let raw = std::fs::read(&path).map_err(|e| TestError::Io(format!("read `{}`: {e}", path.display())))?;
+            verify_dump_entry_bytes("dump", entry, &raw)?;
+            let elem_bytes = dt.bytes() as usize;
+            if raw.len() % elem_bytes != 0 {
+                return Err(TestError::Invalid(format!(
+                    "tensor `{}` byte length {} is not a multiple of {} ({dt})",
+                    entry.name,
+                    raw.len(),
+                    elem_bytes
+                )));
+            }
+            return Ok(Some(decode_to_f64(dt, &raw)));
+        }
+    }
+
+    // 3. Reject any raw `<name>.bin` lacking explicit metadata dtype (never guess bf16/f32 from byte length).
+    let bin = dir.join(format!("{name}.bin"));
+    if bin.is_file() {
+        return Err(TestError::Invalid(format!(
+            "untyped raw binary `{}` lacks explicit dtype metadata in `{}` or `metadata.json`",
+            bin.display(),
+            LOGITS_RECORDING_META_FILE
+        )));
+    }
+
     Ok(None)
 }
 
@@ -642,14 +803,25 @@ where
 }
 
 /// Compares all logits files (`prefill_last_logits`, `step_{0..N}_logits`, or a frozen
-/// [`LogitsRecording`]) between a reference directory (`.npy`, `.bin`, or `recording.json`)
-/// and a candidate directory.
+/// [`LogitsRecording`]) between a reference directory (`.npy`, `metadata.json`, or `recording.json`)
+/// and a candidate directory. When `cand_dir` contains `recording.json`, validates its
+/// `format_version`, byte lengths, and SHA-256 digests fail-closed via [`read_logits_recording`].
 pub fn evaluate_e2e_logits_gate(
     ref_dir: &Path,
     cand_dir: &Path,
     cos_threshold: f64,
     kl_threshold: f64,
 ) -> Result<E2eLogitsGateReport, TestError> {
+    if cand_dir.join(LOGITS_RECORDING_META_FILE).is_file() {
+        let cand_rec = read_logits_recording(cand_dir)?;
+        return evaluate_e2e_logits_against(
+            ref_dir,
+            cand_dir.display().to_string(),
+            cos_threshold,
+            kl_threshold,
+            |name, _| decode_recording_step_checked(&cand_rec, name),
+        );
+    }
     evaluate_e2e_logits_against(
         ref_dir,
         cand_dir.display().to_string(),
@@ -951,7 +1123,7 @@ pub fn read_logits_recording(dir: &Path) -> Result<LogitsRecording, TestError> {
             )));
         }
         let actual_sha = sha256_hex(&raw);
-        if actual_sha != step.sha256 {
+        if actual_sha != step.sha256.to_ascii_lowercase() {
             return Err(TestError::Invalid(format!(
                 "recorded step `{}` SHA-256 mismatch: expected {}, got {actual_sha}",
                 step.name, step.sha256

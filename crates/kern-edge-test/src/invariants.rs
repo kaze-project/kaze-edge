@@ -8,12 +8,31 @@
 
 use std::collections::BTreeMap;
 
-use kern_edge_manifest::{DType, EvalEnv};
+use kern_edge_manifest::{resolve_buffer_bytes, DType, EvalEnv};
 use kern_edge_pool::{SpillCostParams, DEFAULT_SPILL_COST_MIN_RATIO};
 use serde::{Deserialize, Serialize};
 
 use crate::compare::{compare_logits_bytes, compare_tensors_bytes, LogitsMetrics, TensorMetrics};
 use crate::{ReplayTarget, TestError};
+
+/// Default minimum cosine similarity for same-kernel mathematical invariant checks.
+pub const DEFAULT_INVARIANT_COS_TOL: f64 = 0.9999;
+
+/// Default maximum symmetric KL divergence (nats) for same-kernel mathematical invariant checks.
+pub const DEFAULT_INVARIANT_KL_TOL: f64 = 1e-4;
+
+/// Numerical tolerance thresholds for same-kernel mathematical invariant checks.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct InvariantTolerances {
+    pub cos_tol: f64,
+    pub kl_tol: f64,
+}
+
+impl Default for InvariantTolerances {
+    fn default() -> Self {
+        Self { cos_tol: DEFAULT_INVARIANT_COS_TOL, kl_tol: DEFAULT_INVARIANT_KL_TOL }
+    }
+}
 
 /// Outcome of a single reference-free mathematical invariant check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,7 +40,11 @@ use crate::{ReplayTarget, TestError};
 pub enum InvariantStatus {
     Pass,
     Fail,
+    /// Check could not execute even though it was requested or required (yields exit 2).
     Skipped,
+    /// Check does not apply to this model architecture (e.g. dense model without `BytePool`);
+    /// yields exit 0 as long as at least one check passes and no check fails or is skipped.
+    NotApplicable,
 }
 
 /// Detailed result of one reference-free mathematical invariant check.
@@ -36,6 +59,30 @@ pub struct InvariantResult {
     pub tensor_metrics: Option<TensorMetrics>,
 }
 
+impl InvariantResult {
+    /// Constructs a [`InvariantStatus::Skipped`] result (yields exit code `2`).
+    pub fn skipped(name: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            status: InvariantStatus::Skipped,
+            detail: detail.into(),
+            logits_metrics: None,
+            tensor_metrics: None,
+        }
+    }
+
+    /// Constructs a [`InvariantStatus::NotApplicable`] result (yields exit code `0` when paired with passing checks).
+    pub fn not_applicable(name: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            status: InvariantStatus::NotApplicable,
+            detail: detail.into(),
+            logits_metrics: None,
+            tensor_metrics: None,
+        }
+    }
+}
+
 /// Aggregated report across all executed reference-free invariant checks.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct InvariantsReport {
@@ -43,6 +90,8 @@ pub struct InvariantsReport {
     pub passed: usize,
     pub failed: usize,
     pub skipped: usize,
+    #[serde(default)]
+    pub not_applicable: usize,
     pub pass: bool,
 }
 
@@ -62,12 +111,15 @@ impl InvariantsReport {
             InvariantStatus::Pass => self.passed += 1,
             InvariantStatus::Fail => self.failed += 1,
             InvariantStatus::Skipped => self.skipped += 1,
+            InvariantStatus::NotApplicable => self.not_applicable += 1,
         }
         self.results.push(result);
         self.pass = self.failed == 0 && self.skipped == 0 && self.passed > 0;
     }
 
     /// Returns the unified test exit code (`0 = Pass`, `1 = Fail`, `2 = Inconclusive / any skipped`).
+    /// [`InvariantStatus::NotApplicable`] checks do not trigger exit `2` as long as at least one
+    /// check passed and no check failed or was skipped.
     pub const fn exit_code(&self) -> i32 {
         if self.failed > 0 {
             1
@@ -108,7 +160,9 @@ fn evaluate_logits_pair(
 
     let tm = compare_tensors_bytes(dtype, ref_bytes, cand_bytes);
     let lm = compare_logits_bytes(dtype, ref_bytes, cand_bytes);
-    let ok = lm.nan_only_one_side == 0
+    let ok = cos_tol.is_finite()
+        && kl_tol.is_finite()
+        && lm.nan_only_one_side == 0
         && lm.nan_both_sides == 0
         && lm.inf_mismatch == 0
         && tm.nan_only_one_side == 0
@@ -133,6 +187,39 @@ fn evaluate_logits_pair(
     }
 }
 
+fn live_and_last_row_bytes<T: ReplayTarget + ?Sized>(
+    target: &T,
+    output_buf: &str,
+    dtype: DType,
+    vars: &BTreeMap<String, u64>,
+) -> Result<(usize, usize), TestError> {
+    let total_bytes = target.buffer_size(output_buf)?;
+    let elem_bytes = dtype.bytes() as usize;
+    let manifest = target.manifest();
+    let live_bytes = manifest
+        .buffers
+        .get(output_buf)
+        .and_then(|spec| {
+            let env = EvalEnv { constants: &manifest.constants, vars, calib: target.resolved_calib() };
+            resolve_buffer_bytes(spec, &env).ok().and_then(|b| usize::try_from(b).ok())
+        })
+        .map_or(total_bytes, |b| b.clamp(elem_bytes, total_bytes));
+    let row_bytes = manifest
+        .buffers
+        .get(output_buf)
+        .and_then(|spec| {
+            let env = EvalEnv { constants: &manifest.constants, vars, calib: target.resolved_calib() };
+            spec.shape
+                .last()
+                .and_then(|d| d.eval(&env).ok())
+                .and_then(|v| usize::try_from(v).ok())
+                .map(|v| v.saturating_mul(elem_bytes))
+        })
+        .filter(|&rb| rb > 0 && rb <= live_bytes)
+        .unwrap_or(live_bytes);
+    Ok((live_bytes, row_bytes))
+}
+
 /// Verifies Eager vs CUDA Graph numerical & execution invariance on `program`:
 /// runs an eager reference pass followed by at least 2 CUDA Graph launches (capture on launch 1,
 /// replay on launch 2) so dirty monotonic doorbells and unreset mailboxes are caught.
@@ -154,38 +241,10 @@ pub fn check_eager_vs_graph_invariance<T: ReplayTarget + ?Sized>(
         .ok_or_else(|| TestError::Invalid(format!("unknown program `{program}`")))?
         .graph;
     if !prog_graph {
-        return Ok(InvariantResult {
-            name: "eager_vs_graph".to_string(),
-            status: InvariantStatus::Skipped,
-            detail: format!("program `{program}` has graph=false"),
-            logits_metrics: None,
-            tensor_metrics: None,
-        });
+        return Ok(InvariantResult::skipped("eager_vs_graph", format!("program `{program}` has graph=false")));
     }
 
-    let total_bytes = target.buffer_size(output_buf)?;
-    let elem_bytes = dtype.bytes() as usize;
-    let live_bytes = target
-        .manifest()
-        .buffers
-        .get(output_buf)
-        .map(|spec| {
-            let env = EvalEnv { constants: &target.manifest().constants, vars, calib: target.resolved_calib() };
-            let dims: Vec<usize> = spec.shape.iter().map(|d| d.eval(&env).unwrap_or(1) as usize).collect();
-            let elems: usize = dims.iter().copied().fold(1usize, usize::saturating_mul);
-            elems.saturating_mul(elem_bytes).clamp(elem_bytes, total_bytes)
-        })
-        .unwrap_or(total_bytes);
-    let row_bytes = target
-        .manifest()
-        .buffers
-        .get(output_buf)
-        .and_then(|spec| {
-            let env = EvalEnv { constants: &target.manifest().constants, vars, calib: target.resolved_calib() };
-            spec.shape.last().and_then(|d| d.eval(&env).ok()).map(|v| (v as usize).saturating_mul(elem_bytes))
-        })
-        .filter(|&rb| rb > 0 && rb <= live_bytes)
-        .unwrap_or(live_bytes);
+    let (live_bytes, row_bytes) = live_and_last_row_bytes(target, output_buf, dtype, vars)?;
 
     let prev_force_eager = target.force_eager();
     let run_result = (|| -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, bool, u64, u64, u64), TestError> {
@@ -257,6 +316,120 @@ pub fn check_eager_vs_graph_invariance<T: ReplayTarget + ?Sized>(
     Ok(res)
 }
 
+/// Multi-step, multi-bucket Eager vs CUDA Graph invariance check on `program`:
+/// resets state once and executes `steps` sequentially (without intermediate resets) under Eager
+/// and then under CUDA Graph, exercising persistent KV/recurrent carry, `update_node` transitions,
+/// and multiple graph buckets. Asserts every step matches within `(cos_tol, kl_tol)`,
+/// `ran_eager`, `captures_delta >= 1`, `launches_delta >= steps.len()`, and `host_func_delta == 0`.
+pub fn check_eager_vs_graph_sequence_invariance<T: ReplayTarget + ?Sized>(
+    target: &mut T,
+    program: &str,
+    steps: &[BTreeMap<String, u64>],
+    output_buf: &str,
+    dtype: DType,
+    cos_tol: f64,
+    kl_tol: f64,
+    stage_step: &mut dyn FnMut(&mut T, usize) -> Result<(), TestError>,
+) -> Result<InvariantResult, TestError> {
+    if steps.len() < 2 {
+        return Err(TestError::Invalid(
+            "check_eager_vs_graph_sequence_invariance requires at least 2 steps".to_string(),
+        ));
+    }
+    let prog_graph = target
+        .manifest()
+        .programs
+        .get(program)
+        .ok_or_else(|| TestError::Invalid(format!("unknown program `{program}`")))?
+        .graph;
+    if !prog_graph {
+        return Ok(InvariantResult::skipped("eager_vs_graph", format!("program `{program}` has graph=false")));
+    }
+
+    let prev_force_eager = target.force_eager();
+    let run_result = (|| -> Result<(Vec<Vec<u8>>, Vec<Vec<u8>>, bool, u64, u64, u64), TestError> {
+        // 1. Multi-step eager sequence.
+        target.reset_sequence_state(false)?;
+        target.set_force_eager(true);
+        let (ecap0, elaunch0, ehost0) = target.graph_stats();
+        let mut eager_outs = Vec::with_capacity(steps.len());
+        for (sidx, vars) in steps.iter().enumerate() {
+            stage_step(target, sidx)?;
+            target.run_program(program, vars)?;
+            let (live_bytes, row_bytes) = live_and_last_row_bytes(target, output_buf, dtype, vars)?;
+            let mut full = vec![0u8; live_bytes];
+            target.copy_d2h(output_buf, &mut full)?;
+            eager_outs.push(full[live_bytes - row_bytes..live_bytes].to_vec());
+        }
+        let (ecap1, elaunch1, ehost1) = target.graph_stats();
+        let ran_eager = ecap1 == ecap0 && elaunch1 == elaunch0 && ehost1 == ehost0;
+
+        // 2. Multi-step CUDA Graph sequence.
+        target.set_force_eager(false);
+        let (gcap0, glaunch0, ghost0) = target.graph_stats();
+        target.reset_sequence_state(false)?;
+        let mut graph_outs = Vec::with_capacity(steps.len());
+        for (sidx, vars) in steps.iter().enumerate() {
+            stage_step(target, sidx)?;
+            target.run_program(program, vars)?;
+            let (live_bytes, row_bytes) = live_and_last_row_bytes(target, output_buf, dtype, vars)?;
+            let mut full = vec![0u8; live_bytes];
+            target.copy_d2h(output_buf, &mut full)?;
+            graph_outs.push(full[live_bytes - row_bytes..live_bytes].to_vec());
+        }
+        let (gcap1, glaunch1, ghost1) = target.graph_stats();
+
+        let captures_delta = gcap1.saturating_sub(gcap0);
+        let launches_delta = glaunch1.saturating_sub(glaunch0);
+        let host_func_delta = ghost1.saturating_sub(ghost0);
+        Ok((eager_outs, graph_outs, ran_eager, captures_delta, launches_delta, host_func_delta))
+    })();
+    target.set_force_eager(prev_force_eager);
+
+    let (eager_outs, graph_outs, ran_eager, captures_delta, launches_delta, host_func_delta) = run_result?;
+
+    let mut chosen: Option<(usize, InvariantResult)> = None;
+    for (sidx, (eb, gb)) in eager_outs.iter().zip(&graph_outs).enumerate() {
+        let cmp = evaluate_logits_pair("eager_vs_graph", dtype, eb, gb, cos_tol, kl_tol);
+        let replace = match &chosen {
+            None => true,
+            Some((_, prev)) => match (prev.status, cmp.status) {
+                (InvariantStatus::Pass, InvariantStatus::Fail) => true,
+                (InvariantStatus::Fail, InvariantStatus::Pass) => false,
+                _ => {
+                    let prev_kl = prev.logits_metrics.as_ref().map_or(0.0, |m| m.kl_symmetric);
+                    let cur_kl = cmp.logits_metrics.as_ref().map_or(0.0, |m| m.kl_symmetric);
+                    cur_kl > prev_kl
+                }
+            },
+        };
+        if replace {
+            chosen = Some((sidx, cmp));
+        }
+    }
+
+    let (worst_step, mut res) = chosen.expect("steps.len() >= 2");
+    let min_launches = steps.len() as u64;
+    let exec_ok = ran_eager && captures_delta >= 1 && launches_delta >= min_launches && host_func_delta == 0;
+    if !exec_ok {
+        res.status = InvariantStatus::Fail;
+        res.detail = format!(
+            "steps={} worst_step={} ({}); execution check failed (ran_eager={ran_eager}, captures_delta={captures_delta} [expected >=1], launches_delta={launches_delta} [expected >={min_launches}], host_func_delta={host_func_delta} [expected 0])",
+            steps.len(),
+            worst_step,
+            res.detail
+        );
+    } else {
+        res.detail = format!(
+            "steps={} worst_step={} ({}); captures_delta={captures_delta}, launches_delta={launches_delta}, host_func_delta={host_func_delta}",
+            steps.len(),
+            worst_step,
+            res.detail
+        );
+    }
+    Ok(res)
+}
+
 /// Verifies single-chunk vs multi-chunk prefill logits invariance.
 pub fn check_prefill_chunk_invariance(
     dtype: DType,
@@ -311,15 +484,12 @@ pub fn check_vmm_resize_invariance<T: ReplayTarget + ?Sized>(
         });
     }
     if shrink_bytes >= orig_active {
-        return Ok(InvariantResult {
-            name: "vmm_resize_invariance".to_string(),
-            status: InvariantStatus::Skipped,
-            detail: format!(
-                "state `{state_name}` cannot shrink: shrink_bytes ({shrink_bytes}) >= orig_active ({orig_active}); set byte_pool `min_bytes >= 67108864` (64 MiB auto-size threshold) or increase capacity above `min_bytes` to test VMM unmap/remap"
+        return Ok(InvariantResult::skipped(
+            "vmm_resize_invariance",
+            format!(
+                "state `{state_name}` cannot shrink: shrink_bytes ({shrink_bytes}) >= orig_active ({orig_active}); ensure active state capacity strictly exceeds `min_bytes` (by at least one VMM chunk) to test VMM unmap/remap"
             ),
-            logits_metrics: None,
-            tensor_metrics: None,
-        });
+        ));
     }
 
     let baseline_logits = run_and_read(target)?;

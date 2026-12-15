@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Range;
 
 use kern_edge_manifest::{
-    BufferKind, Call, CallArg, Dir, Launch, LaunchArg, Manifest, OpSpec, ParamType, ProgramSpec, WorkerArg,
+    parse_memop, BufferKind, BufferSpec, Call, CallArg, Dir, Launch, LaunchArg, Manifest, OpSpec, ParamType,
+    ProgramSpec, WorkerArg,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -53,10 +54,14 @@ pub struct ProgramSpanDiff {
 pub struct SpanDiff {
     pub ref_model: String,
     pub cand_model: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub global_diffs: Vec<NamedDiff>,
     pub op_diffs: Vec<NamedDiff>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub worker_diffs: Vec<NamedDiff>,
     pub buffer_diffs: Vec<NamedDiff>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub program_diffs: Vec<NamedDiff>,
     pub programs: Vec<ProgramSpanDiff>,
     pub skipped_programs: Vec<String>,
     pub frontier_mismatch: bool,
@@ -71,13 +76,20 @@ pub struct AccessSet {
 }
 
 fn same_op_impl(ma: &Manifest, x: &OpSpec, mb: &Manifest, y: &OpSpec) -> bool {
+    if x.scratch != y.scratch {
+        return false;
+    }
     if json!(x.implementation) != json!(y.implementation) {
         return false;
     }
-    let sha = |m: &Manifest, l: &Launch| {
-        l.module().and_then(|name| m.modules.get(name)).map(|md| md.sha256.to_ascii_lowercase())
+    let module_sig = |m: &Manifest, l: &Launch| {
+        l.module().and_then(|name| m.modules.get(name)).map(|md| (md.target, md.sha256.to_ascii_lowercase()))
     };
-    x.implementation.launches.iter().zip(&y.implementation.launches).all(|(a, b)| sha(ma, a) == sha(mb, b))
+    x.implementation
+        .launches
+        .iter()
+        .zip(&y.implementation.launches)
+        .all(|(a, b)| module_sig(ma, a) == module_sig(mb, b))
 }
 
 pub fn op_changes(ma: &Manifest, mb: &Manifest) -> BTreeMap<String, &'static str> {
@@ -167,15 +179,24 @@ fn calls_access(m: &Manifest, calls: &[Call]) -> AccessSet {
                 }
                 if let Some(wop) = m.ops.get(&w.op) {
                     for (warg, param) in w.args.iter().zip(&wop.params) {
-                        if let (WorkerArg::Call(CallArg::State { state, .. }), ParamType::State { dir, .. }) =
-                            (warg, param)
-                        {
-                            if matches!(dir, Dir::In | Dir::InOut) {
-                                acc.state_reads.insert(state.clone());
+                        match (warg, param) {
+                            (WorkerArg::Call(CallArg::State { state, .. }), ParamType::State { dir, .. }) => {
+                                if matches!(dir, Dir::In | Dir::InOut) {
+                                    acc.state_reads.insert(state.clone());
+                                }
+                                if matches!(dir, Dir::Out | Dir::InOut) {
+                                    acc.state_writes.insert(state.clone());
+                                }
                             }
-                            if matches!(dir, Dir::Out | Dir::InOut) {
-                                acc.state_writes.insert(state.clone());
+                            (WorkerArg::Call(CallArg::Buf { buf, .. }), ParamType::Buf { dir, .. }) => {
+                                if matches!(dir, Dir::In | Dir::InOut) {
+                                    acc.reads.insert(buf.clone());
+                                }
+                                if matches!(dir, Dir::Out | Dir::InOut) {
+                                    acc.writes.insert(buf.clone());
+                                }
                             }
+                            _ => {}
                         }
                     }
                 }
@@ -245,8 +266,57 @@ pub fn frontier_inputs(m: &Manifest, prog: &str, range: Range<usize>) -> BTreeSe
     inputs
 }
 
-fn is_memop_wait_entry(entry: &str) -> bool {
-    matches!(entry, "memop:wait_u64_ge" | "memop:wait_u64_eq" | "memop:wait_u32_ge" | "memop:wait_u32_eq")
+/// Computes the live (escaping) frontier output buffers written inside `prog[range]`:
+/// includes every non-`Workspace` buffer written inside the range (e.g. `Output`, `Carry`),
+/// plus any `Workspace` buffer written inside the range that may be read by a subsequent call
+/// in `prog[range.end..]` before being unconditionally overwritten. Purely span-internal
+/// `Workspace` intermediates (such as buffers eliminated by 2->1 kernel fusion) are excluded.
+pub fn frontier_outputs(m: &Manifest, prog: &str, range: Range<usize>) -> BTreeSet<String> {
+    let mut outputs = BTreeSet::new();
+    let Some(p) = m.programs.get(prog) else {
+        return outputs;
+    };
+    let end = range.end.min(p.calls.len());
+    let start = range.start.min(end);
+    let acc = calls_access(m, &p.calls[start..end]);
+    for buf in acc.writes {
+        let is_workspace = m.buffers.get(&buf).is_some_and(|spec| spec.kind == BufferKind::Workspace);
+        if !is_workspace {
+            outputs.insert(buf);
+            continue;
+        }
+        for idx in end..p.calls.len() {
+            let c_acc = calls_access(m, &p.calls[idx..idx + 1]);
+            if c_acc.reads.contains(&buf) {
+                outputs.insert(buf);
+                break;
+            }
+            if c_acc.writes.contains(&buf) {
+                // Pure overwrite without reading kills prior definition.
+                break;
+            }
+        }
+    }
+    outputs
+}
+
+/// Returns the deterministic set of worker synchronization mailbox buffers (`watch.buf`,
+/// completion `signal.buf`, and any `bypass_signals` declared in `prog`) that must never be
+/// injected as frontier pre-images during span replay.
+pub fn worker_mailbox_buffers(m: &Manifest, prog: &str) -> BTreeSet<String> {
+    let mut mailboxes = BTreeSet::new();
+    for w in m.workers.values() {
+        mailboxes.insert(w.watch.buf.clone());
+        mailboxes.insert(w.signal.buf.clone());
+    }
+    if let Some(p) = m.programs.get(prog) {
+        for c in &p.calls {
+            for sig in &c.bypass_signals {
+                mailboxes.insert(sig.clone());
+            }
+        }
+    }
+    mailboxes
 }
 
 fn call_memop_wait_buffers(m: &Manifest, call: &Call) -> Vec<String> {
@@ -256,7 +326,7 @@ fn call_memop_wait_buffers(m: &Manifest, call: &Call) -> Vec<String> {
     };
     for launch in &op.implementation.launches {
         let Launch::Builtin(b) = launch else { continue };
-        if !is_memop_wait_entry(&b.entry) {
+        if !parse_memop(&b.entry).is_some_and(|info| info.is_wait) {
             continue;
         }
         let target_param_idx = match &b.args {
@@ -295,23 +365,40 @@ fn map_triggers_to_waits(m: &Manifest, calls: &[Call]) -> BTreeMap<usize, usize>
     out
 }
 
+/// Bidirectionally expands taint across every `[trigger_idx ..= wait_idx]` worker interval:
+/// if ANY call inside `[trigger_idx ..= wait_idx]` (trigger, interior overlap op, or `memop:wait`)
+/// is tainted, the entire interval is tainted to fixed point so Phase-2 replay never starts
+/// mid-flight or injects `mb.done == 0` ahead of a `memop:wait`.
 fn expand_tainted_triggers(tainted: &mut [bool], trigger_to_wait: &BTreeMap<usize, usize>) {
+    if tainted.is_empty() {
+        return;
+    }
+    let last = tainted.len() - 1;
     let mut changed = true;
     while changed {
         changed = false;
-        for i in 0..tainted.len() {
-            if tainted[i] {
-                if let Some(&wi) = trigger_to_wait.get(&i) {
-                    let end = wi.min(tainted.len().saturating_sub(1));
-                    for slot in &mut tainted[i..=end] {
-                        if !*slot {
-                            *slot = true;
-                            changed = true;
-                        }
+        for (&ti, &wi) in trigger_to_wait {
+            let lo = ti.min(last);
+            let hi = wi.min(last);
+            if lo <= hi && tainted[lo..=hi].iter().any(|&t| t) {
+                for slot in &mut tainted[lo..=hi] {
+                    if !*slot {
+                        *slot = true;
+                        changed = true;
                     }
                 }
             }
         }
+    }
+}
+
+fn range_overlaps_interval(r: &Range<usize>, ti: usize, wi: usize) -> bool {
+    if r.is_empty() {
+        // An empty span sits between `r.start - 1` and `r.start`; if strictly inside `(ti, wi]`,
+        // an insertion/deletion occurred while the async worker was in flight.
+        r.start > ti && r.start <= wi
+    } else {
+        r.start <= wi && r.end > ti
     }
 }
 
@@ -322,9 +409,11 @@ fn align_calls_with_taints(
     tainted_a: &[bool],
     tainted_b: &[bool],
 ) -> Vec<(Range<usize>, Range<usize>)> {
-    let key = |c: &Call, side: &str, force_diff: bool| {
+    let key = |idx: usize, c: &Call, side: &str, force_diff: bool| {
+        let mut rel_after: Vec<isize> = c.after.iter().map(|&dep| dep as isize - idx as isize).collect();
+        rel_after.sort_unstable();
         let args =
-            json!([c.args, c.lane, c.after, c.update_on, c.triggers_worker, c.bypass_signals, c.preserve_on_reset]);
+            json!([c.args, c.lane, rel_after, c.update_on, c.triggers_worker, c.bypass_signals, c.preserve_on_reset]);
         if force_diff || changed.contains_key(&c.op) {
             format!("{}@{side}#{args}", c.op)
         } else {
@@ -332,9 +421,9 @@ fn align_calls_with_taints(
         }
     };
     let ka: Vec<String> =
-        pa.iter().enumerate().map(|(i, c)| key(c, "A", tainted_a.get(i).copied().unwrap_or(false))).collect();
+        pa.iter().enumerate().map(|(i, c)| key(i, c, "A", tainted_a.get(i).copied().unwrap_or(false))).collect();
     let kb: Vec<String> =
-        pb.iter().enumerate().map(|(j, c)| key(c, "B", tainted_b.get(j).copied().unwrap_or(false))).collect();
+        pb.iter().enumerate().map(|(j, c)| key(j, c, "B", tainted_b.get(j).copied().unwrap_or(false))).collect();
     let (n, m) = (ka.len(), kb.len());
     let mut dp = vec![vec![0u32; m + 1]; n + 1];
     for i in (0..n).rev() {
@@ -396,28 +485,59 @@ fn call_writes_observable_buffer(m: &Manifest, call: &Call) -> bool {
     false
 }
 
+/// Returns the set of `State` names written inside `calls` whose mutations are NOT subsequently
+/// observed by a pure-reading (non-writing) observable-buffer call within `calls`.
+fn unverified_state_writes_in_calls(m: &Manifest, calls: &[Call]) -> BTreeSet<String> {
+    let mut unverified = BTreeSet::new();
+    for (i, call) in calls.iter().enumerate() {
+        let c_acc = calls_access(m, &calls[i..i + 1]);
+        let writes_obs = call_writes_observable_buffer(m, call);
+        if writes_obs {
+            for s in &c_acc.state_reads {
+                if !c_acc.state_writes.contains(s) {
+                    unverified.remove(s);
+                }
+            }
+        }
+        for s in c_acc.state_writes {
+            unverified.insert(s);
+        }
+    }
+    unverified
+}
+
+/// Returns the set of `State` names written inside `prog[range]` that are not subsequently
+/// observed by a pure-reading observable-buffer call inside `prog[range]`.
+pub fn unverified_state_writes(m: &Manifest, prog: &str, range: Range<usize>) -> BTreeSet<String> {
+    let Some(p) = m.programs.get(prog) else {
+        return BTreeSet::new();
+    };
+    let end = range.end.min(p.calls.len());
+    let start = range.start.min(end);
+    unverified_state_writes_in_calls(m, &p.calls[start..end])
+}
+
 /// Scans forward from `after_idx` propagating state dependencies across intermediate state-only
-/// calls until it finds the earliest call that reads a tainted state AND writes at least one
-/// observable (non-doorbell) output buffer. Returns `None` if no such consumer exists, so the
-/// caller keeps the span tight and fails closed as `Inconclusive` instead of pulling in unrelated
-/// intermediate buffer writes.
-fn find_state_consumer(
-    m: &Manifest,
-    calls: &[Call],
-    after_idx: usize,
-    written_states: &BTreeSet<String>,
-) -> Option<usize> {
-    if written_states.is_empty() || after_idx >= calls.len() {
+/// calls until it finds the earliest call that reads `written_state` (without re-writing it) AND
+/// writes at least one observable (non-doorbell) output buffer. Returns `None` if no such consumer
+/// exists, so the caller keeps the span tight and verifies the state directly or fails closed as
+/// `Inconclusive`.
+fn find_state_consumer(m: &Manifest, calls: &[Call], after_idx: usize, written_state: &str) -> Option<usize> {
+    if after_idx >= calls.len() {
         return None;
     }
-    let mut tainted_states = written_states.clone();
+    let mut tainted_states = BTreeSet::new();
+    tainted_states.insert(written_state.to_string());
     for idx in after_idx..calls.len() {
         let c_acc = calls_access(m, &calls[idx..idx + 1]);
         if !c_acc.state_reads.is_disjoint(&tainted_states) {
-            if call_writes_observable_buffer(m, &calls[idx]) {
+            let writes_obs = call_writes_observable_buffer(m, &calls[idx]);
+            if writes_obs && c_acc.state_writes.is_disjoint(&tainted_states) {
                 return Some(idx);
             }
-            tainted_states.extend(c_acc.state_writes);
+            if !writes_obs {
+                tainted_states.extend(c_acc.state_writes);
+            }
         } else if !c_acc.state_writes.is_empty() {
             // Pure overwrite (`dir: out` without reading) kills prior tainted definitions.
             for killed in &c_acc.state_writes {
@@ -431,9 +551,10 @@ fn find_state_consumer(
     None
 }
 
-/// Aligns two program call sequences, marking calls that trigger changed workers and expanding
-/// differing spans forward to cover each triggered worker's matching `memop:wait` consumer call
-/// as well as the earliest downstream consumer of state-only differing spans.
+/// Aligns two program call sequences, marking calls that trigger changed workers, bidirectionally
+/// expanding any span overlapping `[trigger_idx ..= wait_idx]` to cover the full async worker
+/// interval, and coalescing any span with unverified `state_writes` (both state-only and mixed
+/// buffer+`State` spans) forward to the earliest observable downstream consumer of each state.
 pub fn align_program_calls(
     ma: &Manifest,
     mb: &Manifest,
@@ -466,30 +587,40 @@ pub fn align_program_calls(
     loop {
         let spans = align_calls_with_taints(pa, pb, changed_ops, &tainted_a, &tainted_b);
         let mut newly_tainted = false;
+        let last_a = tainted_a.len().saturating_sub(1);
+        let last_b = tainted_b.len().saturating_sub(1);
         for (ra, rb) in &spans {
-            for idx in ra.clone() {
-                if let Some(&wi) = t2w_a.get(&idx) {
-                    if !tainted_a[wi] {
-                        tainted_a[idx] = true;
-                        newly_tainted = true;
+            if !tainted_a.is_empty() {
+                for (&ti, &wi) in &t2w_a {
+                    if range_overlaps_interval(ra, ti, wi) {
+                        for slot in &mut tainted_a[ti.min(last_a)..=wi.min(last_a)] {
+                            if !*slot {
+                                *slot = true;
+                                newly_tainted = true;
+                            }
+                        }
                     }
                 }
             }
-            for idx in rb.clone() {
-                if let Some(&wi) = t2w_b.get(&idx) {
-                    if !tainted_b[wi] {
-                        tainted_b[idx] = true;
-                        newly_tainted = true;
+            if !tainted_b.is_empty() {
+                for (&ti, &wi) in &t2w_b {
+                    if range_overlaps_interval(rb, ti, wi) {
+                        for slot in &mut tainted_b[ti.min(last_b)..=wi.min(last_b)] {
+                            if !*slot {
+                                *slot = true;
+                                newly_tainted = true;
+                            }
+                        }
                     }
                 }
             }
-            // Coalesce state-only spans (no written buffers, only persistent state mutations)
-            // forward to the earliest downstream call that reads any mutated state so replay
-            // can compare observable output buffers without dumping entire state arenas.
+            // Coalesce ANY span with unverified `state_writes` (both state-only and mixed
+            // buffer+`State` spans) forward to the earliest observable downstream reader of each
+            // mutated state so KV/GDN/cache mutations are never left silently unverified.
             if !ra.is_empty() {
-                let acc_a = calls_access(ma, &pa[ra.clone()]);
-                if acc_a.writes.is_empty() && !acc_a.state_writes.is_empty() {
-                    if let Some(consumer) = find_state_consumer(ma, pa, ra.end, &acc_a.state_writes) {
+                let unv_a = unverified_state_writes_in_calls(ma, &pa[ra.clone()]);
+                for st in &unv_a {
+                    if let Some(consumer) = find_state_consumer(ma, pa, ra.end, st) {
                         for slot in &mut tainted_a[ra.end..=consumer] {
                             if !*slot {
                                 *slot = true;
@@ -500,9 +631,9 @@ pub fn align_program_calls(
                 }
             }
             if !rb.is_empty() {
-                let acc_b = calls_access(mb, &pb[rb.clone()]);
-                if acc_b.writes.is_empty() && !acc_b.state_writes.is_empty() {
-                    if let Some(consumer) = find_state_consumer(mb, pb, rb.end, &acc_b.state_writes) {
+                let unv_b = unverified_state_writes_in_calls(mb, &pb[rb.clone()]);
+                for st in &unv_b {
+                    if let Some(consumer) = find_state_consumer(mb, pb, rb.end, st) {
                         for slot in &mut tainted_b[rb.end..=consumer] {
                             if !*slot {
                                 *slot = true;
@@ -570,6 +701,88 @@ fn program_metadata_diffs(pa: &ProgramSpec, pb: &ProgramSpec) -> Vec<NamedDiff> 
     out
 }
 
+fn diff_named_map<T: Serialize>(
+    section: &str,
+    a: &BTreeMap<String, T>,
+    b: &BTreeMap<String, T>,
+    out: &mut Vec<NamedDiff>,
+) {
+    let keys: BTreeSet<&String> = a.keys().chain(b.keys()).collect();
+    for k in keys {
+        match (a.get(k), b.get(k)) {
+            (Some(va), Some(vb)) => {
+                let ja = json!(va);
+                let jb = json!(vb);
+                if ja != jb {
+                    out.push(NamedDiff {
+                        name: format!("{section}.{k}"),
+                        kind: "changed".to_string(),
+                        detail: format!("{ja} -> {jb}"),
+                    });
+                }
+            }
+            (Some(_), None) => out.push(NamedDiff {
+                name: format!("{section}.{k}"),
+                kind: "removed".to_string(),
+                detail: "only in ref".to_string(),
+            }),
+            (None, Some(_)) => out.push(NamedDiff {
+                name: format!("{section}.{k}"),
+                kind: "added".to_string(),
+                detail: "only in cand".to_string(),
+            }),
+            (None, None) => {}
+        }
+    }
+}
+
+fn buffer_diff_detail(a: &BufferSpec, b: &BufferSpec) -> String {
+    let mut fields = Vec::new();
+    if a.arena != b.arena {
+        fields.push(format!("arena: {} -> {}", a.arena, b.arena));
+    }
+    if a.dtype != b.dtype {
+        fields.push(format!("dtype: {} -> {}", a.dtype, b.dtype));
+    }
+    if a.shape != b.shape {
+        fields.push("shape".to_string());
+    }
+    if a.kind != b.kind {
+        fields.push("kind".to_string());
+    }
+    if a.align != b.align {
+        fields.push("align".to_string());
+    }
+    if a.reset_before_exec != b.reset_before_exec {
+        fields.push("reset_before_exec".to_string());
+    }
+    if a.fill != b.fill {
+        fields.push("fill".to_string());
+    }
+    if a.domain != b.domain {
+        fields.push("domain".to_string());
+    }
+    if a.bind != b.bind {
+        fields.push("bind".to_string());
+    }
+    if a.overflow_arena != b.overflow_arena {
+        fields.push("overflow_arena".to_string());
+    }
+    if a.preserve_on_reset != b.preserve_on_reset {
+        fields.push("preserve_on_reset".to_string());
+    }
+    fields.join(", ")
+}
+
+fn derive_init_kind(derive: bool, init: bool) -> Option<&'static str> {
+    match (derive, init) {
+        (true, true) => Some("derive+init"),
+        (true, false) => Some("derive"),
+        (false, true) => Some("init"),
+        (false, false) => None,
+    }
+}
+
 /// Computes the complete static Span Diff between `reference` and `candidate`.
 pub fn diff_manifests(reference: &Manifest, candidate: &Manifest) -> SpanDiff {
     let changed = op_changes(reference, candidate);
@@ -577,10 +790,25 @@ pub fn diff_manifests(reference: &Manifest, candidate: &Manifest) -> SpanDiff {
     let mut diff =
         SpanDiff { ref_model: reference.model.clone(), cand_model: candidate.model.clone(), ..Default::default() };
 
+    diff_named_map("constants", &reference.constants, &candidate.constants, &mut diff.global_diffs);
+    diff_named_map("calib", &reference.calib, &candidate.calib, &mut diff.global_diffs);
+    diff_named_map("vars", &reference.vars, &candidate.vars, &mut diff.global_diffs);
+    diff_named_map("states", &reference.states, &candidate.states, &mut diff.global_diffs);
+    diff_named_map("arenas", &reference.arenas, &candidate.arenas, &mut diff.global_diffs);
+
     for (name, kind) in &changed {
         let detail = match *kind {
             "interface" => {
                 format!("{} -> {} params", reference.ops[name].params.len(), candidate.ops[name].params.len())
+            }
+            "impl" => {
+                let ra = &reference.ops[name];
+                let rb = &candidate.ops[name];
+                if ra.scratch != rb.scratch && json!(ra.implementation) == json!(rb.implementation) {
+                    "scratch".to_string()
+                } else {
+                    "impl".to_string()
+                }
             }
             _ => kind.to_string(),
         };
@@ -600,18 +828,25 @@ pub fn diff_manifests(reference: &Manifest, candidate: &Manifest) -> SpanDiff {
     }
 
     for bname in reference.buffers.keys().chain(candidate.buffers.keys()).collect::<BTreeSet<_>>() {
-        let kind = match (reference.buffers.get(bname), candidate.buffers.get(bname)) {
-            (Some(a), Some(b)) if json!(a) != json!(b) => "changed",
-            (Some(_), None) => "removed",
-            (None, Some(_)) => "added",
+        let (kind, detail) = match (reference.buffers.get(bname), candidate.buffers.get(bname)) {
+            (Some(a), Some(b)) if json!(a) != json!(b) => ("changed", buffer_diff_detail(a, b)),
+            (Some(_), None) => ("removed", "only in ref".to_string()),
+            (None, Some(_)) => ("added", "only in cand".to_string()),
             _ => continue,
         };
-        diff.buffer_diffs.push(NamedDiff { name: bname.clone(), kind: kind.to_string(), detail: String::new() });
+        diff.buffer_diffs.push(NamedDiff { name: bname.clone(), kind: kind.to_string(), detail });
     }
 
     for (pname, pa) in &reference.programs {
         let Some(pb) = candidate.programs.get(pname) else {
             diff.skipped_programs.push(format!("{pname} (only in ref)"));
+            if let Some(di_kind) = derive_init_kind(pa.derive, pa.init) {
+                diff.program_diffs.push(NamedDiff {
+                    name: pname.clone(),
+                    kind: di_kind.to_string(),
+                    detail: "removed in candidate".to_string(),
+                });
+            }
             continue;
         };
         let raw_spans = align_program_calls(reference, candidate, &pa.calls, &pb.calls, &changed, &changed_workers);
@@ -621,10 +856,12 @@ pub fn diff_manifests(reference: &Manifest, candidate: &Manifest) -> SpanDiff {
             diff_a_calls += ra.len();
             let ia = frontier_inputs(reference, pname, ra.clone());
             let ib = frontier_inputs(candidate, pname, rb.clone());
+            let oa = frontier_outputs(reference, pname, ra.clone());
+            let ob = frontier_outputs(candidate, pname, rb.clone());
             let acc_a = call_access(reference, pname, ra.clone());
             let acc_b = call_access(candidate, pname, rb.clone());
             let frontier_match = ia == ib
-                && acc_a.writes == acc_b.writes
+                && oa == ob
                 && acc_a.state_reads == acc_b.state_reads
                 && acc_a.state_writes == acc_b.state_writes;
             if !frontier_match {
@@ -641,6 +878,15 @@ pub fn diff_manifests(reference: &Manifest, candidate: &Manifest) -> SpanDiff {
             });
         }
         let metadata_diffs = program_metadata_diffs(pa, pb);
+        if let Some(di_kind) = derive_init_kind(pa.derive || pb.derive, pa.init || pb.init) {
+            if !spans.is_empty() || !metadata_diffs.is_empty() {
+                diff.program_diffs.push(NamedDiff {
+                    name: pname.clone(),
+                    kind: di_kind.to_string(),
+                    detail: format!("{} differing span(s), {} metadata diff(s)", spans.len(), metadata_diffs.len()),
+                });
+            }
+        }
         diff.programs.push(ProgramSpanDiff {
             program: pname.clone(),
             ref_calls: pa.calls.len(),
@@ -650,9 +896,16 @@ pub fn diff_manifests(reference: &Manifest, candidate: &Manifest) -> SpanDiff {
             spans,
         });
     }
-    for pname in candidate.programs.keys() {
+    for (pname, pb) in &candidate.programs {
         if !reference.programs.contains_key(pname) {
             diff.skipped_programs.push(format!("{pname} (only in cand)"));
+            if let Some(di_kind) = derive_init_kind(pb.derive, pb.init) {
+                diff.program_diffs.push(NamedDiff {
+                    name: pname.clone(),
+                    kind: di_kind.to_string(),
+                    detail: "added in candidate".to_string(),
+                });
+            }
         }
     }
 

@@ -3,13 +3,20 @@
 //! capture/replay helpers (`capture_span_reference` + `replay_span_candidate`) so single-GPU
 //! callers can drop `A` before allocating `B`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use kern_edge_manifest::{ArenaTier, BufferKind, Call, DType, EvalEnv, Fill, Manifest};
+use kern_edge_manifest::{
+    derive_written_buffers, program_reads_buffer, program_written_buffers, resolve_arena_tier, resolve_buffer_bytes,
+    ArenaTier, BufferKind, Call, DType, EvalEnv, Fill, Launch, Manifest,
+};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
-use crate::compare::{compare_f64_slices, compare_tensors_bytes, decode_to_f64, TensorMetrics};
-use crate::diff::{call_access, diff_manifests, frontier_inputs, Span};
+use crate::compare::{compare_f64_slices, compare_tensors_bytes, decode_int_to_i128, decode_to_f64, TensorMetrics};
+use crate::diff::{
+    call_access, diff_manifests, frontier_inputs, frontier_outputs, unverified_state_writes, worker_mailbox_buffers,
+    ProgramSpanDiff, Span, SpanDiff,
+};
 use crate::{BufferAccess, ReplayTarget, TestError};
 
 /// Unified pass/fail/inconclusive verdict for span replay (`0 = Pass`, `1 = Fail`, `2 = Inconclusive`).
@@ -104,6 +111,8 @@ pub struct SpanReplayReport {
     pub cand_model: String,
     pub program: String,
     pub spans: Vec<SpanReplayItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inconclusive_reasons: Vec<String>,
     pub verdict: SpanReplayVerdict,
 }
 
@@ -115,6 +124,9 @@ impl SpanReplayReport {
 }
 
 /// Evaluates one output buffer against tolerance and optional self-replay noise floor.
+///
+/// Integer buffers (`dtype_a.is_integer() || dtype_b.is_integer()`) are ALWAYS graded by exact
+/// element equality (`n_diff == 0`), never by floating-point cosine similarity or self-noise scaling.
 pub fn evaluate_span_output(
     buffer: String,
     dtype_a: DType,
@@ -132,7 +144,7 @@ pub fn evaluate_span_output(
     let elems_b = cand_bytes.len() / wb;
     let len_ok = elems_a == elems_b && ref_bytes.len() % wa == 0 && cand_bytes.len() % wb == 0;
 
-    let metrics = if dtype_a == dtype_b {
+    let mut metrics = if dtype_a == dtype_b {
         compare_tensors_bytes(dtype_a, ref_bytes, cand_bytes)
     } else {
         let a = decode_to_f64(dtype_a, ref_bytes);
@@ -143,6 +155,23 @@ pub fn evaluate_span_output(
     let noise_floor_rel_l2 =
         self_replay_bytes.map(|self_bytes| compare_tensors_bytes(dtype_a, ref_bytes, self_bytes).rel_l2_error);
 
+    let dtype = if dtype_a == dtype_b { dtype_a.to_string() } else { format!("{dtype_a}->{dtype_b}") };
+
+    if dtype_a.is_integer() || dtype_b.is_integer() {
+        let both_int = dtype_a.is_integer() && dtype_b.is_integer();
+        if both_int && dtype_a != dtype_b {
+            if let (Some(ia), Some(ib)) =
+                (decode_int_to_i128(dtype_a, ref_bytes), decode_int_to_i128(dtype_b, cand_bytes))
+            {
+                let common = ia.len().min(ib.len());
+                let diff_common = (0..common).filter(|&i| ia[i] != ib[i]).count();
+                metrics.n_diff = diff_common + ia.len().abs_diff(ib.len());
+            }
+        }
+        let pass = len_ok && both_int && metrics.n_diff == 0;
+        return SpanOutputComparison { buffer, dtype, metrics, noise_floor_rel_l2, effective_rel_l2_tol: 0.0, pass };
+    }
+
     let floor_ok = noise_floor_rel_l2.is_none_or(f64::is_finite);
     let effective_rel_l2_tol = match noise_floor_rel_l2 {
         Some(floor) if floor.is_finite() => rel_l2_tol.max(floor * noise_multiplier.max(0.0)),
@@ -151,6 +180,8 @@ pub fn evaluate_span_output(
 
     let pass = len_ok
         && floor_ok
+        && rel_l2_tol.is_finite()
+        && cos_tol.is_finite()
         && metrics.nan_only_one_side == 0
         && metrics.nan_both_sides == 0
         && metrics.inf_mismatch == 0
@@ -159,9 +190,14 @@ pub fn evaluate_span_output(
         && metrics.rel_l2_error <= effective_rel_l2_tol
         && metrics.cosine_similarity >= cos_tol;
 
-    let dtype = if dtype_a == dtype_b { dtype_a.to_string() } else { format!("{dtype_a}->{dtype_b}") };
-
     SpanOutputComparison { buffer, dtype, metrics, noise_floor_rel_l2, effective_rel_l2_tol, pass }
+}
+
+#[derive(Debug, Clone)]
+struct PlannedInput {
+    name: String,
+    bytes: usize,
+    dtype: DType,
 }
 
 #[derive(Debug, Clone)]
@@ -180,8 +216,10 @@ struct PlannedSpan {
     a_end: usize,
     b_start: usize,
     b_end: usize,
-    inputs: Vec<(String, usize)>,
+    inputs: Vec<PlannedInput>,
     outputs: Vec<PlannedOutput>,
+    state_outputs: Vec<String>,
+    unverified_states: Vec<String>,
 }
 
 enum SpanPlan {
@@ -201,9 +239,12 @@ pub struct CapturedSpanReference {
     spans: Vec<Span>,
     planned: Vec<PlannedSpan>,
     pre_inconclusive: BTreeMap<usize, SpanReplayItem>,
+    manifest_inconclusive_reasons: Vec<String>,
     pre_images: BTreeMap<usize, BTreeMap<String, Vec<u8>>>,
     ref_outputs: BTreeMap<usize, BTreeMap<String, Vec<u8>>>,
     self_outputs: BTreeMap<usize, BTreeMap<String, Vec<u8>>>,
+    ref_states: BTreeMap<usize, BTreeMap<String, Vec<u8>>>,
+    self_states: BTreeMap<usize, BTreeMap<String, Vec<u8>>>,
 }
 
 impl CapturedSpanReference {
@@ -222,6 +263,11 @@ impl CapturedSpanReference {
         self.planned.len()
     }
 
+    /// Manifest-level reasons (outside individual spans) that preclude a `Pass` verdict.
+    pub fn manifest_inconclusive_reasons(&self) -> &[String] {
+        &self.manifest_inconclusive_reasons
+    }
+
     /// If no spans require candidate replay (`!self.has_replayable_spans()`), returns the
     /// finalized [`SpanReplayReport`] immediately so the caller can skip loading `target_b`.
     pub fn finish_without_candidate(&self) -> Option<SpanReplayReport> {
@@ -229,12 +275,16 @@ impl CapturedSpanReference {
             return None;
         }
         let items: Vec<SpanReplayItem> = self.pre_inconclusive.values().cloned().collect();
-        let verdict = aggregate_verdicts(items.iter().map(|s| s.verdict));
+        let mut verdict = aggregate_verdicts(items.iter().map(|s| s.verdict));
+        if !self.manifest_inconclusive_reasons.is_empty() {
+            verdict = verdict.combine(SpanReplayVerdict::Inconclusive);
+        }
         Some(SpanReplayReport {
             ref_model: self.ref_model.clone(),
             cand_model: self.cand_model.clone(),
             program: self.cfg.program.clone(),
             spans: items,
+            inconclusive_reasons: self.manifest_inconclusive_reasons.clone(),
             verdict,
         })
     }
@@ -244,8 +294,7 @@ fn is_manifest_nvme_direct(manifest: &Manifest, buf_name: &str) -> bool {
     manifest
         .buffers
         .get(buf_name)
-        .and_then(|spec| manifest.arenas.get(&spec.arena))
-        .is_some_and(|arena| arena.tier() == ArenaTier::NvmeDirect)
+        .is_some_and(|spec| resolve_arena_tier(manifest, &spec.arena) == Some(ArenaTier::NvmeDirect))
 }
 
 fn live_buffer_bytes<T: ReplayTarget + ?Sized>(
@@ -259,14 +308,12 @@ fn live_buffer_bytes<T: ReplayTarget + ?Sized>(
         return allocated;
     };
     let env = EvalEnv { constants: &manifest.constants, vars, calib: target.resolved_calib() };
-    let mut elems = 1u64;
-    for dim in &spec.shape {
-        let Ok(d) = dim.eval(&env) else {
-            return allocated;
-        };
-        elems = elems.saturating_mul(d);
-    }
-    let live = elems.saturating_mul(spec.dtype.bytes()) as usize;
+    let Ok(live_u64) = resolve_buffer_bytes(spec, &env) else {
+        return allocated;
+    };
+    let Ok(live) = usize::try_from(live_u64) else {
+        return allocated;
+    };
     if live == 0 {
         allocated
     } else {
@@ -303,14 +350,20 @@ fn check_reference_buffer<A: ReplayTarget + ?Sized>(
 
 fn check_candidate_buffer<B: ReplayTarget + ?Sized>(
     target_b: &B,
-    buf_name: &str,
-    expected_live_bytes: usize,
+    input: &PlannedInput,
     role: &str,
     vars: &BTreeMap<String, u64>,
 ) -> Result<(), String> {
+    let buf_name = &input.name;
     let manifest_b = target_b.manifest();
-    if !manifest_b.buffers.contains_key(buf_name) {
+    let Some(spec_b) = manifest_b.buffers.get(buf_name) else {
         return Err(format!("{role} buffer `{buf_name}` missing from candidate manifest"));
+    };
+    if spec_b.dtype != input.dtype {
+        return Err(format!(
+            "{role} buffer `{buf_name}` dtype mismatch: ref=`{}`, cand=`{}` (cannot inject raw frontier bytes across dtypes)",
+            input.dtype, spec_b.dtype
+        ));
     }
     if is_manifest_nvme_direct(manifest_b, buf_name) {
         return Err(format!("{role} buffer `{buf_name}` resides on non-host-mapped nvme_direct tier"));
@@ -319,9 +372,10 @@ fn check_candidate_buffer<B: ReplayTarget + ?Sized>(
         .buffer_size(buf_name)
         .map_err(|e| format!("{role} buffer `{buf_name}` missing in candidate target ({e})"))?;
     let live_b = live_buffer_bytes(target_b, buf_name, vars, alloc_b);
-    if live_b == 0 || live_b != expected_live_bytes {
+    if live_b == 0 || live_b != input.bytes {
         return Err(format!(
-            "{role} buffer `{buf_name}` live byte size mismatch: ref={expected_live_bytes} B, cand={live_b} B"
+            "{role} buffer `{buf_name}` live byte size mismatch: ref={} B, cand={live_b} B",
+            input.bytes
         ));
     }
     Ok(())
@@ -362,6 +416,124 @@ fn check_candidate_output_buffer<B: ReplayTarget + ?Sized>(
     Ok(())
 }
 
+fn launch_active_for_vars(launch: &Launch, vars: &BTreeMap<String, u64>) -> bool {
+    match launch.when() {
+        Some(w) => {
+            let val = vars.get(&w.var).copied().unwrap_or(0);
+            w.holds(val)
+        }
+        None => true,
+    }
+}
+
+fn active_launch_signature(m: &Manifest, launch: &Launch) -> serde_json::Value {
+    match launch {
+        Launch::Module(ml) => {
+            let mod_sig = m.modules.get(&ml.module).map(|md| (md.target, md.sha256.to_ascii_lowercase()));
+            json!({
+                "kind": "module",
+                "module": ml.module,
+                "module_sig": mod_sig,
+                "entry": ml.entry,
+                "params": ml.params,
+                "grid": ml.grid,
+                "block": ml.block,
+                "shared_mem": ml.shared_mem,
+                "args": ml.args,
+            })
+        }
+        Launch::Builtin(bl) => json!({
+            "kind": "builtin",
+            "entry": bl.entry,
+            "params": bl.params,
+            "args": bl.args,
+            "algo": bl.algo,
+        }),
+    }
+}
+
+fn active_span_execution_signature(
+    m: &Manifest,
+    calls: &[Call],
+    span_start: usize,
+    vars: &BTreeMap<String, u64>,
+    when_vars: &mut BTreeSet<String>,
+) -> Vec<serde_json::Value> {
+    let mut sigs = Vec::new();
+    for (rel_idx, call) in calls.iter().enumerate() {
+        let Some(op) = m.ops.get(&call.op) else {
+            continue;
+        };
+        let mut active_launches = Vec::new();
+        for launch in &op.implementation.launches {
+            if let Some(w) = launch.when() {
+                when_vars.insert(w.var.clone());
+            }
+            if launch_active_for_vars(launch, vars) {
+                active_launches.push(active_launch_signature(m, launch));
+            }
+        }
+        if active_launches.is_empty() {
+            continue;
+        }
+        let abs_idx = span_start + rel_idx;
+        let mut rel_after: Vec<isize> = call.after.iter().map(|&dep| dep as isize - abs_idx as isize).collect();
+        rel_after.sort_unstable();
+        let worker_sig = call.triggers_worker.as_deref().map(|wname| {
+            let wspec = m.workers.get(wname);
+            let wop_sig = wspec.and_then(|w| m.ops.get(&w.op)).map(|wop| {
+                let wlaunches: Vec<serde_json::Value> =
+                    wop.implementation.launches.iter().map(|l| active_launch_signature(m, l)).collect();
+                json!({ "params": wop.params, "scratch": wop.scratch, "launches": wlaunches })
+            });
+            json!({ "name": wname, "spec": wspec, "op": wop_sig })
+        });
+        sigs.push(json!({
+            "args": call.args,
+            "lane": call.lane,
+            "rel_after": rel_after,
+            "update_on": call.update_on,
+            "worker": worker_sig,
+            "bypass_signals": call.bypass_signals,
+            "preserve_on_reset": call.preserve_on_reset,
+            "scratch": op.scratch,
+            "launches": active_launches,
+        }));
+    }
+    sigs
+}
+
+/// Evaluates `Launch::when` guards across `span` for `vars`. If at least one launch in the span
+/// carries a `when` guard AND the active execution sequences on both sides are completely identical
+/// for `vars`, then the diff lives exclusively inside an unexercised `when` branch and cannot be
+/// graded `Pass`.
+fn check_unexercised_when_branch(
+    manifest_a: &Manifest,
+    cand_manifest: &Manifest,
+    program: &str,
+    span: &Span,
+    vars: &BTreeMap<String, u64>,
+) -> Option<String> {
+    let calls_a = &manifest_a.programs.get(program)?.calls;
+    let calls_b = &cand_manifest.programs.get(program)?.calls;
+    if span.a_end > calls_a.len() || span.b_end > calls_b.len() {
+        return None;
+    }
+    let mut when_vars = BTreeSet::new();
+    let sig_a =
+        active_span_execution_signature(manifest_a, &calls_a[span.a_range()], span.a_start, vars, &mut when_vars);
+    let sig_b =
+        active_span_execution_signature(cand_manifest, &calls_b[span.b_range()], span.b_start, vars, &mut when_vars);
+    if !when_vars.is_empty() && sig_a == sig_b {
+        let var_list: Vec<&str> = when_vars.iter().map(String::as_str).collect();
+        return Some(format!(
+            "diff lives exclusively inside unexercised `when` branch(es) on [{}] for active vars {vars:?}",
+            var_list.join(", ")
+        ));
+    }
+    None
+}
+
 fn plan_span_reference<A: ReplayTarget + ?Sized>(
     span_idx: usize,
     span: &Span,
@@ -371,7 +543,12 @@ fn plan_span_reference<A: ReplayTarget + ?Sized>(
     vars: &BTreeMap<String, u64>,
 ) -> SpanPlan {
     let manifest_a = target_a.manifest();
-    let inputs_set = frontier_inputs(manifest_a, program, span.a_range());
+    let mut mailboxes = worker_mailbox_buffers(manifest_a, program);
+    mailboxes.extend(worker_mailbox_buffers(cand_manifest, program));
+    let mut inputs_set = frontier_inputs(manifest_a, program, span.a_range());
+    // Never inject worker synchronization mailboxes (`watch.buf`, `signal.buf`, `bypass_signals`)
+    // as frontier pre-images: overwriting live/monotonic doorbells can deadlock or spuriously wake workers.
+    inputs_set.retain(|buf| !mailboxes.contains(buf));
     let input_names: Vec<String> = inputs_set.iter().cloned().collect();
     let inconclusive = |reason: String| {
         SpanPlan::Inconclusive(SpanReplayItem {
@@ -393,15 +570,27 @@ fn plan_span_reference<A: ReplayTarget + ?Sized>(
     if span.a_end <= span.a_start || span.b_end <= span.b_start {
         return inconclusive("empty call range on reference or candidate side of span".into());
     }
+    if let Some(reason) = check_unexercised_when_branch(manifest_a, cand_manifest, program, span, vars) {
+        return inconclusive(reason);
+    }
 
-    let acc = call_access(manifest_a, program, span.a_range());
-    let writes = acc.writes;
-    if writes.is_empty() {
-        if !acc.state_writes.is_empty() {
-            let names: Vec<&str> = acc.state_writes.iter().map(String::as_str).collect();
+    let writes = frontier_outputs(manifest_a, program, span.a_range());
+    let unverified = unverified_state_writes(manifest_a, program, span.a_range());
+    let mut state_outputs = Vec::new();
+    let mut unverified_states = Vec::new();
+    for st in unverified {
+        if target_a.supports_state_capture(&st) && cand_manifest.states.contains_key(&st) {
+            state_outputs.push(st);
+        } else {
+            unverified_states.push(st);
+        }
+    }
+
+    if writes.is_empty() && state_outputs.is_empty() {
+        if !unverified_states.is_empty() {
             return inconclusive(format!(
-                "span writes only persistent state(s) [{}] with no downstream buffer-writing consumer in program `{program}`",
-                names.join(", ")
+                "span writes persistent state(s) [{}] with no downstream buffer-writing consumer in program `{program}` and direct state capture is unavailable",
+                unverified_states.join(", ")
             ));
         }
         return inconclusive("span writes no comparable output buffers".into());
@@ -410,7 +599,20 @@ fn plan_span_reference<A: ReplayTarget + ?Sized>(
     let mut inputs = Vec::with_capacity(inputs_set.len());
     for buf in &inputs_set {
         match check_reference_buffer(target_a, cand_manifest, buf, "frontier input", vars) {
-            Ok((bytes, _, _)) => inputs.push((buf.clone(), bytes)),
+            Ok((bytes, dt_a, dt_b)) => {
+                if dt_a != dt_b {
+                    return inconclusive(format!(
+                        "frontier input buffer `{buf}` dtype mismatch: ref=`{dt_a}`, cand=`{dt_b}` (cannot inject raw frontier bytes across dtypes)"
+                    ));
+                }
+                let wa = dt_a.bytes() as usize;
+                if wa == 0 || bytes % wa != 0 {
+                    return inconclusive(format!(
+                        "frontier input buffer `{buf}` reference live byte size {bytes} B is not aligned to dtype `{dt_a}` ({wa} B)"
+                    ));
+                }
+                inputs.push(PlannedInput { name: buf.clone(), bytes, dtype: dt_a });
+            }
             Err(reason) => return inconclusive(reason),
         }
     }
@@ -446,6 +648,8 @@ fn plan_span_reference<A: ReplayTarget + ?Sized>(
         b_end: span.b_end,
         inputs,
         outputs,
+        state_outputs,
+        unverified_states,
     })
 }
 
@@ -465,8 +669,8 @@ fn validate_planned_span_on_candidate<B: ReplayTarget + ?Sized>(
             plan.b_end
         ));
     }
-    for (buf, bytes) in &plan.inputs {
-        check_candidate_buffer(target_b, buf, *bytes, "frontier input", vars)?;
+    for input in &plan.inputs {
+        check_candidate_buffer(target_b, input, "frontier input", vars)?;
     }
     for out in &plan.outputs {
         check_candidate_output_buffer(target_b, out, vars)?;
@@ -474,15 +678,28 @@ fn validate_planned_span_on_candidate<B: ReplayTarget + ?Sized>(
     Ok(())
 }
 
-fn read_buffers<B: BufferAccess + ?Sized>(
+fn read_input_buffers<B: BufferAccess + ?Sized>(
     bufs: &B,
-    specs: &[(String, usize)],
+    specs: &[PlannedInput],
 ) -> Result<BTreeMap<String, Vec<u8>>, TestError> {
     let mut out = BTreeMap::new();
-    for (name, bytes) in specs {
-        let mut buf = vec![0u8; *bytes];
-        bufs.copy_d2h(name, &mut buf)?;
-        out.insert(name.clone(), buf);
+    for spec in specs {
+        let mut buf = vec![0u8; spec.bytes];
+        bufs.copy_d2h(&spec.name, &mut buf)?;
+        out.insert(spec.name.clone(), buf);
+    }
+    Ok(out)
+}
+
+fn read_state_outputs<B: BufferAccess + ?Sized>(
+    bufs: &B,
+    states: &[String],
+) -> Result<BTreeMap<String, Vec<u8>>, TestError> {
+    let mut out = BTreeMap::new();
+    for st in states {
+        if let Some(bytes) = bufs.copy_state_d2h(st)? {
+            out.insert(st.clone(), bytes);
+        }
     }
     Ok(out)
 }
@@ -534,17 +751,20 @@ fn snapshot_staged_inputs<T: ReplayTarget + ?Sized>(target: &T) -> Result<BTreeM
     Ok(snap)
 }
 
+type SpanCaptureMap = BTreeMap<usize, BTreeMap<String, Vec<u8>>>;
+
 fn capture_reference_spans<A: ReplayTarget + ?Sized>(
     target_a: &mut A,
     cfg: &SpanReplayConfig,
     planned: &[PlannedSpan],
-) -> Result<(BTreeMap<usize, BTreeMap<String, Vec<u8>>>, BTreeMap<usize, BTreeMap<String, Vec<u8>>>), TestError> {
-    let mut pre_images: BTreeMap<usize, BTreeMap<String, Vec<u8>>> = BTreeMap::new();
-    let mut ref_outputs: BTreeMap<usize, BTreeMap<String, Vec<u8>>> = BTreeMap::new();
+) -> Result<(SpanCaptureMap, SpanCaptureMap, SpanCaptureMap), TestError> {
+    let mut pre_images: SpanCaptureMap = BTreeMap::new();
+    let mut ref_outputs: SpanCaptureMap = BTreeMap::new();
+    let mut ref_states: SpanCaptureMap = BTreeMap::new();
 
     for p in planned {
         if p.a_start == 0 {
-            pre_images.insert(p.span_idx, read_buffers(target_a, &p.inputs)?);
+            pre_images.insert(p.span_idx, read_input_buffers(target_a, &p.inputs)?);
         }
     }
 
@@ -552,27 +772,26 @@ fn capture_reference_spans<A: ReplayTarget + ?Sized>(
         for p in planned {
             if cidx == p.a_end - 1 {
                 ref_outputs.insert(p.span_idx, read_output_buffers(bufs, &p.outputs, |o| o.bytes_a)?);
+                if !p.state_outputs.is_empty() {
+                    ref_states.insert(p.span_idx, read_state_outputs(bufs, &p.state_outputs)?);
+                }
             }
             if p.a_start > 0 && cidx == p.a_start - 1 {
-                pre_images.insert(p.span_idx, read_buffers(bufs, &p.inputs)?);
+                pre_images.insert(p.span_idx, read_input_buffers(bufs, &p.inputs)?);
             }
         }
         Ok(())
     };
     target_a.run_program_with_hook(&cfg.program, &cfg.vars, &mut hook)?;
-    Ok((pre_images, ref_outputs))
+    Ok((pre_images, ref_outputs, ref_states))
 }
 
 fn capture_self_noise_spans<A: ReplayTarget + ?Sized>(
     target_a: &mut A,
     cfg: &SpanReplayConfig,
     planned: &[PlannedSpan],
-    staged_inputs_a: &BTreeMap<String, Vec<u8>>,
-    pre_images: &BTreeMap<usize, BTreeMap<String, Vec<u8>>>,
-) -> Result<BTreeMap<usize, BTreeMap<String, Vec<u8>>>, TestError> {
-    target_a.reset_sequence_state(true)?;
-    write_buffers(target_a, staged_inputs_a)?;
-
+    pre_images: &SpanCaptureMap,
+) -> Result<(SpanCaptureMap, SpanCaptureMap), TestError> {
     for p in planned {
         if p.a_start == 0 {
             if let Some(pre) = pre_images.get(&p.span_idx) {
@@ -581,12 +800,16 @@ fn capture_self_noise_spans<A: ReplayTarget + ?Sized>(
         }
     }
 
-    let mut self_outputs: BTreeMap<usize, BTreeMap<String, Vec<u8>>> = BTreeMap::new();
+    let mut self_outputs: SpanCaptureMap = BTreeMap::new();
+    let mut self_states: SpanCaptureMap = BTreeMap::new();
     let mut hook = |cidx: usize, _call: &Call, bufs: &mut dyn BufferAccess| -> Result<(), TestError> {
         // Read finished span post-images before injecting any subsequent span's pre-image.
         for p in planned {
             if cidx == p.a_end - 1 {
                 self_outputs.insert(p.span_idx, read_output_buffers(bufs, &p.outputs, |o| o.bytes_a)?);
+                if !p.state_outputs.is_empty() {
+                    self_states.insert(p.span_idx, read_state_outputs(bufs, &p.state_outputs)?);
+                }
             }
         }
         for p in planned {
@@ -599,15 +822,15 @@ fn capture_self_noise_spans<A: ReplayTarget + ?Sized>(
         Ok(())
     };
     target_a.run_program_with_hook(&cfg.program, &cfg.vars, &mut hook)?;
-    Ok(self_outputs)
+    Ok((self_outputs, self_states))
 }
 
 fn replay_candidate_spans<B: ReplayTarget + ?Sized>(
     target_b: &mut B,
     cfg: &SpanReplayConfig,
     planned: &[&PlannedSpan],
-    pre_images: &BTreeMap<usize, BTreeMap<String, Vec<u8>>>,
-) -> Result<BTreeMap<usize, BTreeMap<String, Vec<u8>>>, TestError> {
+    pre_images: &SpanCaptureMap,
+) -> Result<(SpanCaptureMap, SpanCaptureMap), TestError> {
     for p in planned {
         if p.b_start == 0 {
             if let Some(pre) = pre_images.get(&p.span_idx) {
@@ -616,12 +839,16 @@ fn replay_candidate_spans<B: ReplayTarget + ?Sized>(
         }
     }
 
-    let mut cand_outputs: BTreeMap<usize, BTreeMap<String, Vec<u8>>> = BTreeMap::new();
+    let mut cand_outputs: SpanCaptureMap = BTreeMap::new();
+    let mut cand_states: SpanCaptureMap = BTreeMap::new();
     let mut hook = |cidx: usize, _call: &Call, bufs: &mut dyn BufferAccess| -> Result<(), TestError> {
         // Read finished span post-images before injecting any subsequent span's pre-image.
         for p in planned {
             if cidx == p.b_end - 1 {
                 cand_outputs.insert(p.span_idx, read_output_buffers(bufs, &p.outputs, |o| o.bytes_b)?);
+                if !p.state_outputs.is_empty() {
+                    cand_states.insert(p.span_idx, read_state_outputs(bufs, &p.state_outputs)?);
+                }
             }
         }
         for p in planned {
@@ -634,18 +861,22 @@ fn replay_candidate_spans<B: ReplayTarget + ?Sized>(
         Ok(())
     };
     target_b.run_program_with_hook(&cfg.program, &cfg.vars, &mut hook)?;
-    Ok(cand_outputs)
+    Ok((cand_outputs, cand_states))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finalize_span_item(
     span: &Span,
     plan: &PlannedSpan,
     ref_map: Option<&BTreeMap<String, Vec<u8>>>,
     self_map: Option<&BTreeMap<String, Vec<u8>>>,
     cand_map: Option<&BTreeMap<String, Vec<u8>>>,
+    ref_state_map: Option<&BTreeMap<String, Vec<u8>>>,
+    self_state_map: Option<&BTreeMap<String, Vec<u8>>>,
+    cand_state_map: Option<&BTreeMap<String, Vec<u8>>>,
     cfg: &SpanReplayConfig,
 ) -> SpanReplayItem {
-    let input_buffers: Vec<String> = plan.inputs.iter().map(|(n, _)| n.clone()).collect();
+    let input_buffers: Vec<String> = plan.inputs.iter().map(|i| i.name.clone()).collect();
     let (Some(ref_out), Some(cand_out)) = (ref_map, cand_map) else {
         return SpanReplayItem {
             a_range: (span.a_start, span.a_end),
@@ -660,7 +891,7 @@ fn finalize_span_item(
         };
     };
 
-    let mut outputs = Vec::with_capacity(plan.outputs.len());
+    let mut outputs = Vec::with_capacity(plan.outputs.len() + plan.state_outputs.len());
     let mut failing = Vec::new();
     for out in &plan.outputs {
         let buf_name = &out.name;
@@ -708,10 +939,44 @@ fn finalize_span_item(
         outputs.push(cmp);
     }
 
-    let (verdict, reason) = if failing.is_empty() {
-        (SpanReplayVerdict::Pass, "all span outputs within tolerance".to_string())
-    } else {
+    let mut unverified_states = plan.unverified_states.clone();
+    for st in &plan.state_outputs {
+        let ref_s = ref_state_map.and_then(|m| m.get(st));
+        let cand_s = cand_state_map.and_then(|m| m.get(st));
+        let (Some(ref_bytes), Some(cand_bytes)) = (ref_s, cand_s) else {
+            unverified_states.push(st.clone());
+            continue;
+        };
+        let self_bytes = self_state_map.and_then(|m| m.get(st)).map(Vec::as_slice);
+        let cmp = evaluate_span_output(
+            format!("state:{st}"),
+            DType::U8,
+            DType::U8,
+            ref_bytes,
+            cand_bytes,
+            self_bytes,
+            0.0,
+            1.0,
+            0.0,
+        );
+        if !cmp.pass {
+            failing.push(format!("state:{st}"));
+        }
+        outputs.push(cmp);
+    }
+
+    let (verdict, reason) = if !failing.is_empty() {
         (SpanReplayVerdict::Fail, format!("output buffer(s) exceeded tolerance: {}", failing.join(", ")))
+    } else if !unverified_states.is_empty() {
+        (
+            SpanReplayVerdict::Inconclusive,
+            format!(
+                "span writes unverified persistent state(s) [{}] with no downstream buffer-writing consumer and no direct state capture",
+                unverified_states.join(", ")
+            ),
+        )
+    } else {
+        (SpanReplayVerdict::Pass, "all span outputs within tolerance".to_string())
     };
 
     SpanReplayItem {
@@ -727,9 +992,157 @@ fn finalize_span_item(
     }
 }
 
+fn buffer_touched_by_derive_or_init(m: &Manifest, bname: &str) -> bool {
+    if derive_written_buffers(m).contains(bname) {
+        return true;
+    }
+    for (pname, prog) in &m.programs {
+        if !(prog.derive || prog.init) {
+            continue;
+        }
+        if program_written_buffers(m, pname, false).contains(bname) || program_reads_buffer(m, pname, bname) {
+            return true;
+        }
+    }
+    false
+}
+
+fn buffer_touched_outside_planned_in_program(
+    m: &Manifest,
+    program: &str,
+    bname: &str,
+    planned_ranges: &[std::ops::Range<usize>],
+) -> (bool, bool) {
+    let Some(prog) = m.programs.get(program) else {
+        return (false, false);
+    };
+    let mut touched_inside = false;
+    let mut touched_outside = false;
+    for idx in 0..prog.calls.len() {
+        let acc = call_access(m, program, idx..idx + 1);
+        if acc.reads.contains(bname) || acc.writes.contains(bname) {
+            if planned_ranges.iter().any(|r| r.contains(&idx)) {
+                touched_inside = true;
+            } else {
+                touched_outside = true;
+            }
+        }
+    }
+    (touched_inside, touched_outside)
+}
+
+fn is_buffer_diff_covered_by_planned_spans(
+    manifest_a: &Manifest,
+    cand_manifest: &Manifest,
+    program: &str,
+    bname: &str,
+    planned: &[PlannedSpan],
+) -> bool {
+    if planned.is_empty() {
+        return false;
+    }
+    if buffer_touched_by_derive_or_init(manifest_a, bname) || buffer_touched_by_derive_or_init(cand_manifest, bname) {
+        return false;
+    }
+    let ranges_a: Vec<std::ops::Range<usize>> = planned.iter().map(|p| p.a_start..p.a_end).collect();
+    let ranges_b: Vec<std::ops::Range<usize>> = planned.iter().map(|p| p.b_start..p.b_end).collect();
+    let (in_a, out_a) = buffer_touched_outside_planned_in_program(manifest_a, program, bname, &ranges_a);
+    let (in_b, out_b) = buffer_touched_outside_planned_in_program(cand_manifest, program, bname, &ranges_b);
+    if out_a || out_b || (!in_a && !in_b) {
+        return false;
+    }
+    let is_frontier_input = planned.iter().any(|p| p.inputs.iter().any(|i| i.name == bname));
+    let is_compared_output = planned.iter().any(|p| p.outputs.iter().any(|o| o.name == bname));
+    match (manifest_a.buffers.get(bname), cand_manifest.buffers.get(bname)) {
+        (Some(spec), None) | (None, Some(spec)) => {
+            // Purely span-internal Workspace eliminated by fusion or added by splitting.
+            spec.kind == BufferKind::Workspace
+                && spec.fill.is_none()
+                && spec.bind.is_empty()
+                && !is_frontier_input
+                && !is_compared_output
+        }
+        (Some(ra), Some(cb)) => {
+            let contract_same = ra.kind == cb.kind
+                && ra.fill == cb.fill
+                && ra.bind == cb.bind
+                && ra.domain == cb.domain
+                && ra.reset_before_exec == cb.reset_before_exec
+                && ra.preserve_on_reset == cb.preserve_on_reset;
+            if !contract_same || is_frontier_input {
+                return false;
+            }
+            if ra.kind == BufferKind::Workspace && !is_compared_output {
+                return true;
+            }
+            matches!(ra.kind, BufferKind::Workspace | BufferKind::Output)
+                && is_compared_output
+                && ra.arena == cb.arena
+                && ra.overflow_arena == cb.overflow_arena
+                && ra.shape == cb.shape
+        }
+        (None, None) => false,
+    }
+}
+
+fn collect_manifest_inconclusive_reasons(
+    manifest_a: &Manifest,
+    cand_manifest: &Manifest,
+    diff: &SpanDiff,
+    program: &str,
+    prog_diff: &ProgramSpanDiff,
+    planned: &[PlannedSpan],
+) -> Vec<String> {
+    let mut reasons = Vec::new();
+    if !diff.global_diffs.is_empty() {
+        let names: Vec<&str> = diff.global_diffs.iter().map(|d| d.name.as_str()).collect();
+        reasons.push(format!("manifest global diff(s) not covered by span replay: {}", names.join(", ")));
+    }
+    if !prog_diff.metadata_diffs.is_empty() {
+        let names: Vec<&str> = prog_diff.metadata_diffs.iter().map(|d| d.name.as_str()).collect();
+        reasons.push(format!("program `{program}` metadata diff(s) not covered by span replay: {}", names.join(", ")));
+    }
+    if !diff.skipped_programs.is_empty() {
+        reasons.push(format!("program(s) present on only one side: {}", diff.skipped_programs.join(", ")));
+    }
+    for pd in &diff.program_diffs {
+        if pd.name != program {
+            reasons.push(format!(
+                "{} program `{}` changed ({}); pre-step derivation/initialization not replayed by `{program}`",
+                pd.kind, pd.name, pd.detail
+            ));
+        }
+    }
+    for bdiff in &diff.buffer_diffs {
+        if !is_buffer_diff_covered_by_planned_spans(manifest_a, cand_manifest, program, &bdiff.name, planned) {
+            let detail =
+                if bdiff.detail.is_empty() { bdiff.kind.clone() } else { format!("{}: {}", bdiff.kind, bdiff.detail) };
+            reasons.push(format!("buffer `{}` diff ({detail}) is not covered by replayed spans", bdiff.name));
+        }
+    }
+    reasons
+}
+
+/// Phase 1 of sequential span-by-span replay with an explicit caller-supplied `setup` closure
+/// invoked symmetrically before BOTH the reference capture pass AND the self-noise capture pass
+/// (e.g., `reset_sequence_state(false)` + prefill priming + input staging), guaranteeing identical
+/// reset/cache/KV state across reference and self-noise captures.
+pub fn capture_span_reference_with_setup<A: ReplayTarget + ?Sized>(
+    target_a: &mut A,
+    cand_manifest: &Manifest,
+    cfg: &SpanReplayConfig,
+    setup: &mut dyn FnMut(&mut A) -> Result<(), TestError>,
+) -> Result<CapturedSpanReference, TestError> {
+    capture_span_reference_impl(target_a, cand_manifest, cfg, Some(setup))
+}
+
 /// Phase 1 of sequential span-by-span replay: diffs `target_a.manifest()` against `cand_manifest`,
 /// captures boundary pre-images, reference outputs, and optional self-noise outputs from `target_a`,
 /// and returns a pure-CPU [`CapturedSpanReference`].
+///
+/// When `cfg.measure_self_noise` is `true`, resets `target_a` with identical `reset_sequence_state(false)`
+/// semantics + restored staged inputs before BOTH the reference pass and the self-noise pass so
+/// warm-vs-cold cache drift never inflates the self-noise tolerance.
 ///
 /// Callers on single-GPU machines can drop `target_a` after this call before allocating `target_b`
 /// and passing it to [`replay_span_candidate`].
@@ -737,6 +1150,15 @@ pub fn capture_span_reference<A: ReplayTarget + ?Sized>(
     target_a: &mut A,
     cand_manifest: &Manifest,
     cfg: &SpanReplayConfig,
+) -> Result<CapturedSpanReference, TestError> {
+    capture_span_reference_impl(target_a, cand_manifest, cfg, None)
+}
+
+fn capture_span_reference_impl<A: ReplayTarget + ?Sized>(
+    target_a: &mut A,
+    cand_manifest: &Manifest,
+    cfg: &SpanReplayConfig,
+    mut setup: Option<&mut dyn FnMut(&mut A) -> Result<(), TestError>>,
 ) -> Result<CapturedSpanReference, TestError> {
     let diff = diff_manifests(target_a.manifest(), cand_manifest);
     let prog_diff = diff.programs.iter().find(|p| p.program == cfg.program).ok_or_else(|| {
@@ -757,17 +1179,40 @@ pub fn capture_span_reference<A: ReplayTarget + ?Sized>(
         }
     }
 
-    let (pre_images, ref_outputs, self_outputs) = if planned.is_empty() {
-        (BTreeMap::new(), BTreeMap::new(), BTreeMap::new())
-    } else {
-        let staged_inputs_a = snapshot_staged_inputs(target_a)?;
-        let (pre_images, ref_outputs) = capture_reference_spans(target_a, cfg, &planned)?;
-        let self_outputs = if cfg.measure_self_noise {
-            capture_self_noise_spans(target_a, cfg, &planned, &staged_inputs_a, &pre_images)?
+    let manifest_inconclusive_reasons = collect_manifest_inconclusive_reasons(
+        target_a.manifest(),
+        cand_manifest,
+        &diff,
+        &cfg.program,
+        prog_diff,
+        &planned,
+    );
+
+    let (pre_images, ref_outputs, self_outputs, ref_states, self_states) = if planned.is_empty() {
+        (BTreeMap::new(), BTreeMap::new(), BTreeMap::new(), BTreeMap::new(), BTreeMap::new())
+    } else if let Some(ref mut setup_fn) = setup {
+        setup_fn(target_a)?;
+        let (pre_images, ref_outputs, ref_states) = capture_reference_spans(target_a, cfg, &planned)?;
+        let (self_outputs, self_states) = if cfg.measure_self_noise {
+            setup_fn(target_a)?;
+            capture_self_noise_spans(target_a, cfg, &planned, &pre_images)?
         } else {
-            BTreeMap::new()
+            (BTreeMap::new(), BTreeMap::new())
         };
-        (pre_images, ref_outputs, self_outputs)
+        (pre_images, ref_outputs, self_outputs, ref_states, self_states)
+    } else if cfg.measure_self_noise {
+        let staged_inputs_a = snapshot_staged_inputs(target_a)?;
+        // Match reset semantics identically across reference and self-noise captures (`preserve_expert_cache = false`).
+        target_a.reset_sequence_state(false)?;
+        write_buffers(target_a, &staged_inputs_a)?;
+        let (pre_images, ref_outputs, ref_states) = capture_reference_spans(target_a, cfg, &planned)?;
+        target_a.reset_sequence_state(false)?;
+        write_buffers(target_a, &staged_inputs_a)?;
+        let (self_outputs, self_states) = capture_self_noise_spans(target_a, cfg, &planned, &pre_images)?;
+        (pre_images, ref_outputs, self_outputs, ref_states, self_states)
+    } else {
+        let (pre_images, ref_outputs, ref_states) = capture_reference_spans(target_a, cfg, &planned)?;
+        (pre_images, ref_outputs, BTreeMap::new(), ref_states, BTreeMap::new())
     };
 
     Ok(CapturedSpanReference {
@@ -777,9 +1222,12 @@ pub fn capture_span_reference<A: ReplayTarget + ?Sized>(
         spans: prog_diff.spans.clone(),
         planned,
         pre_inconclusive,
+        manifest_inconclusive_reasons,
         pre_images,
         ref_outputs,
         self_outputs,
+        ref_states,
+        self_states,
     })
 }
 
@@ -808,7 +1256,7 @@ pub fn replay_span_candidate<B: ReplayTarget + ?Sized>(
                         a_ops: span.a_ops.clone(),
                         b_ops: span.b_ops.clone(),
                         frontier_match: span.frontier_match,
-                        input_buffers: plan.inputs.iter().map(|(n, _)| n.clone()).collect(),
+                        input_buffers: plan.inputs.iter().map(|i| i.name.clone()).collect(),
                         outputs: Vec::new(),
                         verdict: SpanReplayVerdict::Inconclusive,
                         reason,
@@ -818,8 +1266,8 @@ pub fn replay_span_candidate<B: ReplayTarget + ?Sized>(
         }
     }
 
-    let cand_outputs = if active_planned.is_empty() {
-        BTreeMap::new()
+    let (cand_outputs, cand_states) = if active_planned.is_empty() {
+        (BTreeMap::new(), BTreeMap::new())
     } else {
         replay_candidate_spans(target_b, &captured.cfg, &active_planned, &captured.pre_images)?
     };
@@ -838,17 +1286,24 @@ pub fn replay_span_candidate<B: ReplayTarget + ?Sized>(
                 captured.ref_outputs.get(&idx),
                 captured.self_outputs.get(&idx),
                 cand_outputs.get(&idx),
+                captured.ref_states.get(&idx),
+                captured.self_states.get(&idx),
+                cand_states.get(&idx),
                 &captured.cfg,
             ));
         }
     }
 
-    let verdict = aggregate_verdicts(items.iter().map(|s| s.verdict));
+    let mut verdict = aggregate_verdicts(items.iter().map(|s| s.verdict));
+    if !captured.manifest_inconclusive_reasons.is_empty() {
+        verdict = verdict.combine(SpanReplayVerdict::Inconclusive);
+    }
     Ok(SpanReplayReport {
         ref_model: captured.ref_model.clone(),
         cand_model: captured.cand_model.clone(),
         program: captured.cfg.program.clone(),
         spans: items,
+        inconclusive_reasons: captured.manifest_inconclusive_reasons.clone(),
         verdict,
     })
 }

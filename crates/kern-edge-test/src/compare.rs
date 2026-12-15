@@ -59,6 +59,30 @@ pub struct LogitsMetrics {
     pub inf_mismatch: usize,
 }
 
+/// Decodes an integer byte buffer into exact `i128` values (lossless for all `DType::is_integer()`
+/// types, including `i64`/`u64` values beyond `f64`'s 53-bit mantissa). Returns `None` for
+/// floating-point dtypes.
+pub fn decode_int_to_i128(dtype: DType, bytes: &[u8]) -> Option<Vec<i128>> {
+    if !dtype.is_integer() {
+        return None;
+    }
+    let w = dtype.bytes() as usize;
+    let mut out = Vec::with_capacity(bytes.len() / w);
+    for chunk in bytes.chunks_exact(w) {
+        let v = match dtype {
+            DType::I8 => (chunk[0] as i8) as i128,
+            DType::U8 => chunk[0] as i128,
+            DType::I32 => i32::from_le_bytes(chunk.try_into().unwrap()) as i128,
+            DType::U32 => u32::from_le_bytes(chunk.try_into().unwrap()) as i128,
+            DType::I64 => i64::from_le_bytes(chunk.try_into().unwrap()) as i128,
+            DType::U64 => u64::from_le_bytes(chunk.try_into().unwrap()) as i128,
+            _ => return None,
+        };
+        out.push(v);
+    }
+    Some(out)
+}
+
 /// Decodes a raw little-endian tensor byte slice of `dtype` into `Vec<f64>`.
 pub fn decode_to_f64(dtype: DType, bytes: &[u8]) -> Vec<f64> {
     let w = dtype.bytes() as usize;
@@ -302,34 +326,80 @@ pub fn compare_logits_bytes(dtype: DType, ref_bytes: &[u8], cand_bytes: &[u8]) -
     compare_logits_f64(&a, &b)
 }
 
+/// Strict descending ordering on `(value, index)` matching `val_j.total_cmp(&val_i).then(i.cmp(&j))`.
+#[inline]
+fn logit_rank_before(val_i: f64, idx_i: usize, val_j: f64, idx_j: usize) -> bool {
+    match val_i.total_cmp(&val_j) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => idx_i < idx_j,
+    }
+}
+
+/// Maintains the top-`K` `(value, index)` pairs in strict [`logit_rank_before`] order in O(1) extra space.
+#[inline]
+fn insert_top_k<const K: usize>(top: &mut [(f64, usize); K], len: &mut usize, val: f64, idx: usize) {
+    if *len == K && !logit_rank_before(val, idx, top[K - 1].0, top[K - 1].1) {
+        return;
+    }
+    let mut pos = if *len < K {
+        let p = *len;
+        *len += 1;
+        p
+    } else {
+        K - 1
+    };
+    while pos > 0 && logit_rank_before(val, idx, top[pos - 1].0, top[pos - 1].1) {
+        top[pos] = top[pos - 1];
+        pos -= 1;
+    }
+    top[pos] = (val, idx);
+}
+
 /// Compares two logits distributions (reference `a` vs candidate `b`), computing forward KL,
-/// reverse KL, symmetric KL, top-1 / top-5 / top-20 agreement, and cosine similarity.
+/// reverse KL, symmetric KL, top-1 / top-5 / top-20 agreement, and cosine similarity in `O(V)`.
 pub fn compare_logits_f64(a: &[f64], b: &[f64]) -> LogitsMetrics {
     let v = a.len().min(b.len());
     let tensor_m = compare_f64_slices(&a[..v], &b[..v]);
 
-    let has_any_nan = a[..v].iter().any(|x| x.is_nan()) || b[..v].iter().any(|x| x.is_nan());
-    let has_any_pos_inf = a[..v].contains(&f64::INFINITY) || b[..v].contains(&f64::INFINITY);
-    let has_mismatched_neg_inf = (0..v).any(|i| (a[i] == f64::NEG_INFINITY) != (b[i] == f64::NEG_INFINITY));
-    let all_neg_inf = v > 0 && a[..v].iter().all(|&x| x == f64::NEG_INFINITY);
+    let mut has_any_nan = false;
+    let mut has_any_pos_inf = false;
+    let mut has_mismatched_neg_inf = false;
+    let mut all_neg_inf = v > 0;
+    let mut top_a = [(0.0f64, 0usize); 20];
+    let mut len_a = 0usize;
+    let mut top_b = [(0.0f64, 0usize); 20];
+    let mut len_b = 0usize;
+
+    for i in 0..v {
+        let xa = a[i];
+        let xb = b[i];
+        if xa.is_nan() || xb.is_nan() {
+            has_any_nan = true;
+        }
+        if xa == f64::INFINITY || xb == f64::INFINITY {
+            has_any_pos_inf = true;
+        }
+        if (xa == f64::NEG_INFINITY) != (xb == f64::NEG_INFINITY) {
+            has_mismatched_neg_inf = true;
+        }
+        if xa != f64::NEG_INFINITY {
+            all_neg_inf = false;
+        }
+        insert_top_k(&mut top_a, &mut len_a, xa, i);
+        insert_top_k(&mut top_b, &mut len_b, xb, i);
+    }
+
     let invalid_dist = v == 0 || has_any_nan || has_any_pos_inf || has_mismatched_neg_inf || all_neg_inf;
 
-    let order = |s: &[f64]| {
-        let mut idx: Vec<usize> = (0..s.len()).collect();
-        idx.sort_by(|&i, &j| s[j].total_cmp(&s[i]).then(i.cmp(&j)));
-        idx
-    };
-    let oa = order(&a[..v]);
-    let ob = order(&b[..v]);
-
-    let argmax_ref = oa.first().copied().unwrap_or(0);
-    let argmax_cand = ob.first().copied().unwrap_or(0);
-    let ref_top1 = a.get(argmax_ref).copied().unwrap_or(f64::NEG_INFINITY);
-    let ref_top2 = oa.get(1).map_or(f64::NEG_INFINITY, |&i| a[i]);
+    let argmax_ref = if len_a > 0 { top_a[0].1 } else { 0 };
+    let argmax_cand = if len_b > 0 { top_b[0].1 } else { 0 };
+    let ref_top1 = if len_a > 0 { top_a[0].0 } else { f64::NEG_INFINITY };
+    let ref_top2 = if len_a > 1 { top_a[1].0 } else { f64::NEG_INFINITY };
     let margin_ref = ref_top1 - ref_top2;
 
-    let cand_top1 = b.get(argmax_cand).copied().unwrap_or(f64::NEG_INFINITY);
-    let cand_top2 = ob.get(1).map_or(f64::NEG_INFINITY, |&i| b[i]);
+    let cand_top1 = if len_b > 0 { top_b[0].0 } else { f64::NEG_INFINITY };
+    let cand_top2 = if len_b > 1 { top_b[1].0 } else { f64::NEG_INFINITY };
     let margin_cand = cand_top1 - cand_top2;
 
     let broken_argmax = has_any_nan || has_any_pos_inf || all_neg_inf;
@@ -347,17 +417,22 @@ pub fn compare_logits_f64(a: &[f64], b: &[f64]) -> LogitsMetrics {
         }
     };
 
-    let k5 = 5.min(v);
-    let top5_overlap = oa[..k5].iter().filter(|i| ob[..k5].contains(i)).count();
-    let k20 = 20.min(v);
-    let top20_overlap = oa[..k20].iter().filter(|i| ob[..k20].contains(i)).count();
-    let rank_of_ref_argmax_in_cand = ob.iter().position(|&i| i == argmax_ref).map_or(0, |r| r + 1);
+    let k5 = 5.min(len_a).min(len_b);
+    let top5_overlap = top_a[..k5].iter().filter(|&&(_, ia)| top_b[..k5].iter().any(|&(_, ib)| ib == ia)).count();
+    let k20 = 20.min(len_a).min(len_b);
+    let top20_overlap = top_a[..k20].iter().filter(|&&(_, ia)| top_b[..k20].iter().any(|&(_, ib)| ib == ia)).count();
+    let rank_of_ref_argmax_in_cand = if v == 0 {
+        0
+    } else {
+        let target_val = b[argmax_ref];
+        1 + b[..v].iter().enumerate().filter(|&(j, &bj)| logit_rank_before(bj, j, target_val, argmax_ref)).count()
+    };
 
     let (kl_forward, kl_reverse, kl_symmetric, prob_ref_of_ref_argmax, prob_ref_of_cand_argmax) = if invalid_dist {
         (f64::INFINITY, f64::INFINITY, f64::INFINITY, 0.0, 0.0)
     } else {
-        let max_a = a[..v].iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let max_b = b[..v].iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let max_a = ref_top1;
+        let max_b = cand_top1;
         let lse_a = max_a + a[..v].iter().map(|&x| (x - max_a).exp()).sum::<f64>().ln();
         let lse_b = max_b + b[..v].iter().map(|&x| (x - max_b).exp()).sum::<f64>().ln();
         if !lse_a.is_finite() || !lse_b.is_finite() {
