@@ -99,6 +99,12 @@ struct ScenarioRun {
     dma_bytes_transferred: u64,
     nvme_bytes_read: u64,
     nvme_unique_sectors: u64,
+    /// Live `vram_vmm` active MiB mapped to the KV state for this scenario.
+    vmm_kv_mib: f64,
+    /// Live `vram_vmm` active MiB mapped to `expert_cache` (`BytePool`) for this scenario.
+    vmm_expert_mib: f64,
+    /// Active Q0.16 offload policy `frac_q16` in effect for this scenario.
+    offload_frac_q16: u32,
 }
 
 fn load_and_validate_workload(path: &Path) -> Result<Vec<toml::Value>, String> {
@@ -382,19 +388,24 @@ fn run_compare_abba(
 
     let mut ref_runs: BTreeMap<String, Vec<ScenarioRun>> = BTreeMap::new();
     let mut cand_runs: BTreeMap<String, Vec<ScenarioRun>> = BTreeMap::new();
+    let mut ref_load_tels: Vec<LoadTelemetry> = Vec::new();
+    let mut cand_load_tels: Vec<LoadTelemetry> = Vec::new();
     let mut ref_model = String::new();
     let mut cand_model = String::new();
     let mut pass_summaries = Vec::new();
 
     for (idx, &(side_label, side)) in schedule.iter().enumerate() {
-        let (model_name, sc_runs, weighted_score) = measure_manifest_scenarios(opts, side, do_prewarm, min_warmup)?;
+        let (model_name, sc_runs, weighted_score, load_tel) =
+            measure_manifest_scenarios(opts, side, do_prewarm, min_warmup)?;
         if side_label == "ref" {
             ref_model = model_name.clone();
+            ref_load_tels.push(load_tel);
             for sr in &sc_runs {
                 ref_runs.entry(sr.name.clone()).or_default().push(sr.clone());
             }
         } else {
             cand_model = model_name.clone();
+            cand_load_tels.push(load_tel);
             for sr in &sc_runs {
                 cand_runs.entry(sr.name.clone()).or_default().push(sr.clone());
             }
@@ -418,10 +429,18 @@ fn run_compare_abba(
         };
         let ref_pass_us: Vec<f64> = r_list.iter().map(|s| s.median_us).collect();
         let cand_pass_us: Vec<f64> = c_list.iter().map(|s| s.median_us).collect();
+        let ref_p95_us = compute_median(&r_list.iter().map(|s| s.p95_us).collect::<Vec<_>>());
+        let cand_p95_us = compute_median(&c_list.iter().map(|s| s.p95_us).collect::<Vec<_>>());
         let ref_med_us = compute_median(&ref_pass_us);
         let cand_med_us = compute_median(&cand_pass_us);
         let (ref_spread_pct, ref_cv_pct) = compute_spread_and_cv_pct(&ref_pass_us);
         let (cand_spread_pct, cand_cv_pct) = compute_spread_and_cv_pct(&cand_pass_us);
+        let ref_vmm_kv_mib = compute_median(&r_list.iter().map(|s| s.vmm_kv_mib).collect::<Vec<_>>());
+        let cand_vmm_kv_mib = compute_median(&c_list.iter().map(|s| s.vmm_kv_mib).collect::<Vec<_>>());
+        let ref_vmm_expert_mib = compute_median(&r_list.iter().map(|s| s.vmm_expert_mib).collect::<Vec<_>>());
+        let cand_vmm_expert_mib = compute_median(&c_list.iter().map(|s| s.vmm_expert_mib).collect::<Vec<_>>());
+        let ref_offload_frac_q16 = r_list.first().map_or(65_536, |s| s.offload_frac_q16);
+        let cand_offload_frac_q16 = c_list.first().map_or(65_536, |s| s.offload_frac_q16);
 
         let ref_first = r_list.first();
         let cand_first = c_list.first();
@@ -475,12 +494,20 @@ fn run_compare_abba(
             "weight": w,
             "ref_median_ms": round3(ref_med_us / 1e3),
             "cand_median_ms": round3(cand_med_us / 1e3),
+            "ref_p95_ms": round3(ref_p95_us / 1e3),
+            "cand_p95_ms": round3(cand_p95_us / 1e3),
             "ref_tok_s": round2(ref_tps),
             "cand_tok_s": round2(cand_tps),
             "ref_spread_pct": round2(ref_spread_pct),
             "ref_cv_pct": round2(ref_cv_pct),
             "cand_spread_pct": round2(cand_spread_pct),
             "cand_cv_pct": round2(cand_cv_pct),
+            "ref_vmm_kv_mib": round2(ref_vmm_kv_mib),
+            "cand_vmm_kv_mib": round2(cand_vmm_kv_mib),
+            "ref_vmm_expert_mib": round2(ref_vmm_expert_mib),
+            "cand_vmm_expert_mib": round2(cand_vmm_expert_mib),
+            "ref_offload_frac_q16": ref_offload_frac_q16,
+            "cand_offload_frac_q16": cand_offload_frac_q16,
             "speedup": round3(speedup),
             "delta_pct": round2((speedup - 1.0) * 100.0),
             "ref_telemetry": ref_tel,
@@ -520,6 +547,8 @@ fn run_compare_abba(
     let ref_score = if weight_total > 0.0 { (ref_log_sum / weight_total).exp() } else { 0.0 };
     let cand_score = if weight_total > 0.0 { (cand_log_sum / weight_total).exp() } else { 0.0 };
     let overall_speedup = if ref_score > 0.0 { cand_score / ref_score } else { 0.0 };
+    let ref_load_ms = compute_median(&ref_load_tels.iter().map(|t| t.total_ms).collect::<Vec<_>>());
+    let cand_load_ms = compute_median(&cand_load_tels.iter().map(|t| t.total_ms).collect::<Vec<_>>());
 
     Ok(serde_json::json!({
         "status": "ok",
@@ -530,6 +559,10 @@ fn run_compare_abba(
         "cand_manifest": cand_manifest.display().to_string(),
         "ref_model": ref_model,
         "cand_model": cand_model,
+        "ref_load_ms": round2(ref_load_ms),
+        "cand_load_ms": round2(cand_load_ms),
+        "ref_load_stats": aggregate_load_stats(&ref_load_tels),
+        "cand_load_stats": aggregate_load_stats(&cand_load_tels),
         "ref_weighted_score": round3(ref_score),
         "cand_weighted_score": round3(cand_score),
         "overall_speedup": round3(overall_speedup),
@@ -539,11 +572,42 @@ fn run_compare_abba(
     }))
 }
 
+fn aggregate_load_stats(samples: &[LoadTelemetry]) -> serde_json::Value {
+    let Some(first) = samples.first() else {
+        return serde_json::json!({});
+    };
+    let med = |f: fn(&LoadTelemetry) -> f64| -> f64 { compute_median(&samples.iter().map(f).collect::<Vec<_>>()) };
+    serde_json::json!({
+        "format": first.format,
+        "pin_mode": first.pin_mode,
+        "buffers_loaded": first.buffers_loaded,
+        "kew_buffers_loaded": first.kew_buffers_loaded,
+        "derive_already_completed": first.derive_already_completed,
+        "overflowed_buffers": first.overflowed_buffers,
+        "read_ms": round2(med(|t| t.read_ms)),
+        "pin_ms": round2(med(|t| t.pin_ms)),
+        "h2d_ms": round2(med(|t| t.h2d_ms)),
+        "alloc_ms": round2(med(|t| t.alloc_ms)),
+        "init_ms": round2(med(|t| t.init_ms)),
+        "total_ms": round2(med(|t| t.total_ms)),
+        "vram_static_mib": round2(med(|t| t.vram_static_mib)),
+        "vram_vmm_mib": round2(med(|t| t.vram_vmm_mib)),
+        "host_pinned_mib": round2(med(|t| t.host_pinned_mib)),
+        "host_unpinned_anon_mib": round2(med(|t| t.host_unpinned_anon_mib)),
+        "host_file_mmap_mib": round2(med(|t| t.host_file_mmap_mib)),
+        "host_mapped_mib": round2(med(|t| t.host_mapped_mib)),
+        "rss_mib": round2(med(|t| t.rss_mib)),
+        "hwm_mib": round2(med(|t| t.hwm_mib)),
+    })
+}
+
 fn run_single_manifest(opts: &BenchOpts, side: BenchSide<'_>) -> Result<serde_json::Value, String> {
     let (mut engine, load_tel) = init_bench_engine(opts, side)?;
     let manifest = engine.manifest().clone();
+    let mut vmm_ctrl = ElasticCliVmmController::try_from_engine(&engine, opts.kv_resident.is_some());
 
-    let (sc_runs, weighted_score) = execute_scenarios(&mut engine, opts, side.weights, side.scenarios, 0)?;
+    let (sc_runs, weighted_score) =
+        execute_scenarios(&mut engine, &mut vmm_ctrl, opts, side.weights, side.scenarios, 0)?;
 
     let spill_json = if opts.test_spill_cost {
         Some(run_engine_spill_cost_check(&manifest, &mut engine, &opts.nvme_dir)?)
@@ -586,6 +650,9 @@ fn run_single_manifest(opts: &BenchOpts, side: BenchSide<'_>) -> Result<serde_js
                 "dma_bytes_transferred": s.dma_bytes_transferred,
                 "nvme_bytes_read": s.nvme_bytes_read,
                 "nvme_unique_sectors": s.nvme_unique_sectors,
+                "vmm_kv_mib": round2(s.vmm_kv_mib),
+                "vmm_expert_mib": round2(s.vmm_expert_mib),
+                "offload_frac_q16": s.offload_frac_q16,
             });
             if let Some(ma) = s.mean_accepted_tokens {
                 obj["mean_accepted_tokens"] = serde_json::json!(round3(ma));
@@ -655,8 +722,11 @@ fn measure_manifest_scenarios(
     side: BenchSide<'_>,
     do_prewarm: bool,
     min_warmup: usize,
-) -> Result<(String, Vec<ScenarioRun>, f64), String> {
-    let (mut engine, _load_tel) = init_bench_engine(opts, side)?;
+) -> Result<(String, Vec<ScenarioRun>, f64, LoadTelemetry), String> {
+    let (mut engine, mut load_tel) = init_bench_engine(opts, side)?;
+    // Construct `ElasticCliVmmController` ONCE right after startup so thermal prewarm never shifts
+    // `kv_initial_bytes` before formal scenario measurement.
+    let mut vmm_ctrl = ElasticCliVmmController::try_from_engine(&engine, opts.kv_resident.is_some());
     if do_prewarm {
         if let Some(first_sc) = side.scenarios.first() {
             // Strip per-scenario `warmup`/`iters` overrides so thermal prewarm always stays brief.
@@ -681,15 +751,27 @@ fn measure_manifest_scenarios(
                 abba_rounds: 1,
                 ..opts.clone()
             };
-            let _ = execute_scenarios(&mut engine, &prewarm_opts, side.weights, std::slice::from_ref(&prewarm_sc), 0)?;
+            let _ = execute_scenarios(
+                &mut engine,
+                &mut vmm_ctrl,
+                &prewarm_opts,
+                side.weights,
+                std::slice::from_ref(&prewarm_sc),
+                0,
+            )?;
             engine
                 .reset_sequence_state(false)
                 .map_err(|e| format!("reset_sequence_state after thermal prewarm failed: {e}"))?;
         }
     }
     let model = engine.manifest().model.clone();
-    let (runs, score) = execute_scenarios(&mut engine, opts, side.weights, side.scenarios, min_warmup)?;
-    Ok((model, runs, score))
+    let (runs, score) = execute_scenarios(&mut engine, &mut vmm_ctrl, opts, side.weights, side.scenarios, min_warmup)?;
+    // Sample live instantaneous `VmRSS` BEFORE dropping `engine` so ABBA side-by-side host RSS is
+    // isolated per side (unlike monotonic process-wide `VmHWM`).
+    let (rss_live_mib, hwm_live_mib) = read_proc_rss_hwm_mib();
+    load_tel.rss_mib = round2(rss_live_mib.max(load_tel.rss_mib));
+    load_tel.hwm_mib = round2(hwm_live_mib.max(load_tel.hwm_mib));
+    Ok((model, runs, score, load_tel))
 }
 
 /// Computes `(pos_start, seq_len, eff_ctx)` for one decode / `spec_decode` benchmark step,
@@ -821,8 +903,37 @@ fn compute_effective_kv_backing(
     (needed_pages > default_pages).then_some(needed_pages)
 }
 
+fn sample_scenario_vmm_and_policy(
+    engine: &Engine,
+    protocol: Option<&Protocol>,
+    vmm_ctrl: Option<&ElasticCliVmmController>,
+) -> (f64, f64, u32) {
+    let live = engine.memory().query_vmm_active_bytes();
+    let kv_name = vmm_ctrl.and_then(|c| c.ledger().config().kv_state_name.as_deref()).or_else(|| {
+        protocol.and_then(|p| {
+            p.kv_state_info()
+                .filter(|s| s.is_elastic())
+                .map(|s| s.name.as_str())
+                .or_else(|| p.paged_states.first().map(String::as_str))
+        })
+    });
+    let expert_name = vmm_ctrl.and_then(|c| c.ledger().config().expert_cache_state_name.as_deref()).or_else(|| {
+        protocol.and_then(|p| {
+            p.byte_pool_state_info()
+                .filter(|s| s.is_elastic())
+                .map(|s| s.name.as_str())
+                .or_else(|| p.byte_pool_states.first().map(String::as_str))
+        })
+    });
+    let kv_mib = kv_name.and_then(|n| live.get(n).copied()).unwrap_or(0) as f64 / (1024.0 * 1024.0);
+    let expert_mib = expert_name.and_then(|n| live.get(n).copied()).unwrap_or(0) as f64 / (1024.0 * 1024.0);
+    let offload_frac_q16 = engine.offload_policy()[0];
+    (kv_mib, expert_mib, offload_frac_q16)
+}
+
 fn execute_scenarios(
     engine: &mut Engine,
+    vmm_ctrl: &mut Option<ElasticCliVmmController>,
     opts: &BenchOpts,
     side_weights: Option<&Path>,
     scenarios: &[toml::Value],
@@ -848,7 +959,6 @@ fn execute_scenarios(
     let tokenizer = if needs_tok { load_tokenizer_and_chat(opts.tokenizer.as_deref(), side_weights)?.0 } else { None };
 
     let mut fill_plan = StepFillPlan::new(&manifest, protocol.as_ref(), engine.memory());
-    let mut vmm_ctrl = ElasticCliVmmController::try_from_engine(engine, opts.kv_resident.is_some());
     let ngram_width = fill_plan.ngram_width();
     let mut logits_scratch: Vec<u8> = Vec::new();
     let mut sampler_scratch = SamplerScratch::new();
@@ -923,7 +1033,7 @@ fn execute_scenarios(
 
         // Reconcile elastic VMM (`KV/GDN <-> ExpertCache` Shrink-Before-Grow) per scenario BEFORE
         // warmup and strictly OUTSIDE timed iterations whenever `--kv-resident` is not pinned.
-        if let Some(ref mut ctrl) = vmm_ctrl {
+        if let Some(ctrl) = vmm_ctrl.as_mut() {
             let total_steps = sc_warmup.saturating_add(sc_iters);
             let sc_required_ctx = if phase == "prefill" {
                 prefill_eff_ctx
@@ -938,6 +1048,8 @@ fn execute_scenarios(
                 fill_plan.invalidate_cache();
             }
         }
+        let (vmm_kv_mib, vmm_expert_mib, offload_frac_q16) =
+            sample_scenario_vmm_and_policy(engine, protocol.as_ref(), vmm_ctrl.as_ref());
 
         let st_before = engine.stats().clone();
         let mut latencies_us = Vec::with_capacity(sc_iters);
@@ -1393,6 +1505,9 @@ fn execute_scenarios(
             dma_bytes_transferred: st_after.dma_bytes_transferred.saturating_sub(st_before.dma_bytes_transferred),
             nvme_bytes_read: st_after.nvme_bytes_read.saturating_sub(st_before.nvme_bytes_read),
             nvme_unique_sectors: st_after.nvme_unique_sectors.saturating_sub(st_before.nvme_unique_sectors),
+            vmm_kv_mib,
+            vmm_expert_mib,
+            offload_frac_q16,
         });
     }
 
@@ -1809,5 +1924,34 @@ mod tests {
         let (spread2, cv2) = compute_spread_and_cv_pct(&[90.0, 100.0, 110.0]);
         assert!((spread2 - 20.0).abs() < 1e-6);
         assert!(cv2 > 9.0 && cv2 < 11.0);
+    }
+
+    #[test]
+    fn abba_load_stats_aggregation_preserves_per_side_rss_vram_static_and_load_ms() {
+        let mut p1 = LoadTelemetry::default_for_test();
+        p1.buffers_loaded = 42;
+        p1.total_ms = 1200.0;
+        p1.vram_static_mib = 3072.0;
+        p1.vram_vmm_mib = 16384.0;
+        p1.host_pinned_mib = 2048.0;
+        p1.host_unpinned_anon_mib = 512.0;
+        p1.host_file_mmap_mib = 28672.0;
+        p1.rss_mib = 4100.0;
+        p1.hwm_mib = 45000.0; // polluted process-wide VmHWM from another pass
+
+        let mut p2 = p1.clone();
+        p2.total_ms = 1400.0;
+        p2.rss_mib = 4300.0;
+
+        let agg = aggregate_load_stats(&[p1, p2]);
+        assert_eq!(agg["buffers_loaded"].as_u64(), Some(42));
+        assert_eq!(agg["total_ms"].as_f64(), Some(1300.0));
+        assert_eq!(agg["vram_static_mib"].as_f64(), Some(3072.0));
+        assert_eq!(agg["vram_vmm_mib"].as_f64(), Some(16384.0));
+        assert_eq!(agg["host_pinned_mib"].as_f64(), Some(2048.0));
+        assert_eq!(agg["host_unpinned_anon_mib"].as_f64(), Some(512.0));
+        assert_eq!(agg["host_file_mmap_mib"].as_f64(), Some(28672.0));
+        assert_eq!(agg["rss_mib"].as_f64(), Some(4200.0));
+        assert_eq!(agg["hwm_mib"].as_f64(), Some(45000.0));
     }
 }

@@ -81,6 +81,33 @@ pub struct LoadTelemetry {
 }
 
 impl LoadTelemetry {
+    #[cfg(test)]
+    pub fn default_for_test() -> Self {
+        Self {
+            format: "safetensors".into(),
+            pin_mode: "pin-after-fill".into(),
+            buffers_loaded: 0,
+            kew_buffers_loaded: 0,
+            derive_already_completed: false,
+            overflowed_buffers: Vec::new(),
+            read_ms: 0.0,
+            pin_ms: 0.0,
+            h2d_ms: 0.0,
+            alloc_ms: 0.0,
+            init_ms: 0.0,
+            total_ms: 0.0,
+            vram_static_mib: 0.0,
+            vram_vmm_mib: 0.0,
+            host_pinned_mib: 0.0,
+            host_unpinned_anon_mib: 0.0,
+            host_file_mmap_mib: 0.0,
+            host_mapped_mib: 0.0,
+            rss_mib: 0.0,
+            hwm_mib: 0.0,
+            ram_budget: None,
+        }
+    }
+
     /// Returns the live shared [`RamBudgetLedger`] backing `MemoryManager`, whose
     /// `remaining_bytes()` reflects exact post-`derive` budget after `Source` release.
     pub fn ram_budget(&self) -> Option<&Arc<RamBudgetLedger>> {
@@ -3479,7 +3506,6 @@ impl ElasticCliVmmController {
         .ok()
     }
 
-    #[cfg(test)]
     pub fn ledger(&self) -> &ElasticVmmLedger {
         &self.ledger
     }
