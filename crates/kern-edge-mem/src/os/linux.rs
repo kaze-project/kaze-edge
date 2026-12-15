@@ -42,6 +42,7 @@ mod arch {
     pub const MAP_PRIVATE: c_int = 0x02;
     pub const MAP_ANONYMOUS: c_int = 0x20;
     pub const MAP_POPULATE: c_int = 0x8000;
+    pub const MADV_DONTNEED: c_int = 4;
     pub const MADV_HUGEPAGE: c_int = 14;
     pub const POSIX_FADV_DONTNEED: c_int = 4;
     pub const _SC_PAGESIZE: c_int = 30;
@@ -74,6 +75,7 @@ mod arch {
     pub const MAP_PRIVATE: c_int = 0x02;
     pub const MAP_ANONYMOUS: c_int = 0x20;
     pub const MAP_POPULATE: c_int = 0x8000;
+    pub const MADV_DONTNEED: c_int = 4;
     pub const MADV_HUGEPAGE: c_int = 14;
     pub const POSIX_FADV_DONTNEED: c_int = 4;
     pub const _SC_PAGESIZE: c_int = 30;
@@ -342,18 +344,63 @@ pub fn mmap_anonymous(len: usize) -> Result<(*mut u8, usize), MemError> {
     Ok((ptr.cast::<u8>(), mapped_len))
 }
 
-/// Releases an anonymous `mmap` region.
+/// Releases an anonymous or file-backed `mmap` region.
 ///
 /// # Safety
-/// `ptr` and `mapped_len` must come from a prior [`mmap_anonymous`] call and not be used afterward.
+/// `ptr` and `mapped_len` must come from a prior [`mmap_anonymous`] or [`mmap_file_readonly`] call
+/// and not be used afterward.
 pub unsafe fn munmap_region(ptr: *mut u8, mapped_len: usize) {
     if !ptr.is_null() && mapped_len > 0 {
-        // SAFETY: Caller guarantees `(ptr, mapped_len)` is a live mapping from `mmap_anonymous`
-        // that is no longer aliased or accessed.
+        // SAFETY: Caller guarantees `(ptr, mapped_len)` is a live mapping that is no longer
+        // aliased or accessed.
         unsafe {
             let _ = munmap(ptr.cast::<c_void>(), mapped_len);
         }
     }
+}
+
+/// Maps `[file_offset, file_offset + byte_len)` of `file` read-only via `mmap(PROT_READ, MAP_PRIVATE)`.
+///
+/// Verifies file length upfront to prevent `SIGBUS` reads past EOF and aligns `file_offset` down
+/// to the OS page size. Returns `(mmap_base, data_ptr, mapped_len)` where `mmap_base` and
+/// `mapped_len` must be passed to [`munmap_region`] on drop.
+pub fn mmap_file_readonly(
+    file: &std::fs::File,
+    file_offset: u64,
+    byte_len: usize,
+) -> Result<(*mut u8, *mut u8, usize), MemError> {
+    use std::os::unix::io::AsRawFd;
+
+    let file_len = file.metadata().map_err(|source| MemError::Os { op: "fstat(mmap_file_readonly)", source })?.len();
+    let end = file_offset
+        .checked_add(byte_len as u64)
+        .ok_or_else(|| MemError::InvalidArgument("mmap file range overflows u64".into()))?;
+    if end > file_len {
+        return Err(MemError::InvalidArgument(format!(
+            "mmap range [{file_offset}, {end}) exceeds file size {file_len}"
+        )));
+    }
+    let ps = page_size() as u64;
+    let aligned_off = file_offset & !(ps - 1);
+    let delta = (file_offset - aligned_off) as usize;
+    let total = delta
+        .checked_add(byte_len)
+        .ok_or_else(|| MemError::InvalidArgument("mmap length + page delta overflows usize".into()))?;
+    let mapped_len = page_align_up(total)
+        .ok_or_else(|| MemError::InvalidArgument(format!("mmap length {total} overflows page alignment")))?;
+    let off_i64 = i64::try_from(aligned_off)
+        .map_err(|_| MemError::InvalidArgument(format!("mmap offset {aligned_off} exceeds i64")))?;
+
+    // SAFETY: `file` is a valid readable descriptor, `aligned_off` is page-aligned, `mapped_len > 0`
+    // and `[file_offset, end)` is within file size. Returns either a valid read-only mapping or `MAP_FAILED`.
+    let ptr = unsafe { mmap(std::ptr::null_mut(), mapped_len, PROT_READ, MAP_PRIVATE, file.as_raw_fd(), off_i64) };
+    if ptr == MAP_FAILED || ptr.is_null() {
+        return Err(MemError::Os { op: "mmap(PROT_READ|MAP_PRIVATE)", source: std::io::Error::last_os_error() });
+    }
+    let base = ptr.cast::<u8>();
+    // SAFETY: `delta + byte_len <= mapped_len`, so `base.add(delta)` lies inside the mapping.
+    let data_ptr = unsafe { base.add(delta) };
+    Ok((base, data_ptr, mapped_len))
 }
 
 /// Advises the kernel to back `[ptr, ptr + len)` with 2 MiB Transparent Huge Pages (best-effort).
@@ -368,6 +415,25 @@ pub unsafe fn advise_hugepage(ptr: *mut u8, len: usize) {
             let _ = madvise(ptr.cast::<c_void>(), len, MADV_HUGEPAGE);
         }
     }
+}
+
+/// Discards physical pages backing `[ptr, ptr + len)` via `madvise(MADV_DONTNEED)` so subsequent
+/// reads fault in fresh zero pages in O(1) without touching or pinning physical RSS.
+///
+/// # Safety
+/// `[ptr, ptr + len)` must be a valid page-aligned, unpinned anonymous `MAP_PRIVATE` mapping
+/// exclusively owned by the caller (no concurrent readers/writers or CUDA host registrations).
+pub unsafe fn advise_dontneed(ptr: *mut u8, len: usize) -> Result<(), MemError> {
+    if ptr.is_null() || len == 0 {
+        return Ok(());
+    }
+    // SAFETY: Caller guarantees `[ptr, ptr + len)` is an exclusively owned unpinned anonymous
+    // private mapping; `MADV_DONTNEED` resets its contents to zero-fill-on-demand without unmapping.
+    let rc = unsafe { madvise(ptr.cast::<c_void>(), len, MADV_DONTNEED) };
+    if rc != 0 {
+        return Err(MemError::Os { op: "madvise(MADV_DONTNEED)", source: io::Error::last_os_error() });
+    }
+    Ok(())
 }
 
 /// Advises the kernel to drop page-cache pages for `[offset, offset + len)` on `file`.

@@ -2184,4 +2184,170 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn gpu_file_mmap_readonly_lazy_state_backing_and_state_d2h_h2d_roundtrip() {
+        let dir = spill_test_dir("file_mmap_and_state_copy");
+        let st_dir = dir.join("st");
+        fs::create_dir_all(&st_dir).unwrap();
+
+        let weight_bytes: Vec<u8> = (0..16_384usize).map(|i| ((i * 73 + 19) & 0xFF) as u8).collect();
+        write_safetensors_file(&st_dir.join("model.safetensors"), &[("cold_tbl", "U8", &[16_384], &weight_bytes)]);
+
+        let manifest_json = r#"{
+          "schema_version": "edge-1",
+          "model": "mmap-and-state-copy-test",
+          "arenas": {
+            "vmm":     { "tier": "vram_vmm", "chunk_mib": 2, "min_mib": 2 },
+            "ram_ro":  { "tier": "host_pinned", "numa": "any", "pin_strategy": "none", "respect_ram_budget": false }
+          },
+          "states": {
+            "gdn": { "arena": "vmm", "kind": "per_seq", "bytes_per_seq": 8192, "backing_arena": "ram_ro" }
+          },
+          "buffers": {
+            "w.cold": { "arena": "ram_ro", "dtype": "u8", "shape": [16384], "kind": "weight", "bind": [{ "tensor": "cold_tbl" }] }
+          },
+          "modules": {
+            "m": { "target": "cubin", "source": "m.cubin", "sha256": "0000000000000000000000000000000000000000000000000000000000000000" }
+          },
+          "ops": {
+            "use_both": {
+              "params": ["in buffer<u8>@ram_ro", "inout state@vmm"],
+              "impl": { "launches": [{ "module": "m", "entry": "k", "grid": [1,1,1], "block": [32,1,1] }] }
+            }
+          },
+          "programs": {
+            "p": {
+              "init": true,
+              "calls": [{ "op": "use_both", "args": [{ "buf": "w.cold" }, { "state": "gdn" }] }]
+            }
+          }
+        }"#;
+        let m = Manifest::from_json_str(manifest_json).unwrap();
+        let verified = verify(&m, None).unwrap();
+        let mut mgr =
+            MemoryManager::allocate_on_gpu(test_gpu_index(), &verified, MemConfig::default(), &BTreeMap::new(), None)
+                .unwrap();
+        mgr.load_weights(&verified, &st_dir).unwrap();
+
+        // 1. Read-only file mmap serves exact bytes, rejects writes fail-closed, and is excluded
+        //    from pinned DRAM accounting (`tier_bytes().2 == 0`, `file_mmap_bytes() == 16384`).
+        let mut readback = vec![0u8; weight_bytes.len()];
+        mgr.copy_from_buffer("w.cold", &mut readback).unwrap();
+        assert_eq!(readback, weight_bytes);
+        assert!(mgr.copy_to_buffer("w.cold", &readback).is_err(), "read-only file-mmapped buffer must reject writes");
+        assert_eq!(mgr.tier_bytes().2, 0, "file-mmapped weight must not count against pinned DRAM");
+        assert_eq!(mgr.file_mmap_bytes(), weight_bytes.len() as u64);
+
+        // 2. `backing_arena` with `pin_strategy: "none"` stays unpinned (`backing_dev_ptr == 0`)
+        //    and resets cleanly to zero via `madvise(MADV_DONTNEED)` (`zero_state_backing`).
+        let gdn_region = mgr.state("gdn").expect("gdn state");
+        assert!(gdn_region.backing_host_ptr.is_some());
+        assert_eq!(gdn_region.backing_dev_ptr, 0, "pin_strategy=none backing must stay lazily unpinned");
+        let backing_ptr = gdn_region.backing_host_ptr.expect("backing ptr");
+        // SAFETY: `backing_ptr` owns `gdn_region.backing_bytes` writable unpinned host bytes.
+        unsafe {
+            std::ptr::write_bytes(backing_ptr, 0x5A, 4096);
+        }
+        mgr.zero_state_backing("gdn").unwrap();
+        // SAFETY: `backing_ptr` remains mapped after `MADV_DONTNEED` and faults zero pages on read.
+        let zeroed = unsafe { std::slice::from_raw_parts(backing_ptr, 4096) };
+        assert!(zeroed.iter().all(|&b| b == 0), "MADV_DONTNEED reset must yield zero bytes");
+
+        // 3. `copy_to_state` / `copy_from_state` roundtrip bit-exact on `PerSeq` device state.
+        let pat: Vec<u8> = (0..4096usize).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+        mgr.copy_to_state("gdn", &pat).unwrap();
+        let mut got = vec![0u8; pat.len()];
+        mgr.copy_from_state("gdn", &mut got).unwrap();
+        assert_eq!(got, pat);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gpu_file_mmap_skips_derive_written_and_misaligned_weights() {
+        let dir = spill_test_dir("file_mmap_guards");
+        let st_dir = dir.join("st");
+        fs::create_dir_all(&st_dir).unwrap();
+
+        let derive_w: Vec<u8> = (0..4096usize).map(|i| (i & 0xFF) as u8).collect();
+        // Second tensor starts at odd offset (+3 bytes) so `align: 64` CANNOT use file mmap directly.
+        let pad_w: Vec<u8> = vec![1, 2, 3];
+        let aligned_w: Vec<u8> = (0..4096usize).map(|i| ((i * 13) & 0xFF) as u8).collect();
+        write_safetensors_file(
+            &st_dir.join("model.safetensors"),
+            &[
+                ("t_derive", "U8", &[4096], &derive_w),
+                ("t_pad", "U8", &[3], &pad_w),
+                ("t_align64", "U8", &[4096], &aligned_w),
+            ],
+        );
+
+        let manifest_json = r#"{
+          "schema_version": "edge-1",
+          "model": "mmap-guards-test",
+          "arenas": {
+            "ram_ro": { "tier": "host_pinned", "numa": "any", "pin_strategy": "none", "respect_ram_budget": false }
+          },
+          "buffers": {
+            "w.derive":  { "arena": "ram_ro", "dtype": "u8", "shape": [4096], "kind": "weight", "bind": [{ "tensor": "t_derive" }] },
+            "w.align64": { "arena": "ram_ro", "dtype": "u8", "shape": [4096], "align": 64, "kind": "weight", "bind": [{ "tensor": "t_align64" }] }
+          },
+          "modules": {
+            "c": { "target": "cpu_cabi", "source": "c.so", "sha256": "0000000000000000000000000000000000000000000000000000000000000000" }
+          },
+          "ops": {
+            "mutate_w": {
+              "params": ["inout buffer<u8>@ram_ro"],
+              "impl": { "launches": [{ "module": "c", "entry": "mutate_w", "params": ["bytes<8>"], "args": [{ "pack": { "size": 8, "fields": [{ "at": 0, "param": 0 }] } }] }] }
+            },
+            "read_w": {
+              "params": ["in buffer<u8>@ram_ro"],
+              "impl": { "launches": [{ "module": "c", "entry": "read_w", "params": ["bytes<8>"], "args": [{ "pack": { "size": 8, "fields": [{ "at": 0, "param": 0 }] } }] }] }
+            }
+          },
+          "programs": {
+            "d": { "derive": true, "calls": [{ "op": "mutate_w", "args": [{ "buf": "w.derive" }] }] },
+            "p": { "init": true,   "calls": [{ "op": "read_w",   "args": [{ "buf": "w.align64" }] }] }
+          }
+        }"#;
+        let m = Manifest::from_json_str(manifest_json).unwrap();
+        let verified = verify(&m, None).unwrap();
+        let mut mgr =
+            MemoryManager::allocate_on_gpu(test_gpu_index(), &verified, MemConfig::default(), &BTreeMap::new(), None)
+                .unwrap();
+        mgr.load_weights(&verified, &st_dir).unwrap();
+
+        // Both buffers must remain writable anonymous copies (never PROT_READ file mmap).
+        assert_eq!(mgr.file_mmap_bytes(), 0);
+        mgr.copy_to_buffer("w.derive", &vec![0x77u8; 4096]).unwrap();
+        let mut rb = vec![0u8; 4096];
+        mgr.copy_from_buffer("w.align64", &mut rb).unwrap();
+        assert_eq!(rb, aligned_w);
+        assert!(mgr.buffer("w.align64").unwrap().host_ptr.unwrap() as usize % 64 == 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cpu_mmap_file_readonly_subpage_offset_and_bounds_check() {
+        let dir = spill_test_dir("cpu_mmap_ro");
+        let path = dir.join("blob.bin");
+        let payload: Vec<u8> = (0..12_345usize).map(|i| ((i * 37 + 11) & 0xFF) as u8).collect();
+        fs::write(&path, &payload).unwrap();
+
+        let file = fs::File::open(&path).unwrap();
+        // Sub-page offset (5000 = 4096 + 904) spanning across page boundaries.
+        let (base, data, map_len) = crate::os::mmap_file_readonly(&file, 5000, 4096).unwrap();
+        // SAFETY: `data` points to `4096` valid readable bytes inside `[base, base + map_len)`.
+        let slice = unsafe { std::slice::from_raw_parts(data, 4096) };
+        assert_eq!(slice, &payload[5000..9096]);
+        // SAFETY: Releases the live mapping once after `slice` is no longer referenced.
+        unsafe { crate::os::munmap_region(base, map_len) };
+
+        // Out-of-bounds range must fail closed before calling `mmap` (prevents SIGBUS).
+        assert!(crate::os::mmap_file_readonly(&file, 10_000, 4096).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -13,9 +13,9 @@ use crate::nvme::{restore_region_odirect, spill_region_odirect, NvmeBacking, Nvm
 use crate::safetensors::{CopyOp, SafetensorsIndex};
 use crate::{MemConfig, MemError};
 use kern_edge_manifest::{
-    align_up, compute_layout_with_calib, Arena, ArenaTier, BufferKind, CalibRole, ConstValue, EvalEnv, IoEngine,
-    Manifest, MemoryLayout, PinStrategy, StateSpec, VarRole, Verified, KEW_ALIGN_BYTES, KEW_INDEX_FILENAME,
-    MAILBOX_CACHE_LINE_BYTES,
+    align_up, compute_layout_with_calib, Arena, ArenaTier, BufferKind, BufferSpec, CalibRole, CallArg, ConstValue, Dir,
+    EvalEnv, IoEngine, Manifest, MemoryLayout, PinStrategy, StateSpec, VarRole, Verified, KEW_ALIGN_BYTES,
+    KEW_INDEX_FILENAME, MAILBOX_CACHE_LINE_BYTES,
 };
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -41,6 +41,51 @@ fn default_nvme_spill_dir() -> PathBuf {
 const AUTO_VRAM_HEADROOM_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB headroom for cuBLASLt + CUDA Graph + driver
 const MIN_VRAM_SAFETY_BYTES: u64 = 256 * 1024 * 1024;
 const AUTO_SIZE_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Collects every buffer written (`out` / `inout` or via `triggers_worker.writes`) by any
+/// `derive: true` program so those buffers are never replaced with `PROT_READ` file `mmap`
+/// before `derive` runs.
+fn derive_written_buffers(manifest: &Manifest) -> BTreeSet<String> {
+    let mut written = BTreeSet::new();
+    for pspec in manifest.programs.values() {
+        if !pspec.derive {
+            continue;
+        }
+        for call in &pspec.calls {
+            if let Some(op) = manifest.ops.get(&call.op) {
+                for (param, arg) in op.params.iter().zip(call.args.iter()) {
+                    if matches!(param.dir(), Some(Dir::Out | Dir::InOut)) {
+                        if let CallArg::Buf { buf, .. } = arg {
+                            written.insert(buf.clone());
+                        }
+                    }
+                }
+            }
+            if let Some(ref wname) = call.triggers_worker {
+                if let Some(w) = manifest.workers.get(wname) {
+                    for b in &w.writes {
+                        written.insert(b.clone());
+                    }
+                }
+            }
+        }
+    }
+    written
+}
+
+fn required_mmap_align(bspec: &BufferSpec) -> u64 {
+    let elem = bspec.dtype.bytes().max(1);
+    bspec.align.unwrap_or(elem).max(elem)
+}
+
+fn effective_mmap_align(file_offset: u64) -> u64 {
+    let ps = crate::numa::page_size() as u64;
+    if file_offset == 0 {
+        ps
+    } else {
+        (file_offset & file_offset.wrapping_neg()).min(ps)
+    }
+}
 
 #[inline]
 fn align_down(value: u64, align: u64) -> u64 {
@@ -553,10 +598,10 @@ impl MemoryManager {
                         let defer_pin = *pin_strategy == PinStrategy::PinAfterFill
                             && matches!(bspec.kind, BufferKind::Weight | BufferKind::Source)
                             && !bspec.bind.is_empty();
-                        let dp = if defer_pin {
-                            0
-                        } else if !allow_pin {
-                            reg.touch_pages_zero();
+                        let dp = if defer_pin || !allow_pin {
+                            // Leave `PinStrategy::None` anonymous mappings lazy zero-on-first-touch
+                            // so large cold tables are neither zero-faulted into RSS before
+                            // `FileMmapReadOnly` replaces them nor eagerly materialized when untouched.
                             0
                         } else {
                             reg.touch_pages_zero();
@@ -854,14 +899,23 @@ impl MemoryManager {
         let backing_req_bytes = backing_target_bytes.unwrap_or(active_bytes);
         let (host_backing, backing_host_ptr, backing_dev_ptr, backing_bytes) = if let Some(ba_name) = st.backing_arena()
         {
-            if let Some(Arena::HostPinned { numa, respect_ram_budget, .. }) = manifest.arenas.get(ba_name) {
+            if let Some(Arena::HostPinned { numa, pin_strategy, respect_ram_budget, .. }) = manifest.arenas.get(ba_name)
+            {
                 let b_opt = if *respect_ram_budget { Some(budget) } else { None };
                 if !*respect_ram_budget || budget.would_fit(backing_req_bytes) {
                     let req_usize = usize::try_from(backing_req_bytes).map_err(|_| {
                         MemError::InvalidArgument(format!("state host backing size {backing_req_bytes} exceeds usize"))
                     })?;
-                    let hreg =
-                        HostPinnedRegion::alloc_pinned_zeroed(Arc::clone(ctx), req_usize, *numa, gpu_numa_node, b_opt)?;
+                    let hreg = if *pin_strategy == PinStrategy::None {
+                        // Lazy zero-on-first-touch anonymous mapping without upfront page-faulting
+                        // or `cuMemHostRegister` when the backing arena opts out of GPU pinning.
+                        let mut r =
+                            HostPinnedRegion::alloc_unpinned(Arc::clone(ctx), req_usize, *numa, gpu_numa_node, b_opt)?;
+                        r.set_allow_pin(false);
+                        r
+                    } else {
+                        HostPinnedRegion::alloc_pinned_zeroed(Arc::clone(ctx), req_usize, *numa, gpu_numa_node, b_opt)?
+                    };
                     let hp = hreg.host_ptr();
                     let dp = hreg.dev_ptr().unwrap_or(0);
                     let bb = hreg.logical_bytes() as u64;
@@ -1129,12 +1183,22 @@ impl MemoryManager {
     }
 
     /// Total bytes currently allocated across each physical tier.
+    ///
+    /// Note: read-only file-mmapped regions (`pin_strategy: "none"` backed by OS page cache)
+    /// are excluded from `host_pinned` bytes (inspectable separately via [`Self::file_mmap_bytes`])
+    /// so reclaimable file-backed tables do not starve pinned DRAM budgets.
     pub fn tier_bytes(&self) -> (u64, u64, u64, u64) {
         let vram_static: u64 = self.vram_buffers.values().map(VramBuffer::bytes).sum();
         let vram_vmm: u64 = self.state_regions.values().map(|s| s.active_bytes).sum();
-        let host_pinned: u64 = self.host_pinned_buffers.values().map(|r| r.logical_bytes() as u64).sum();
+        let host_pinned: u64 =
+            self.host_pinned_buffers.values().filter(|r| !r.is_readonly()).map(|r| r.logical_bytes() as u64).sum();
         let host_mapped: u64 = self.host_mapped_arenas.values().map(|a| a.capacity_bytes() as u64).sum();
         (vram_static, vram_vmm, host_pinned, host_mapped)
+    }
+
+    /// Total logical bytes currently backed by read-only file-mmapped weight regions.
+    pub fn file_mmap_bytes(&self) -> u64 {
+        self.host_pinned_buffers.values().filter(|r| r.is_readonly()).map(|r| r.logical_bytes() as u64).sum()
     }
 
     /// Dynamically resizes a `vram_vmm` state's physically mapped bytes while keeping
@@ -1144,12 +1208,13 @@ impl MemoryManager {
             self.states.get_mut(name).ok_or_else(|| MemError::InvalidArgument(format!("unknown state `{name}`")))?;
         match &mut owned.primary {
             StateBacking::Vmm(pool) => {
-                let actual = pool.resize_to(target_bytes)?;
-                owned.region.active_bytes = actual;
+                let res = pool.resize_to(target_bytes);
+                let live = pool.active_bytes();
+                owned.region.active_bytes = live;
                 if let Some(sr) = self.state_regions.get_mut(name) {
-                    sr.active_bytes = actual;
+                    sr.active_bytes = live;
                 }
-                Ok(actual)
+                res
             }
             StateBacking::Static(vbuf) => {
                 if target_bytes > vbuf.bytes() {
@@ -1165,6 +1230,18 @@ impl MemoryManager {
                 Ok(target_bytes)
             }
         }
+    }
+
+    /// Zeroes a persistent state's optional host `backing_arena` without faulting unpinned
+    /// (`pin_strategy: "none"`) pages into physical RSS (`madvise(MADV_DONTNEED)` for unpinned
+    /// anonymous mappings; in-place zeroing for CUDA-pinned backings).
+    pub fn zero_state_backing(&mut self, name: &str) -> Result<(), MemError> {
+        let owned =
+            self.states.get_mut(name).ok_or_else(|| MemError::InvalidArgument(format!("unknown state `{name}`")))?;
+        if let Some(hreg) = owned.host_backing.as_mut() {
+            hreg.reset_zero()?;
+        }
+        Ok(())
     }
 
     /// Step 1 of the 5-step CUDA Graph execution lifecycle: resets ALL `reset_before_exec`
@@ -1381,11 +1458,35 @@ impl MemoryManager {
                     kew_buffers_loaded += 1;
                     buffers_loaded += 1;
                 } else if let Some(hreg) = self.host_pinned_buffers.get_mut(bname) {
-                    let (dev_ptr, r_ms, p_ms) = reader.load_buffer_into_pinned_timed(bname, hreg)?;
-                    read_ms = read_ms.saturating_add(r_ms);
-                    pin_ms = pin_ms.saturating_add(p_ms);
-                    if let Some(addr) = self.buffers.get_mut(bname) {
-                        addr.dev_ptr = dev_ptr;
+                    let derive_written =
+                        if derive_already_completed { BTreeSet::new() } else { derive_written_buffers(manifest) };
+                    let req_align = required_mmap_align(bspec);
+                    if bspec.kind == BufferKind::Weight
+                        && !derive_written.contains(bname)
+                        && !hreg.allows_pin()
+                        && !hreg.is_pinned()
+                    {
+                        if let Ok(actual_align) = reader.mmap_buffer_readonly(bname, req_align, hreg) {
+                            if let Some(addr) = self.buffers.get_mut(bname) {
+                                addr.host_ptr = Some(hreg.host_ptr());
+                                addr.dev_ptr = 0;
+                                addr.align = actual_align;
+                            }
+                        } else {
+                            let (dev_ptr, r_ms, p_ms) = reader.load_buffer_into_pinned_timed(bname, hreg)?;
+                            read_ms = read_ms.saturating_add(r_ms);
+                            pin_ms = pin_ms.saturating_add(p_ms);
+                            if let Some(addr) = self.buffers.get_mut(bname) {
+                                addr.dev_ptr = dev_ptr;
+                            }
+                        }
+                    } else {
+                        let (dev_ptr, r_ms, p_ms) = reader.load_buffer_into_pinned_timed(bname, hreg)?;
+                        read_ms = read_ms.saturating_add(r_ms);
+                        pin_ms = pin_ms.saturating_add(p_ms);
+                        if let Some(addr) = self.buffers.get_mut(bname) {
+                            addr.dev_ptr = dev_ptr;
+                        }
                     }
                     host_pinned_bytes_loaded += hreg.logical_bytes() as u64;
                     kew_buffers_loaded += 1;
@@ -1547,6 +1648,45 @@ impl MemoryManager {
         // with NVMe reads of subsequent buffers and VRAM uploads.
         host_work.sort_by_key(|item| Reverse(item.1));
 
+        // Zero-copy read-only file `mmap` fast path for unpinned (`pin_strategy: "none"`)
+        // read-only `BufferKind::Weight` buffers backed by a single contiguous aligned shard slice
+        // (eliminates multi-second startup read and upfront RSS for large cold tables).
+        // Excludes buffers written in-place by `derive: true` programs and verifies offset alignment.
+        let derive_written = derive_written_buffers(manifest);
+        let os_page_size = crate::numa::page_size() as u64;
+        let mut eager_host_work: Vec<(String, u64, Vec<CopyOp>)> = Vec::with_capacity(host_work.len());
+        for (bname, buf_bytes, copies) in host_work {
+            let bspec = &manifest.buffers[&bname];
+            let req_align = required_mmap_align(bspec);
+            let can_mmap = bspec.kind == BufferKind::Weight
+                && !derive_written.contains(&bname)
+                && self.host_pinned_buffers.get(&bname).is_some_and(|r| !r.allows_pin() && !r.is_pinned())
+                && copies.len() == 1
+                && copies[0].is_contiguous()
+                && copies[0].dst_offset == 0
+                && copies[0].total_bytes() == buf_bytes
+                && req_align <= os_page_size
+                && copies[0].src_file_offset % req_align == 0;
+            if can_mmap {
+                if let Some(shard_file) = st.shard_file(copies[0].shard_idx) {
+                    if let Some(hreg) = self.host_pinned_buffers.get_mut(&bname) {
+                        if hreg.replace_with_file_mmap_readonly(shard_file, copies[0].src_file_offset).is_ok() {
+                            if let Some(addr) = self.buffers.get_mut(&bname) {
+                                addr.host_ptr = Some(hreg.host_ptr());
+                                addr.dev_ptr = 0;
+                                addr.align = effective_mmap_align(copies[0].src_file_offset);
+                            }
+                            host_pinned_bytes_loaded += buf_bytes;
+                            buffers_loaded += 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            eager_host_work.push((bname, buf_bytes, copies));
+        }
+        let host_work = eager_host_work;
+
         let needs_pin_thread = host_work
             .iter()
             .any(|(bname, _, _)| self.host_pinned_buffers.get(bname).is_some_and(|r| r.allows_pin() && !r.is_pinned()));
@@ -1637,8 +1777,13 @@ impl MemoryManager {
             )));
         }
         if let Some(hp) = addr.host_ptr {
+            if self.host_pinned_buffers.get(name).is_some_and(HostPinnedRegion::is_readonly) {
+                return Err(MemError::InvalidArgument(format!(
+                    "buffer `{name}` is backed by a read-only file mmap and cannot be written"
+                )));
+            }
             // SAFETY: `&mut self` grants exclusive host access, bounds check above ensures
-            // `src.len() <= addr.bytes`, and `hp` is a valid non-overlapping host allocation owned by `self`.
+            // `src.len() <= addr.bytes`, and `hp` is a valid non-overlapping writable host allocation owned by `self`.
             unsafe {
                 std::ptr::copy_nonoverlapping(src.as_ptr(), hp, src.len());
             }
@@ -1708,6 +1853,69 @@ impl MemoryManager {
                 addr.tier
             )))
         }
+    }
+
+    /// Copies `dst.len()` bytes from the start of persistent state `name`'s mapped device region
+    /// into host slice `dst` (must satisfy `dst.len() <= active_bytes`).
+    pub fn copy_from_state(&self, name: &str, dst: &mut [u8]) -> Result<(), MemError> {
+        let st =
+            self.state_regions.get(name).ok_or_else(|| MemError::InvalidArgument(format!("unknown state `{name}`")))?;
+        if (dst.len() as u64) > st.active_bytes {
+            return Err(MemError::InvalidArgument(format!(
+                "state read of {} B exceeds state `{name}` active_bytes {} B",
+                dst.len(),
+                st.active_bytes
+            )));
+        }
+        if dst.is_empty() {
+            return Ok(());
+        }
+        if st.base_dev_ptr == 0 {
+            return Err(MemError::InvalidArgument(format!("state `{name}` has no mapped device allocation")));
+        }
+        self.ctx.bind_to_thread()?;
+        let drv = self.ctx.driver();
+        // SAFETY: Context is bound, `st.base_dev_ptr` is mapped for at least `st.active_bytes >= dst.len()`
+        // bytes, and `dst` is valid writable host memory.
+        drv.check(
+            unsafe { (drv.cuMemcpyDtoH_v2)(dst.as_mut_ptr().cast(), st.base_dev_ptr, dst.len()) },
+            "cuMemcpyDtoH_v2(state)",
+        )
+    }
+
+    /// Copies `src` into the start of persistent state `name`'s mapped device region
+    /// (must satisfy `src.len() <= active_bytes`).
+    pub fn copy_to_state(&mut self, name: &str, src: &[u8]) -> Result<(), MemError> {
+        let st =
+            self.state_regions.get(name).ok_or_else(|| MemError::InvalidArgument(format!("unknown state `{name}`")))?;
+        if (src.len() as u64) > st.active_bytes {
+            return Err(MemError::InvalidArgument(format!(
+                "state write of {} B exceeds state `{name}` active_bytes {} B",
+                src.len(),
+                st.active_bytes
+            )));
+        }
+        if src.is_empty() {
+            return Ok(());
+        }
+        if st.base_dev_ptr == 0 {
+            return Err(MemError::InvalidArgument(format!("state `{name}` has no mapped device allocation")));
+        }
+        self.ctx.bind_to_thread()?;
+        let drv = self.ctx.driver();
+        drv.check(
+            // SAFETY: Context is bound, `&mut self` grants exclusive device write access,
+            // `st.base_dev_ptr` is mapped for at least `st.active_bytes >= src.len()` bytes,
+            // and `src` is valid readable host memory.
+            unsafe { (drv.cuMemcpyHtoD_v2)(st.base_dev_ptr, src.as_ptr().cast(), src.len()) },
+            "cuMemcpyHtoD_v2(state)",
+        )?;
+        // Synchronize legacy stream 0 so non-blocking compute streams observe completed H2D writes.
+        drv.check(
+            // SAFETY: Context is bound and `null_mut()` denotes the legacy default stream.
+            unsafe { (drv.cuStreamSynchronize)(std::ptr::null_mut()) },
+            "cuStreamSynchronize(state_h2d)",
+        )
     }
 }
 

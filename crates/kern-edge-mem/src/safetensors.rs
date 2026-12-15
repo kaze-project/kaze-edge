@@ -95,6 +95,11 @@ impl SafetensorsIndex {
         Ok(idx)
     }
 
+    /// Returns the open file handle for shard `shard_idx` (used for zero-copy read-only `mmap`).
+    pub fn shard_file(&self, shard_idx: usize) -> Option<&File> {
+        self.shard_files.get(shard_idx)
+    }
+
     fn append_checkpoint(&mut self, prefix: &str, path: &Path) -> Result<(), MemError> {
         let discovered = discover_shards(path)?;
         for spath in discovered {

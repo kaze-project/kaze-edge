@@ -466,6 +466,37 @@ impl KewReader {
         )
     }
 
+    /// Replaces an unpinned `pin_strategy: "none"` [`HostPinnedRegion`] with a lazy read-only
+    /// file-backed `mmap` directly over the 4096B-aligned `.kew` shard (zero startup disk read).
+    /// Fails closed if `entry.offset` does not satisfy `req_align` (or `req_align > page_size()`).
+    /// Returns the effective pointer alignment on success.
+    pub fn mmap_buffer_readonly(
+        &self,
+        buf_name: &str,
+        req_align: u64,
+        region: &mut HostPinnedRegion,
+    ) -> Result<u64, MemError> {
+        let entry = self.validated_entry(buf_name, region.logical_bytes() as u64)?;
+        let ps = crate::numa::page_size() as u64;
+        let req = req_align.max(1);
+        if req > ps || entry.offset % req != 0 {
+            return Err(MemError::InvalidArgument(format!(
+                ".kew buffer `{buf_name}` offset {} does not satisfy alignment {req} (page_size={ps})",
+                entry.offset
+            )));
+        }
+        let shard_meta = self
+            .index
+            .shards
+            .get(entry.shard)
+            .ok_or_else(|| MemError::Weights(format!(".kew shard {} out of bounds", entry.shard)))?;
+        let file = std::fs::File::open(self.kew_dir.join(&shard_meta.file))
+            .map_err(|e| MemError::Weights(format!("open .kew shard `{}`: {e}", shard_meta.file)))?;
+        region.replace_with_file_mmap_readonly(&file, entry.offset)?;
+        let actual_align = if entry.offset == 0 { ps } else { (entry.offset & entry.offset.wrapping_neg()).min(ps) };
+        Ok(actual_align)
+    }
+
     /// True zero-copy `O_DIRECT` + Pin-After-Fill load directly into a page-aligned
     /// [`HostPinnedRegion`], followed by `cuMemHostRegister_v2` (if not already pinned).
     pub fn load_buffer_into_pinned(&self, buf_name: &str, region: &mut HostPinnedRegion) -> Result<u64, MemError> {
@@ -478,6 +509,11 @@ impl KewReader {
         buf_name: &str,
         region: &mut HostPinnedRegion,
     ) -> Result<(u64, u64, u64), MemError> {
+        if region.is_readonly() {
+            return Err(MemError::InvalidArgument(format!(
+                "cannot O_DIRECT-load .kew buffer `{buf_name}` into a read-only file-mmapped region"
+            )));
+        }
         let entry = self.validated_entry(buf_name, region.logical_bytes() as u64)?;
         if entry.disk_bytes > region.mapped_len() as u64 {
             return Err(MemError::Weights(format!(

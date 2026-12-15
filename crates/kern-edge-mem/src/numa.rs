@@ -3,11 +3,11 @@
 //! Raw platform syscalls live in [`crate::os`] (`os/linux.rs` on Linux).
 
 pub use crate::os::{
-    advise_hugepage, detect_gpu_numa_node, detect_numa_topology, fadvise_dontneed, mbind_pages, mmap_anonymous,
-    munmap_region, numa_node_physical_cores, numa_nodes_by_distance, page_align_up, page_size, parse_cpulist,
-    physical_cores_from_cpus, pin_current_thread_to_cpu, probe_cpu_isa, probe_host_ram, probe_pcie_link,
-    query_page_numa_node, read_exact_at, read_proc_mem_status, DynLib, HostRamInfo, NumaBindTarget, NumaTopology,
-    PcieLinkInfo, ProcMemStatus,
+    advise_dontneed, advise_hugepage, detect_gpu_numa_node, detect_numa_topology, fadvise_dontneed, mbind_pages,
+    mmap_anonymous, mmap_file_readonly, munmap_region, numa_node_physical_cores, numa_nodes_by_distance, page_align_up,
+    page_size, parse_cpulist, physical_cores_from_cpus, pin_current_thread_to_cpu, probe_cpu_isa, probe_host_ram,
+    probe_pcie_link, query_page_numa_node, read_exact_at, read_proc_mem_status, DynLib, HostRamInfo, NumaBindTarget,
+    NumaTopology, PcieLinkInfo, ProcMemStatus,
 };
 use crate::MemError;
 

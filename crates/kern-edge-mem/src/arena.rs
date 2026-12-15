@@ -8,7 +8,10 @@ use crate::cuda_driver::{
     CU_MEMHOSTREGISTER_PORTABLE, CU_MEM_ACCESS_FLAGS_PROT_READWRITE, CU_MEM_ALLOCATION_TYPE_PINNED,
     CU_MEM_ALLOC_GRANULARITY_MINIMUM, CU_MEM_HANDLE_TYPE_NONE, CU_MEM_LOCATION_TYPE_DEVICE,
 };
-use crate::numa::{advise_hugepage, detect_numa_topology, mbind_pages, mmap_anonymous, munmap_region, NumaBindTarget};
+use crate::numa::{
+    advise_hugepage, detect_numa_topology, mbind_pages, mmap_anonymous, mmap_file_readonly, munmap_region,
+    NumaBindTarget,
+};
 use crate::MemError;
 use kern_edge_manifest::{align_up, ArenaTier, NumaPolicy, MAILBOX_CACHE_LINE_BYTES};
 use std::ffi::c_void;
@@ -181,6 +184,14 @@ impl VramBuffer {
             // SAFETY: Bounds check above verifies `[offset, end) <= self.bytes`, and `src` is readable.
             unsafe { (drv.cuMemcpyHtoD_v2)(self.dev_ptr + offset, src.as_ptr().cast::<c_void>(), src.len()) },
             "cuMemcpyHtoD_v2",
+        )?;
+        // `cuMemcpyHtoD_v2` from pageable host memory may return after copying to a staging buffer
+        // while DMA on legacy stream 0 is still in flight; synchronize stream 0 so non-blocking
+        // compute streams (`CU_STREAM_NON_BLOCKING`) observe completed device writes.
+        drv.check(
+            // SAFETY: Context is bound and `null_mut()` denotes the legacy default stream.
+            unsafe { (drv.cuStreamSynchronize)(std::ptr::null_mut()) },
+            "cuStreamSynchronize(h2d)",
         )
     }
 
@@ -383,6 +394,7 @@ impl VramVmmPool {
             flags: CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
         };
 
+        let orig_active = self.active_bytes;
         while self.active_bytes < aligned_target {
             let rem = aligned_target - self.active_bytes;
             let step = rem.min(self.chunk_bytes);
@@ -390,11 +402,14 @@ impl VramVmmPool {
             let offset = self.active_bytes;
 
             let mut handle: CUmemGenericAllocationHandle = 0;
-            drv.check(
+            if let Err(e) = drv.check(
                 // SAFETY: Context is bound and `step` is aligned to device VMM granularity.
                 unsafe { (drv.cuMemCreate)(&mut handle, step as usize, &prop, 0) },
                 "cuMemCreate",
-            )?;
+            ) {
+                let _ = self.shrink_tail_to(orig_active);
+                return Err(e);
+            }
 
             if let Err(e) = drv.check(
                 // SAFETY: `[offset, offset + step)` lies inside the unmapped reserved VA range.
@@ -405,6 +420,7 @@ impl VramVmmPool {
                 unsafe {
                     let _ = (drv.cuMemRelease)(handle);
                 }
+                let _ = self.shrink_tail_to(orig_active);
                 return Err(e);
             }
 
@@ -418,6 +434,7 @@ impl VramVmmPool {
                     let _ = (drv.cuMemUnmap)(self.base_ptr + offset, step as usize);
                     let _ = (drv.cuMemRelease)(handle);
                 }
+                let _ = self.shrink_tail_to(orig_active);
                 return Err(e);
             }
 
@@ -432,6 +449,7 @@ impl VramVmmPool {
                     let _ = (drv.cuMemUnmap)(self.base_ptr + offset, step as usize);
                     let _ = (drv.cuMemRelease)(handle);
                 }
+                let _ = self.shrink_tail_to(orig_active);
                 return Err(e);
             }
 
@@ -539,6 +557,8 @@ impl std::fmt::Display for PinMode {
 enum HostPinnedBacking {
     /// Anonymous `mmap` + `mbind` (+ `MADV_HUGEPAGE`), optionally registered via `cuMemHostRegister_v2`.
     Mmap,
+    /// Read-only file-backed `mmap(PROT_READ, MAP_PRIVATE)` for unpinned cold weights (`pin_strategy: "none"`).
+    FileMmapReadOnly,
     /// Allocated directly by NVIDIA driver via `cuMemHostAlloc` (freed via `cuMemFreeHost`).
     NaiveCudaHostAlloc,
 }
@@ -551,6 +571,8 @@ enum HostPinnedBacking {
 pub struct HostPinnedRegion {
     ctx: Arc<CudaContext>,
     backing: HostPinnedBacking,
+    /// Exact base pointer returned by `mmap` (may differ from `host_ptr` by a sub-page delta for file `mmap`).
+    mmap_base: *mut u8,
     host_ptr: *mut u8,
     mapped_len: usize,
     logical_bytes: usize,
@@ -601,6 +623,7 @@ impl HostPinnedRegion {
         Ok(Self {
             ctx,
             backing: HostPinnedBacking::Mmap,
+            mmap_base: host_ptr,
             host_ptr,
             mapped_len,
             logical_bytes,
@@ -658,6 +681,7 @@ impl HostPinnedRegion {
             Self {
                 ctx,
                 backing: HostPinnedBacking::NaiveCudaHostAlloc,
+                mmap_base: raw_ptr.cast::<u8>(),
                 host_ptr: raw_ptr.cast::<u8>(),
                 mapped_len: alloc_len,
                 logical_bytes,
@@ -689,7 +713,7 @@ impl HostPinnedRegion {
     /// Faults all mapped pages (one volatile write per 4 KiB page) so the Linux kernel
     /// allocates zeroed physical frames on the `mbind`ed NUMA node before pinning.
     pub fn touch_pages_zero(&mut self) {
-        if self.backing == HostPinnedBacking::NaiveCudaHostAlloc {
+        if self.backing != HostPinnedBacking::Mmap {
             return;
         }
         let ps = crate::numa::page_size();
@@ -703,6 +727,72 @@ impl HostPinnedRegion {
         }
     }
 
+    /// Replaces an untouched, unpinned mapping (`pin_strategy: "none"`) with a lazy read-only
+    /// file-backed `mmap(PROT_READ, MAP_PRIVATE)` covering `[file_offset, +logical_bytes)`.
+    /// Releases any anonymous RAM budget guard because read-only OS page-cache mappings are
+    /// kernel-reclaimable.
+    pub fn replace_with_file_mmap_readonly(&mut self, file: &std::fs::File, file_offset: u64) -> Result<(), MemError> {
+        if self.pinned
+            || self.allow_pin
+            || !matches!(self.backing, HostPinnedBacking::Mmap | HostPinnedBacking::FileMmapReadOnly)
+        {
+            return Err(MemError::InvalidArgument(
+                "file-backed read-only mmap requires an unpinned `pin_strategy: \"none\"` region".into(),
+            ));
+        }
+        let (new_base, new_data_ptr, new_mapped_len) = mmap_file_readonly(file, file_offset, self.logical_bytes)?;
+        // SAFETY: `self.mmap_base` is a live unpinned mapping exclusively owned by `self`.
+        unsafe {
+            munmap_region(self.mmap_base, self.mapped_len);
+        }
+        self.backing = HostPinnedBacking::FileMmapReadOnly;
+        self.mmap_base = new_base;
+        self.host_ptr = new_data_ptr;
+        self.mapped_len = new_mapped_len;
+        self._budget_guard = None;
+        Ok(())
+    }
+
+    /// Resets the region to zeros without eagerly faulting unpinned anonymous pages into RSS.
+    ///
+    /// For unpinned anonymous `MAP_PRIVATE` mappings (`pin_strategy: "none"`), uses
+    /// `madvise(MADV_DONTNEED)` so dirtied pages are reclaimed in O(1) and future reads fault
+    /// zero pages on demand. For CUDA-pinned allocations, zeroes in-place via `write_bytes`.
+    pub fn reset_zero(&mut self) -> Result<(), MemError> {
+        match self.backing {
+            HostPinnedBacking::FileMmapReadOnly => {
+                Err(MemError::InvalidArgument("cannot zero a read-only file-mmapped HostPinnedRegion".into()))
+            }
+            HostPinnedBacking::Mmap if !self.pinned => {
+                // SAFETY: `self.mmap_base..+self.mapped_len` is an exclusively owned, unpinned
+                // anonymous `MAP_PRIVATE` mapping.
+                if unsafe { crate::numa::advise_dontneed(self.mmap_base, self.mapped_len) }.is_err()
+                    && self.logical_bytes > 0
+                {
+                    // SAFETY: Fallback writes zeros within `[self.host_ptr, +self.logical_bytes)`.
+                    unsafe {
+                        std::ptr::write_bytes(self.host_ptr, 0, self.logical_bytes);
+                    }
+                }
+                Ok(())
+            }
+            HostPinnedBacking::Mmap | HostPinnedBacking::NaiveCudaHostAlloc => {
+                if self.logical_bytes > 0 {
+                    // SAFETY: `&mut self` grants exclusive writable access to `[self.host_ptr, +self.logical_bytes)`.
+                    unsafe {
+                        std::ptr::write_bytes(self.host_ptr, 0, self.logical_bytes);
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Returns `true` when this region is backed by a read-only file mapping (`PROT_READ`).
+    pub fn is_readonly(&self) -> bool {
+        self.backing == HostPinnedBacking::FileMmapReadOnly
+    }
+
     /// Pins the already-filled mapping via `cuMemHostRegister_v2(DEVICEMAP | PORTABLE)` and
     /// resolves its UVA `CUdeviceptr` via `cuMemHostGetDevicePointer_v2`.
     /// Idempotent if already pinned.
@@ -711,8 +801,12 @@ impl HostPinnedRegion {
     }
 
     /// Like [`pin`], also returning the elapsed registration time in milliseconds.
-    /// Returns `(0, 0)` without registering if pinning is disallowed (`PinStrategy::None`).
+    /// Returns `(0, 0)` without registering if pinning is disallowed (`PinStrategy::None`),
+    /// and fails closed if called on a read-only file-backed mapping.
     pub fn pin_timed(&mut self) -> Result<(u64, u64), MemError> {
+        if self.backing == HostPinnedBacking::FileMmapReadOnly {
+            return Err(MemError::InvalidArgument("cannot CUDA-pin a read-only file-mmapped HostPinnedRegion".into()));
+        }
         if self.pinned || !self.allow_pin {
             return Ok((self.dev_ptr, 0));
         }
@@ -762,9 +856,10 @@ impl HostPinnedRegion {
         self.pinned = true;
     }
 
-    /// Configures whether post-allocation CUDA host pinning is permitted (false for `PinStrategy::None`).
+    /// Configures whether post-allocation CUDA host pinning is permitted (false for `PinStrategy::None`
+    /// or read-only file-backed mappings).
     pub fn set_allow_pin(&mut self, allow_pin: bool) {
-        self.allow_pin = allow_pin;
+        self.allow_pin = allow_pin && self.backing != HostPinnedBacking::FileMmapReadOnly;
     }
 
     /// Returns `true` if CUDA host pinning is permitted for this region (`pin_strategy != "none"`).
@@ -806,7 +901,11 @@ impl HostPinnedRegion {
     }
 
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: `&mut self` grants exclusive access to `[self.host_ptr, +self.logical_bytes)`.
+        assert!(
+            self.backing != HostPinnedBacking::FileMmapReadOnly,
+            "cannot take mutable slice of read-only file-mmapped HostPinnedRegion"
+        );
+        // SAFETY: `&mut self` grants exclusive writable access to `[self.host_ptr, +self.logical_bytes)`.
         unsafe { std::slice::from_raw_parts_mut(self.host_ptr, self.logical_bytes) }
     }
 }
@@ -824,7 +923,13 @@ impl Drop for HostPinnedRegion {
                 }
                 // SAFETY: Releases the `mmap_anonymous` mapping once on drop after unregistering.
                 unsafe {
-                    munmap_region(self.host_ptr, self.mapped_len);
+                    munmap_region(self.mmap_base, self.mapped_len);
+                }
+            }
+            HostPinnedBacking::FileMmapReadOnly => {
+                // SAFETY: Releases the read-only file `mmap` mapping once on drop.
+                unsafe {
+                    munmap_region(self.mmap_base, self.mapped_len);
                 }
             }
             HostPinnedBacking::NaiveCudaHostAlloc => {
