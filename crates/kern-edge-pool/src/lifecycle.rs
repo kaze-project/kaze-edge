@@ -14,14 +14,20 @@
 use crate::radix::{AnchorCheckpoint, NodeId, PrefixKey, PrefixMatch, RadixPrefixTree, StorageTier};
 use crate::vmm::{ElasticVmmLedger, VmmLedgerConfig, VmmResizeAction};
 use crate::{ElasticBudget, PoolError};
-use kern_edge_manifest::{align_up, MachineConfig, Protocol, StateSpec, Verified};
-use std::collections::BTreeMap;
+use kern_edge_manifest::{align_up, MachineConfig, Protocol, SpillPolicy};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Unique identifier for a user conversation tab or subagent session.
 pub type SessionId = String;
 
 /// Default `FinishReason::ToolCalls` VRAM pin TTL (`20 seconds`).
 pub const DEFAULT_TOOL_CALLS_TTL_MS: u64 = 20_000;
+
+/// Default `SessionState::Warming` VRAM pin TTL (`15 seconds`).
+pub const DEFAULT_WARMING_TTL_MS: u64 = 15_000;
+
+/// Default maximum number of tracked sessions retained across VRAM/DRAM/NVMe (`1024`).
+pub const DEFAULT_MAX_TRACKED_SESSIONS: usize = 1024;
 
 /// Default `SpillCost` minimum recompute-to-I/O advantage ratio (`1.25x`).
 pub const DEFAULT_SPILL_COST_MIN_RATIO: f64 = 1.25;
@@ -39,13 +45,21 @@ pub enum FinishReason {
     Cancelled,
 }
 
-/// Why a cold DRAM session was dropped instead of spilled to NVMe.
+/// Why a cold or idle session was dropped instead of kept or spilled to NVMe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DropReason {
     /// Failed `SpillCost` gate (`T_recompute <= 1.25 * (T_write + T_read)`).
     SpillCostRejected,
     /// Explicitly removed by the caller.
     ExplicitDrop,
+    /// Manifest disabled NVMe spilling (`SpillPolicy::Never` or no `spill_arena` declared).
+    SpillPolicyDisabled,
+    /// Evicted from VRAM under capacity pressure (e.g. lazy-warm session or `/v1/vram` shrink).
+    VramEvicted,
+    /// Evicted via LRU to enforce `LifecycleConfig::max_tracked_sessions`.
+    SessionLimitExceeded,
+    /// Evicted via LRU to enforce `LifecycleConfig::nvme_budget_bytes`.
+    NvmeBudgetExceeded,
 }
 
 /// Current lifecycle state of a tracked session.
@@ -53,11 +67,15 @@ pub enum DropReason {
 pub enum SessionState {
     /// Actively prefilling or decoding in GPU VRAM.
     Active,
-    /// Waiting for tool output: pinned in VRAM until `ttl_until_ms` with async DRAM write-through.
+    /// Waiting for tool output: pinned in VRAM until `ttl_until_ms` with optional DRAM write-through.
     ToolCallsPinned { ttl_until_ms: u64, write_through_done: bool },
+    /// Lazily warm in GPU VRAM on a backend where `supports_device_state_demote == false`:
+    /// unpinned (immediately evictable by new sessions or `/v1/vram`) without destructive
+    /// `DemoteToDram` / `ShrinkState -> 0` or phantom DRAM billing.
+    VramIdle { idle_since_ms: u64 },
     /// Demoted to `host_pinned` DRAM; VRAM chunks returned to `expert_cache`.
     DramCold { demoted_at_ms: u64 },
-    /// Persisted to NVMe via `O_DIRECT` after passing `SpillCost` admission.
+    /// Persisted to NVMe via `O_DIRECT` after passing `SpillPolicy` / `SpillCost` admission.
     NvmeSpilled { path: String, bytes: u64, spilled_at_ms: u64 },
     /// Proactively warming back into VRAM via `POST /v1/kv/warm`.
     Warming { target_ready_by_ms: Option<u64>, from_nvme: bool },
@@ -139,9 +157,30 @@ impl SpillCostParams {
 pub struct LifecycleConfig {
     /// TTL for `FinishReason::ToolCalls` VRAM pinning (default `20_000 ms`).
     pub tool_calls_ttl_ms: u64,
+    /// TTL for `SessionState::Warming` VRAM pinning after `on_kv_warm` (default `15_000 ms`).
+    pub warming_ttl_ms: u64,
+    /// Whether the underlying execution backend supports full per-session device-state
+    /// demote/promote (`DemoteToDram` / `PromoteFromDram`).
+    ///
+    /// Set to `false` for single-slot lazy-warm backends (`BackendCapabilities::supports_device_state_demote`)
+    /// so `on_finish(Stop|Length|Cancelled)` and `on_tab_blur` preserve warm VRAM state instead
+    /// of emitting destructive `ShrinkState -> 0` or phantom `DramCold` accounting, and
+    /// `/v1/kv/warm` fails cleanly without shrinking `expert_cache`.
+    pub supports_device_state_demote: bool,
     /// Host DRAM budget reserved for cold KV + GDN backing (`0` = unrestricted).
     /// Typically derived from `--ram-budget` minus pinned model weights.
     pub dram_budget_bytes: u64,
+    /// Optional NVMe spill storage cap in bytes (`0` = unrestricted). When `> 0`, oldest
+    /// `NvmeSpilled` sessions are evicted via LRU to stay within budget.
+    pub nvme_budget_bytes: u64,
+    /// Maximum total tracked sessions retained across VRAM/DRAM/NVMe (`0` = unrestricted;
+    /// default `1024`) so monotonic anonymous serving traffic never leaks memory without bound.
+    pub max_tracked_sessions: usize,
+    /// Manifest spill policy controlling DRAM -> NVMe spilling (`SpillCost`, `Always`, `Never`).
+    pub spill_policy: SpillPolicy,
+    /// Whether the manifest declares an `nvme_direct` `spill_arena` for KV/recurrent state.
+    /// When `false`, `enforce_dram_budget` NEVER emits `SpillToNvme`.
+    pub has_spill_arena: bool,
     /// Directory prefix used when constructing deterministic NVMe spill paths.
     pub spill_dir: String,
     /// `SpillCost` admission parameters.
@@ -150,7 +189,8 @@ pub struct LifecycleConfig {
     pub bytes_per_kv_token: u64,
     /// Tokens per KV page (default `1`; derived from `Protocol`).
     pub page_tokens: usize,
-    /// Recurrent state size per sequence in bytes (default `0`; derived from `Protocol`).
+    /// Recurrent state size per sequence in bytes (single-slot stride `bytes_per_seq`, NOT `2 * bytes_per_seq`;
+    /// VRAM accounting adds null slot 0 once for the pool as `(resident_count + 1) * gdn_bytes_per_seq`).
     pub gdn_bytes_per_seq: u64,
     /// Token ID -> semantic anchor label map (e.g. `</think>`, `</tool_call>`, `</tool_output>`).
     pub anchor_token_ids: BTreeMap<u32, String>,
@@ -160,7 +200,13 @@ impl Default for LifecycleConfig {
     fn default() -> Self {
         Self {
             tool_calls_ttl_ms: DEFAULT_TOOL_CALLS_TTL_MS,
+            warming_ttl_ms: DEFAULT_WARMING_TTL_MS,
+            supports_device_state_demote: true,
             dram_budget_bytes: 0,
+            nvme_budget_bytes: 0,
+            max_tracked_sessions: DEFAULT_MAX_TRACKED_SESSIONS,
+            spill_policy: SpillPolicy::SpillCost,
+            has_spill_arena: true,
             spill_dir: std::env::temp_dir().join("kern-edge-spill").to_string_lossy().into_owned(),
             spill_cost: SpillCostParams::default(),
             bytes_per_kv_token: 0,
@@ -172,21 +218,20 @@ impl Default for LifecycleConfig {
 }
 
 impl LifecycleConfig {
-    /// Derives exact KV page bytes (`bytes_per_token`, `page_tokens`) and 1-indexed recurrent
-    /// slot stride (`2 * bytes_per_seq` so `slot = 1` stays strictly in-bounds) directly
-    /// from a statically [`Verified`] manifest and its projected [`Protocol`].
+    /// Derives exact KV page bytes (`bytes_per_token`, `page_tokens`), single-session recurrent
+    /// footprint (`bytes_per_seq`), `spill_policy`, and `has_spill_arena` purely from a projected
+    /// [`Protocol`].
     ///
     /// When `proto.kv_state` or `proto.per_seq_state` is `None`, the corresponding footprint
     /// is set to `0` so pure-attention models never reserve phantom recurrent state.
-    pub fn from_protocol(verified: &Verified, proto: &Protocol) -> Self {
-        Self::from_protocol_with_machine(verified, proto, None)
+    pub fn from_protocol(proto: &Protocol) -> Self {
+        Self::from_protocol_with_machine(proto, None)
     }
 
-    /// Derives [`LifecycleConfig`] from a statically [`Verified`] manifest, its projected
-    /// [`Protocol`], and optional `machine.toml` hardware parameters (applying calibrated
-    /// NVMe `O_DIRECT` read/write bandwidths to [`SpillCostParams`] when available).
-    pub fn from_protocol_with_machine(verified: &Verified, proto: &Protocol, machine: Option<&MachineConfig>) -> Self {
-        let manifest = verified.manifest();
+    /// Derives [`LifecycleConfig`] purely from a projected [`Protocol`] and optional
+    /// `machine.toml` hardware parameters (applying calibrated NVMe `O_DIRECT` read/write
+    /// bandwidths to [`SpillCostParams`] when available).
+    pub fn from_protocol_with_machine(proto: &Protocol, machine: Option<&MachineConfig>) -> Self {
         let mut cfg = Self::default();
         if let Some(m) = machine {
             if m.bandwidth.nvme_odirect_write_gbps > 0.0 && m.bandwidth.nvme_odirect_write_gbps.is_finite() {
@@ -196,23 +241,28 @@ impl LifecycleConfig {
                 cfg.spill_cost.nvme_read_gbps = m.bandwidth.nvme_odirect_read_gbps;
             }
         }
-        if let Some(kv_name) = proto.kv_state.as_deref() {
-            if let Some(StateSpec::PagedTokens { bytes_per_token, page_tokens, .. }) = manifest.states.get(kv_name) {
-                cfg.bytes_per_kv_token = (*bytes_per_token).max(1);
-                cfg.page_tokens = (*page_tokens as usize).max(1);
-            }
+        let kv_info = proto.kv_state_info();
+        let ps_info = proto.per_seq_state_info();
+
+        if let Some(kv) = kv_info {
+            cfg.bytes_per_kv_token = kv.bytes_per_token.unwrap_or(0).max(1);
+            cfg.page_tokens = (kv.page_tokens.unwrap_or(1) as usize).max(1);
         } else {
             cfg.bytes_per_kv_token = 0;
         }
-        if let Some(ps_name) = proto.per_seq_state.as_deref() {
-            if let Some(StateSpec::PerSeq { bytes_per_seq, .. }) = manifest.states.get(ps_name) {
-                // Recurrent states reserve slot 0 as null (`slot = 1` writes
-                // `[bytes_per_seq .. 2 * bytes_per_seq)`), so reserve 2x stride.
-                cfg.gdn_bytes_per_seq = bytes_per_seq.saturating_mul(2);
-            }
+        if let Some(ps) = ps_info {
+            // Single-slot stride: DRAM bills `bytes_per_seq` per session, while VRAM bills
+            // `(resident_count + 1) * bytes_per_seq` (adding null slot 0 once for the pool).
+            cfg.gdn_bytes_per_seq = ps.bytes_per_seq.unwrap_or(0);
         } else {
             cfg.gdn_bytes_per_seq = 0;
         }
+        cfg.spill_policy = kv_info
+            .and_then(|s| s.spill_policy)
+            .or_else(|| ps_info.and_then(|s| s.spill_policy))
+            .unwrap_or(SpillPolicy::SpillCost);
+        cfg.has_spill_arena =
+            kv_info.is_some_and(|s| s.spill_arena.is_some()) || ps_info.is_some_and(|s| s.spill_arena.is_some());
         cfg
     }
 }
@@ -326,6 +376,24 @@ impl SessionPoolManager {
         self.vmm.budget()
     }
 
+    /// Returns whether this pool assumes backend support for full per-session device-state
+    /// demote/promote (`DemoteToDram` / `PromoteFromDram`).
+    pub fn supports_device_state_demote(&self) -> bool {
+        self.cfg.supports_device_state_demote
+    }
+
+    /// Updates whether the backend supports full per-session device-state demote/promote
+    /// (typically wired from `BackendCapabilities::supports_device_state_demote`).
+    pub fn set_supports_device_state_demote(&mut self, supported: bool) {
+        self.cfg.supports_device_state_demote = supported;
+    }
+
+    /// Resynchronizes the underlying [`ElasticVmmLedger`] to live GPU VMM active bytes
+    /// (e.g. after any partial mid-plan `GrowState` failure).
+    pub fn resync_vmm_active_bytes(&mut self, kv_active: u64, gdn_active: u64, expert_active: u64) {
+        self.vmm.resync_active_bytes(kv_active, gdn_active, expert_active);
+    }
+
     pub fn session(&self, session_id: &str) -> Option<SessionInfo> {
         self.sessions.get(session_id).map(|e| SessionInfo {
             session_id: e.session_id.clone(),
@@ -366,15 +434,25 @@ impl SessionPoolManager {
     /// Live total VRAM KV + GDN bytes currently required across all VRAM-resident branches/sessions
     /// (including pending prefill reservations and active decode headroom so `kv_vram` never writes
     /// past an unmapped VMM tail).
+    ///
+    /// For `PerSeq` recurrent states, VRAM bills `(resident_count + 1) * bytes_per_seq` (adding
+    /// null slot 0 once for the VRAM pool, NOT `2 * B` per session), returning `0` when no
+    /// sessions are resident in VRAM.
     pub fn live_vram_usage(&self) -> (u64, u64) {
         let (radix_vram_kv, radix_vram_anchor_gdn) = self.radix.total_bytes_in_tier(StorageTier::Vram);
         let mut headroom_vram_kv = 0u64;
+        let mut vram_gdn_sessions = 0u64;
         let mut session_vram_gdn = 0u64;
         for s in self.sessions.values() {
             if matches!(
                 s.state,
-                SessionState::Active | SessionState::ToolCallsPinned { .. } | SessionState::Warming { .. }
-            ) {
+                SessionState::Active
+                    | SessionState::ToolCallsPinned { .. }
+                    | SessionState::Warming { .. }
+                    | SessionState::VramIdle { .. }
+            ) && s.gdn_bytes > 0
+            {
+                vram_gdn_sessions += 1;
                 session_vram_gdn = session_vram_gdn.saturating_add(s.gdn_bytes);
             }
             if matches!(s.state, SessionState::Active | SessionState::Warming { .. }) {
@@ -386,15 +464,63 @@ impl SessionPoolManager {
                 }
             }
         }
+        if vram_gdn_sessions > 0 {
+            // Reserve null slot 0 once for the VRAM PerSeq pool: `(count + 1) * bytes_per_seq`.
+            session_vram_gdn = session_vram_gdn.saturating_add(self.cfg.gdn_bytes_per_seq);
+        }
         (radix_vram_kv.saturating_add(headroom_vram_kv), session_vram_gdn.saturating_add(radix_vram_anchor_gdn))
     }
 
     /// Live total Host DRAM bytes occupied by cold sessions, anchors, and write-through mirrors.
+    ///
+    /// Bills `bytes_per_seq` per DRAM-resident session (without a VRAM null slot 0 surcharge).
     pub fn live_dram_usage(&self) -> u64 {
         let (radix_dram_kv, radix_dram_anchor_gdn) = self.radix.total_bytes_in_tier(StorageTier::Dram);
         let session_dram_gdn: u64 = self.sessions.values().filter(|s| s.dram_has_gdn).map(|s| s.gdn_bytes).sum();
         let mirror_kv: u64 = self.sessions.values().map(|s| s.dram_mirror_bytes).sum();
         radix_dram_kv + radix_dram_anchor_gdn + session_dram_gdn + mirror_kv
+    }
+
+    /// Live total NVMe bytes occupied by tracked `NvmeSpilled` sessions.
+    pub fn live_nvme_usage(&self) -> u64 {
+        self.sessions
+            .values()
+            .filter_map(|s| match s.state {
+                SessionState::NvmeSpilled { bytes, .. } => Some(bytes),
+                _ => None,
+            })
+            .sum()
+    }
+
+    /// Prunes orphaned Radix nodes (not referenced by any tracked session or active pin) in
+    /// `target_tier`, returning any emitted `EvictRadixComponent` action.
+    pub fn prune_orphaned_radix_nodes(&mut self, target_tier: StorageTier) -> Vec<PoolAction> {
+        let mut actions = Vec::new();
+        self.prune_orphaned_radix_nodes_into(target_tier, &mut actions);
+        actions
+    }
+
+    fn prune_orphaned_radix_nodes_into(&mut self, target_tier: StorageTier, actions: &mut Vec<PoolAction>) {
+        let live_leaves: BTreeSet<NodeId> = self.sessions.values().map(|s| s.leaf_node).collect();
+        let (removed, reclaimed) = self.radix.prune_orphaned_nodes(target_tier, &live_leaves);
+        if !removed.is_empty() && reclaimed > 0 {
+            actions.push(PoolAction::EvictRadixComponent {
+                node_ids: removed,
+                tier: target_tier,
+                reclaimed_bytes: reclaimed,
+            });
+        }
+    }
+
+    fn warming_expires_at_ms(&self, entry: &SessionEntry) -> Option<u64> {
+        let SessionState::Warming { target_ready_by_ms, .. } = entry.state else {
+            return None;
+        };
+        let base_deadline = entry.last_active_ms.saturating_add(self.cfg.warming_ttl_ms);
+        Some(match target_ready_by_ms {
+            Some(ready_by) => base_deadline.max(ready_by),
+            None => base_deadline,
+        })
     }
 
     fn session_kv_bytes(&self, token_count: usize) -> u64 {
@@ -437,8 +563,8 @@ impl SessionPoolManager {
     }
 
     /// Activates (or resumes/extends) `session_id` with its full text token prefix `tokens` PLUS
-    /// `decode_headroom_tokens` (e.g. `max_tokens + 1`), ensuring `kv_vram` is mapped for the
-    /// entire upcoming decode window BEFORE generation begins!
+    /// `decode_headroom_tokens` (e.g. bounded initial lookahead), ensuring `kv_vram` is mapped
+    /// before generation begins.
     pub fn activate_session_with_headroom(
         &mut self,
         session_id: &str,
@@ -476,11 +602,12 @@ impl SessionPoolManager {
         if new_effective < min_required {
             return Err(PoolError::OutOfCapacity { requested_bytes: min_required, available_bytes: new_effective });
         }
-        let target_max_state = new_effective - expert_min;
+        let target_max_state =
+            new_effective.saturating_sub(expert_min).saturating_sub(self.vmm.secondary_vmm_fixed_bytes());
 
         let rollback = self.clone();
         let mut actions = Vec::new();
-        if let Err(err) = self.reclaim_vram_to_budget(target_max_state, now_ms, &mut actions, true) {
+        if let Err(err) = self.reclaim_vram_to_budget(target_max_state, now_ms, &mut actions, true, None) {
             *self = rollback;
             return Err(err);
         }
@@ -517,7 +644,29 @@ impl SessionPoolManager {
         now_ms: u64,
     ) -> Result<ActivationResult, PoolError> {
         let keys: Vec<PrefixKey> = prompt_tokens.iter().copied().map(PrefixKey::text).collect();
-        self.activate_session_keys_for_prefill(session_id, &keys, headroom_tokens, now_ms)
+        self.activate_session_keys_for_prefill_with_reusable(session_id, &keys, headroom_tokens, None, now_ms)
+    }
+
+    /// Same as [`Self::activate_session_for_prefill`], bounding the reusable prefix to
+    /// `max_reusable_prefix` (e.g. queried from `ServeBackend::reusable_prefix_len` prior to
+    /// activation) so `token_count`, `pending_prefill_tokens`, and incremental commits match
+    /// physical backend residency from Chunk 0 without stale `token_count` drift.
+    pub fn activate_session_for_prefill_with_reusable(
+        &mut self,
+        session_id: &str,
+        prompt_tokens: &[u32],
+        headroom_tokens: usize,
+        max_reusable_prefix: Option<usize>,
+        now_ms: u64,
+    ) -> Result<ActivationResult, PoolError> {
+        let keys: Vec<PrefixKey> = prompt_tokens.iter().copied().map(PrefixKey::text).collect();
+        self.activate_session_keys_for_prefill_with_reusable(
+            session_id,
+            &keys,
+            headroom_tokens,
+            max_reusable_prefix,
+            now_ms,
+        )
     }
 
     /// Multimodal [`PrefixKey`] variant of [`Self::activate_session_for_prefill`].
@@ -528,14 +677,27 @@ impl SessionPoolManager {
         headroom_tokens: usize,
         now_ms: u64,
     ) -> Result<ActivationResult, PoolError> {
+        self.activate_session_keys_for_prefill_with_reusable(session_id, prompt_keys, headroom_tokens, None, now_ms)
+    }
+
+    /// Multimodal [`PrefixKey`] variant of [`Self::activate_session_for_prefill_with_reusable`].
+    pub fn activate_session_keys_for_prefill_with_reusable(
+        &mut self,
+        session_id: &str,
+        prompt_keys: &[PrefixKey],
+        headroom_tokens: usize,
+        max_reusable_prefix: Option<usize>,
+        now_ms: u64,
+    ) -> Result<ActivationResult, PoolError> {
         let prev = self.sessions.get(session_id).cloned();
         let (cur_kv, cur_gdn) = self.live_vram_usage();
         let prev_kv = prev.as_ref().map_or(0, |p| self.session_kv_bytes(p.token_count));
         let worst_kv = cur_kv
             .saturating_add(self.session_kv_bytes(prompt_keys.len().saturating_add(headroom_tokens)))
             .saturating_add(prev_kv);
-        let worst_gdn =
-            cur_gdn.saturating_add(self.cfg.gdn_bytes_per_seq).saturating_add(self.non_vram_anchor_gdn_bytes());
+        let worst_gdn = cur_gdn
+            .saturating_add(self.cfg.gdn_bytes_per_seq.saturating_mul(2))
+            .saturating_add(self.non_vram_anchor_gdn_bytes());
         let rollback = if self.aligned_need(worst_kv, worst_gdn) > self.vmm.max_kv_plus_gdn_bytes() {
             Some(self.clone())
         } else {
@@ -544,6 +706,10 @@ impl SessionPoolManager {
 
         // Read-only prefix lookup BEFORE mutating RadixPrefixTree so uncomputed tokens are never inserted.
         let lookup = self.radix.longest_prefix_keys(prompt_keys);
+        let effective_matched = match max_reusable_prefix {
+            Some(cap) => lookup.matched_tokens.min(cap),
+            None => lookup.matched_tokens,
+        };
         if let Some(ref p) = prev {
             if p.vram_pinned {
                 self.radix.unpin_node(p.leaf_node);
@@ -554,7 +720,7 @@ impl SessionPoolManager {
         let mut promote_actions = Vec::new();
 
         let (prefix_match, leaf_node, vram_pinned, token_count, pending_prefill_tokens, has_committed_state) =
-            if lookup.matched_tokens == 0 {
+            if effective_matched == 0 {
                 let root = self.radix.root();
                 let pm = PrefixMatch {
                     matched_tokens: 0,
@@ -572,42 +738,44 @@ impl SessionPoolManager {
                 (pm, root, false, 0, prompt_keys.len(), false)
             } else {
                 // Only touch the already-computed matched prefix (splits an existing edge at most).
-                let pm = self.radix.insert_keys(&prompt_keys[..lookup.matched_tokens], now_ms, StorageTier::Vram);
+                let pm = self.radix.insert_keys(&prompt_keys[..effective_matched], now_ms, StorageTier::Vram);
                 let (promoted_kv, _) = self.radix.promote_branch(pm.leaf_node, StorageTier::Vram, now_ms);
                 let matched = pm.matched_tokens;
-                match prev.as_ref().map(|p| (&p.state, p.token_count, p.gdn_bytes)) {
-                    Some((SessionState::NvmeSpilled { path, bytes, .. }, prev_toks, prev_gdn)) => {
-                        promote_actions.push(PoolAction::PromoteFromNvme {
-                            session_id: session_id.to_string(),
-                            path: path.clone(),
-                            total_bytes: *bytes,
-                        });
-                        promote_actions.push(PoolAction::PromoteFromDram {
-                            session_id: session_id.to_string(),
-                            kv_bytes: promoted_kv.max(self.session_kv_bytes(matched.min(prev_toks))),
-                            gdn_bytes: if matched >= prev_toks { prev_gdn } else { 0 },
-                        });
+                if self.cfg.supports_device_state_demote {
+                    match prev.as_ref().map(|p| (&p.state, p.token_count, p.gdn_bytes)) {
+                        Some((SessionState::NvmeSpilled { path, bytes, .. }, prev_toks, prev_gdn)) => {
+                            promote_actions.push(PoolAction::PromoteFromNvme {
+                                session_id: session_id.to_string(),
+                                path: path.clone(),
+                                total_bytes: *bytes,
+                            });
+                            promote_actions.push(PoolAction::PromoteFromDram {
+                                session_id: session_id.to_string(),
+                                kv_bytes: promoted_kv.max(self.session_kv_bytes(matched.min(prev_toks))),
+                                gdn_bytes: if matched >= prev_toks { prev_gdn } else { 0 },
+                            });
+                        }
+                        Some((SessionState::DramCold { .. }, prev_toks, prev_gdn)) => {
+                            promote_actions.push(PoolAction::PromoteFromDram {
+                                session_id: session_id.to_string(),
+                                kv_bytes: promoted_kv.max(self.session_kv_bytes(matched.min(prev_toks))),
+                                gdn_bytes: if matched >= prev_toks { prev_gdn } else { 0 },
+                            });
+                        }
+                        _ if promoted_kv > 0 => {
+                            promote_actions.push(PoolAction::PromoteFromDram {
+                                session_id: session_id.to_string(),
+                                kv_bytes: promoted_kv,
+                                gdn_bytes: 0,
+                            });
+                        }
+                        _ => {}
                     }
-                    Some((SessionState::DramCold { .. }, prev_toks, prev_gdn)) => {
-                        promote_actions.push(PoolAction::PromoteFromDram {
-                            session_id: session_id.to_string(),
-                            kv_bytes: promoted_kv.max(self.session_kv_bytes(matched.min(prev_toks))),
-                            gdn_bytes: if matched >= prev_toks { prev_gdn } else { 0 },
-                        });
-                    }
-                    _ if promoted_kv > 0 => {
-                        promote_actions.push(PoolAction::PromoteFromDram {
-                            session_id: session_id.to_string(),
-                            kv_bytes: promoted_kv,
-                            gdn_bytes: 0,
-                        });
-                    }
-                    _ => {}
                 }
                 self.radix.pin_node(pm.leaf_node);
                 let leaf = pm.leaf_node;
                 let pending = prompt_keys.len().saturating_sub(matched);
-                let committed = prev.as_ref().is_some_and(|p| p.has_committed_state && matched >= p.token_count);
+                let committed = prev.as_ref().is_some_and(|p| p.has_committed_state && matched > 0);
                 (pm, leaf, true, matched, pending, committed)
             };
 
@@ -629,25 +797,90 @@ impl SessionPoolManager {
             },
         );
 
-        if let Err(err) = self.ensure_vram_fits(now_ms, &mut actions) {
+        if prev.is_some() {
+            self.prune_orphaned_radix_nodes_into(StorageTier::Vram, &mut actions);
+        }
+
+        if let Err(err) = self.ensure_vram_fits_inner(now_ms, &mut actions, None) {
             if let Some(prev_state) = rollback {
                 *self = prev_state;
             }
             return Err(err);
         }
+        self.enforce_nvme_and_session_limits(&mut actions);
         actions.extend(promote_actions);
 
         Ok(ActivationResult { prefix_match, actions, pending_prefill_tokens })
     }
 
+    /// Downgrades an active prefill session's tracked reusable prefix to `new_prefix_tokens`
+    /// (e.g. when a physical backend reports fewer reusable tokens than the Radix tree matched)
+    /// without leaving a stale high `token_count` that would make subsequent
+    /// [`Self::commit_session_tokens`] calls return early.
+    pub fn downgrade_session_prefix_tokens(
+        &mut self,
+        session_id: &str,
+        new_prefix_tokens: &[u32],
+        now_ms: u64,
+    ) -> Result<(), PoolError> {
+        let keys: Vec<PrefixKey> = new_prefix_tokens.iter().copied().map(PrefixKey::text).collect();
+        self.downgrade_session_prefix(session_id, &keys, now_ms)
+    }
+
+    /// Multimodal [`PrefixKey`] variant of [`Self::downgrade_session_prefix_tokens`].
+    pub fn downgrade_session_prefix(
+        &mut self,
+        session_id: &str,
+        new_prefix_keys: &[PrefixKey],
+        now_ms: u64,
+    ) -> Result<(), PoolError> {
+        let Some((old_leaf, was_pinned, cur_len, state)) =
+            self.sessions.get(session_id).map(|e| (e.leaf_node, e.vram_pinned, e.token_count, e.state.clone()))
+        else {
+            return Err(PoolError::UnknownSession(session_id.to_string()));
+        };
+        if new_prefix_keys.len() >= cur_len {
+            return Ok(());
+        }
+        if was_pinned {
+            self.radix.unpin_node(old_leaf);
+        }
+        let lost = cur_len - new_prefix_keys.len();
+        let (new_leaf, should_pin, has_committed) = if new_prefix_keys.is_empty() {
+            (self.radix.root(), false, false)
+        } else {
+            let pm = self.radix.insert_keys(new_prefix_keys, now_ms, StorageTier::Vram);
+            let _ = self.radix.promote_branch(pm.leaf_node, StorageTier::Vram, now_ms);
+            let pin = matches!(
+                state,
+                SessionState::Active | SessionState::ToolCallsPinned { .. } | SessionState::Warming { .. }
+            ) && pm.leaf_node != self.radix.root();
+            if pin {
+                self.radix.pin_node(pm.leaf_node);
+            }
+            (pm.leaf_node, pin, true)
+        };
+        if let Some(e) = self.sessions.get_mut(session_id) {
+            e.leaf_node = new_leaf;
+            e.vram_pinned = should_pin;
+            e.token_count = new_prefix_keys.len();
+            e.pending_prefill_tokens = e.pending_prefill_tokens.saturating_add(lost);
+            e.has_committed_state = has_committed;
+            e.last_active_ms = now_ms;
+        }
+        Ok(())
+    }
+
     /// Aborts an in-flight prefill session without inserting or demoting any uncomputed suffix.
     ///
     /// - If the session has 0 committed tokens of its own (e.g. cancelled before chunk 1
-    ///   completed), unpins any temporarily shared prefix, returns it to DRAM if unused,
-    ///   removes the session cleanly, and reclaims all VRAM chunks back to `expert_cache`.
+    ///   completed), unpins any temporarily shared prefix, returns it to DRAM if unused (when
+    ///   `supports_device_state_demote == true`), removes the session cleanly, and reclaims
+    ///   all VRAM chunks back to `expert_cache`.
     /// - If the session already owns genuinely committed tokens (from prior turns or completed
-    ///   prefill chunks), releases pending prefill/decode reservations and demotes ONLY the
-    ///   committed prefix to `DramCold`.
+    ///   prefill chunks), releases pending prefill/decode reservations and either demotes ONLY
+    ///   the committed prefix to `DramCold` (when `supports_device_state_demote == true`) or
+    ///   parks it lazily warm in `VramIdle` (when `supports_device_state_demote == false`).
     pub fn abort_prefill_session(&mut self, session_id: &str, now_ms: u64) -> Result<Vec<PoolAction>, PoolError> {
         let (has_committed, leaf, was_pinned, token_count) = {
             let e = self.sessions.get(session_id).ok_or_else(|| PoolError::UnknownSession(session_id.to_string()))?;
@@ -660,7 +893,7 @@ impl SessionPoolManager {
             if was_pinned {
                 self.radix.unpin_node(leaf);
             }
-            if leaf != self.radix.root() {
+            if leaf != self.radix.root() && self.cfg.supports_device_state_demote {
                 let _ = self.radix.demote_exclusive_branch(leaf, StorageTier::Vram, StorageTier::Dram);
             }
             self.reconcile_vmm(&mut actions)?;
@@ -668,7 +901,11 @@ impl SessionPoolManager {
             return Ok(actions);
         }
 
-        self.demote_session_to_dram_inner(session_id, now_ms, &mut actions)?;
+        if self.cfg.supports_device_state_demote {
+            self.demote_session_to_dram_inner(session_id, now_ms, &mut actions)?;
+        } else {
+            self.park_session_vram_idle_inner(session_id, now_ms)?;
+        }
         self.reconcile_vmm(&mut actions)?;
         self.enforce_dram_budget(now_ms, &mut actions);
         Ok(actions)
@@ -679,7 +916,8 @@ impl SessionPoolManager {
     ///
     /// - Reuses shared Radix KV pages and discovers the latest shared GDN anchor checkpoint.
     /// - Automatically promotes from NVMe/DRAM if previously cold/spilled.
-    /// - Runs expired-TTL demotion + Union-Find connected-component eviction if VRAM is tight.
+    /// - Runs expired-TTL demotion + Union-Find connected-component eviction + idle-pin
+    ///   preemption if VRAM is tight.
     /// - Emits ordered `VmmResize` actions (shrinking `expert_cache` tail before growing KV/GDN).
     pub fn activate_session_keys_with_headroom(
         &mut self,
@@ -695,8 +933,9 @@ impl SessionPoolManager {
         let worst_kv = cur_kv
             .saturating_add(self.session_kv_bytes(keys.len().saturating_add(decode_headroom_tokens)))
             .saturating_add(prev_kv);
-        let worst_gdn =
-            cur_gdn.saturating_add(self.cfg.gdn_bytes_per_seq).saturating_add(self.non_vram_anchor_gdn_bytes());
+        let worst_gdn = cur_gdn
+            .saturating_add(self.cfg.gdn_bytes_per_seq.saturating_mul(2))
+            .saturating_add(self.non_vram_anchor_gdn_bytes());
         let rollback = if self.aligned_need(worst_kv, worst_gdn) > self.vmm.max_kv_plus_gdn_bytes() {
             Some(self.clone())
         } else {
@@ -711,36 +950,41 @@ impl SessionPoolManager {
             if p.vram_pinned {
                 self.radix.unpin_node(p.leaf_node);
             }
-            match &p.state {
-                SessionState::NvmeSpilled { path, bytes, .. } => {
-                    promote_actions.push(PoolAction::PromoteFromNvme {
-                        session_id: session_id.to_string(),
-                        path: path.clone(),
-                        total_bytes: *bytes,
-                    });
-                    let (kv_p, _) = self.radix.promote_branch(p.leaf_node, StorageTier::Vram, now_ms);
-                    promote_actions.push(PoolAction::PromoteFromDram {
-                        session_id: session_id.to_string(),
-                        kv_bytes: kv_p.max(self.session_kv_bytes(p.token_count)),
-                        gdn_bytes: p.gdn_bytes,
-                    });
+            if self.cfg.supports_device_state_demote {
+                match &p.state {
+                    SessionState::NvmeSpilled { path, bytes, .. } => {
+                        promote_actions.push(PoolAction::PromoteFromNvme {
+                            session_id: session_id.to_string(),
+                            path: path.clone(),
+                            total_bytes: *bytes,
+                        });
+                        let (kv_p, _) = self.radix.promote_branch(p.leaf_node, StorageTier::Vram, now_ms);
+                        promote_actions.push(PoolAction::PromoteFromDram {
+                            session_id: session_id.to_string(),
+                            kv_bytes: kv_p.max(self.session_kv_bytes(p.token_count)),
+                            gdn_bytes: p.gdn_bytes,
+                        });
+                    }
+                    SessionState::DramCold { .. } => {
+                        let (kv_p, _) = self.radix.promote_branch(p.leaf_node, StorageTier::Vram, now_ms);
+                        promote_actions.push(PoolAction::PromoteFromDram {
+                            session_id: session_id.to_string(),
+                            kv_bytes: kv_p.max(self.session_kv_bytes(p.token_count)),
+                            gdn_bytes: p.gdn_bytes,
+                        });
+                    }
+                    SessionState::Warming { .. }
+                    | SessionState::ToolCallsPinned { .. }
+                    | SessionState::VramIdle { .. }
+                    | SessionState::Active => {}
                 }
-                SessionState::DramCold { .. } => {
-                    let (kv_p, _) = self.radix.promote_branch(p.leaf_node, StorageTier::Vram, now_ms);
-                    promote_actions.push(PoolAction::PromoteFromDram {
-                        session_id: session_id.to_string(),
-                        kv_bytes: kv_p.max(self.session_kv_bytes(p.token_count)),
-                        gdn_bytes: p.gdn_bytes,
-                    });
-                }
-                SessionState::Warming { .. } | SessionState::ToolCallsPinned { .. } | SessionState::Active => {}
             }
         }
 
         // Insert/match full prefix in Radix tree and pin the new leaf in VRAM.
         let prefix_match = self.radix.insert_keys(keys, now_ms, StorageTier::Vram);
         let (promoted_kv, _) = self.radix.promote_branch(prefix_match.leaf_node, StorageTier::Vram, now_ms);
-        if prev.is_none() && promoted_kv > 0 {
+        if self.cfg.supports_device_state_demote && prev.is_none() && promoted_kv > 0 {
             // Reused prefix lived in DRAM/NVMe: promote shared pages into VRAM.
             promote_actions.push(PoolAction::PromoteFromDram {
                 session_id: session_id.to_string(),
@@ -772,14 +1016,19 @@ impl SessionPoolManager {
             },
         );
 
-        // Ensure VRAM capacity fits (reclaim expired TTLs + Union-Find components + idle pins if needed).
+        if prev.is_some() {
+            self.prune_orphaned_radix_nodes_into(StorageTier::Vram, &mut actions);
+        }
+
+        // Ensure VRAM capacity fits (reclaim expired TTLs + VramIdle + Union-Find + idle pins if needed).
         // Roll back atomically if all VRAM is held by active sessions and cannot fit.
-        if let Err(err) = self.ensure_vram_fits(now_ms, &mut actions) {
+        if let Err(err) = self.ensure_vram_fits_inner(now_ms, &mut actions, None) {
             if let Some(prev_state) = rollback {
                 *self = prev_state;
             }
             return Err(err);
         }
+        self.enforce_nvme_and_session_limits(&mut actions);
         actions.extend(promote_actions);
 
         Ok(ActivationResult { prefix_match, actions, pending_prefill_tokens: 0 })
@@ -812,7 +1061,7 @@ impl SessionPoolManager {
             entry.decode_headroom_tokens = total_tokens.saturating_sub(base);
         }
         let mut actions = Vec::new();
-        if let Err(err) = self.ensure_vram_fits(now_ms, &mut actions) {
+        if let Err(err) = self.ensure_vram_fits_inner(now_ms, &mut actions, None) {
             *self = rollback;
             return Err(err);
         }
@@ -888,10 +1137,16 @@ impl SessionPoolManager {
 
     /// Handles turn completion (`FinishReason::ToolCalls` vs `Stop`/`Length`/`Cancelled`).
     ///
-    /// - `ToolCalls`: keeps session pinned in VRAM until `now_ms + tool_calls_ttl_ms` and
-    ///   immediately emits `ScheduleDramWriteThrough`.
-    /// - `Stop` / `Length` / `Cancelled`: **immediately** demotes session KV + GDN to Host DRAM
-    ///   and emits `VmmResize` returning all freed chunks back to `expert_cache`!
+    /// - When `supports_device_state_demote == true`:
+    ///   - `ToolCalls`: pins in VRAM until `now_ms + tool_calls_ttl_ms` and schedules DRAM write-through.
+    ///   - `Stop` / `Length` / `Cancelled`: immediately demotes KV + GDN to Host DRAM and returns
+    ///     freed chunks to `expert_cache`.
+    /// - When `supports_device_state_demote == false` (single-slot lazy-warm backend):
+    ///   - `ToolCalls`: keeps pinned in VRAM until `now_ms + tool_calls_ttl_ms` WITHOUT emitting
+    ///     `ScheduleDramWriteThrough` or billing phantom DRAM bytes.
+    ///   - `Stop` / `Length` / `Cancelled`: parks committed state lazily warm in `SessionState::VramIdle`
+    ///     (unpinned, evictable by new sessions or `/v1/vram`) WITHOUT emitting destructive
+    ///     `DemoteToDram` / `ShrinkState -> 0` or phantom `DramCold` bytes!
     pub fn on_finish(
         &mut self,
         session_id: &str,
@@ -921,18 +1176,29 @@ impl SessionPoolManager {
                 let kv_bytes = (entry.token_count.div_ceil(page_tokens) as u64).saturating_mul(bytes_per_page);
                 let gdn_bytes = entry.gdn_bytes;
                 entry.state = SessionState::ToolCallsPinned { ttl_until_ms, write_through_done: false };
-                entry.dram_mirror_bytes = kv_bytes;
-                entry.dram_has_gdn = true;
-                actions.push(PoolAction::ScheduleDramWriteThrough {
-                    session_id: session_id.to_string(),
-                    kv_bytes,
-                    gdn_bytes,
-                });
+                if self.cfg.supports_device_state_demote {
+                    entry.dram_mirror_bytes = kv_bytes;
+                    entry.dram_has_gdn = true;
+                    actions.push(PoolAction::ScheduleDramWriteThrough {
+                        session_id: session_id.to_string(),
+                        kv_bytes,
+                        gdn_bytes,
+                    });
+                } else {
+                    entry.dram_mirror_bytes = 0;
+                    entry.dram_has_gdn = false;
+                }
                 self.reconcile_vmm(&mut actions)?;
                 self.enforce_dram_budget(now_ms, &mut actions);
             }
             FinishReason::Stop | FinishReason::Length | FinishReason::Cancelled => {
-                self.demote_session_to_dram_inner(session_id, now_ms, &mut actions)?;
+                if self.cfg.supports_device_state_demote {
+                    self.demote_session_to_dram_inner(session_id, now_ms, &mut actions)?;
+                } else if !has_committed || token_count == 0 {
+                    return self.abort_prefill_session(session_id, now_ms);
+                } else {
+                    self.park_session_vram_idle_inner(session_id, now_ms)?;
+                }
                 self.reconcile_vmm(&mut actions)?;
                 self.enforce_dram_budget(now_ms, &mut actions);
             }
@@ -950,19 +1216,26 @@ impl SessionPoolManager {
         Ok(())
     }
 
-    /// Handles UI tab blur / switch-away: **immediately** demotes the session to Host DRAM
-    /// and returns freed VMM chunks to `expert_cache`.
+    /// Handles UI tab blur / switch-away:
+    /// - When `supports_device_state_demote == true`: immediately demotes the session to Host DRAM
+    ///   and returns freed VMM chunks to `expert_cache`.
+    /// - When `supports_device_state_demote == false`: unpins the session into `SessionState::VramIdle`
+    ///   without destructive `DemoteToDram` / `ShrinkState -> 0` or phantom DRAM billing.
     pub fn on_tab_blur(&mut self, session_id: &str, now_ms: u64) -> Result<Vec<PoolAction>, PoolError> {
         if !self.sessions.contains_key(session_id) {
             return Err(PoolError::UnknownSession(session_id.to_string()));
         }
         let mut actions = Vec::new();
-        let needs_demote = matches!(
+        let needs_transition = matches!(
             self.sessions[session_id].state,
             SessionState::Active | SessionState::ToolCallsPinned { .. } | SessionState::Warming { .. }
         );
-        if needs_demote {
-            self.demote_session_to_dram_inner(session_id, now_ms, &mut actions)?;
+        if needs_transition {
+            if self.cfg.supports_device_state_demote {
+                self.demote_session_to_dram_inner(session_id, now_ms, &mut actions)?;
+            } else {
+                self.park_session_vram_idle_inner(session_id, now_ms)?;
+            }
             self.reconcile_vmm(&mut actions)?;
             self.enforce_dram_budget(now_ms, &mut actions);
         }
@@ -971,17 +1244,41 @@ impl SessionPoolManager {
 
     /// Handles `POST /v1/kv/warm` (front-end `onFocus` / first-keystroke oracle):
     /// proactively schedules NVMe -> DRAM and/or DRAM -> VRAM promotion ahead of generation.
+    ///
+    /// Fails closed with [`PoolError::UnsupportedOperation`] (without shrinking `expert_cache` or
+    /// pinning phantom `Warming` VRAM) when `supports_device_state_demote == false`.
     pub fn on_kv_warm(&mut self, session_id: &str, now_ms: u64) -> Result<Vec<PoolAction>, PoolError> {
+        self.on_kv_warm_with_deadline(session_id, now_ms, None)
+    }
+
+    /// Same as [`Self::on_kv_warm`], allowing the caller to specify an explicit
+    /// `target_ready_by_ms` hint honored by `Warming` TTL expiration.
+    pub fn on_kv_warm_with_deadline(
+        &mut self,
+        session_id: &str,
+        now_ms: u64,
+        target_ready_by_ms: Option<u64>,
+    ) -> Result<Vec<PoolAction>, PoolError> {
+        if !self.cfg.supports_device_state_demote {
+            return Err(PoolError::UnsupportedOperation(
+                "kv/warm requires backend device-state demote/promote support".to_string(),
+            ));
+        }
         let entry =
             self.sessions.get(session_id).cloned().ok_or_else(|| PoolError::UnknownSession(session_id.to_string()))?;
         let mut actions = Vec::new();
 
         match entry.state {
-            SessionState::Active | SessionState::Warming { .. } => {
+            SessionState::Active | SessionState::Warming { .. } | SessionState::VramIdle { .. } => {
                 // Already hot or warming; touch recency.
                 self.radix.touch_branch(entry.leaf_node, now_ms);
                 if let Some(e) = self.sessions.get_mut(session_id) {
                     e.last_active_ms = now_ms;
+                    if let SessionState::Warming { target_ready_by_ms: ref mut existing_deadline, .. } = e.state {
+                        if target_ready_by_ms.is_some() {
+                            *existing_deadline = target_ready_by_ms;
+                        }
+                    }
                 }
             }
             SessionState::ToolCallsPinned { write_through_done, .. } => {
@@ -1001,7 +1298,7 @@ impl SessionPoolManager {
                 let kv_bytes = kv_p.max(self.session_kv_bytes(entry.token_count));
                 if let Some(e) = self.sessions.get_mut(session_id) {
                     e.state = SessionState::Warming {
-                        target_ready_by_ms: Some(now_ms.saturating_add(1_000)),
+                        target_ready_by_ms: target_ready_by_ms.or(Some(now_ms.saturating_add(1_000))),
                         from_nvme: false,
                     };
                     e.vram_pinned = true;
@@ -1009,7 +1306,7 @@ impl SessionPoolManager {
                     e.dram_mirror_bytes = 0;
                     e.last_active_ms = now_ms;
                 }
-                if let Err(err) = self.ensure_vram_fits(now_ms, &mut actions) {
+                if let Err(err) = self.ensure_vram_fits_inner(now_ms, &mut actions, Some(session_id)) {
                     *self = rollback;
                     return Err(err);
                 }
@@ -1026,7 +1323,7 @@ impl SessionPoolManager {
                 let kv_bytes = kv_p.max(self.session_kv_bytes(entry.token_count));
                 if let Some(e) = self.sessions.get_mut(session_id) {
                     e.state = SessionState::Warming {
-                        target_ready_by_ms: Some(now_ms.saturating_add(3_000)),
+                        target_ready_by_ms: target_ready_by_ms.or(Some(now_ms.saturating_add(3_000))),
                         from_nvme: true,
                     };
                     e.vram_pinned = true;
@@ -1034,7 +1331,7 @@ impl SessionPoolManager {
                     e.dram_mirror_bytes = 0;
                     e.last_active_ms = now_ms;
                 }
-                if let Err(err) = self.ensure_vram_fits(now_ms, &mut actions) {
+                if let Err(err) = self.ensure_vram_fits_inner(now_ms, &mut actions, Some(session_id)) {
                     *self = rollback;
                     return Err(err);
                 }
@@ -1053,11 +1350,12 @@ impl SessionPoolManager {
         Ok(actions)
     }
 
-    /// Periodic clock tick: expires overdue `ToolCallsPinned` sessions -> demotes them to DRAM
-    /// -> grows `expert_cache` -> enforces `--ram-budget` via the `SpillCost` NVMe gate.
+    /// Periodic clock tick: expires overdue `ToolCallsPinned` and `Warming` sessions -> demotes
+    /// to DRAM (or transitions/evicts cleanly when `!supports_device_state_demote`) -> grows
+    /// `expert_cache` -> prunes orphaned DRAM Radix nodes & enforces DRAM/NVMe/session limits.
     pub fn on_tick(&mut self, now_ms: u64) -> Result<Vec<PoolAction>, PoolError> {
         let mut actions = Vec::new();
-        let expired: Vec<SessionId> = self
+        let expired_tool_calls: Vec<SessionId> = self
             .sessions
             .values()
             .filter_map(|s| match s.state {
@@ -1067,11 +1365,31 @@ impl SessionPoolManager {
                 _ => None,
             })
             .collect();
+        let expired_warming: Vec<SessionId> = self
+            .sessions
+            .values()
+            .filter_map(|s| {
+                self.warming_expires_at_ms(s).filter(|&deadline| now_ms >= deadline).map(|_| s.session_id.clone())
+            })
+            .collect();
 
-        if !expired.is_empty() {
-            for sid in expired {
+        let mut vmm_changed = false;
+        if self.cfg.supports_device_state_demote {
+            for sid in expired_tool_calls.into_iter().chain(expired_warming) {
                 self.demote_session_to_dram_inner(&sid, now_ms, &mut actions)?;
+                vmm_changed = true;
             }
+        } else {
+            for sid in expired_tool_calls {
+                self.park_session_vram_idle_inner(&sid, now_ms)?;
+            }
+            for sid in expired_warming {
+                self.evict_vram_session_inner(&sid, DropReason::VramEvicted, &mut actions);
+                vmm_changed = true;
+            }
+        }
+
+        if vmm_changed {
             self.reconcile_vmm(&mut actions)?;
         }
 
@@ -1080,7 +1398,8 @@ impl SessionPoolManager {
     }
 
     /// Runs Union-Find connected-component eviction on `target_tier` to reclaim at least
-    /// `needed_bytes`, skipping all 0-byte pinned subtrees.
+    /// `needed_bytes`, skipping all 0-byte pinned subtrees and preserving colder descendant
+    /// sessions (`DramCold` / `NvmeSpilled`) when an unpinned `Vram` ancestor is demoted.
     pub fn evict_radix_components(&mut self, target_tier: StorageTier, needed_bytes: u64) -> Vec<PoolAction> {
         if needed_bytes == 0 {
             return Vec::new();
@@ -1096,9 +1415,27 @@ impl SessionPoolManager {
             let reclaimed = self.radix.evict_component(&comp);
             if reclaimed > 0 {
                 reclaimed_total += reclaimed;
-                // Remove any unpinned sessions whose leaf was inside the evicted component.
-                let evicted_set: std::collections::BTreeSet<NodeId> = comp.node_ids.iter().copied().collect();
-                self.sessions.retain(|_, s| s.vram_pinned || !evicted_set.contains(&s.leaf_node));
+                // Only remove unpinned sessions whose leaf node was actually deleted from the
+                // Radix tree; colder descendants (and nodes demoted to Dram instead of deleted)
+                // stay intact!
+                let removed_sids: Vec<SessionId> = self
+                    .sessions
+                    .values()
+                    .filter(|s| !s.vram_pinned && !self.radix.contains_node(s.leaf_node))
+                    .map(|s| s.session_id.clone())
+                    .collect();
+                for sid in removed_sids {
+                    self.sessions.remove(&sid);
+                    actions.push(PoolAction::DropColdSession {
+                        session_id: sid,
+                        freed_dram_bytes: 0,
+                        reason: if target_tier == StorageTier::Vram {
+                            DropReason::VramEvicted
+                        } else {
+                            DropReason::ExplicitDrop
+                        },
+                    });
+                }
                 actions.push(PoolAction::EvictRadixComponent {
                     node_ids: comp.node_ids,
                     tier: target_tier,
@@ -1107,6 +1444,40 @@ impl SessionPoolManager {
             }
         }
         actions
+    }
+
+    fn park_session_vram_idle_inner(&mut self, session_id: &str, now_ms: u64) -> Result<(), PoolError> {
+        let e = self.sessions.get_mut(session_id).ok_or_else(|| PoolError::UnknownSession(session_id.to_string()))?;
+        if e.vram_pinned {
+            self.radix.unpin_node(e.leaf_node);
+            e.vram_pinned = false;
+        }
+        e.state = SessionState::VramIdle { idle_since_ms: now_ms };
+        e.pending_prefill_tokens = 0;
+        e.decode_headroom_tokens = 0;
+        e.dram_mirror_bytes = 0;
+        e.dram_has_gdn = false;
+        e.last_active_ms = now_ms;
+        Ok(())
+    }
+
+    fn evict_vram_session_inner(&mut self, session_id: &str, reason: DropReason, actions: &mut Vec<PoolAction>) {
+        let Some(entry) = self.sessions.remove(session_id) else {
+            return;
+        };
+        if entry.vram_pinned {
+            self.radix.unpin_node(entry.leaf_node);
+        }
+        let other_leaves: BTreeSet<NodeId> = self.sessions.values().map(|s| s.leaf_node).collect();
+        let (removed, reclaimed) = self.radix.evict_exclusive_branch(entry.leaf_node, StorageTier::Vram, &other_leaves);
+        if !removed.is_empty() && reclaimed > 0 {
+            actions.push(PoolAction::EvictRadixComponent {
+                node_ids: removed,
+                tier: StorageTier::Vram,
+                reclaimed_bytes: reclaimed,
+            });
+        }
+        actions.push(PoolAction::DropColdSession { session_id: session_id.to_string(), freed_dram_bytes: 0, reason });
     }
 
     fn demote_session_to_dram_inner(
@@ -1153,13 +1524,24 @@ impl SessionPoolManager {
         Ok(())
     }
 
-    fn ensure_vram_fits(&mut self, now_ms: u64, actions: &mut Vec<PoolAction>) -> Result<(), PoolError> {
+    fn vram_fits_budget(&self, max_state: u64) -> bool {
+        let (kv, gdn) = self.live_vram_usage();
+        self.aligned_need(kv, gdn) <= max_state
+    }
+
+    fn ensure_vram_fits_inner(
+        &mut self,
+        now_ms: u64,
+        actions: &mut Vec<PoolAction>,
+        exclude_warming_sid: Option<&str>,
+    ) -> Result<(), PoolError> {
         let max_state = self.vmm.max_kv_plus_gdn_bytes();
-        let (kv0, gdn0) = self.live_vram_usage();
-        if self.aligned_need(kv0, gdn0) <= max_state {
+        if self.vram_fits_budget(max_state) {
             return self.reconcile_vmm(actions);
         }
-        self.reclaim_vram_to_budget(max_state, now_ms, actions, false)?;
+        // Always allow preempting idle `Warming` pins so active generation requests never 409
+        // behind abandoned `/v1/kv/warm` tabs (excluding the session currently being warmed).
+        self.reclaim_vram_to_budget(max_state, now_ms, actions, true, exclude_warming_sid)?;
         self.reconcile_vmm(actions)?;
         self.enforce_dram_budget(now_ms, actions);
         Ok(())
@@ -1171,14 +1553,14 @@ impl SessionPoolManager {
         now_ms: u64,
         actions: &mut Vec<PoolAction>,
         demote_warming: bool,
+        exclude_warming_sid: Option<&str>,
     ) -> Result<(), PoolError> {
         // Step 1: Already within budget.
-        let (kv0, gdn0) = self.live_vram_usage();
-        if self.aligned_need(kv0, gdn0) <= max_state {
+        if self.vram_fits_budget(max_state) {
             return Ok(());
         }
 
-        // Step 2: Expire overdue `ToolCallsPinned` sessions.
+        // Step 2: Expire overdue `ToolCallsPinned` and overdue `Warming` sessions.
         let overdue: Vec<SessionId> = self
             .sessions
             .values()
@@ -1186,27 +1568,66 @@ impl SessionPoolManager {
                 SessionState::ToolCallsPinned { ttl_until_ms, .. } if now_ms >= ttl_until_ms => {
                     Some(s.session_id.clone())
                 }
+                SessionState::Warming { .. } if exclude_warming_sid != Some(s.session_id.as_str()) => {
+                    self.warming_expires_at_ms(s).filter(|&d| now_ms >= d).map(|_| s.session_id.clone())
+                }
                 _ => None,
             })
             .collect();
         for sid in overdue {
-            self.demote_session_to_dram_inner(&sid, now_ms, actions)?;
+            if self.cfg.supports_device_state_demote {
+                self.demote_session_to_dram_inner(&sid, now_ms, actions)?;
+            } else {
+                self.evict_vram_session_inner(&sid, DropReason::VramEvicted, actions);
+            }
         }
-        let (kv1, gdn1) = self.live_vram_usage();
-        if self.aligned_need(kv1, gdn1) <= max_state {
+        if self.vram_fits_budget(max_state) {
             return Ok(());
         }
 
-        // Step 3: Run Union-Find connected-component eviction on unpinned VRAM Radix subtrees.
-        let excess = self.aligned_need(kv1, gdn1).saturating_sub(max_state);
+        // Step 3: Evict unpinned `VramIdle` sessions (oldest first).
+        let mut vram_idle: Vec<(u64, SessionId)> = self
+            .sessions
+            .values()
+            .filter_map(|s| match s.state {
+                SessionState::VramIdle { idle_since_ms } => Some((idle_since_ms, s.session_id.clone())),
+                _ => None,
+            })
+            .collect();
+        vram_idle.sort();
+        for (_, sid) in vram_idle {
+            self.evict_vram_session_inner(&sid, DropReason::VramEvicted, actions);
+            if self.vram_fits_budget(max_state) {
+                return Ok(());
+            }
+        }
+
+        // Step 4: Run Union-Find connected-component eviction on unpinned VRAM Radix subtrees.
+        let (kv1, gdn1) = self.live_vram_usage();
+        let kv_excess = self
+            .vmm
+            .config()
+            .kv_max_bytes
+            .filter(|_| !self.vmm.config().kv_has_dram_backing)
+            .map_or(0, |max| kv1.saturating_sub(max));
+        let gdn_excess = self
+            .vmm
+            .config()
+            .gdn_max_bytes
+            .filter(|_| !self.vmm.config().gdn_has_dram_backing)
+            .map_or(0, |max| gdn1.saturating_sub(max));
+        let total_excess = match self.vmm.plan_kv_gdn_targets(kv1, gdn1) {
+            Ok((wk, wg)) => wk.saturating_add(wg).saturating_sub(max_state),
+            Err(_) => kv_excess.saturating_add(gdn_excess).max(1),
+        };
+        let excess = total_excess.max(kv_excess).max(gdn_excess);
         let evict_actions = self.evict_radix_components(StorageTier::Vram, excess);
         actions.extend(evict_actions);
-        let (kv2, gdn2) = self.live_vram_usage();
-        if self.aligned_need(kv2, gdn2) <= max_state {
+        if self.vram_fits_budget(max_state) {
             return Ok(());
         }
 
-        // Step 4: Demote oldest `ToolCallsPinned` sessions early so active decode / VRAM reserve fits.
+        // Step 5: Demote/evict oldest `ToolCallsPinned` sessions early so active decode / VRAM reserve fits.
         let mut pinned_idle: Vec<(u64, SessionId)> = self
             .sessions
             .values()
@@ -1217,28 +1638,37 @@ impl SessionPoolManager {
             .collect();
         pinned_idle.sort();
         for (_, sid) in pinned_idle {
-            self.demote_session_to_dram_inner(&sid, now_ms, actions)?;
-            let (kv_cur, gdn_cur) = self.live_vram_usage();
-            if self.aligned_need(kv_cur, gdn_cur) <= max_state {
+            if self.cfg.supports_device_state_demote {
+                self.demote_session_to_dram_inner(&sid, now_ms, actions)?;
+            } else {
+                self.evict_vram_session_inner(&sid, DropReason::VramEvicted, actions);
+            }
+            if self.vram_fits_budget(max_state) {
                 return Ok(());
             }
         }
 
-        // Step 5 (for external VRAM reservation): demote proactively warmed (non-running) sessions.
+        // Step 6: Preempt proactively warmed (non-running) sessions so active requests or
+        // external `/v1/vram` reservations never 409 behind idle `Warming` tabs.
         if demote_warming {
             let mut warming_idle: Vec<(u64, SessionId)> = self
                 .sessions
                 .values()
                 .filter_map(|s| match s.state {
-                    SessionState::Warming { .. } => Some((s.last_active_ms, s.session_id.clone())),
+                    SessionState::Warming { .. } if exclude_warming_sid != Some(s.session_id.as_str()) => {
+                        Some((s.last_active_ms, s.session_id.clone()))
+                    }
                     _ => None,
                 })
                 .collect();
             warming_idle.sort();
             for (_, sid) in warming_idle {
-                self.demote_session_to_dram_inner(&sid, now_ms, actions)?;
-                let (kv_cur, gdn_cur) = self.live_vram_usage();
-                if self.aligned_need(kv_cur, gdn_cur) <= max_state {
+                if self.cfg.supports_device_state_demote {
+                    self.demote_session_to_dram_inner(&sid, now_ms, actions)?;
+                } else {
+                    self.evict_vram_session_inner(&sid, DropReason::VramEvicted, actions);
+                }
+                if self.vram_fits_budget(max_state) {
                     return Ok(());
                 }
             }
@@ -1251,75 +1681,167 @@ impl SessionPoolManager {
         self.vmm.planned_state_bytes(kv, gdn)
     }
 
-    /// Enforces `cfg.dram_budget_bytes` (`--ram-budget`) by evaluating cold DRAM sessions
-    /// through the `SpillCost` gate (oldest `DramCold` first).
-    fn enforce_dram_budget(&mut self, now_ms: u64, actions: &mut Vec<PoolAction>) {
-        if self.cfg.dram_budget_bytes == 0 || self.live_dram_usage() <= self.cfg.dram_budget_bytes {
-            return;
-        }
-
-        let mut cold_candidates: Vec<(u64, SessionId)> = self
-            .sessions
-            .values()
-            .filter_map(|s| match s.state {
-                SessionState::DramCold { demoted_at_ms } => Some((demoted_at_ms, s.session_id.clone())),
-                _ => None,
-            })
-            .collect();
-        cold_candidates.sort();
-
-        for (_, sid) in cold_candidates {
-            if self.live_dram_usage() <= self.cfg.dram_budget_bytes {
-                break;
+    fn drop_cold_session_inner(
+        &mut self,
+        sid: String,
+        fallback_gdn: u64,
+        tier: StorageTier,
+        reason: DropReason,
+        actions: &mut Vec<PoolAction>,
+    ) {
+        let before_dram = self.live_dram_usage();
+        if let Some(e) = self.sessions.remove(&sid) {
+            if e.vram_pinned {
+                self.radix.unpin_node(e.leaf_node);
             }
-            let Some(entry) = self.sessions.get(&sid).cloned() else {
-                continue;
-            };
-            let est_kv = self.session_kv_bytes(entry.token_count);
-            let total_bytes = est_kv.saturating_add(entry.gdn_bytes);
-            let (admitted, recompute_ms, io_ms) = self.cfg.spill_cost.evaluate(entry.token_count, total_bytes, None);
+            let other_leaves: BTreeSet<NodeId> = self.sessions.values().map(|s| s.leaf_node).collect();
+            let (removed, reclaimed) = self.radix.evict_exclusive_branch(e.leaf_node, tier, &other_leaves);
+            if !removed.is_empty() && reclaimed > 0 {
+                actions.push(PoolAction::EvictRadixComponent { node_ids: removed, tier, reclaimed_bytes: reclaimed });
+            }
+        }
+        let freed = before_dram.saturating_sub(self.live_dram_usage());
+        actions.push(PoolAction::DropColdSession {
+            session_id: sid,
+            freed_dram_bytes: if tier == StorageTier::Dram { freed.max(fallback_gdn) } else { freed },
+            reason,
+        });
+    }
 
-            if admitted {
-                let path = self.next_spill_path(&sid);
-                let (kv_moved, anchor_moved) =
-                    self.radix.demote_exclusive_branch(entry.leaf_node, StorageTier::Dram, StorageTier::Nvme);
-                let spill_bytes = kv_moved.max(est_kv) + entry.gdn_bytes + anchor_moved;
-                if let Some(e) = self.sessions.get_mut(&sid) {
-                    e.state =
-                        SessionState::NvmeSpilled { path: path.clone(), bytes: spill_bytes, spilled_at_ms: now_ms };
-                    e.dram_has_gdn = false;
-                    e.dram_mirror_bytes = 0;
+    /// Enforces orphaned Radix DRAM pruning, `cfg.dram_budget_bytes` (`--ram-budget`) respecting
+    /// `SpillPolicy::{SpillCost, Always, Never}` and `has_spill_arena`, plus bounded
+    /// `nvme_budget_bytes` / `max_tracked_sessions` LRU caps.
+    fn enforce_dram_budget(&mut self, now_ms: u64, actions: &mut Vec<PoolAction>) {
+        // Step 0: Always prune orphaned `StorageTier::Dram` Radix nodes (e.g. from diverged
+        // `<think>`-stripped turns) BEFORE spilling or dropping any live cold session!
+        self.prune_orphaned_radix_nodes_into(StorageTier::Dram, actions);
+
+        if self.cfg.dram_budget_bytes > 0 && self.live_dram_usage() > self.cfg.dram_budget_bytes {
+            let mut cold_candidates: Vec<(u64, SessionId)> = self
+                .sessions
+                .values()
+                .filter_map(|s| match s.state {
+                    SessionState::DramCold { demoted_at_ms } => Some((demoted_at_ms, s.session_id.clone())),
+                    _ => None,
+                })
+                .collect();
+            cold_candidates.sort();
+
+            for (_, sid) in cold_candidates {
+                if self.live_dram_usage() <= self.cfg.dram_budget_bytes {
+                    break;
                 }
-                actions.push(PoolAction::SpillToNvme {
-                    session_id: sid,
-                    path,
-                    total_bytes: spill_bytes,
-                    recompute_ms,
-                    io_ms,
-                });
-            } else {
-                // Recomputing is cheaper than NVMe write+read -> drop ONLY this cold session's
-                // exclusive DRAM branch (preserving shared prefixes of sibling cold sessions!).
-                let before_dram = self.live_dram_usage();
-                if let Some(e) = self.sessions.remove(&sid) {
-                    let other_leaves: std::collections::BTreeSet<NodeId> =
-                        self.sessions.values().map(|s| s.leaf_node).collect();
-                    let (removed, reclaimed) =
-                        self.radix.evict_exclusive_branch(e.leaf_node, StorageTier::Dram, &other_leaves);
-                    if reclaimed > 0 {
-                        actions.push(PoolAction::EvictRadixComponent {
-                            node_ids: removed,
-                            tier: StorageTier::Dram,
-                            reclaimed_bytes: reclaimed,
+                let Some(entry) = self.sessions.get(&sid).cloned() else {
+                    continue;
+                };
+                let est_kv = self.session_kv_bytes(entry.token_count);
+                let total_bytes = est_kv.saturating_add(entry.gdn_bytes);
+                let (spill_cost_ok, recompute_ms, io_ms) =
+                    self.cfg.spill_cost.evaluate(entry.token_count, total_bytes, None);
+
+                let decision = if !self.cfg.has_spill_arena {
+                    Err(DropReason::SpillPolicyDisabled)
+                } else {
+                    match self.cfg.spill_policy {
+                        SpillPolicy::Never => Err(DropReason::SpillPolicyDisabled),
+                        SpillPolicy::Always => Ok(()),
+                        SpillPolicy::SpillCost => {
+                            if spill_cost_ok {
+                                Ok(())
+                            } else {
+                                Err(DropReason::SpillCostRejected)
+                            }
+                        }
+                    }
+                };
+
+                match decision {
+                    Ok(()) => {
+                        let path = self.next_spill_path(&sid);
+                        let (kv_moved, anchor_moved) =
+                            self.radix.demote_exclusive_branch(entry.leaf_node, StorageTier::Dram, StorageTier::Nvme);
+                        let spill_bytes = kv_moved.max(est_kv) + entry.gdn_bytes + anchor_moved;
+                        if let Some(e) = self.sessions.get_mut(&sid) {
+                            e.state = SessionState::NvmeSpilled {
+                                path: path.clone(),
+                                bytes: spill_bytes,
+                                spilled_at_ms: now_ms,
+                            };
+                            e.dram_has_gdn = false;
+                            e.dram_mirror_bytes = 0;
+                        }
+                        actions.push(PoolAction::SpillToNvme {
+                            session_id: sid,
+                            path,
+                            total_bytes: spill_bytes,
+                            recompute_ms,
+                            io_ms,
                         });
                     }
+                    Err(reason) => {
+                        self.drop_cold_session_inner(sid, entry.gdn_bytes, StorageTier::Dram, reason, actions);
+                    }
                 }
-                let freed = before_dram.saturating_sub(self.live_dram_usage());
-                actions.push(PoolAction::DropColdSession {
-                    session_id: sid,
-                    freed_dram_bytes: freed.max(entry.gdn_bytes),
-                    reason: DropReason::SpillCostRejected,
-                });
+            }
+        }
+
+        self.enforce_nvme_and_session_limits(actions);
+    }
+
+    fn enforce_nvme_and_session_limits(&mut self, actions: &mut Vec<PoolAction>) {
+        // 1. Enforce optional `nvme_budget_bytes` cap via oldest-spilled LRU eviction.
+        if self.cfg.nvme_budget_bytes > 0 {
+            while self.live_nvme_usage() > self.cfg.nvme_budget_bytes {
+                let oldest_nvme = self
+                    .sessions
+                    .values()
+                    .filter_map(|s| match s.state {
+                        SessionState::NvmeSpilled { spilled_at_ms, .. } => {
+                            Some((spilled_at_ms, s.last_active_ms, s.session_id.clone()))
+                        }
+                        _ => None,
+                    })
+                    .min();
+                let Some((_, _, sid)) = oldest_nvme else {
+                    break;
+                };
+                self.drop_cold_session_inner(sid, 0, StorageTier::Nvme, DropReason::NvmeBudgetExceeded, actions);
+            }
+        }
+
+        // 2. Enforce optional `max_tracked_sessions` cap (coldest tier first, then LRU timestamp),
+        //    never evicting `SessionState::Active`.
+        if self.cfg.max_tracked_sessions > 0 && self.sessions.len() > self.cfg.max_tracked_sessions {
+            let mut evicted_vram = false;
+            while self.sessions.len() > self.cfg.max_tracked_sessions {
+                let victim = self
+                    .sessions
+                    .values()
+                    .filter_map(|s| {
+                        let (rank, ts, tier) = match s.state {
+                            SessionState::NvmeSpilled { spilled_at_ms, .. } => (0u8, spilled_at_ms, StorageTier::Nvme),
+                            SessionState::DramCold { demoted_at_ms } => (1u8, demoted_at_ms, StorageTier::Dram),
+                            SessionState::VramIdle { idle_since_ms } => (2u8, idle_since_ms, StorageTier::Vram),
+                            SessionState::Warming { .. } => (3u8, s.last_active_ms, StorageTier::Vram),
+                            SessionState::ToolCallsPinned { ttl_until_ms, .. } => {
+                                (4u8, ttl_until_ms, StorageTier::Vram)
+                            }
+                            SessionState::Active => return None,
+                        };
+                        Some(((rank, ts, s.last_active_ms, s.session_id.clone()), tier, s.gdn_bytes))
+                    })
+                    .min_by(|a, b| a.0.cmp(&b.0));
+
+                let Some(((_, _, _, sid), tier, gdn_bytes)) = victim else {
+                    break;
+                };
+                if tier == StorageTier::Vram {
+                    evicted_vram = true;
+                }
+                self.drop_cold_session_inner(sid, gdn_bytes, tier, DropReason::SessionLimitExceeded, actions);
+            }
+            if evicted_vram {
+                let _ = self.reconcile_vmm(actions);
             }
         }
     }

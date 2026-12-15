@@ -12,7 +12,8 @@
 //!   eliminating multi-second decode freeze stalls.
 
 use crate::lifecycle::SessionId;
-use kern_edge_manifest::Protocol;
+use kern_edge_manifest::{CalibRole, ConstValue, MachineConfig, Protocol};
+use std::collections::BTreeMap;
 
 /// Live `expert_cache` residency threshold (`>= 0.95`) at which [`ConcurrencyGate`] unlocks
 /// full resident decode concurrency (`max_resident_seqs` / `hard_max_batch`).
@@ -20,6 +21,13 @@ pub const FULL_RESIDENCY_UNLOCK_THRESHOLD: f64 = 0.95;
 
 /// Default maximum uncached prefill tail routed to [`PrefillMode::SparseHybrid`] (`<= 128` tokens).
 pub const DEFAULT_PREFILL_HYBRID_MAX_TOKENS: usize = 128;
+
+/// Default consecutive active decode steps before a [`RequestPriority::Background`] prefill
+/// chunk receives a bounded slice (`16` steps -> guaranteed progress without starving foreground).
+pub const DEFAULT_BACKGROUND_DECODE_BUDGET_STEPS: usize = 16;
+
+/// Default waiting-time aging interval (ms) after which waiting decode candidates gain priority.
+pub const DEFAULT_FAIRNESS_AGING_MS: u64 = 500;
 
 /// Two-speed prefill execution mode selected by uncached prompt length.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +88,12 @@ pub struct ConcurrencyGateConfig {
     /// Below this `expert_cache` residency ratio (default `0.85`), prioritize single-session
     /// lossless speculative rounds over mixing unrelated decode requests.
     pub prefer_speculative_below_residency: f64,
+    /// Waiting-time interval in milliseconds after which deferred/lower-priority decode
+    /// candidates gain `+fairness_aging_boost_per_step` effective priority (`0` disables aging;
+    /// default `500` ms).
+    pub fairness_aging_ms: u64,
+    /// Effective priority boost added per `fairness_aging_ms` interval spent waiting (default `1`).
+    pub fairness_aging_boost_per_step: u32,
 }
 
 impl Default for ConcurrencyGateConfig {
@@ -94,6 +108,8 @@ impl Default for ConcurrencyGateConfig {
             shared_prefix_correlation: 0.45,
             speculative_correlation: 0.75,
             prefer_speculative_below_residency: 0.85,
+            fairness_aging_ms: DEFAULT_FAIRNESS_AGING_MS,
+            fairness_aging_boost_per_step: 1,
         }
     }
 }
@@ -214,23 +230,44 @@ impl ConcurrencyGate {
         (1.0 - eff_hit).clamp(0.0, 1.0)
     }
 
+    /// Computes aging-adjusted effective priority for a decode candidate so lower-priority or
+    /// deferred requests make bounded progress once `waiting_ms >= fairness_aging_ms`.
+    #[inline]
+    pub fn effective_priority(&self, cand: &DecodeCandidate) -> u32 {
+        if self.cfg.fairness_aging_ms == 0 || self.cfg.fairness_aging_boost_per_step == 0 {
+            return cand.priority;
+        }
+        let intervals = cand.waiting_ms / self.cfg.fairness_aging_ms;
+        let boost = (intervals.min(u32::MAX as u64) as u32).saturating_mul(self.cfg.fairness_aging_boost_per_step);
+        cand.priority.saturating_add(boost)
+    }
+
     /// Configured full-residency decode sequence capacity (`max_resident_seqs`, defaulting to
     /// `hard_max_batch`, clamped to `>= 1`).
     pub fn max_resident_seqs(&self) -> usize {
         self.cfg.max_resident_seqs.unwrap_or(self.cfg.hard_max_batch).max(1)
     }
 
-    /// Returns `true` when `residency_ratio >= 0.95`, unlocking full configured decode capacity.
-    pub fn is_full_residency_unlocked(&self, residency_ratio: f64) -> bool {
-        residency_ratio.clamp(0.0, 1.0) >= FULL_RESIDENCY_UNLOCK_THRESHOLD
+    /// Returns `true` when `residency_ratio` is known (`Some(r)`) and `r >= 0.95`, unlocking
+    /// full configured decode capacity. Unknown (`None`) residency NEVER unlocks full capacity.
+    pub fn is_full_residency_unlocked(&self, residency_ratio: Option<f64>) -> bool {
+        residency_ratio.is_some_and(|r| r.clamp(0.0, 1.0) >= FULL_RESIDENCY_UNLOCK_THRESHOLD)
     }
 
     /// Computes safe `B_max_offload` (`1..=hard_max_batch` under offload, or full
-    /// `max_resident_seqs` when `residency_ratio >= 0.95`) given live `residency_ratio` and
+    /// `max_resident_seqs` when `residency_ratio` is `Some(r)` with `r >= 0.95`) given live
+    /// `residency_ratio` (`None` when unknown, e.g. omitted `BytePool::max_bytes`) and
     /// pairwise routing `correlation` (`0.0` for unrelated requests, `shared_prefix_correlation`
     /// for shared-codebase subagents).
-    pub fn compute_b_max_offload(&self, residency_ratio: f64, correlation: f64) -> usize {
-        let r = residency_ratio.clamp(0.0, 1.0);
+    ///
+    /// - Dense models (`is_dense() == true`) bypass MoE avalanche gating directly regardless of
+    ///   `residency_ratio`.
+    /// - MoE models with unknown (`None`) residency stay conservatively gated at `1` instead of
+    ///   assuming `r == 1.0`.
+    pub fn compute_b_max_offload(&self, residency_ratio: Option<f64>, correlation: f64) -> usize {
+        let Some(r) = residency_ratio.map(|v| v.clamp(0.0, 1.0)) else {
+            return if self.is_dense() { self.cfg.hard_max_batch.max(1) } else { 1 };
+        };
         if r >= FULL_RESIDENCY_UNLOCK_THRESHOLD {
             return self.max_resident_seqs();
         }
@@ -252,17 +289,20 @@ impl ConcurrencyGate {
     }
 
     /// Selects a decode batch from `candidates` while preventing MoE expert-union avalanche:
-    /// 0. At full VRAM residency (`residency_ratio >= 0.95`), unlocks full `max_resident_seqs`
+    /// 0. At known full VRAM residency (`Some(r >= 0.95)`), unlocks full `max_resident_seqs`
     ///    capacity immediately without offload gating.
-    /// 1. Under offload (`residency_ratio < prefer_speculative_below_residency`), prioritizes
-    ///    a single-session lossless speculative round (`speculative_draft_tokens > 1`).
-    /// 2. Otherwise prefers co-batching subagents that share a long prefix (`>= threshold`)
-    ///    with the primary session up to the dynamically computed `B_max_offload`.
-    /// 3. Defers unrelated extra requests cleanly instead of blowing out the LRU working set.
+    /// 1. Under offload (`None` or `Some(r < prefer_speculative_below_residency)`), prioritizes
+    ///    a single-session lossless speculative round (`speculative_draft_tokens > 1`) on MoE
+    ///    models (bypassed for dense models via `is_dense()`).
+    /// 2. Ranks candidates by waiting-time aging-adjusted [`Self::effective_priority`] so
+    ///    lower-priority waiting requests cannot starve indefinitely.
+    /// 3. Prefers co-batching subagents that share a long prefix (`>= threshold`) with the
+    ///    primary session up to the dynamically computed `B_max_offload`.
+    /// 4. Defers unrelated extra requests cleanly instead of blowing out the LRU working set.
     pub fn select_decode_batch<F>(
         &self,
         candidates: &[DecodeCandidate],
-        residency_ratio: f64,
+        residency_ratio: Option<f64>,
         shared_prefix_fn: F,
     ) -> DecodeBatchDecision
     where
@@ -279,18 +319,17 @@ impl ConcurrencyGate {
             };
         }
 
-        let r = residency_ratio.clamp(0.0, 1.0);
         let mut ranked: Vec<&DecodeCandidate> = candidates.iter().collect();
         ranked.sort_by(|a, b| {
-            b.priority
-                .cmp(&a.priority)
+            self.effective_priority(b)
+                .cmp(&self.effective_priority(a))
                 .then_with(|| b.speculative_draft_tokens.cmp(&a.speculative_draft_tokens))
                 .then_with(|| b.waiting_ms.cmp(&a.waiting_ms))
                 .then_with(|| a.session_id.cmp(&b.session_id))
         });
 
-        // Full VRAM residency (>= 95%): automatically unlock full resident decode capacity!
-        if r >= FULL_RESIDENCY_UNLOCK_THRESHOLD {
+        // Known full VRAM residency (>= 95%): automatically unlock full resident decode capacity!
+        if let Some(r) = residency_ratio.map(|v| v.clamp(0.0, 1.0)).filter(|&v| v >= FULL_RESIDENCY_UNLOCK_THRESHOLD) {
             let full_cap = self.max_resident_seqs();
             let selected: Vec<SessionId> = ranked.iter().take(full_cap).map(|c| c.session_id.clone()).collect();
             let deferred: Vec<SessionId> = ranked.iter().skip(full_cap).map(|c| c.session_id.clone()).collect();
@@ -306,13 +345,17 @@ impl ConcurrencyGate {
             };
         }
 
+        let r_eff = residency_ratio.map_or(0.0, |v| v.clamp(0.0, 1.0));
         let primary = ranked[0];
         let rest = &ranked[1..];
 
         // Priority 1: Under MoE offload, single-session lossless speculative steps beat mixing unrelated requests.
-        if !self.is_dense() && r < self.cfg.prefer_speculative_below_residency && primary.speculative_draft_tokens > 1 {
+        if !self.is_dense()
+            && r_eff < self.cfg.prefer_speculative_below_residency
+            && primary.speculative_draft_tokens > 1
+        {
             let uniq = self.expected_unique_experts(primary.speculative_draft_tokens, self.cfg.speculative_correlation);
-            let miss = self.expected_miss_rate(uniq, r);
+            let miss = self.expected_miss_rate(uniq, r_eff);
             return DecodeBatchDecision {
                 selected_sessions: vec![primary.session_id.clone()],
                 deferred_sessions: rest.iter().map(|c| c.session_id.clone()).collect(),
@@ -328,7 +371,7 @@ impl ConcurrencyGate {
             rest.iter().map(|&c| (shared_prefix_fn(&primary.session_id, &c.session_id), c)).collect();
         scored_rest.sort_by(|a, b| {
             b.0.cmp(&a.0)
-                .then_with(|| b.1.priority.cmp(&a.1.priority))
+                .then_with(|| self.effective_priority(b.1).cmp(&self.effective_priority(a.1)))
                 .then_with(|| b.1.waiting_ms.cmp(&a.1.waiting_ms))
                 .then_with(|| a.1.session_id.cmp(&b.1.session_id))
         });
@@ -343,7 +386,7 @@ impl ConcurrencyGate {
             } else {
                 0.0
             };
-        let b_max_offload = self.compute_b_max_offload(r, max_corr_avail);
+        let b_max_offload = self.compute_b_max_offload(residency_ratio, max_corr_avail);
 
         for (shared_tokens, cand) in scored_rest {
             let pair_corr = if shared_tokens >= self.cfg.shared_prefix_threshold_tokens {
@@ -353,7 +396,7 @@ impl ConcurrencyGate {
             };
             let next_b = selected.len() + 1;
             let avg_corr = (sum_corr + pair_corr) / (next_b - 1) as f64;
-            let limit_for_corr = self.compute_b_max_offload(r, avg_corr);
+            let limit_for_corr = self.compute_b_max_offload(residency_ratio, avg_corr);
 
             if next_b <= limit_for_corr && next_b <= self.cfg.hard_max_batch.max(1) {
                 selected.push(cand.session_id.clone());
@@ -365,7 +408,7 @@ impl ConcurrencyGate {
 
         let final_corr = if selected.len() <= 1 { 0.0 } else { sum_corr / (selected.len() - 1) as f64 };
         let uniq = self.expected_unique_experts(selected.len(), final_corr);
-        let miss = self.expected_miss_rate(uniq, r);
+        let miss = self.expected_miss_rate(uniq, r_eff);
 
         DecodeBatchDecision {
             selected_sessions: selected,
@@ -401,7 +444,7 @@ pub struct PrefillSlicerConfig {
     pub prefill_hybrid_max_tokens: usize,
     /// Consecutive active decode steps required before a [`RequestPriority::Background`]
     /// prefill chunk may run while decode is active (`0` = background yields completely while
-    /// decode is active unless caller explicitly grants budget; default `0`).
+    /// decode is active unless caller explicitly grants budget; default `16`).
     pub background_decode_budget_steps: usize,
 }
 
@@ -414,12 +457,63 @@ impl Default for PrefillSlicerConfig {
             target_chunk_ms_with_decode: 1800.0,
             estimated_prefill_tok_per_sec: 1250.0,
             prefill_hybrid_max_tokens: DEFAULT_PREFILL_HYBRID_MAX_TOKENS,
-            background_decode_budget_steps: 0,
+            background_decode_budget_steps: DEFAULT_BACKGROUND_DECODE_BUDGET_STEPS,
         }
     }
 }
 
 impl PrefillSlicerConfig {
+    /// Clamps `min_chunk_tokens` and `max_chunk_tokens` to fit within `max_total_tokens`
+    /// (e.g. `proto.total_tokens.max`) so a single prefill chunk never forces multiple
+    /// uninterruptible backend sub-chunks.
+    pub fn clamp_chunk_bounds(&mut self, max_total_tokens: usize) {
+        let cap = max_total_tokens.max(1);
+        self.max_chunk_tokens = self.max_chunk_tokens.min(cap).max(1);
+        self.min_chunk_tokens = self.min_chunk_tokens.min(self.max_chunk_tokens).max(1);
+    }
+
+    /// Derives [`PrefillSlicerConfig`] from a verified [`Protocol`], clamping chunk bounds to
+    /// `proto.total_tokens.max` when declared.
+    pub fn from_protocol(proto: &Protocol) -> Self {
+        let mut cfg = Self::default();
+        if let Some(tt) = &proto.total_tokens {
+            cfg.clamp_chunk_bounds(tt.max as usize);
+        }
+        cfg
+    }
+
+    /// Derives [`PrefillSlicerConfig`] from a verified [`Protocol`] and optional `machine.toml`,
+    /// clamping chunk bounds to `proto.total_tokens.max` and calibrating
+    /// `prefill_hybrid_max_tokens` from [`CalibRole::PrefillCpuThreshold`] when present.
+    pub fn from_protocol_with_machine(proto: &Protocol, machine: Option<&MachineConfig>) -> Self {
+        let mut cfg = Self::from_protocol(proto);
+        if let Some(m) = machine {
+            let calib_val = proto
+                .calib_name(CalibRole::PrefillCpuThreshold)
+                .and_then(|name| m.calib.get(name))
+                .or_else(|| m.calib_roles.get(&CalibRole::PrefillCpuThreshold))
+                .or_else(|| m.calib.get(CalibRole::PrefillCpuThreshold.machine_key()))
+                .copied();
+            if let Some(v) = calib_val.and_then(|c| c.as_u64()) {
+                cfg.prefill_hybrid_max_tokens = v as usize;
+            }
+        }
+        cfg
+    }
+
+    /// Derives [`PrefillSlicerConfig`] from a verified [`Protocol`] and an already-resolved
+    /// calibration map (e.g. `MachineConfig::resolve_calib`), clamping chunk bounds to
+    /// `proto.total_tokens.max` and applying [`CalibRole::PrefillCpuThreshold`] when present.
+    pub fn from_protocol_with_calib(proto: &Protocol, resolved_calib: &BTreeMap<String, ConstValue>) -> Self {
+        let mut cfg = Self::from_protocol(proto);
+        if let Some(name) = proto.calib_name(CalibRole::PrefillCpuThreshold) {
+            if let Some(v) = resolved_calib.get(name).and_then(|c| c.as_u64()) {
+                cfg.prefill_hybrid_max_tokens = v as usize;
+            }
+        }
+        cfg
+    }
+
     /// Classifies an uncached prompt tail of `uncached_tokens` into the two-speed execution
     /// mode (`<= prefill_hybrid_max_tokens` => [`PrefillMode::SparseHybrid`], else
     /// [`PrefillMode::ChunkedStreaming`]).
@@ -515,6 +609,45 @@ impl PrefillTimeSlicer {
         &self.jobs
     }
 
+    /// Number of consecutive active decode steps elapsed since the last prefill chunk.
+    pub fn consecutive_decode_steps(&self) -> usize {
+        self.consecutive_decode_steps
+    }
+
+    /// Remaining active decode steps required before a [`RequestPriority::Background`] prefill
+    /// chunk is automatically granted a slice (`None` when `background_decode_budget_steps == 0`).
+    pub fn decode_steps_until_background_budget(&self) -> Option<usize> {
+        let budget = self.cfg.background_decode_budget_steps;
+        if budget == 0 {
+            None
+        } else {
+            Some(budget.saturating_sub(self.consecutive_decode_steps))
+        }
+    }
+
+    /// Returns `true` when the configured `background_decode_budget_steps` stride has been met.
+    pub fn background_budget_ready(&self) -> bool {
+        self.cfg.background_decode_budget_steps > 0
+            && self.consecutive_decode_steps >= self.cfg.background_decode_budget_steps
+    }
+
+    /// Updates `estimated_prefill_tok_per_sec` with an exponential moving average (`alpha = 0.25`)
+    /// from an observed completed prefill chunk so adaptive chunk sizing tracks live hardware speed.
+    pub fn observe_prefill_throughput(&mut self, tokens: usize, elapsed_ms: f64) {
+        if tokens == 0 || !elapsed_ms.is_finite() || elapsed_ms <= 0.0 {
+            return;
+        }
+        let sample = (tokens as f64) / (elapsed_ms / 1000.0);
+        if !sample.is_finite() || sample <= 0.0 {
+            return;
+        }
+        if self.cfg.estimated_prefill_tok_per_sec > 0.0 && self.cfg.estimated_prefill_tok_per_sec.is_finite() {
+            self.cfg.estimated_prefill_tok_per_sec = 0.75 * self.cfg.estimated_prefill_tok_per_sec + 0.25 * sample;
+        } else {
+            self.cfg.estimated_prefill_tok_per_sec = sample;
+        }
+    }
+
     /// Classifies an uncached prompt tail of `uncached_tokens` into [`PrefillMode::SparseHybrid`]
     /// (`<= prefill_hybrid_max_tokens`) or [`PrefillMode::ChunkedStreaming`]
     /// (`> prefill_hybrid_max_tokens`).
@@ -537,7 +670,7 @@ impl PrefillTimeSlicer {
     }
 
     /// Computes the chunk size in tokens (strictly within `[min_chunk_tokens, max_chunk_tokens]`,
-    /// aligned to 256 tokens when adaptive).
+    /// aligned to 256 tokens when adaptive and `max_chunk_tokens >= 256`).
     pub fn chunk_tokens(&self, has_active_decode: bool) -> usize {
         let lo = self.cfg.min_chunk_tokens.max(1);
         let hi = self.cfg.max_chunk_tokens.max(lo);
@@ -549,7 +682,7 @@ impl PrefillTimeSlicer {
         }
         let target =
             ((self.cfg.target_chunk_ms_with_decode / 1000.0) * self.cfg.estimated_prefill_tok_per_sec).floor() as usize;
-        let aligned = (target / 256) * 256;
+        let aligned = if hi >= 256 { (target / 256) * 256 } else { target };
         aligned.clamp(lo, hi)
     }
 

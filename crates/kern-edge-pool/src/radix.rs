@@ -801,11 +801,16 @@ impl RadixPrefixTree {
         let id_to_idx: BTreeMap<NodeId, usize> = unprotected.iter().enumerate().map(|(i, &id)| (id, i)).collect();
         let mut dsu = DisjointSet::new(unprotected.len());
 
-        // Union every unprotected node with its parent if its parent is also unprotected.
+        // Union every unprotected node with its parent ONLY when both are unprotected AND
+        // reside in the same storage tier, so evicting an unpinned `Vram` ancestor never
+        // pulls descendant `Dram`/`Nvme` subtrees into the same deletion component.
         for (idx, &id) in unprotected.iter().enumerate() {
-            if let Some(parent_id) = self.nodes[&id].parent {
+            let node = &self.nodes[&id];
+            if let Some(parent_id) = node.parent {
                 if let Some(&p_idx) = id_to_idx.get(&parent_id) {
-                    dsu.union(idx, p_idx);
+                    if self.nodes[&parent_id].tier == node.tier {
+                        dsu.union(idx, p_idx);
+                    }
                 }
             }
         }
@@ -888,13 +893,107 @@ impl RadixPrefixTree {
         (components, stats)
     }
 
-    /// Evicts every node in `component` from the Radix tree (rechecking protection invariants
-    /// fail-closed), returning exact bytes reclaimed from `component.target_tier`.
+    /// Evicts every node in `component` from `component.target_tier` (rechecking protection
+    /// invariants fail-closed), returning exact bytes reclaimed from `component.target_tier`.
+    ///
+    /// Cross-tier safety: if a node in `component` still has surviving descendants (e.g. a
+    /// `DramCold` or `NvmeSpilled` child beneath an unpinned `Vram` ancestor), the node is
+    /// **demoted** to the next colder tier instead of being deleted so colder descendant
+    /// subtrees and their sessions remain intact.
     pub fn evict_component(&mut self, component: &EvictableComponent) -> u64 {
         let protected = self.compute_protected_closure();
+        let next_colder = match component.target_tier {
+            StorageTier::Vram => Some(StorageTier::Dram),
+            StorageTier::Dram => Some(StorageTier::Nvme),
+            StorageTier::Nvme => None,
+        };
         let mut reclaimed = 0u64;
         for &nid in &component.node_ids {
             if protected.contains(&nid) {
+                continue;
+            }
+            let Some(can_delete) = self.nodes.get(&nid).map(|n| {
+                let has_other_tier_anchors = n.anchors.iter().any(|a| a.checkpoint.tier != component.target_tier);
+                n.children.is_empty() && n.tier == component.target_tier && !has_other_tier_anchors
+            }) else {
+                continue;
+            };
+            if can_delete {
+                let Some(node) = self.nodes.remove(&nid) else {
+                    continue;
+                };
+                if let Some(pid) = node.parent {
+                    if let Some(parent) = self.nodes.get_mut(&pid) {
+                        if let Some(&first_key) = node.keys.first() {
+                            if parent.children.get(&first_key) == Some(&nid) {
+                                parent.children.remove(&first_key);
+                            }
+                        }
+                    }
+                }
+                if node.tier == component.target_tier {
+                    reclaimed += node.kv_bytes;
+                }
+                for a in &node.anchors {
+                    if a.checkpoint.tier == component.target_tier {
+                        reclaimed += a.checkpoint.gdn_bytes;
+                    }
+                }
+            } else if let Some(demote_to) = next_colder {
+                if let Some(node_mut) = self.nodes.get_mut(&nid) {
+                    if node_mut.tier == component.target_tier {
+                        node_mut.tier = demote_to;
+                        reclaimed += node_mut.kv_bytes;
+                    }
+                    for a in &mut node_mut.anchors {
+                        if a.checkpoint.tier == component.target_tier {
+                            a.checkpoint.tier = demote_to;
+                            reclaimed += a.checkpoint.gdn_bytes;
+                        }
+                    }
+                }
+            }
+        }
+        reclaimed
+    }
+
+    /// Prunes orphaned Radix nodes (nodes with `pin_count == 0` that are neither in `live_leaves`
+    /// nor ancestors of any live leaf or pinned node) at or colder than `target_tier`, bottom-up.
+    ///
+    /// Returns `(removed_node_ids, reclaimed_target_tier_bytes)`. Never removes any node needed
+    /// by a live session in `live_leaves`, pinned node, or hotter-tier anchor.
+    pub fn prune_orphaned_nodes(
+        &mut self,
+        target_tier: StorageTier,
+        live_leaves: &BTreeSet<NodeId>,
+    ) -> (Vec<NodeId>, u64) {
+        let mut protected = self.compute_protected_closure();
+        for &leaf in live_leaves {
+            let mut cur = Some(leaf);
+            while let Some(id) = cur {
+                if !protected.insert(id) {
+                    break;
+                }
+                cur = self.nodes.get(&id).and_then(|n| n.parent);
+            }
+        }
+
+        let mut candidates: Vec<(usize, NodeId)> =
+            self.nodes.values().filter(|n| !protected.contains(&n.id)).map(|n| (n.depth_tokens, n.id)).collect();
+        // Bottom-up order (deepest leaves first, deterministic tie-break on NodeId).
+        candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+        let mut removed_ids = Vec::new();
+        let mut reclaimed = 0u64;
+
+        for (_, nid) in candidates {
+            let can_prune = self.nodes.get(&nid).is_some_and(|n| {
+                n.pin_count == 0
+                    && n.children.is_empty()
+                    && n.tier >= target_tier
+                    && !n.anchors.iter().any(|a| a.checkpoint.tier < target_tier)
+            });
+            if !can_prune {
                 continue;
             }
             let Some(node) = self.nodes.remove(&nid) else {
@@ -909,16 +1008,18 @@ impl RadixPrefixTree {
                     }
                 }
             }
-            if node.tier == component.target_tier {
+            if node.tier == target_tier {
                 reclaimed += node.kv_bytes;
             }
             for a in &node.anchors {
-                if a.checkpoint.tier == component.target_tier {
+                if a.checkpoint.tier == target_tier {
                     reclaimed += a.checkpoint.gdn_bytes;
                 }
             }
+            removed_ids.push(nid);
         }
-        reclaimed
+
+        (removed_ids, reclaimed)
     }
 
     /// Surgically evicts ONLY unpinned nodes exclusively owned by `leaf_node` (walking upward

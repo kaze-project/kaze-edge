@@ -25,7 +25,8 @@ pub mod vmm;
 
 pub use lifecycle::{
     ActivationResult, DropReason, FinishReason, LifecycleConfig, PoolAction, SessionId, SessionInfo,
-    SessionPoolManager, SessionState, SpillCostParams, DEFAULT_SPILL_COST_MIN_RATIO, DEFAULT_TOOL_CALLS_TTL_MS,
+    SessionPoolManager, SessionState, SpillCostParams, DEFAULT_MAX_TRACKED_SESSIONS, DEFAULT_SPILL_COST_MIN_RATIO,
+    DEFAULT_TOOL_CALLS_TTL_MS, DEFAULT_WARMING_TTL_MS,
 };
 pub use radix::{
     AnchorCheckpoint, EvictableComponent, EvictionScanStats, NodeId, PrefixKey, PrefixLookup, PrefixMatch,
@@ -34,7 +35,8 @@ pub use radix::{
 pub use scheduler::{
     ConcurrencyGate, ConcurrencyGateConfig, DecodeBatchDecision, DecodeCandidate, PrefillChunkPlan, PrefillJob,
     PrefillMode, PrefillSlicerConfig, PrefillTimeSlicer, RequestPriority, ScheduledStep,
-    DEFAULT_PREFILL_HYBRID_MAX_TOKENS, FULL_RESIDENCY_UNLOCK_THRESHOLD,
+    DEFAULT_BACKGROUND_DECODE_BUDGET_STEPS, DEFAULT_FAIRNESS_AGING_MS, DEFAULT_PREFILL_HYBRID_MAX_TOKENS,
+    FULL_RESIDENCY_UNLOCK_THRESHOLD,
 };
 pub use vmm::{ElasticVmmLedger, OffloadPolicy, VmmLedgerConfig, VmmResizeAction, DEFAULT_VMM_GRANULARITY_BYTES};
 
@@ -50,6 +52,8 @@ pub enum PoolError {
     InvalidConfig(String),
     #[error("unknown session `{0}`")]
     UnknownSession(String),
+    #[error("unsupported pool operation: {0}")]
+    UnsupportedOperation(String),
 }
 
 /// Summary of the elastic `vram_vmm` budget split across external reservations,
@@ -225,15 +229,19 @@ mod tests {
         }"#;
         let verified = Verified::from_json_str(json, None).unwrap();
         let proto = Protocol::check(&verified).unwrap();
-        let cfg = VmmLedgerConfig::from_protocol(&verified, &proto, 17 * GIB, DEFAULT_VMM_GRANULARITY_BYTES);
+        let cfg = VmmLedgerConfig::from_protocol(&proto, 17 * GIB, DEFAULT_VMM_GRANULARITY_BYTES);
         // chunk_mib = 64 MiB > gran = 2 MiB -> chunk_bytes MUST align to 64 MiB!
         assert_eq!(cfg.chunk_bytes, 64 * MIB);
         assert_eq!(cfg.expert_cache_min_bytes, 2 * GIB);
         assert_eq!(cfg.expert_cache_max_bytes, Some(12_288 * 2 * MIB));
         assert_eq!(cfg.spill_policy, SpillPolicy::SpillCost);
+        assert!(cfg.kv_has_dram_backing);
+        assert!(!cfg.gdn_has_dram_backing);
         let ledger = ElasticVmmLedger::new(cfg).unwrap();
         assert_eq!(ledger.expert_mapped_bytes(), 17 * GIB);
-        assert!((ledger.expert_residency_ratio(12_288 * 2 * MIB) - (17.0 / 24.0)).abs() < 1e-4);
+        assert!((ledger.expert_residency_ratio(Some(12_288 * 2 * MIB)).unwrap() - (17.0 / 24.0)).abs() < 1e-4);
+        assert_eq!(ledger.expert_residency_ratio(None), None);
+        assert_eq!(ledger.expert_residency_ratio(Some(0)), None);
 
         // Zero constant-name sniffing: without BytePool::max_bytes, constants named EXPERT_BYTES/TOTAL_EXPERTS are ignored.
         let no_max_json = r#"{
@@ -262,7 +270,7 @@ mod tests {
         }"#;
         let v_nomax = Verified::from_json_str(no_max_json, None).unwrap();
         let p_nomax = Protocol::check(&v_nomax).unwrap();
-        let cfg_nomax = VmmLedgerConfig::from_protocol(&v_nomax, &p_nomax, GIB, DEFAULT_VMM_GRANULARITY_BYTES);
+        let cfg_nomax = VmmLedgerConfig::from_protocol(&p_nomax, GIB, DEFAULT_VMM_GRANULARITY_BYTES);
         assert_eq!(cfg_nomax.kv_state_name, None);
         assert_eq!(cfg_nomax.gdn_state_name, None);
         assert_eq!(cfg_nomax.expert_cache_state_name.as_deref(), Some("expert_cache"));
@@ -399,13 +407,13 @@ mod tests {
         };
         let mut mgr = SessionPoolManager::new(vmm_cfg, lc_cfg).unwrap();
 
-        // 1. Activate main session (16K tokens = 64 MiB KV + 128 MiB GDN)
+        // 1. Activate main session (16K tokens = 64 MiB KV + (1+1)*128 MiB = 256 MiB GDN in VRAM)
         let toks: Vec<u32> = (1..=16_384).collect();
         let act = mgr.activate_session("main", &toks, 1_000).unwrap();
         assert_eq!(mgr.session("main").unwrap().state, SessionState::Active);
         assert_eq!(mgr.vmm().kv_mapped_bytes(), 64 * MIB);
-        assert_eq!(mgr.vmm().gdn_mapped_bytes(), 128 * MIB);
-        assert_eq!(mgr.vmm().expert_mapped_bytes(), 16 * GIB - 192 * MIB);
+        assert_eq!(mgr.vmm().gdn_mapped_bytes(), 256 * MIB);
+        assert_eq!(mgr.vmm().expert_mapped_bytes(), 16 * GIB - 320 * MIB);
         assert!(!act.actions.is_empty());
 
         // 2. Finish with ToolCalls -> stays pinned in VRAM for 20s + schedules async DRAM write-through!
@@ -420,7 +428,7 @@ mod tests {
                 if session_id == "main" && *kv_bytes == 64 * MIB && *gdn_bytes == 128 * MIB
         )));
         // VRAM MUST NOT be demoted yet!
-        assert_eq!(mgr.vmm().expert_mapped_bytes(), 16 * GIB - 192 * MIB);
+        assert_eq!(mgr.vmm().expert_mapped_bytes(), 16 * GIB - 320 * MIB);
 
         // Background write-through finishes.
         mgr.on_write_through_complete("main").unwrap();
@@ -454,7 +462,7 @@ mod tests {
             a,
             PoolAction::PromoteFromDram { session_id, .. } if session_id == "main"
         )));
-        assert_eq!(mgr.vmm().expert_mapped_bytes(), 16 * GIB - 192 * MIB);
+        assert_eq!(mgr.vmm().expert_mapped_bytes(), 16 * GIB - 320 * MIB);
 
         // 4. Resume Active, then FinishReason::Stop -> IMMEDIATE DemoteToDram + GrowExpertCache!
         mgr.activate_session("main", &toks, 26_000).unwrap();
@@ -561,9 +569,9 @@ mod tests {
 
         // Under 48% residency: unrelated requests clamp to B_max_offload=1,
         // shared-prefix subagents safely co-batch to B=2, near-full VRAM (96%) allows B=8!
-        assert_eq!(gate.compute_b_max_offload(0.48, 0.0), 1);
-        assert_eq!(gate.compute_b_max_offload(0.48, 0.45), 2);
-        assert_eq!(gate.compute_b_max_offload(0.96, 0.0), 8);
+        assert_eq!(gate.compute_b_max_offload(Some(0.48), 0.0), 1);
+        assert_eq!(gate.compute_b_max_offload(Some(0.48), 0.45), 2);
+        assert_eq!(gate.compute_b_max_offload(Some(0.96), 0.0), 8);
 
         // 1. Subagent co-batching preference: picks `sub_shared` (shared 8K codebase) over `unrelated`!
         let cands = vec![
@@ -589,7 +597,7 @@ mod tests {
                 token_count: 12_000,
             },
         ];
-        let dec = gate.select_decode_batch(&cands, 0.48, |a, b| {
+        let dec = gate.select_decode_batch(&cands, Some(0.48), |a, b| {
             if (a == "main" && b == "sub_shared") || (a == "sub_shared" && b == "main") {
                 8192
             } else {
@@ -603,7 +611,7 @@ mod tests {
         // 2. Single-session lossless speculative step (T=8) beats multi-request offload.
         let mut spec_cands = cands.clone();
         spec_cands[0].speculative_draft_tokens = 8;
-        let sdec = gate.select_decode_batch(&spec_cands, 0.48, |_, _| 8192);
+        let sdec = gate.select_decode_batch(&spec_cands, Some(0.48), |_, _| 8192);
         assert!(sdec.prefer_speculative_round);
         assert_eq!(sdec.selected_sessions, vec!["main"]);
         assert_eq!(sdec.deferred_sessions.len(), 2);
@@ -713,7 +721,7 @@ mod tests {
         )));
 
         // 4. Concurrency gate checks active residency (~57% of 30 GiB) and co-batches `[main, sub1]`!
-        let residency = pool.vmm().expert_residency_ratio(30 * GIB);
+        let residency = pool.vmm().expert_residency_ratio(Some(30 * GIB));
         let decision = gate.select_decode_batch(
             &[
                 DecodeCandidate {
@@ -771,16 +779,16 @@ mod tests {
         // Total elastic VMM = 4.5 GiB, expert_min = 4.0 GiB -> max KV+GDN = 512 MiB!
         let vmm_cfg = test_vmm_cfg(4 * GIB + 512 * MIB, 64 * MIB, 4 * GIB);
         let lc_cfg =
-            LifecycleConfig { tool_calls_ttl_ms: 20_000, gdn_bytes_per_seq: 192 * MIB, ..test_lifecycle_cfg() };
+            LifecycleConfig { tool_calls_ttl_ms: 20_000, gdn_bytes_per_seq: 128 * MIB, ..test_lifecycle_cfg() };
         let mut pool = SessionPoolManager::new(vmm_cfg, lc_cfg).unwrap();
 
-        // Session A: 16K tokens (64 MiB KV + 192 MiB GDN = 256 MiB), then ToolCallsPinned!
+        // Session A: 16K tokens (64 MiB KV + (1+1)*128 MiB = 256 MiB GDN = 320 MiB), then ToolCallsPinned!
         let toks_a: Vec<u32> = (1..=16_384).collect();
         pool.activate_session("A", &toks_a, 100).unwrap();
         pool.on_finish("A", FinishReason::ToolCalls, 200).unwrap();
 
-        // Session B: 32K tokens (128 MiB KV + 192 MiB GDN = 320 MiB); 256 + 320 = 576 MiB > 512 MiB!
-        // MUST preempt ToolCallsPinned Session A to DramCold so Active Session B succeeds!
+        // Session B: 32K tokens (128 MiB KV); together A+B would need 192 MiB KV + (2+1)*128 = 384 MiB GDN = 576 MiB > 512 MiB!
+        // MUST preempt ToolCallsPinned Session A to DramCold so Active Session B (128 + 256 = 384 MiB <= 512 MiB) succeeds!
         let toks_b: Vec<u32> = (50_000..82_768).collect();
         let act_b = pool.activate_session("B", &toks_b, 300).unwrap();
         assert!(act_b.actions.iter().any(|a| matches!(
@@ -790,7 +798,7 @@ mod tests {
         assert!(matches!(pool.session("A").unwrap().state, SessionState::DramCold { .. }));
         assert_eq!(pool.session("B").unwrap().state, SessionState::Active);
 
-        // Session C tries to activate concurrently (needs 256 MiB; 320 + 256 > 512 MiB, and B is Active!):
+        // Session C tries to activate concurrently (needs 64 MiB KV + 128 MiB GDN -> total 192 + 384 = 576 MiB > 512 MiB, and B is Active!):
         // MUST fail closed with OutOfCapacity AND roll back atomically (C not inserted, B intact)!
         let toks_c: Vec<u32> = (90_000..106_384).collect();
         let err = pool.activate_session("C", &toks_c, 400).unwrap_err();
@@ -805,28 +813,28 @@ mod tests {
         let lc_cfg = test_lifecycle_cfg();
         let mut pool = SessionPoolManager::new(vmm_cfg, lc_cfg).unwrap();
 
-        // Turn 1: Main starts at 16K tokens (64 MiB KV).
+        // Turn 1: Main starts at 16K tokens (64 MiB KV + (1+1)*128 MiB GDN).
         let mut main_toks: Vec<u32> = (1..=16_384).collect();
         pool.activate_session("main", &main_toks, 100).unwrap();
-        assert_eq!(pool.live_vram_usage(), (64 * MIB, 128 * MIB));
+        assert_eq!(pool.live_vram_usage(), (64 * MIB, 256 * MIB));
 
         // Turn 2: Main extends to 32K tokens (128 MiB KV), reusing first 16K!
         main_toks.extend(16_385..=32_768);
         let t2 = pool.activate_session("main", &main_toks, 200).unwrap();
         assert_eq!(t2.prefix_match.matched_tokens, 16_384);
-        assert_eq!(pool.live_vram_usage(), (128 * MIB, 128 * MIB));
+        assert_eq!(pool.live_vram_usage(), (128 * MIB, 256 * MIB));
 
-        // Subagent forks off first 16K shared prefix + 16K own tail (total VRAM KV = 192 MiB, GDN = 256 MiB).
+        // Subagent forks off first 16K shared prefix + 16K own tail (total VRAM KV = 192 MiB, GDN = (2+1)*128 = 384 MiB).
         let mut sub_toks: Vec<u32> = (1..=16_384).collect();
         sub_toks.extend(100_000..116_384);
         pool.activate_session("sub", &sub_toks, 300).unwrap();
-        assert_eq!(pool.live_vram_usage(), (192 * MIB, 256 * MIB));
+        assert_eq!(pool.live_vram_usage(), (192 * MIB, 384 * MIB));
 
         // Subagent finishes with Stop while Main is STILL Active:
         // ONLY Subagent's exclusive 64 MiB KV tail + 128 MiB GDN demotes; shared 16K prefix stays in VRAM!
         pool.on_finish("sub", FinishReason::Stop, 400).unwrap();
-        assert_eq!(pool.live_vram_usage(), (128 * MIB, 128 * MIB));
-        assert_eq!(pool.vmm().expert_mapped_bytes(), 16 * GIB - 256 * MIB);
+        assert_eq!(pool.live_vram_usage(), (128 * MIB, 256 * MIB));
+        assert_eq!(pool.vmm().expert_mapped_bytes(), 16 * GIB - 384 * MIB);
 
         // Main finishes with Stop: NOW the shared 16K prefix + Main's tail demote and ALL 16 GiB returns to expert_cache!
         pool.on_finish("main", FinishReason::Stop, 500).unwrap();
@@ -868,8 +876,8 @@ mod tests {
         }"#;
         let verified = Verified::from_json_str(json, None).unwrap();
         let proto = Protocol::check(&verified).unwrap();
-        let vmm_cfg = VmmLedgerConfig::from_protocol(&verified, &proto, 16 * GIB, DEFAULT_VMM_GRANULARITY_BYTES);
-        let lc_cfg = LifecycleConfig::from_protocol(&verified, &proto);
+        let vmm_cfg = VmmLedgerConfig::from_protocol(&proto, 16 * GIB, DEFAULT_VMM_GRANULARITY_BYTES);
+        let lc_cfg = LifecycleConfig::from_protocol(&proto);
 
         assert_eq!(vmm_cfg.kv_state_name.as_deref(), Some("kv_vram"));
         assert_eq!(vmm_cfg.gdn_state_name.as_deref(), Some("gdn_rec"));
@@ -877,8 +885,8 @@ mod tests {
         assert_eq!(vmm_cfg.chunk_bytes, 2 * MIB);
         assert_eq!(lc_cfg.bytes_per_kv_token, 4096);
         assert_eq!(lc_cfg.page_tokens, 16);
-        // 1-indexed recurrent slot=1 requires 2 * bytes_per_seq (32 MiB).
-        assert_eq!(lc_cfg.gdn_bytes_per_seq, 2 * 16_777_216);
+        // Single-slot stride is `bytes_per_seq` (16 MiB); VRAM adds null slot 0 once -> `(1+1)*16 = 32 MiB`.
+        assert_eq!(lc_cfg.gdn_bytes_per_seq, 16_777_216);
 
         let mut pool = SessionPoolManager::new(vmm_cfg, lc_cfg).unwrap();
         let prompt300: Vec<u32> = (1..=300).collect();
@@ -982,63 +990,71 @@ mod tests {
 
     #[test]
     fn vmm_recommended_offload_policy_across_residency_regimes() {
-        let make_ledger = |expert_bytes: u64| -> ElasticVmmLedger {
-            ElasticVmmLedger::new(test_vmm_cfg(expert_bytes, 64 * MIB, 64 * MIB)).unwrap()
+        let make_ledger = |expert_bytes: u64, pcie_gbps: f64, cpu_gbps: f64| -> ElasticVmmLedger {
+            ElasticVmmLedger::new(
+                test_vmm_cfg(expert_bytes, 64 * MIB, 64 * MIB).with_overlap_bandwidths(pcie_gbps, cpu_gbps),
+            )
+            .unwrap()
         };
 
         let total_experts = 100 * 64 * MIB; // 6.4 GiB synthetic routed-expert footprint
-        let base_frac: u32 = 16_384; // 25% calibrated baseline
+        let base_frac: u32 = 32_768; // 50% balanced calibrated baseline
 
-        // 0. Zero total_experts_bytes -> safe baseline, promote_min_k = 0.
-        let l0 = make_ledger(25 * 64 * MIB);
+        // 0. Unknown (`None` / `Some(0)`) total_experts_bytes -> preserves base_frac unchanged, promote_min_k = 0.
+        let l0 = make_ledger(98 * 64 * MIB, 45.0, 15.0);
         assert_eq!(
-            l0.recommended_offload_policy(base_frac, 0),
+            l0.recommended_offload_policy(base_frac, None),
+            OffloadPolicy { frac_q16: base_frac, promote_min_k: 0 }
+        );
+        assert_eq!(
+            l0.recommended_offload_policy(base_frac, Some(0)),
             OffloadPolicy { frac_q16: base_frac, promote_min_k: 0 }
         );
 
         // 1. Low residency (r = 0.25 < 0.55) -> calibrated baseline, promote_min_k = 0.
-        let l_low = make_ledger(25 * 64 * MIB);
+        let l_low = make_ledger(25 * 64 * MIB, 45.0, 15.0);
         assert_eq!(l_low.expert_mapped_bytes(), 25 * 64 * MIB);
         assert_eq!(
-            l_low.recommended_offload_policy(base_frac, total_experts),
+            l_low.recommended_offload_policy(base_frac, Some(total_experts)),
             OffloadPolicy { frac_q16: base_frac, promote_min_k: 0 }
         );
 
-        // 2. Crossover residency (r = 0.65 in [0.55, 0.75)) -> raised frac_q16, promote_min_k = 1.
-        let l_mid = make_ledger(65 * 64 * MIB);
+        // 2. Crossover residency (r = 0.65 in [0.55, 0.75)) on PCIe-fast host (ov = 0.75, weight = 1.0)
+        //    -> raised frac_q16, promote_min_k = 1.
+        let l_mid = make_ledger(65 * 64 * MIB, 45.0, 15.0);
         assert_eq!(
-            l_mid.recommended_offload_policy(base_frac, total_experts),
+            l_mid.recommended_offload_policy(base_frac, Some(total_experts)),
             OffloadPolicy { frac_q16: (0.65 * 65_536.0) as u32, promote_min_k: 1 }
         );
         // Never drops below a higher calibrated base_frac_q16 in [0.55, 0.95).
         assert_eq!(
-            l_mid.recommended_offload_policy(55_000, total_experts),
+            l_mid.recommended_offload_policy(55_000, Some(total_experts)),
             OffloadPolicy { frac_q16: 55_000, promote_min_k: 1 }
         );
 
-        // 3. High residency (r = 0.80 in [0.75, 0.95)) -> raised frac_q16, promote_min_k = 2.
-        let l_high = make_ledger(80 * 64 * MIB);
+        // 3. High residency (r = 0.80 in [0.75, 0.95)) on PCIe-fast host -> raised frac_q16, promote_min_k = 2.
+        let l_high = make_ledger(80 * 64 * MIB, 45.0, 15.0);
         assert_eq!(
-            l_high.recommended_offload_policy(base_frac, total_experts),
+            l_high.recommended_offload_policy(base_frac, Some(total_experts)),
             OffloadPolicy { frac_q16: (0.80 * 65_536.0) as u32, promote_min_k: 2 }
         );
 
         // 4. Full residency (r = 0.98 >= 0.95) -> frac_q16 = 65536 (1.0 in Q0.16), promote_min_k = 2.
-        let mut l_full = make_ledger(98 * 64 * MIB);
+        let mut l_full = make_ledger(98 * 64 * MIB, 45.0, 15.0);
         assert_eq!(
-            l_full.recommended_offload_policy(base_frac, total_experts),
+            l_full.recommended_offload_policy(base_frac, Some(total_experts)),
             OffloadPolicy { frac_q16: 65_536, promote_min_k: 2 }
         );
 
         // 5. Dynamic slide: growing KV shrinks expert_cache from r=0.98 -> r=0.48 -> policy drops back!
         l_full.reconcile(50 * 64 * MIB, 0).unwrap();
         assert_eq!(
-            l_full.recommended_offload_policy(base_frac, total_experts),
+            l_full.recommended_offload_policy(base_frac, Some(total_experts)),
             OffloadPolicy { frac_q16: base_frac, promote_min_k: 0 }
         );
         // Clamping safety when base_frac_q16 > 65536.
         assert_eq!(
-            l_full.recommended_offload_policy(99_999, total_experts),
+            l_full.recommended_offload_policy(99_999, Some(total_experts)),
             OffloadPolicy { frac_q16: 65_536, promote_min_k: 0 }
         );
     }
@@ -1163,12 +1179,14 @@ mod tests {
             prefer_speculative_below_residency: 0.99, // even if high, >= 0.95 unlocks full capacity!
             ..test_moe_gate_cfg()
         });
-        assert!(!gate.is_full_residency_unlocked(0.94));
-        assert!(gate.is_full_residency_unlocked(0.95));
-        assert_eq!(gate.compute_b_max_offload(0.48, 0.0), 1);
-        assert_eq!(gate.compute_b_max_offload(0.94, 0.0), 2);
-        assert_eq!(gate.compute_b_max_offload(0.95, 0.0), 12);
-        assert_eq!(gate.compute_b_max_offload(0.99, 0.0), 12);
+        assert!(!gate.is_full_residency_unlocked(None));
+        assert!(!gate.is_full_residency_unlocked(Some(0.94)));
+        assert!(gate.is_full_residency_unlocked(Some(0.95)));
+        assert_eq!(gate.compute_b_max_offload(None, 0.0), 1);
+        assert_eq!(gate.compute_b_max_offload(Some(0.48), 0.0), 1);
+        assert_eq!(gate.compute_b_max_offload(Some(0.94), 0.0), 2);
+        assert_eq!(gate.compute_b_max_offload(Some(0.95), 0.0), 12);
+        assert_eq!(gate.compute_b_max_offload(Some(0.99), 0.0), 12);
 
         let unrelated: Vec<DecodeCandidate> = (0..14)
             .map(|i| DecodeCandidate {
@@ -1179,7 +1197,7 @@ mod tests {
                 token_count: 4096,
             })
             .collect();
-        let unlocked = gate.select_decode_batch(&unrelated, 0.95, |_, _| 0);
+        let unlocked = gate.select_decode_batch(&unrelated, Some(0.95), |_, _| 0);
         assert!(!unlocked.prefer_speculative_round);
         assert_eq!(unlocked.b_max_offload, 12);
         assert_eq!(unlocked.selected_sessions.len(), 12);
@@ -1250,26 +1268,27 @@ mod tests {
         // 2. SessionPoolManager::set_reserved_vram_bytes evicts/demotes idle sessions to make headroom,
         //    never oversubscribes, and rolls back atomically when active sessions cannot fit.
         let lc_cfg =
-            LifecycleConfig { tool_calls_ttl_ms: 20_000, gdn_bytes_per_seq: 512 * MIB, ..test_lifecycle_cfg() };
+            LifecycleConfig { tool_calls_ttl_ms: 20_000, gdn_bytes_per_seq: 256 * MIB, ..test_lifecycle_cfg() };
         // total = 6 GiB, expert_min = 4 GiB -> max KV+GDN = 2 GiB.
         let pool_vmm = VmmLedgerConfig { total_vmm_bytes: 6 * GIB, ..cfg };
         let mut pool = SessionPoolManager::new(pool_vmm, lc_cfg).unwrap();
 
-        // Session A: 512 MiB KV (131_072 toks) + 512 MiB GDN = 1 GiB -> ToolCallsPinned.
+        // Session A: 512 MiB KV (131_072 toks) + GDN -> ToolCallsPinned.
         let toks_a: Vec<u32> = (1..=131_072).collect();
         pool.activate_session("A", &toks_a, 100).unwrap();
         pool.on_finish("A", FinishReason::ToolCalls, 200).unwrap();
 
-        // Session B: 512 MiB KV + 512 MiB GDN = 1 GiB -> Active.
+        // Session B: 512 MiB KV + GDN -> Active.
+        // Together: KV = 1 GiB, GDN = (2 + 1) * 256 MiB = 768 MiB -> total state = 1792 MiB <= 2 GiB!
         let toks_b: Vec<u32> = (200_000..331_072).collect();
         pool.activate_session("B", &toks_b, 300).unwrap();
         assert_eq!(pool.vmm().kv_mapped_bytes(), GIB);
-        assert_eq!(pool.vmm().gdn_mapped_bytes(), GIB);
-        assert_eq!(pool.vmm().expert_mapped_bytes(), 4 * GIB);
+        assert_eq!(pool.vmm().gdn_mapped_bytes(), 768 * MIB);
+        assert_eq!(pool.vmm().expert_mapped_bytes(), 4 * GIB + 256 * MIB);
 
         // Reserve 1 GiB via pool -> effective_total = 5 GiB, max KV+GDN = 1 GiB.
         // MUST demote ToolCallsPinned session A to DramCold BEFORE shrinking KV+GDN in a single pass,
-        // keeping Active session B intact and never exceeding 6 GiB (nor 5 GiB after shrinks)!
+        // keeping Active session B (512 MiB KV + (1+1)*256 MiB GDN = 1 GiB) intact!
         let (pk0, pg0, pe0) =
             (pool.vmm().kv_mapped_bytes(), pool.vmm().gdn_mapped_bytes(), pool.vmm().expert_mapped_bytes());
         let acts = pool.set_reserved_vram_bytes(GIB, 400).unwrap();
@@ -1348,7 +1367,7 @@ mod tests {
         assert_eq!(cfg_moe.hard_max_batch, 8);
         let gate_moe = ConcurrencyGate::new(cfg_moe);
         assert!(!gate_moe.is_dense());
-        assert_eq!(gate_moe.compute_b_max_offload(0.48, 0.0), 1);
+        assert_eq!(gate_moe.compute_b_max_offload(Some(0.48), 0.0), 1);
 
         // Dense manifest (no `moe` block, no `byte_pool` state, no `per_seq` state).
         let dense_json = r#"{
@@ -1393,7 +1412,8 @@ mod tests {
         assert_eq!(cfg_dense.hard_max_batch, 8);
         let gate_dense = ConcurrencyGate::new(cfg_dense);
         assert!(gate_dense.is_dense());
-        assert_eq!(gate_dense.compute_b_max_offload(0.48, 0.0), 8);
+        assert_eq!(gate_dense.compute_b_max_offload(Some(0.48), 0.0), 8);
+        assert_eq!(gate_dense.compute_b_max_offload(None, 0.0), 8);
 
         let cands: Vec<DecodeCandidate> = (0..10)
             .map(|i| DecodeCandidate {
@@ -1404,21 +1424,21 @@ mod tests {
                 token_count: 1024,
             })
             .collect();
-        let dec = gate_dense.select_decode_batch(&cands, 0.48, |_, _| 0);
+        let dec = gate_dense.select_decode_batch(&cands, Some(0.48), |_, _| 0);
         assert!(!dec.prefer_speculative_round, "dense model must not clamp batch on MoE speculative heuristic");
         assert_eq!(dec.b_max_offload, 8);
         assert_eq!(dec.selected_sessions.len(), 8);
         assert_eq!(dec.deferred_sessions.len(), 2);
 
         // Dense VmmLedgerConfig & LifecycleConfig derive zero phantom expert_cache and zero phantom per_seq state!
-        let dense_vmm = VmmLedgerConfig::from_protocol(&v_dense, &p_dense, 4 * GIB, DEFAULT_VMM_GRANULARITY_BYTES);
+        let dense_vmm = VmmLedgerConfig::from_protocol(&p_dense, 4 * GIB, DEFAULT_VMM_GRANULARITY_BYTES);
         assert_eq!(dense_vmm.chunk_bytes, 16 * MIB);
         assert_eq!(dense_vmm.kv_state_name.as_deref(), Some("kv"));
         assert_eq!(dense_vmm.gdn_state_name, None);
         assert_eq!(dense_vmm.expert_cache_state_name, None);
         assert_eq!(dense_vmm.expert_cache_min_bytes, 0);
         assert_eq!(dense_vmm.expert_cache_max_bytes, Some(0));
-        let dense_lc = LifecycleConfig::from_protocol(&v_dense, &p_dense);
+        let dense_lc = LifecycleConfig::from_protocol(&p_dense);
         assert_eq!(dense_lc.gdn_bytes_per_seq, 0);
         assert_eq!(dense_lc.bytes_per_kv_token, 4096);
     }
@@ -1436,10 +1456,10 @@ mod tests {
         assert_eq!(act.pending_prefill_tokens, 16_384);
         assert_eq!(pool.radix().node_count(), 1, "uncomputed prompt MUST NOT be inserted into RadixPrefixTree");
         assert_eq!(pool.radix().longest_prefix(&prompt_16k).matched_tokens, 0);
-        // VRAM MUST still be reserved for pending_prefill + decode_headroom + GDN!
+        // VRAM MUST still be reserved for pending_prefill + decode_headroom + (1+1)*GDN!
         assert_eq!(pool.vmm().kv_mapped_bytes(), 128 * MIB); // 16_384 + 128 tokens = 64.5 MiB -> 128 MiB aligned
-        assert_eq!(pool.vmm().gdn_mapped_bytes(), 128 * MIB);
-        assert_eq!(pool.vmm().expert_mapped_bytes(), 16 * GIB - 256 * MIB);
+        assert_eq!(pool.vmm().gdn_mapped_bytes(), 256 * MIB);
+        assert_eq!(pool.vmm().expert_mapped_bytes(), 16 * GIB - 384 * MIB);
 
         let abort_acts = pool.abort_prefill_session("new_sess", 150).unwrap();
         assert!(!abort_acts.iter().any(|a| matches!(a, PoolAction::DemoteToDram { .. })));
@@ -1558,11 +1578,20 @@ mod tests {
         assert_eq!(ledger.kv_mapped_bytes(), 360 * MIB);
         assert_eq!(ledger.gdn_mapped_bytes(), 186 * MIB);
 
-        // Logical demand above fixed max (e.g. host-backed paged KV) clamps at max without shrinking experts.
-        assert!(ledger.reconcile(600 * MIB, 300 * MIB).unwrap().is_empty());
+        // VRAM-only fixed max fails closed with OutOfCapacity when demand exceeds max!
+        assert!(matches!(ledger.reconcile(600 * MIB, 100 * MIB), Err(PoolError::OutOfCapacity { .. })));
+        assert!(matches!(ledger.reconcile(100 * MIB, 300 * MIB), Err(PoolError::OutOfCapacity { .. })));
         assert_eq!(ledger.kv_mapped_bytes(), 360 * MIB);
         assert_eq!(ledger.gdn_mapped_bytes(), 186 * MIB);
         assert_eq!(ledger.expert_mapped_bytes(), 16_000 * MIB);
+
+        // Explicit hybrid DRAM-backed state (`*_has_dram_backing = true`) clamps VRAM window at max without shrinking experts.
+        let hybrid_cfg = VmmLedgerConfig { kv_has_dram_backing: true, gdn_has_dram_backing: true, ..fixed_cfg.clone() };
+        let mut hybrid_ledger = ElasticVmmLedger::new(hybrid_cfg).unwrap();
+        assert!(hybrid_ledger.reconcile(600 * MIB, 300 * MIB).unwrap().is_empty());
+        assert_eq!(hybrid_ledger.kv_mapped_bytes(), 360 * MIB);
+        assert_eq!(hybrid_ledger.gdn_mapped_bytes(), 186 * MIB);
+        assert_eq!(hybrid_ledger.expert_mapped_bytes(), 16_000 * MIB);
 
         // External /v1/vram reservation shrinks ONLY expert_cache in 64 MiB chunks; kv/gdn stay at floors!
         let (k0, g0, e0) = (ledger.kv_mapped_bytes(), ledger.gdn_mapped_bytes(), ledger.expert_mapped_bytes());
@@ -1621,7 +1650,7 @@ mod tests {
         let lc_cfg = LifecycleConfig {
             bytes_per_kv_token: 23_040,
             page_tokens: 4,
-            gdn_bytes_per_seq: 128 * MIB,
+            gdn_bytes_per_seq: 64 * MIB,
             ..LifecycleConfig::default()
         };
         let mut pool = SessionPoolManager::new(fixed_cfg, lc_cfg).unwrap();
@@ -1762,7 +1791,9 @@ mod tests {
             18 * GIB - 256 * MIB
         );
 
-        // (c) Non-chunk-aligned Pass A startup (kv_init = 360 MiB, gdn_init = 186 MiB, expert_init = 16_000 MiB):
+        // (c) Non-chunk-aligned Pass A startup (kv_init = 360 MiB, gdn_init = 186 MiB, total = 16_546 MiB):
+        //     total_aligned = align_down(16_546 MiB, 64 MiB) = 16_512 MiB;
+        //     initial_expert derived strictly from `total_aligned - 546 MiB = 15_966 MiB` -> 15_936 MiB!
         let unaligned_cfg = VmmLedgerConfig {
             kv_min_bytes: 0,
             kv_initial_bytes: Some(360 * MIB),
@@ -1775,12 +1806,17 @@ mod tests {
         let mut u_ledger = ElasticVmmLedger::new(unaligned_cfg).unwrap();
         assert_eq!(u_ledger.kv_mapped_bytes(), 360 * MIB);
         assert_eq!(u_ledger.gdn_mapped_bytes(), 186 * MIB);
-        assert_eq!(u_ledger.expert_mapped_bytes(), 16_000 * MIB);
-        let u_total = (360 + 186 + 16_000) * MIB;
+        assert_eq!(u_ledger.expert_mapped_bytes(), 15_936 * MIB);
+        assert!(
+            u_ledger.kv_mapped_bytes() + u_ledger.gdn_mapped_bytes() + u_ledger.expert_mapped_bytes()
+                <= u_ledger.total_aligned_bytes(),
+            "startup invariant kv + gdn + expert <= total_aligned must always hold"
+        );
+        let u_total = u_ledger.total_aligned_bytes();
         let (uk0, ug0, ue0) = (u_ledger.kv_mapped_bytes(), u_ledger.gdn_mapped_bytes(), u_ledger.expert_mapped_bytes());
-        let u_acts = u_ledger.reconcile(360 * MIB, 186 * MIB).unwrap();
+        let u_acts = u_ledger.reconcile(400 * MIB, 186 * MIB).unwrap();
         verify_vmm_actions_never_oversubscribe(uk0, ug0, ue0, u_total, &u_acts);
-        // Must shrink expert_cache BEFORE growing kv (360 -> 384) and gdn (186 -> 192).
+        // Must shrink expert_cache BEFORE growing kv (360 -> 448) and gdn (186 -> 192).
         let exp_shrink = u_acts
             .iter()
             .position(|a| matches!(a, VmmResizeAction::ShrinkState { state_name, .. } if state_name == "expert_cache"))
@@ -1954,25 +1990,24 @@ nvme_odirect_write_gbps = 6.1
 EXPERT_SLOTS = 512
 "#;
         let machine = kern_edge_manifest::MachineConfig::from_toml_str(machine_toml).unwrap();
+        let verified_default = Verified::from_json_str(json, None).unwrap();
+        let proto_default = Protocol::check(&verified_default).unwrap();
         let verified = Verified::from_json_str(json, Some(&machine)).unwrap();
         let proto = Protocol::check_with_machine(&verified, Some(&machine)).unwrap();
 
-        let default_vmm = VmmLedgerConfig::from_protocol(&verified, &proto, 4 * GIB, DEFAULT_VMM_GRANULARITY_BYTES);
+        let default_vmm = VmmLedgerConfig::from_protocol(&proto_default, 4 * GIB, DEFAULT_VMM_GRANULARITY_BYTES);
         assert_eq!(default_vmm.expert_cache_max_bytes, Some(128 * MIB));
 
-        let machine_vmm = VmmLedgerConfig::from_protocol_with_machine(
-            &verified,
-            &proto,
-            Some(&machine),
-            4 * GIB,
-            DEFAULT_VMM_GRANULARITY_BYTES,
-        );
+        let machine_vmm =
+            VmmLedgerConfig::from_protocol_with_machine(&proto, Some(&machine), 4 * GIB, DEFAULT_VMM_GRANULARITY_BYTES);
         assert_eq!(machine_vmm.expert_cache_max_bytes, Some(512 * MIB));
         assert_eq!(machine_vmm.kv_state_name.as_deref(), Some("kv_cache"));
         assert_eq!(machine_vmm.gdn_state_name, None);
         assert_eq!(machine_vmm.expert_cache_state_name.as_deref(), Some("expert_cache"));
+        // 20 / (20 + 40) = 1/3 -> calibrated_overlap_frac_q16 = round(65536 / 3) = 21845.
+        assert_eq!(machine_vmm.calibrated_overlap_frac_q16, Some(21_845));
 
-        let machine_lc = LifecycleConfig::from_protocol_with_machine(&verified, &proto, Some(&machine));
+        let machine_lc = LifecycleConfig::from_protocol_with_machine(&proto, Some(&machine));
         assert!((machine_lc.spill_cost.nvme_read_gbps - 7.4).abs() < 1e-9);
         assert!((machine_lc.spill_cost.nvme_write_gbps - 6.1).abs() < 1e-9);
     }
@@ -1981,18 +2016,17 @@ EXPERT_SLOTS = 512
     fn lifecycle_non_vram_anchor_gdn_promotion_rolls_back_atomically_on_oom() {
         // Total = 1024 MiB, expert_min = 512 MiB -> max KV+GDN = 512 MiB.
         // Without counting non-VRAM anchor GDN bytes in `worst_gdn`:
-        // - Active session `active_s` uses 64 MiB KV + 128 MiB GDN = 192 MiB.
+        // - Active session `active_s` uses 64 MiB KV + (1+1)*64 MiB = 128 MiB GDN = 192 MiB.
         // - Cold DRAM session `cold_s` has 64 MiB KV + a 256 MiB DRAM AnchorCheckpoint.
         // - Activating `new_s` matching `cold_s`'s prefix needs:
-        //   - naive worst_kv = 128 MiB, naive worst_gdn = 128 + 128 = 256 MiB -> 384 MiB <= 512 MiB (no rollback!)
         //   - ACTUAL VRAM after promoting `cold_s`'s 256 MiB DRAM anchor:
-        //     KV = 128 MiB, GDN = 128 + 128 + 256 = 512 MiB -> total = 640 MiB > 512 MiB -> OutOfCapacity!
+        //     KV = 128 MiB, GDN = (2+1)*64 + 256 = 448 MiB -> total = 576 MiB > 512 MiB -> OutOfCapacity!
         let setup_pool = || -> (SessionPoolManager, Vec<u32>) {
             let vmm_cfg = test_vmm_cfg(1024 * MIB, 64 * MIB, 512 * MIB);
             let lc_cfg = LifecycleConfig {
                 bytes_per_kv_token: 4096,
                 page_tokens: 16,
-                gdn_bytes_per_seq: 128 * MIB,
+                gdn_bytes_per_seq: 64 * MIB,
                 anchor_token_ids: default_anchor_map(),
                 ..LifecycleConfig::default()
             };
@@ -2018,7 +2052,7 @@ EXPERT_SLOTS = 512
             pool.on_finish("cold_s", FinishReason::Stop, 200).unwrap();
             assert_eq!(pool.radix().total_bytes_in_tier(StorageTier::Dram), (64 * MIB, 256 * MIB));
 
-            // Activate unrelated active session `active_s` (64 MiB KV + 128 MiB GDN = 192 MiB).
+            // Activate unrelated active session `active_s` (64 MiB KV + (1+1)*64 MiB = 128 MiB GDN = 192 MiB).
             let active_toks: Vec<u32> = (100_000..116_384).collect();
             pool.activate_session("active_s", &active_toks, 300).unwrap();
             assert_eq!(pool.live_vram_usage(), (64 * MIB, 128 * MIB));
@@ -2071,5 +2105,956 @@ EXPERT_SLOTS = 512
             assert!(matches!(pool.session("cold_s").unwrap().state, SessionState::DramCold { .. }));
             assert_eq!(pool.session("active_s").unwrap().state, SessionState::Active);
         }
+    }
+
+    #[test]
+    fn lazy_warm_backend_preserves_turn2_kv_and_rejects_kv_warm() {
+        // Elastic-KV model (`kv_min = 0, gdn_min = 0`) on a single-slot lazy-warm backend
+        // (`supports_device_state_demote = false`): Turn-1 Stop/Length/Blur MUST NOT wipe KV/GDN
+        // to 0 or bill phantom DRAM, Turn-2 reuses 100% of Turn-1 prefix, /v1/kv/warm fails cleanly,
+        // and new sessions or /v1/vram evict VramIdle cleanly!
+        let vmm_cfg = test_vmm_cfg(4 * GIB + 512 * MIB, 64 * MIB, 4 * GIB); // max KV+GDN = 512 MiB
+        let lc_cfg = LifecycleConfig {
+            supports_device_state_demote: false,
+            tool_calls_ttl_ms: 20_000,
+            bytes_per_kv_token: 4096,
+            page_tokens: 16,
+            gdn_bytes_per_seq: 64 * MIB,
+            ..LifecycleConfig::default()
+        };
+        let mut pool = SessionPoolManager::new(vmm_cfg, lc_cfg).unwrap();
+        assert!(!pool.supports_device_state_demote());
+
+        // Turn 1: 16K prompt (64 MiB KV) + 128 MiB GDN ((1+1)*64 MiB) = 192 MiB mapped.
+        let turn1: Vec<u32> = (1..=16_384).collect();
+        pool.activate_session_for_prefill("chat", &turn1, 0, 100).unwrap();
+        pool.commit_session_tokens("chat", &turn1, 200).unwrap();
+        assert_eq!(pool.vmm().kv_mapped_bytes(), 64 * MIB);
+        assert_eq!(pool.vmm().gdn_mapped_bytes(), 128 * MIB);
+
+        // Finish with Stop -> stays lazily warm in VramIdle (NO DemoteToDram, NO ShrinkState -> 0, 0 DRAM!).
+        let stop_acts = pool.on_finish("chat", FinishReason::Stop, 300).unwrap();
+        assert!(!stop_acts.iter().any(|a| matches!(a, PoolAction::DemoteToDram { .. })));
+        assert!(
+            !stop_acts
+                .iter()
+                .any(|a| matches!(a, PoolAction::VmmResize(VmmResizeAction::ShrinkState { target_bytes: 0, .. }))),
+            "lazy-warm backend must never emit destructive ShrinkState -> 0 on Stop: {stop_acts:?}"
+        );
+        assert_eq!(pool.session("chat").unwrap().state, SessionState::VramIdle { idle_since_ms: 300 });
+        assert!(!pool.session("chat").unwrap().vram_pinned);
+        assert_eq!(pool.live_dram_usage(), 0);
+        assert_eq!(pool.vmm().kv_mapped_bytes(), 64 * MIB);
+        assert_eq!(pool.vmm().gdn_mapped_bytes(), 128 * MIB);
+
+        // /v1/kv/warm fails cleanly with UnsupportedOperation without shrinking expert_cache or pinning Warming!
+        let exp_before_warm = pool.vmm().expert_mapped_bytes();
+        let warm_err = pool.on_kv_warm("chat", 350).unwrap_err();
+        assert!(matches!(warm_err, PoolError::UnsupportedOperation(_)));
+        assert_eq!(pool.vmm().expert_mapped_bytes(), exp_before_warm);
+        assert_eq!(pool.session("chat").unwrap().state, SessionState::VramIdle { idle_since_ms: 300 });
+
+        // Turn 2 on SAME session -> 100% prefix reuse in VRAM with zero PromoteFromDram!
+        let mut turn2 = turn1.clone();
+        turn2.extend(20_000..21_000);
+        let t2 = pool.activate_session_for_prefill("chat", &turn2, 0, 400).unwrap();
+        assert_eq!(t2.prefix_match.matched_tokens, 16_384);
+        assert!(!t2.actions.iter().any(|a| matches!(a, PoolAction::PromoteFromDram { .. })));
+        pool.commit_session_tokens("chat", &turn2, 450).unwrap();
+
+        // ToolCalls on lazy-warm backend: pins without ScheduleDramWriteThrough or phantom DRAM;
+        // expiring TTL transitions to VramIdle (still warm, no ShrinkState -> 0!).
+        let tc = pool.on_finish("chat", FinishReason::ToolCalls, 500).unwrap();
+        assert!(!tc.iter().any(|a| matches!(a, PoolAction::ScheduleDramWriteThrough { .. })));
+        assert_eq!(pool.live_dram_usage(), 0);
+        let tick = pool.on_tick(25_000).unwrap();
+        assert!(!tick.iter().any(|a| matches!(a, PoolAction::DemoteToDram { .. })));
+        assert_eq!(pool.session("chat").unwrap().state, SessionState::VramIdle { idle_since_ms: 25_000 });
+        assert_eq!(pool.vmm().kv_mapped_bytes(), 128 * MIB); // 17_384 toks -> 68 MiB -> 128 MiB aligned
+
+        // Tab blur on Active session -> parks in VramIdle without DemoteToDram or ShrinkState -> 0!
+        pool.activate_session_for_prefill("chat", &turn2, 0, 26_000).unwrap();
+        let blur = pool.on_tab_blur("chat", 26_100).unwrap();
+        assert!(!blur.iter().any(|a| matches!(a, PoolAction::DemoteToDram { .. })));
+        assert_eq!(pool.session("chat").unwrap().state, SessionState::VramIdle { idle_since_ms: 26_100 });
+        assert_eq!(pool.live_dram_usage(), 0);
+
+        // New unrelated Session B needing 320 MiB KV + 128 MiB GDN = 448 MiB (<= 512 MiB max_state,
+        // but A+B would exceed 512 MiB): cleanly evicts VramIdle `"chat"` (NO DemoteToDram)!
+        let sess_b: Vec<u32> = (100_000..181_920).collect(); // 81_920 toks = 320 MiB KV
+        let act_b = pool.activate_session("sess_b", &sess_b, 27_000).unwrap();
+        assert!(act_b.actions.iter().any(|a| matches!(
+            a,
+            PoolAction::DropColdSession { session_id, reason: DropReason::VramEvicted, .. }
+                if session_id == "chat"
+        )));
+        assert!(!act_b.actions.iter().any(|a| matches!(a, PoolAction::DemoteToDram { .. })));
+        assert!(pool.session("chat").is_none());
+        assert_eq!(pool.session("sess_b").unwrap().state, SessionState::Active);
+
+        // Finish sess_b -> VramIdle, then /v1/vram reserves 512 MiB -> evicts VramIdle sess_b & shrinks VRAM cleanly!
+        pool.on_finish("sess_b", FinishReason::Stop, 28_000).unwrap();
+        let res = pool.set_reserved_vram_bytes(512 * MIB, 28_500).unwrap();
+        assert!(res.iter().any(|a| matches!(
+            a,
+            PoolAction::DropColdSession { session_id, reason: DropReason::VramEvicted, .. }
+                if session_id == "sess_b"
+        )));
+        assert_eq!(pool.vmm().kv_mapped_bytes(), 0);
+        assert_eq!(pool.vmm().gdn_mapped_bytes(), 0);
+        assert_eq!(pool.vmm().reserved_vram_bytes(), 512 * MIB);
+    }
+
+    #[test]
+    fn spill_policy_and_spill_arena_enforcement() {
+        let build_proto = |with_spill_arena: bool, spill_policy_json: &str| -> Protocol {
+            let ssd_arena_json = if with_spill_arena {
+                r#", "ssd_ro":   { "tier": "nvme_direct", "io_engine": "auto", "align_bytes": 4096 }"#
+            } else {
+                ""
+            };
+            let spill_arena_json = if with_spill_arena { r#", "spill_arena": "ssd_ro""# } else { "" };
+            let json = format!(
+                r#"{{
+                  "schema_version": "edge-1",
+                  "model": "synthetic-spill-policy",
+                  "arenas": {{
+                    "elastic":  {{ "tier": "vram_vmm", "chunk_mib": 64, "min_mib": 64 }},
+                    "ram_pool": {{ "tier": "host_pinned", "numa": "gpu_local", "pin_strategy": "pin_after_fill" }}{ssd_arena_json}
+                  }},
+                  "states": {{
+                    "kv_cache": {{
+                      "arena": "elastic",
+                      "kind": "paged_tokens",
+                      "bytes_per_token": 4096,
+                      "page_tokens": 16,
+                      "backing_arena": "ram_pool"{spill_arena_json}{spill_policy_json}
+                    }},
+                    "gdn_rec": {{ "arena": "elastic", "kind": "per_seq", "bytes_per_seq": 134217728 }},
+                    "expert_cache": {{ "arena": "elastic", "kind": "byte_pool", "min_bytes": 1073741824, "shrink_tail_first": true }}
+                  }},
+                  "buffers": {{}},
+                  "modules": {{
+                    "m": {{ "target": "cubin", "source": "m.cubin", "sha256": "1111111111111111111111111111111111111111111111111111111111111111" }}
+                  }},
+                  "ops": {{
+                    "op0": {{
+                      "params": ["inout state@elastic", "inout state@elastic", "inout state@elastic"],
+                      "impl": {{ "launches": [{{ "module": "m", "entry": "k", "grid": [1,1,1], "block": [32,1,1] }}] }}
+                    }}
+                  }},
+                  "programs": {{
+                    "p": {{ "init": true, "calls": [{{ "op": "op0", "args": [{{ "state": "kv_cache" }}, {{ "state": "gdn_rec" }}, {{ "state": "expert_cache" }}] }}] }}
+                  }}
+                }}"#
+            );
+            let verified = Verified::from_json_str(&json, None).unwrap();
+            Protocol::check(&verified).unwrap()
+        };
+
+        // 1. SpillPolicy::Never WITH spill_arena -> NEVER emits SpillToNvme even for a huge 32K session!
+        let proto_never = build_proto(true, r#", "spill_policy": "never""#);
+        let mut lc_never = LifecycleConfig::from_protocol(&proto_never);
+        assert_eq!(lc_never.spill_policy, SpillPolicy::Never);
+        assert!(lc_never.has_spill_arena);
+        lc_never.dram_budget_bytes = 64 * MIB;
+        let vmm_never = VmmLedgerConfig::from_protocol(&proto_never, 16 * GIB, DEFAULT_VMM_GRANULARITY_BYTES);
+        let mut pool_never = SessionPoolManager::new(vmm_never, lc_never).unwrap();
+        let long_toks: Vec<u32> = (1..=32_768).collect(); // 128 MiB KV + 128 MiB GDN = 256 MiB > 64 MiB DRAM
+        pool_never.activate_session("long", &long_toks, 100).unwrap();
+        let acts_never = pool_never.on_finish("long", FinishReason::Stop, 200).unwrap();
+        assert!(!acts_never.iter().any(|a| matches!(a, PoolAction::SpillToNvme { .. })));
+        assert!(acts_never.iter().any(|a| matches!(
+            a,
+            PoolAction::DropColdSession { session_id, reason: DropReason::SpillPolicyDisabled, .. }
+                if session_id == "long"
+        )));
+        assert!(pool_never.session("long").is_none());
+
+        // 2. Omitted spill_arena (`has_spill_arena == false`) even with SpillPolicy::Always -> NEVER spills!
+        let proto_no_arena = build_proto(false, r#", "spill_policy": "always""#);
+        let mut lc_no_arena = LifecycleConfig::from_protocol(&proto_no_arena);
+        assert_eq!(lc_no_arena.spill_policy, SpillPolicy::Always);
+        assert!(!lc_no_arena.has_spill_arena);
+        lc_no_arena.dram_budget_bytes = 64 * MIB;
+        let vmm_no_arena = VmmLedgerConfig::from_protocol(&proto_no_arena, 16 * GIB, DEFAULT_VMM_GRANULARITY_BYTES);
+        let mut pool_no_arena = SessionPoolManager::new(vmm_no_arena, lc_no_arena).unwrap();
+        pool_no_arena.activate_session("long", &long_toks, 100).unwrap();
+        let acts_no_arena = pool_no_arena.on_finish("long", FinishReason::Stop, 200).unwrap();
+        assert!(!acts_no_arena.iter().any(|a| matches!(a, PoolAction::SpillToNvme { .. })));
+        assert!(acts_no_arena.iter().any(|a| matches!(
+            a,
+            PoolAction::DropColdSession { session_id, reason: DropReason::SpillPolicyDisabled, .. }
+                if session_id == "long"
+        )));
+
+        // 3. SpillPolicy::Always WITH spill_arena -> spills even a tiny 32-token session (skipping SpillCost rejection)!
+        let proto_always = build_proto(true, r#", "spill_policy": "always""#);
+        let mut lc_always = LifecycleConfig::from_protocol(&proto_always);
+        assert_eq!(lc_always.spill_policy, SpillPolicy::Always);
+        assert!(lc_always.has_spill_arena);
+        lc_always.dram_budget_bytes = 64 * MIB;
+        let vmm_always = VmmLedgerConfig::from_protocol(&proto_always, 16 * GIB, DEFAULT_VMM_GRANULARITY_BYTES);
+        let mut pool_always = SessionPoolManager::new(vmm_always, lc_always).unwrap();
+        let tiny_toks: Vec<u32> = (1..=32).collect(); // 128 MiB GDN > 64 MiB DRAM; SpillCost would reject!
+        pool_always.activate_session("tiny", &tiny_toks, 100).unwrap();
+        let acts_always = pool_always.on_finish("tiny", FinishReason::Stop, 200).unwrap();
+        assert!(acts_always.iter().any(|a| matches!(
+            a,
+            PoolAction::SpillToNvme { session_id, .. } if session_id == "tiny"
+        )));
+        assert!(matches!(pool_always.session("tiny").unwrap().state, SessionState::NvmeSpilled { .. }));
+    }
+
+    #[test]
+    fn vmm_startup_invariant_counterexample_vram_static_filter_fail_closed_and_resync() {
+        // 1. Exact startup counterexample: chunk = 64M, kv_min = 0, kv_init = 10M, gdn_min = 18M,
+        //    total_vmm = 1082M -> floor = 18M, total_aligned = 18M + 1024M = 1042M.
+        //    Old code computed remaining from total_vmm (1054M -> 1024M) causing 10 + 18 + 1024 = 1052M > 1042M!
+        let ce_cfg = VmmLedgerConfig {
+            total_vmm_bytes: (10 + 18 + 1054) * MIB,
+            chunk_bytes: 64 * MIB,
+            kv_min_bytes: 0,
+            kv_initial_bytes: Some(10 * MIB),
+            gdn_min_bytes: 18 * MIB,
+            gdn_initial_bytes: None,
+            expert_cache_min_bytes: 64 * MIB,
+            kv_state_name: Some("kv_cache".into()),
+            gdn_state_name: Some("gdn_rec".into()),
+            expert_cache_state_name: Some("expert_cache".into()),
+            ..VmmLedgerConfig::default()
+        };
+        let ce = ElasticVmmLedger::new(ce_cfg).unwrap();
+        assert_eq!(ce.total_aligned_bytes(), 1042 * MIB);
+        assert_eq!(ce.kv_mapped_bytes(), 10 * MIB);
+        assert_eq!(ce.gdn_mapped_bytes(), 18 * MIB);
+        assert_eq!(ce.expert_mapped_bytes(), 960 * MIB);
+        assert!(
+            ce.kv_mapped_bytes() + ce.gdn_mapped_bytes() + ce.expert_mapped_bytes() <= ce.total_aligned_bytes(),
+            "startup invariant kv + gdn + expert <= total_aligned violated!"
+        );
+
+        // init_state_bytes > total_aligned fails closed with OutOfCapacity.
+        let bad_init = VmmLedgerConfig {
+            total_vmm_bytes: 70 * MIB,
+            chunk_bytes: 64 * MIB,
+            kv_min_bytes: 0,
+            kv_initial_bytes: Some(70 * MIB),
+            kv_state_name: Some("kv_cache".into()),
+            ..VmmLedgerConfig::default()
+        };
+        assert!(matches!(ElasticVmmLedger::new(bad_init), Err(PoolError::OutOfCapacity { .. })));
+
+        // 2. VRAM-only `kv_max_bytes` fails closed with OutOfCapacity (and triggers idle reclamation in SessionPoolManager).
+        let cap_vmm = VmmLedgerConfig {
+            kv_max_bytes: Some(128 * MIB),
+            kv_has_dram_backing: false,
+            gdn_max_bytes: Some(256 * MIB),
+            gdn_has_dram_backing: false,
+            ..test_vmm_cfg(8 * GIB, 64 * MIB, GIB)
+        };
+        let mut cap_pool = SessionPoolManager::new(
+            cap_vmm,
+            LifecycleConfig { bytes_per_kv_token: 4096, page_tokens: 16, gdn_bytes_per_seq: 0, ..Default::default() },
+        )
+        .unwrap();
+        let s1_toks: Vec<u32> = (1..=24_576).collect(); // 96 MiB <= 128 MiB
+        cap_pool.activate_session("s1", &s1_toks, 100).unwrap();
+        cap_pool.on_finish("s1", FinishReason::ToolCalls, 150).unwrap();
+        // s2 (96 MiB): combined 192 MiB > kv_max (128 MiB) -> MUST preempt ToolCallsPinned s1 and succeed!
+        let s2_toks: Vec<u32> = (50_000..74_576).collect();
+        let act_s2 = cap_pool.activate_session("s2", &s2_toks, 200).unwrap();
+        assert!(act_s2
+            .actions
+            .iter()
+            .any(|a| matches!(a, PoolAction::DemoteToDram { session_id, .. } if session_id == "s1")));
+        // s3 alone needs 160 MiB > kv_max (128 MiB) -> MUST fail closed with OutOfCapacity!
+        let s3_toks: Vec<u32> = (100_000..140_960).collect(); // 160 MiB
+        assert!(matches!(cap_pool.activate_session("s3", &s3_toks, 300), Err(PoolError::OutOfCapacity { .. })));
+        assert!(cap_pool.session("s3").is_none());
+
+        // 3. Strictly filter `VmmLedgerConfig::from_protocol` to `ArenaTier::VramVmm` states & account secondary VMM states.
+        let static_and_secondary_json = r#"{
+          "schema_version": "edge-1",
+          "model": "synthetic-static-and-secondary",
+          "arenas": {
+            "vram":    { "tier": "vram_static" },
+            "elastic": { "tier": "vram_vmm", "chunk_mib": 64, "min_mib": 64 }
+          },
+          "states": {
+            "static_gdn":   { "arena": "vram",    "kind": "per_seq",      "bytes_per_seq": 33554432 },
+            "kv_main":      { "arena": "elastic", "kind": "paged_tokens", "bytes_per_token": 4096, "page_tokens": 16, "initial_pages": 1024 },
+            "kv_aux":       { "arena": "elastic", "kind": "paged_tokens", "bytes_per_token": 2048, "page_tokens": 16, "initial_pages": 1024 },
+            "expert_cache": { "arena": "elastic", "kind": "byte_pool",    "min_bytes": 67108864, "shrink_tail_first": true }
+          },
+          "buffers": {},
+          "modules": {
+            "m": { "target": "cubin", "source": "m.cubin", "sha256": "1111111111111111111111111111111111111111111111111111111111111111" }
+          },
+          "ops": {
+            "op0": {
+              "params": ["inout state@vram", "inout state@elastic", "inout state@elastic", "inout state@elastic"],
+              "impl": { "launches": [{ "module": "m", "entry": "k", "grid": [1,1,1], "block": [32,1,1] }] }
+            }
+          },
+          "programs": {
+            "p": { "init": true, "calls": [{ "op": "op0", "args": [{ "state": "static_gdn" }, { "state": "kv_main" }, { "state": "kv_aux" }, { "state": "expert_cache" }] }] }
+          }
+        }"#;
+        let v_mix = Verified::from_json_str(static_and_secondary_json, None).unwrap();
+        let p_mix = Protocol::check(&v_mix).unwrap();
+        let mix_vmm_cfg = VmmLedgerConfig::from_protocol(&p_mix, 1024 * MIB, DEFAULT_VMM_GRANULARITY_BYTES);
+        assert_eq!(mix_vmm_cfg.kv_state_name.as_deref(), Some("kv_main"));
+        assert_eq!(mix_vmm_cfg.gdn_state_name, None, "vram_static state must NEVER be tracked as elastic VMM");
+        assert_eq!(mix_vmm_cfg.expert_cache_state_name.as_deref(), Some("expert_cache"));
+        assert_eq!(mix_vmm_cfg.secondary_vmm_state_names, vec!["kv_aux".to_string()]);
+        assert_eq!(mix_vmm_cfg.secondary_vmm_fixed_bytes, 32 * MIB);
+        let mut mix_ledger = ElasticVmmLedger::new(mix_vmm_cfg).unwrap();
+        assert_eq!(mix_ledger.total_aligned_bytes(), 992 * MIB);
+        assert_eq!(mix_ledger.expert_mapped_bytes(), 960 * MIB);
+        let mix_acts = mix_ledger.reconcile(128 * MIB, 64 * MIB).unwrap();
+        assert!(
+            !mix_acts.iter().any(|a| match a {
+                VmmResizeAction::ShrinkState { state_name, .. }
+                | VmmResizeAction::GrowState { state_name, .. }
+                | VmmResizeAction::UpdateStateCapacityScalar { state_name, .. } => state_name == "static_gdn",
+            }),
+            "must never emit resize actions for vram_static states"
+        );
+        assert!(
+            mix_ledger.kv_mapped_bytes()
+                + mix_ledger.gdn_mapped_bytes()
+                + mix_ledger.secondary_vmm_fixed_bytes()
+                + mix_ledger.expert_mapped_bytes()
+                <= mix_ledger.effective_total_bytes()
+        );
+
+        // 4. Simulated mid-plan `GrowState` failure + `resync_vmm_active_bytes` parity.
+        let mut rpool = SessionPoolManager::new(
+            test_vmm_cfg(10 * GIB, 64 * MIB, 4 * GIB),
+            LifecycleConfig { bytes_per_kv_token: 4096, page_tokens: 16, gdn_bytes_per_seq: 0, ..Default::default() },
+        )
+        .unwrap();
+        let rollback = rpool.clone();
+        let big_toks: Vec<u32> = (1..=524_288).collect(); // 2 GiB KV
+        let plan = rpool.activate_session("s_big", &big_toks, 100).unwrap();
+        assert!(plan.actions.iter().any(|a| matches!(
+            a,
+            PoolAction::VmmResize(VmmResizeAction::ShrinkState { state_name, target_bytes, .. })
+                if state_name == "expert_cache" && *target_bytes == 8 * GIB
+        )));
+        // Simulate GPU ShrinkState(expert 10G -> 8G) succeeded, then GrowState(kv 0 -> 2G) failed!
+        rpool = rollback;
+        rpool.resync_vmm_active_bytes(0, 0, 8 * GIB);
+        assert_eq!(rpool.vmm().kv_mapped_bytes(), 0);
+        assert_eq!(rpool.vmm().expert_mapped_bytes(), 8 * GIB);
+        let cap_sync = rpool.vmm().state_capacity_actions();
+        assert!(cap_sync.iter().any(|a| matches!(
+            a,
+            VmmResizeAction::UpdateStateCapacityScalar { state_name, active_bytes }
+                if state_name == "expert_cache" && *active_bytes == 8 * GIB
+        )));
+        // Next reconcile knows expert_cache is at 8 GiB and grows it back cleanly to 10 GiB!
+        let mut recover_ledger = rpool.vmm().clone();
+        let regrow = recover_ledger.reconcile(0, 0).unwrap();
+        assert!(regrow.iter().any(|a| matches!(
+            a,
+            VmmResizeAction::GrowState { state_name, from_bytes, target_bytes }
+                if state_name == "expert_cache" && *from_bytes == 8 * GIB && *target_bytes == 10 * GIB
+        )));
+    }
+
+    #[test]
+    fn warming_ttl_expiration_target_ready_by_and_active_preemption() {
+        // Max KV+GDN = 512 MiB (total = 4.5 GiB, expert_min = 4 GiB).
+        let vmm_cfg = test_vmm_cfg(4 * GIB + 512 * MIB, 64 * MIB, 4 * GIB);
+        let lc_cfg = LifecycleConfig {
+            warming_ttl_ms: 15_000,
+            bytes_per_kv_token: 4096,
+            page_tokens: 16,
+            gdn_bytes_per_seq: 64 * MIB,
+            ..LifecycleConfig::default()
+        };
+        let mut pool = SessionPoolManager::new(vmm_cfg, lc_cfg).unwrap();
+
+        // 1. Abandoned /v1/kv/warm expires cleanly in on_tick after warming_ttl_ms (15s).
+        let toks_a: Vec<u32> = (1..=32_768).collect(); // 128 MiB KV + 128 MiB GDN = 256 MiB
+        pool.activate_session("tab_a", &toks_a, 1_000).unwrap();
+        pool.on_finish("tab_a", FinishReason::Stop, 2_000).unwrap();
+        pool.on_kv_warm("tab_a", 5_000).unwrap();
+        assert!(matches!(pool.session("tab_a").unwrap().state, SessionState::Warming { .. }));
+        assert_eq!(pool.vmm().expert_mapped_bytes(), 4 * GIB + 256 * MIB);
+
+        // Before TTL (t = 19_999): still Warming!
+        assert!(pool.on_tick(19_999).unwrap().is_empty());
+        assert!(matches!(pool.session("tab_a").unwrap().state, SessionState::Warming { .. }));
+
+        // At TTL (t = 20_000 = 5_000 + 15_000): demotes to DramCold and returns VRAM to expert_cache!
+        let exp = pool.on_tick(20_000).unwrap();
+        assert!(exp.iter().any(|a| matches!(a, PoolAction::DemoteToDram { session_id, .. } if session_id == "tab_a")));
+        assert!(matches!(pool.session("tab_a").unwrap().state, SessionState::DramCold { demoted_at_ms: 20_000 }));
+        assert_eq!(pool.vmm().expert_mapped_bytes(), 4 * GIB + 512 * MIB);
+
+        // 2. Honors explicit target_ready_by_ms > last_active_ms + warming_ttl_ms.
+        pool.on_kv_warm_with_deadline("tab_a", 21_000, Some(50_000)).unwrap();
+        assert!(pool.on_tick(40_000).unwrap().is_empty(), "must honor target_ready_by_ms = 50_000");
+        assert!(matches!(pool.session("tab_a").unwrap().state, SessionState::Warming { .. }));
+        let exp2 = pool.on_tick(50_000).unwrap();
+        assert!(exp2.iter().any(|a| matches!(a, PoolAction::DemoteToDram { session_id, .. } if session_id == "tab_a")));
+
+        // 3. Active generation request under tight VRAM immediately preempts idle `Warming` pin (NO 409!).
+        pool.on_kv_warm("tab_a", 60_000).unwrap();
+        assert!(matches!(pool.session("tab_a").unwrap().state, SessionState::Warming { .. }));
+        let toks_active: Vec<u32> = (100_000..165_536).collect(); // 256 MiB KV + 128 MiB GDN = 384 MiB (256+384 > 512!)
+        let act = pool.activate_session("active_req", &toks_active, 60_100).unwrap();
+        assert!(act.actions.iter().any(|a| matches!(
+            a,
+            PoolAction::DemoteToDram { session_id, .. } if session_id == "tab_a"
+        )));
+        assert!(matches!(pool.session("tab_a").unwrap().state, SessionState::DramCold { .. }));
+        assert_eq!(pool.session("active_req").unwrap().state, SessionState::Active);
+
+        // 4. on_kv_warm while Active holds 384 MiB (leaving 128 MiB < 256 MiB) MUST NOT preempt itself
+        //    and MUST roll back cleanly with OutOfCapacity!
+        let err = pool.on_kv_warm("tab_a", 60_200).unwrap_err();
+        assert!(matches!(err, PoolError::OutOfCapacity { .. }));
+        assert!(matches!(pool.session("tab_a").unwrap().state, SessionState::DramCold { .. }));
+        assert_eq!(pool.session("active_req").unwrap().state, SessionState::Active);
+    }
+
+    #[test]
+    fn per_seq_null_slot0_billed_once_in_vram_and_not_in_dram() {
+        let json = r#"{
+          "schema_version": "edge-1",
+          "model": "synthetic-gdn-null-slot",
+          "arenas": {
+            "elastic": { "tier": "vram_vmm", "chunk_mib": 16, "min_mib": 16 }
+          },
+          "states": {
+            "kv_cache": { "arena": "elastic", "kind": "paged_tokens", "bytes_per_token": 4096, "page_tokens": 16 },
+            "gdn_rec":  { "arena": "elastic", "kind": "per_seq",      "bytes_per_seq": 16777216 }
+          },
+          "buffers": {},
+          "modules": {
+            "m": { "target": "cubin", "source": "m.cubin", "sha256": "1111111111111111111111111111111111111111111111111111111111111111" }
+          },
+          "ops": {
+            "op0": {
+              "params": ["inout state@elastic", "inout state@elastic"],
+              "impl": { "launches": [{ "module": "m", "entry": "k", "grid": [1,1,1], "block": [32,1,1] }] }
+            }
+          },
+          "programs": {
+            "p": { "init": true, "calls": [{ "op": "op0", "args": [{ "state": "kv_cache" }, { "state": "gdn_rec" }] }] }
+          }
+        }"#;
+        let verified = Verified::from_json_str(json, None).unwrap();
+        let proto = Protocol::check(&verified).unwrap();
+        let lc_cfg = LifecycleConfig::from_protocol(&proto);
+        assert_eq!(lc_cfg.gdn_bytes_per_seq, 16 * MIB, "single-session stride must be 1 * bytes_per_seq");
+
+        let vmm_cfg = VmmLedgerConfig::from_protocol(&proto, 4 * GIB, DEFAULT_VMM_GRANULARITY_BYTES);
+        let mut pool = SessionPoolManager::new(vmm_cfg, lc_cfg).unwrap();
+        assert_eq!(pool.live_vram_usage().1, 0);
+        assert_eq!(pool.live_dram_usage(), 0);
+
+        for b in 1usize..=4 {
+            let sid = format!("s{b}");
+            let toks: Vec<u32> = ((b as u32) * 1000..(b as u32) * 1000 + 16).collect();
+            pool.activate_session(&sid, &toks, b as u64 * 100).unwrap();
+            let expected_vram_gdn = (b as u64 + 1) * 16 * MIB;
+            assert_eq!(
+                pool.live_vram_usage().1,
+                expected_vram_gdn,
+                "for B={b} active sessions, VRAM GDN must be (B+1)*16 MiB = {expected_vram_gdn}"
+            );
+            assert_eq!(pool.vmm().gdn_mapped_bytes(), expected_vram_gdn);
+        }
+
+        // Demote all 4 to DramCold -> VRAM GDN == 0, DRAM GDN == 4 * 16 MiB (NO null slot 0 in DRAM!).
+        for b in 1usize..=4 {
+            let sid = format!("s{b}");
+            let acts = pool.on_finish(&sid, FinishReason::Stop, 1000 + b as u64 * 10).unwrap();
+            assert!(acts.iter().any(|a| matches!(
+                a,
+                PoolAction::DemoteToDram { session_id, gdn_bytes, .. }
+                    if session_id == &sid && *gdn_bytes == 16 * MIB
+            )));
+        }
+        assert_eq!(pool.live_vram_usage().1, 0);
+        let dram_kv = 4 * 16 * 4096; // 4 sessions * 1 page (64 KiB)
+        assert_eq!(pool.live_dram_usage(), dram_kv + 4 * 16 * MIB);
+    }
+
+    #[test]
+    fn orphaned_dram_pruning_cross_tier_eviction_safety_and_prefix_downgrade() {
+        // 1. 100 <think>-stripped diverging turns leave 0 leaked DRAM bytes and preserve live cold siblings!
+        let vmm_cfg = test_vmm_cfg(16 * GIB, 64 * MIB, 4 * GIB);
+        let lc_cfg = LifecycleConfig {
+            dram_budget_bytes: 128 * MIB,
+            bytes_per_kv_token: 4096,
+            page_tokens: 16,
+            gdn_bytes_per_seq: 0,
+            has_spill_arena: false,
+            ..LifecycleConfig::default()
+        };
+        let mut pool = SessionPoolManager::new(vmm_cfg.clone(), lc_cfg).unwrap();
+
+        // Sibling cold session holding 32 MiB in DRAM (8K tokens).
+        let sibling_toks: Vec<u32> = (900_000..908_192).collect();
+        pool.activate_session("live_sibling", &sibling_toks, 10).unwrap();
+        pool.on_finish("live_sibling", FinishReason::Stop, 20).unwrap();
+        let sibling_dram = pool.live_dram_usage();
+        assert_eq!(sibling_dram, 32 * MIB);
+
+        // 100 diverging turns on `"chat"` sharing 1K prefix + unique 4K <think> suffix (16 MiB each -> 1.6 GiB if leaked!).
+        let base_prefix: Vec<u32> = (1..=1024).collect();
+        for turn in 0u32..100 {
+            let mut prompt = base_prefix.clone();
+            let base = 10_000 + turn * 5_000;
+            prompt.extend(base..(base + 4096));
+            pool.activate_session("chat", &prompt, 100 + turn as u64 * 10).unwrap();
+            pool.on_finish("chat", FinishReason::Stop, 105 + turn as u64 * 10).unwrap();
+        }
+        // Only live_sibling (32 MiB) + Turn 99 of chat (20 MiB) should occupy DRAM; 0 leaked bytes from Turns 0..98!
+        assert_eq!(pool.live_dram_usage(), 32 * MIB + 20 * MIB);
+        assert!(
+            pool.session("live_sibling").is_some(),
+            "orphaned DRAM pruning must reclaim dead nodes BEFORE dropping live cold sessions!"
+        );
+
+        // 2. Cross-tier Union-Find safety: evicting unpinned Vram ancestor MUST demote it to Dram
+        //    instead of deleting descendant DramCold / NvmeSpilled sessions!
+        let mut tree = RadixPrefixTree::new(16, 1024, default_anchor_map());
+        let p: Vec<u32> = (1..=32).collect(); // 2 pages = 2048 B in Vram (unpinned)
+        let mut v_branch = p.clone();
+        v_branch.extend(100..116); // +1 page = 1024 B in Vram (unpinned leaf)
+        let mut d_branch = p.clone();
+        d_branch.extend(200..216); // +1 page = 1024 B in Dram
+        let mut n_branch = d_branch.clone();
+        n_branch.extend(300..316); // +1 page = 1024 B in Nvme
+
+        let mv = tree.insert_or_match(&v_branch, 100, StorageTier::Vram);
+        let md = tree.insert_or_match(&d_branch, 200, StorageTier::Dram);
+        let mn = tree.insert_or_match(&n_branch, 300, StorageTier::Nvme);
+        let p_node = tree.longest_prefix(&p).matched_node;
+        assert_eq!(tree.node_tier(p_node), Some(StorageTier::Vram));
+
+        let (comps, _) = tree.find_evictable_components(StorageTier::Vram);
+        assert_eq!(comps.len(), 1);
+        assert_eq!(comps[0].reclaimable_bytes, 3072); // P (2048) + Child_V (1024)
+        assert!(!comps[0].node_ids.contains(&md.leaf_node), "Dram descendant must not be in Vram component");
+        assert!(!comps[0].node_ids.contains(&mn.leaf_node), "Nvme descendant must not be in Vram component");
+
+        let reclaimed = tree.evict_component(&comps[0]);
+        assert_eq!(reclaimed, 3072);
+        assert!(!tree.contains_node(mv.leaf_node), "pure Vram leaf should be deleted");
+        assert!(tree.contains_node(p_node), "Vram ancestor of Dram/Nvme descendants MUST NOT be deleted");
+        assert_eq!(tree.node_tier(p_node), Some(StorageTier::Dram), "Vram ancestor MUST be demoted to Dram");
+        assert!(tree.contains_node(md.leaf_node), "Dram descendant MUST survive intact");
+        assert!(tree.contains_node(mn.leaf_node), "Nvme descendant MUST survive intact");
+        assert_eq!(tree.total_bytes_in_tier(StorageTier::Vram), (0, 0));
+        assert_eq!(tree.longest_prefix(&n_branch).matched_tokens, n_branch.len());
+
+        // Also verify SessionPoolManager preserves DramCold & NvmeSpilled sessions across Vram eviction!
+        let mut ct_pool = SessionPoolManager::new(
+            test_vmm_cfg(16 * GIB, 64 * MIB, 4 * GIB),
+            LifecycleConfig {
+                bytes_per_kv_token: 4096,
+                page_tokens: 16,
+                gdn_bytes_per_seq: 0,
+                supports_device_state_demote: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let shared_p: Vec<u32> = (1..=16_384).collect(); // 64 MiB
+        let mut s_vram_toks = shared_p.clone();
+        s_vram_toks.extend(50_000..66_384);
+        let mut s_dram_toks = shared_p.clone();
+        s_dram_toks.extend(80_000..96_384);
+        ct_pool.activate_session("s_vram", &s_vram_toks, 100).unwrap();
+        ct_pool.activate_session("s_dram", &s_dram_toks, 110).unwrap();
+        ct_pool.on_finish("s_dram", FinishReason::Stop, 120).unwrap(); // shared_p stays Vram (pinned by s_vram), s_dram tail -> Dram!
+                                                                       // Unpin s_vram by switching backend to lazy-warm park (or testing evict_radix_components directly on unpinned Vram):
+        ct_pool.set_supports_device_state_demote(false);
+        ct_pool.on_finish("s_vram", FinishReason::Stop, 130).unwrap(); // s_vram -> VramIdle (unpinned!), shared_p still Vram!
+        let ev = ct_pool.evict_radix_components(StorageTier::Vram, 128 * MIB);
+        assert!(!ev.is_empty());
+        assert!(ct_pool.session("s_dram").is_some(), "DramCold descendant session MUST survive Vram eviction!");
+        assert_eq!(ct_pool.radix().longest_prefix(&s_dram_toks).matched_tokens, s_dram_toks.len());
+
+        // 3. `reusable_prefix_len` pre-check & post-activation downgrade prevent stale `token_count`!
+        let mut dg_pool = SessionPoolManager::new(
+            vmm_cfg,
+            LifecycleConfig { bytes_per_kv_token: 4096, page_tokens: 16, gdn_bytes_per_seq: 0, ..Default::default() },
+        )
+        .unwrap();
+        let prompt_1k: Vec<u32> = (1..=1000).collect();
+        dg_pool.activate_session("seed", &prompt_1k[..900], 10).unwrap();
+        dg_pool.on_finish("seed", FinishReason::Stop, 20).unwrap();
+
+        // Pre-check downgrade to 0: Radix matches 900, physical backend reports 0 reusable!
+        let act_zero =
+            dg_pool.activate_session_for_prefill_with_reusable("req_a", &prompt_1k, 64, Some(0), 30).unwrap();
+        assert_eq!(act_zero.prefix_match.matched_tokens, 0);
+        assert_eq!(act_zero.pending_prefill_tokens, 1000);
+        assert_eq!(dg_pool.session("req_a").unwrap().token_count, 0);
+        // Chunk 1 (0..500) commits exact 500 tokens (does NOT return early with stale 900!).
+        dg_pool.commit_session_tokens("req_a", &prompt_1k[..500], 40).unwrap();
+        assert_eq!(dg_pool.session("req_a").unwrap().token_count, 500);
+        assert_eq!(dg_pool.session("req_a").unwrap().pending_prefill_tokens, 500);
+        dg_pool.abort_prefill_session("req_a", 50).unwrap();
+        assert_eq!(dg_pool.session("req_a").unwrap().token_count, 500);
+
+        // Post-activation downgrade helper also prevents stale `token_count`!
+        dg_pool.activate_session_for_prefill("req_b", &prompt_1k, 64, 60).unwrap();
+        assert_eq!(dg_pool.session("req_b").unwrap().token_count, 900);
+        dg_pool.downgrade_session_prefix_tokens("req_b", &prompt_1k[..200], 65).unwrap();
+        assert_eq!(dg_pool.session("req_b").unwrap().token_count, 200);
+        assert_eq!(dg_pool.session("req_b").unwrap().pending_prefill_tokens, 800);
+        dg_pool.commit_session_tokens("req_b", &prompt_1k[..500], 70).unwrap();
+        assert_eq!(dg_pool.session("req_b").unwrap().token_count, 500);
+    }
+
+    #[test]
+    fn scheduler_chunk_clamping_calib_background_progress_and_aging() {
+        // 1. PrefillSlicerConfig clamps chunk bounds to `proto.total_tokens.max` and calibrates
+        //    `prefill_hybrid_max_tokens` from `CalibRole::PrefillCpuThreshold`!
+        let json = r#"{
+          "schema_version": "edge-1",
+          "model": "synthetic-slicer-clamp",
+          "vars": {
+            "total_tokens": { "max": 512, "role": "total_tokens" },
+            "num_seqs":     { "max": 4,   "role": "num_seqs" }
+          },
+          "calib": {
+            "HYBRID_CUTOFF": { "dtype": "u64", "default": 96, "min": 16, "max": 512, "role": "prefill_cpu_threshold" }
+          },
+          "arenas": { "vram": { "tier": "vram_static" } },
+          "buffers": {
+            "tok_in":  { "arena": "vram", "kind": "input",  "dtype": "u32", "shape": ["total_tokens"], "fill": "input_tokens" },
+            "tok_out": { "arena": "vram", "kind": "output", "dtype": "u32", "shape": ["num_seqs"],     "fill": "output_tokens" }
+          },
+          "modules": {
+            "m": { "target": "cubin", "source": "m.cubin", "sha256": "1111111111111111111111111111111111111111111111111111111111111111" }
+          },
+          "ops": {
+            "step_op": {
+              "params": ["in buffer<u32>@vram", "out buffer<u32>@vram"],
+              "impl": { "launches": [{ "module": "m", "entry": "k", "grid": [{ "calib": "HYBRID_CUTOFF" },1,1], "block": [32,1,1] }] }
+            }
+          },
+          "programs": {
+            "decode": {
+              "step": { "max_seqs": 4, "tokens_per_seq": 1 },
+              "calls": [{ "op": "step_op", "args": [{ "buf": "tok_in" }, { "buf": "tok_out" }] }]
+            }
+          }
+        }"#;
+        let machine_toml = r#"
+schema_version = 1
+[gpu]
+index = 0
+name = "Synthetic"
+sm = "sm_89"
+vram_mib = 24576
+pcie_gen = 4
+pcie_lanes = 16
+numa_node = 0
+supports_memop_u64 = true
+supports_vmm = true
+supports_tma = false
+supports_pdl = false
+[host]
+total_ram_mib = 65536
+pinned_limit_mib = 32768
+numa_nodes = 1
+gpu_local_cores = [0, 1]
+isa = "avx2"
+[bandwidth]
+vram_gbps = 900.0
+dram_gpu_local_gbps = 60.0
+dram_all_numa_gbps = 60.0
+pcie_h2d_solo_gbps = 25.0
+pcie_h2d_overlap_gbps = 20.0
+cpu_moe_overlap_gbps = 40.0
+nvme_odirect_read_gbps = 6.0
+nvme_odirect_write_gbps = 5.0
+[calib_roles]
+prefill_cpu_threshold = 256
+"#;
+        let machine = kern_edge_manifest::MachineConfig::from_toml_str(machine_toml).unwrap();
+        let verified = Verified::from_json_str(json, Some(&machine)).unwrap();
+        let proto = Protocol::check_with_machine(&verified, Some(&machine)).unwrap();
+
+        let cfg_proto = PrefillSlicerConfig::from_protocol(&proto);
+        assert_eq!(cfg_proto.min_chunk_tokens, 512);
+        assert_eq!(cfg_proto.max_chunk_tokens, 512);
+        assert_eq!(cfg_proto.background_decode_budget_steps, DEFAULT_BACKGROUND_DECODE_BUDGET_STEPS);
+
+        let cfg_mach = PrefillSlicerConfig::from_protocol_with_machine(&proto, Some(&machine));
+        assert_eq!(cfg_mach.max_chunk_tokens, 512);
+        assert_eq!(cfg_mach.prefill_hybrid_max_tokens, 256);
+
+        let resolved = machine.resolve_calib(&verified.manifest().calib).unwrap();
+        let cfg_calib = PrefillSlicerConfig::from_protocol_with_calib(&proto, &resolved);
+        assert_eq!(cfg_calib.prefill_hybrid_max_tokens, 256);
+
+        let mut slicer = PrefillTimeSlicer::new(cfg_mach);
+        assert_eq!(slicer.chunk_tokens(false), 512);
+        assert_eq!(slicer.chunk_tokens(true), 512);
+        slicer.observe_prefill_throughput(512, 256.0); // 2000 tok/s -> EMA moves from 1250 -> 1437.5
+        assert!((slicer.config().estimated_prefill_tok_per_sec - 1437.5).abs() < 1e-6);
+
+        // 2. Background prefill makes bounded progress under active foreground decode (no permanent starvation!).
+        let active_decode = vec!["fg_decode".to_string()];
+        let mut bg_slicer = PrefillTimeSlicer::new(PrefillSlicerConfig::default());
+        assert_eq!(bg_slicer.config().background_decode_budget_steps, 16);
+        bg_slicer.enqueue_prefill(PrefillJob::background("bg_job", 4096, 1));
+        assert_eq!(bg_slicer.decode_steps_until_background_budget(), Some(16));
+        assert!(!bg_slicer.background_budget_ready());
+
+        for step_i in 0..16 {
+            let step = bg_slicer.next_step(&active_decode).unwrap();
+            assert!(matches!(step, ScheduledStep::Decode { .. }), "step {step_i} should decode before stride=16");
+        }
+        assert!(bg_slicer.background_budget_ready());
+        assert_eq!(bg_slicer.consecutive_decode_steps(), 16);
+        assert_eq!(bg_slicer.decode_steps_until_background_budget(), Some(0));
+
+        // Step 16 grants bounded Background prefill chunk!
+        let bg_step = bg_slicer.next_step(&active_decode).unwrap();
+        assert!(matches!(
+            bg_step,
+            ScheduledStep::Prefill(PrefillChunkPlan {
+                ref session_id,
+                chunk_tokens: 2048,
+                request_priority: RequestPriority::Background,
+                is_final_chunk: false,
+                ..
+            }) if session_id == "bg_job"
+        ));
+        assert_eq!(bg_slicer.consecutive_decode_steps(), 0);
+
+        // Full interleaved schedule completes Background job cleanly instead of starving forever!
+        let full_bg = PrefillTimeSlicer::new(PrefillSlicerConfig::default())
+            .plan_interleaved_schedule(&PrefillJob::background("bg_job", 4096, 1), &active_decode);
+        let bg_prefill_chunks = full_bg.iter().filter(|s| matches!(s, ScheduledStep::Prefill(_))).count();
+        assert_eq!(bg_prefill_chunks, 2);
+
+        // 3. Waiting-time fairness aging in ConcurrencyGate promotes starved lower-priority decode requests!
+        let gate = ConcurrencyGate::new(ConcurrencyGateConfig {
+            fairness_aging_ms: 500,
+            fairness_aging_boost_per_step: 1,
+            ..test_moe_gate_cfg()
+        });
+        let cands = vec![
+            DecodeCandidate {
+                session_id: "high_spec".into(),
+                speculative_draft_tokens: 8,
+                priority: 10,
+                waiting_ms: 10, // effective_priority = 10
+                token_count: 4096,
+            },
+            DecodeCandidate {
+                session_id: "low_starved".into(),
+                speculative_draft_tokens: 1,
+                priority: 5,
+                waiting_ms: 3_000, // +6 boost -> effective_priority = 11 > 10!
+                token_count: 4096,
+            },
+        ];
+        assert_eq!(gate.effective_priority(&cands[0]), 10);
+        assert_eq!(gate.effective_priority(&cands[1]), 11);
+        let dec = gate.select_decode_batch(&cands, Some(0.48), |_, _| 0);
+        assert_eq!(dec.selected_sessions, vec!["low_starved"]);
+        assert_eq!(dec.deferred_sessions, vec!["high_spec"]);
+    }
+
+    #[test]
+    fn unknown_expert_residency_and_fast_cpu_overlap_scaling() {
+        let total_experts = 100 * 64 * MIB;
+
+        // 1. Omitted `BytePool::max_bytes` -> residency = None -> preserves base_frac_q16 AND keeps ConcurrencyGate active!
+        let ledger_unknown = ElasticVmmLedger::new(test_vmm_cfg(98 * 64 * MIB, 64 * MIB, 64 * MIB)).unwrap();
+        assert_eq!(ledger_unknown.expert_residency_ratio(None), None);
+        assert_eq!(ledger_unknown.expert_residency_ratio(Some(0)), None);
+        assert_eq!(
+            ledger_unknown.recommended_offload_policy(7_282, None),
+            OffloadPolicy { frac_q16: 7_282, promote_min_k: 0 },
+            "unknown total_experts must preserve calibrated base_frac_q16 instead of clobbering to 65536"
+        );
+        assert_eq!(
+            ledger_unknown.recommended_offload_policy(7_282, Some(0)),
+            OffloadPolicy { frac_q16: 7_282, promote_min_k: 0 }
+        );
+
+        let moe_gate = ConcurrencyGate::new(test_moe_gate_cfg());
+        assert!(!moe_gate.is_full_residency_unlocked(None));
+        assert_eq!(
+            moe_gate.compute_b_max_offload(None, 0.0),
+            1,
+            "MoE ConcurrencyGate MUST remain active when residency is None"
+        );
+        let cands = vec![
+            DecodeCandidate {
+                session_id: "a".into(),
+                speculative_draft_tokens: 1,
+                priority: 10,
+                waiting_ms: 0,
+                token_count: 1024,
+            },
+            DecodeCandidate {
+                session_id: "b".into(),
+                speculative_draft_tokens: 1,
+                priority: 10,
+                waiting_ms: 0,
+                token_count: 1024,
+            },
+        ];
+        let moe_dec = moe_gate.select_decode_batch(&cands, None, |_, _| 0);
+        assert_eq!(moe_dec.selected_sessions.len(), 1);
+        assert_eq!(moe_dec.deferred_sessions.len(), 1);
+
+        // Dense model bypasses MoE gating via `is_dense()`, NOT `ratio == 1.0`!
+        let dense_gate = ConcurrencyGate::new(ConcurrencyGateConfig { hard_max_batch: 4, ..Default::default() });
+        assert!(dense_gate.is_dense());
+        assert_eq!(dense_gate.compute_b_max_offload(None, 0.0), 4);
+        assert_eq!(dense_gate.select_decode_batch(&cands, None, |_, _| 0).selected_sessions.len(), 2);
+
+        // 2. Fast-CPU host (p_ov = 20 GB/s, c_ov = 160 GB/s, calibrated base_frac_q16 = 7282) at r = 0.70:
+        //    MUST preserve calibrated split (7282) instead of forcing 45875!
+        let fast_cpu_ledger =
+            ElasticVmmLedger::new(test_vmm_cfg(70 * 64 * MIB, 64 * MIB, 64 * MIB).with_overlap_bandwidths(20.0, 160.0))
+                .unwrap();
+        assert_eq!(
+            fast_cpu_ledger.recommended_offload_policy(7_282, Some(total_experts)),
+            OffloadPolicy { frac_q16: 7_282, promote_min_k: 0 }
+        );
+        // Also works via explicit `recommended_offload_policy_with_overlap` override:
+        assert_eq!(
+            fast_cpu_ledger.recommended_offload_policy_with_overlap(
+                7_282,
+                Some(total_experts),
+                Some(20.0),
+                Some(160.0)
+            ),
+            OffloadPolicy { frac_q16: 7_282, promote_min_k: 0 }
+        );
+
+        // 3. Balanced host (p_ov = 35, c_ov = 35 -> ov = 0.50, weight = 0.50) at r = 0.70 blends smoothly;
+        //    PCIe-fast host (p_ov = 45, c_ov = 15 -> ov = 0.75, weight = 1.0) scales to r * 65536!
+        let balanced = fast_cpu_ledger.recommended_offload_policy_with_overlap(
+            32_768,
+            Some(total_experts),
+            Some(35.0),
+            Some(35.0),
+        );
+        assert!(balanced.frac_q16 > 32_768 && balanced.frac_q16 < (0.70 * 65_536.0) as u32);
+        assert_eq!(balanced.promote_min_k, 1);
+
+        let pcie_fast = fast_cpu_ledger.recommended_offload_policy_with_overlap(
+            32_768,
+            Some(total_experts),
+            Some(45.0),
+            Some(15.0),
+        );
+        assert_eq!(pcie_fast.frac_q16, (0.70 * 65_536.0) as u32);
+        assert_eq!(pcie_fast.promote_min_k, 1);
+    }
+
+    #[test]
+    fn bounded_tracked_sessions_and_nvme_budget_lru_eviction() {
+        // 1. 5,000 monotonic anonymous turns with `dram_budget_bytes = 0` stay bounded under `max_tracked_sessions`!
+        for supports_demote in [true, false] {
+            let vmm_cfg = test_vmm_cfg(16 * GIB, 64 * MIB, 4 * GIB);
+            let lc_cfg = LifecycleConfig {
+                supports_device_state_demote: supports_demote,
+                dram_budget_bytes: 0,
+                max_tracked_sessions: 64,
+                bytes_per_kv_token: 4096,
+                page_tokens: 16,
+                gdn_bytes_per_seq: 0,
+                ..LifecycleConfig::default()
+            };
+            let mut pool = SessionPoolManager::new(vmm_cfg, lc_cfg).unwrap();
+            let mut total_limit_drops = 0usize;
+
+            // Pin one Active session to verify `max_tracked_sessions` NEVER evicts `SessionState::Active`.
+            let pinned_toks: Vec<u32> = (9_000_000..9_000_032).collect();
+            pool.activate_session("pinned_active", &pinned_toks, 1).unwrap();
+
+            for i in 0u32..5_000 {
+                let sid = format!("anon_{i}");
+                let toks: Vec<u32> = (i * 100..(i * 100 + 32)).collect();
+                let act = pool.activate_session(&sid, &toks, 10 + i as u64 * 10).unwrap();
+                total_limit_drops += act
+                    .actions
+                    .iter()
+                    .filter(|a| {
+                        matches!(a, PoolAction::DropColdSession { reason: DropReason::SessionLimitExceeded, .. })
+                    })
+                    .count();
+                let fin = pool.on_finish(&sid, FinishReason::Stop, 15 + i as u64 * 10).unwrap();
+                total_limit_drops += fin
+                    .iter()
+                    .filter(|a| {
+                        matches!(a, PoolAction::DropColdSession { reason: DropReason::SessionLimitExceeded, .. })
+                    })
+                    .count();
+                assert!(
+                    pool.sessions().len() <= 64,
+                    "tracked sessions ({}) exceeded cap 64 (supports_demote={supports_demote})",
+                    pool.sessions().len()
+                );
+            }
+            assert!(total_limit_drops >= 5_000 - 63);
+            assert_eq!(pool.session("pinned_active").unwrap().state, SessionState::Active);
+            assert!(
+                pool.radix().node_count() <= 128,
+                "radix node count {} must stay bounded",
+                pool.radix().node_count()
+            );
+        }
+
+        // 2. `nvme_budget_bytes` caps total `NvmeSpilled` footprint via oldest-spilled LRU eviction!
+        let vmm_cfg = test_vmm_cfg(16 * GIB, 64 * MIB, 4 * GIB);
+        let lc_cfg = LifecycleConfig {
+            dram_budget_bytes: 64 * MIB,
+            nvme_budget_bytes: 300 * MIB,
+            max_tracked_sessions: 1024,
+            spill_policy: SpillPolicy::Always,
+            has_spill_arena: true,
+            bytes_per_kv_token: 4096,
+            page_tokens: 16,
+            gdn_bytes_per_seq: 64 * MIB,
+            ..LifecycleConfig::default()
+        };
+        let mut nvme_pool = SessionPoolManager::new(vmm_cfg, lc_cfg).unwrap();
+        let mut nvme_evicted = Vec::new();
+        for i in 0u32..5 {
+            let sid = format!("nvme_{i}");
+            // 16K tokens = 64 MiB KV + 64 MiB GDN = 128 MiB per spilled session (> 64 MiB DRAM -> spills!)
+            let base = 100_000 + i * 50_000;
+            let toks: Vec<u32> = (base..(base + 16_384)).collect();
+            nvme_pool.activate_session(&sid, &toks, i as u64 * 100).unwrap();
+            let fin = nvme_pool.on_finish(&sid, FinishReason::Stop, i as u64 * 100 + 50).unwrap();
+            for a in fin {
+                if let PoolAction::DropColdSession { session_id, reason: DropReason::NvmeBudgetExceeded, .. } = a {
+                    nvme_evicted.push(session_id);
+                }
+            }
+            assert!(
+                nvme_pool.live_nvme_usage() <= 300 * MIB,
+                "live NVMe usage {} exceeded 300 MiB cap at iter {i}",
+                nvme_pool.live_nvme_usage()
+            );
+        }
+        // 5 * 128 MiB = 640 MiB against 300 MiB cap -> oldest 3 (`nvme_0`, `nvme_1`, `nvme_2`) evicted!
+        assert_eq!(nvme_evicted, vec!["nvme_0", "nvme_1", "nvme_2"]);
+        assert!(nvme_pool.session("nvme_0").is_none());
+        assert!(nvme_pool.session("nvme_3").is_some());
+        assert!(nvme_pool.session("nvme_4").is_some());
     }
 }

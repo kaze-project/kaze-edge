@@ -11,9 +11,7 @@
 //!   every MiB freed when a session demotes.
 
 use crate::{ElasticBudget, PoolError};
-use kern_edge_manifest::{
-    align_up, build_eval_maps, Arena, EvalEnv, MachineConfig, Protocol, SpillPolicy, StateSpec, Verified,
-};
+use kern_edge_manifest::{align_up, MachineConfig, Protocol, SpillPolicy, StateInfo, StateKind};
 
 /// Default CUDA VMM granularity (`2 MiB`).
 pub const DEFAULT_VMM_GRANULARITY_BYTES: u64 = 2 * 1024 * 1024;
@@ -38,6 +36,26 @@ fn align_down(value: u64, align: u64) -> u64 {
         return value;
     }
     value & !(align - 1)
+}
+
+#[inline]
+fn overlap_share_q16(pcie_gbps: f64, cpu_gbps: f64) -> Option<u32> {
+    if !pcie_gbps.is_finite() || !cpu_gbps.is_finite() || pcie_gbps <= 0.0 || cpu_gbps <= 0.0 {
+        return None;
+    }
+    let ratio = (pcie_gbps / (pcie_gbps + cpu_gbps)).clamp(0.0, 1.0);
+    Some((ratio * 65_536.0).round() as u32)
+}
+
+fn estimate_secondary_vmm_bytes(info: &StateInfo, max_seqs: u64) -> u64 {
+    match info.kind {
+        StateKind::PagedTokens => info
+            .initial_pages_resolved
+            .and_then(|pages| info.page_bytes().and_then(|pb| pages.checked_mul(pb)))
+            .unwrap_or(0),
+        StateKind::PerSeq => info.bytes_per_seq.map(|bps| bps.saturating_mul(max_seqs.saturating_add(1))).unwrap_or(0),
+        StateKind::BytePool => info.min_bytes.unwrap_or(0),
+    }
 }
 
 /// Configuration for [`ElasticVmmLedger`].
@@ -66,6 +84,12 @@ pub struct VmmLedgerConfig {
     pub kv_initial_bytes: Option<u64>,
     /// Optional upper bound for `kv_state` physical VRAM bytes (e.g. `reserved_bytes`).
     pub kv_max_bytes: Option<u64>,
+    /// Whether `kv_state` declares a host DRAM `backing_arena`.
+    ///
+    /// - `false` (VRAM-only): exceeding `kv_max_bytes` fails closed with [`PoolError::OutOfCapacity`].
+    /// - `true` (hybrid DRAM-backed): `kv_max_bytes` acts as the VRAM resident window ceiling while
+    ///   logical demand overflows into host DRAM backing.
+    pub kv_has_dram_backing: bool,
     /// Minimum non-shrinkable VRAM bytes kept mapped for `gdn_state` (default `0`).
     ///
     /// Set to the initialized physical `active_bytes` when the manifest does not declare a
@@ -79,17 +103,30 @@ pub struct VmmLedgerConfig {
     pub gdn_initial_bytes: Option<u64>,
     /// Optional upper bound for `gdn_state` physical VRAM bytes (e.g. `reserved_bytes`).
     pub gdn_max_bytes: Option<u64>,
-    /// Manifest state name for paged KV cache (`None` when the manifest declares no paged KV state).
+    /// Whether `gdn_state` declares a host DRAM `backing_arena`.
+    ///
+    /// - `false` (VRAM-only): exceeding `gdn_max_bytes` fails closed with [`PoolError::OutOfCapacity`].
+    /// - `true` (hybrid DRAM-backed): `gdn_max_bytes` acts as the VRAM resident window ceiling.
+    pub gdn_has_dram_backing: bool,
+    /// Manifest state name for elastic `vram_vmm` paged KV cache (`None` when absent or `vram_static`).
     pub kv_state_name: Option<String>,
-    /// Manifest state name for recurrent GDN/SSM state (`None` when the manifest declares no per-seq state).
+    /// Manifest state name for elastic `vram_vmm` recurrent GDN/SSM state (`None` when absent or `vram_static`).
     pub gdn_state_name: Option<String>,
-    /// Manifest state name for the MoE expert cache byte pool (`None` when the manifest declares no byte pool).
+    /// Manifest state name for elastic `vram_vmm` MoE expert cache byte pool (`None` when absent or `vram_static`).
     pub expert_cache_state_name: Option<String>,
+    /// Secondary elastic `vram_vmm` states beyond the primary `(kv, gdn, expert_cache)` trio.
+    pub secondary_vmm_state_names: Vec<String>,
+    /// Combined non-shrinkable physical VRAM bytes occupied by `secondary_vmm_state_names`.
+    pub secondary_vmm_fixed_bytes: u64,
     /// Whether shrinking `expert_cache` unmaps high-address tail chunks first so hot
     /// low-address experts survive intact (default `true`).
     pub shrink_tail_first: bool,
     /// Spill policy reported in [`ElasticBudget`].
     pub spill_policy: SpillPolicy,
+    /// Optional calibrated PCIe-vs-CPU overlap share in Q0.16 (`round(65536 * p_ov / (p_ov + c_ov))`),
+    /// populated from `MachineConfig::bandwidth` to prevent dynamic offload scaling from overriding
+    /// fast-CPU hosts.
+    pub calibrated_overlap_frac_q16: Option<u32>,
 }
 
 impl Default for VmmLedgerConfig {
@@ -102,100 +139,109 @@ impl Default for VmmLedgerConfig {
             kv_min_bytes: 0,
             kv_initial_bytes: None,
             kv_max_bytes: None,
+            kv_has_dram_backing: false,
             gdn_min_bytes: 0,
             gdn_initial_bytes: None,
             gdn_max_bytes: None,
+            gdn_has_dram_backing: false,
             kv_state_name: None,
             gdn_state_name: None,
             expert_cache_state_name: None,
+            secondary_vmm_state_names: Vec::new(),
+            secondary_vmm_fixed_bytes: 0,
             shrink_tail_first: true,
             spill_policy: SpillPolicy::SpillCost,
+            calibrated_overlap_frac_q16: None,
         }
     }
 }
 
 impl VmmLedgerConfig {
-    /// Builds a validated config from a statically [`Verified`] manifest and its projected
-    /// [`Protocol`], plus measured `total_vmm_bytes` and hardware VMM granularity
-    /// (`vmm_granularity_bytes`, typically 2 MiB on CUDA GPUs), using manifest default
-    /// calibration values.
-    pub fn from_protocol(
-        verified: &Verified,
-        proto: &Protocol,
-        total_vmm_bytes: u64,
-        vmm_granularity_bytes: u64,
-    ) -> Self {
-        Self::from_protocol_with_machine(verified, proto, None, total_vmm_bytes, vmm_granularity_bytes)
+    /// Builds a validated config purely from a projected [`Protocol`], measured
+    /// `total_vmm_bytes`, and hardware VMM granularity (`vmm_granularity_bytes`, typically
+    /// 2 MiB on CUDA GPUs).
+    pub fn from_protocol(proto: &Protocol, total_vmm_bytes: u64, vmm_granularity_bytes: u64) -> Self {
+        Self::from_protocol_with_machine(proto, None, total_vmm_bytes, vmm_granularity_bytes)
     }
 
-    /// Builds a validated config from a statically [`Verified`] manifest, its projected
-    /// [`Protocol`], and optional `machine.toml` calibration overrides, plus measured
-    /// `total_vmm_bytes` and hardware VMM granularity (`vmm_granularity_bytes`).
+    /// Builds a validated config purely from a projected [`Protocol`] and optional
+    /// `machine.toml` bandwidth profile, plus measured `total_vmm_bytes` and hardware VMM
+    /// granularity (`vmm_granularity_bytes`).
     ///
-    /// - Reads state names strictly from `proto.kv_state`, `proto.per_seq_state`, and
-    ///   `proto.byte_pool_state` (preserving `None` for absent states so dense models never
-    ///   leak phantom state names).
-    /// - Reads `expert_cache_max_bytes` strictly from `StateSpec::BytePool::max_bytes`
-    ///   evaluated against `verified.manifest()` and `machine` (never sniffing constant names).
-    /// - Sets `chunk_bytes = align_up(manifest_chunk.max(gran), gran)` across elastic
-    ///   `vram_vmm` arenas so ledger shrink/grow steps match GPU `VramVmmPool::chunk_bytes()`.
+    /// - Strictly filters managed VMM pools to `ArenaTier::VramVmm` states
+    ///   ([`StateInfo::is_elastic`]) so `vram_static` states are NEVER resized or accounted as
+    ///   elastic VMM pools.
+    /// - Accounts for any secondary `vram_vmm` states in `secondary_vmm_state_names` and
+    ///   `secondary_vmm_fixed_bytes`.
+    /// - Reads `expert_cache_max_bytes`, `min_bytes`, `shrink_tail_first`, `backing_arena`, and
+    ///   `spill_policy` directly from `proto.state_infos` (never re-scanning raw manifest JSON).
+    /// - Sets `chunk_bytes = align_up(manifest_chunk.max(gran), gran)` across all elastic
+    ///   `vram_vmm` states so ledger shrink/grow steps match GPU `VramVmmPool::chunk_bytes()`.
     pub fn from_protocol_with_machine(
-        verified: &Verified,
         proto: &Protocol,
         machine: Option<&MachineConfig>,
         total_vmm_bytes: u64,
         vmm_granularity_bytes: u64,
     ) -> Self {
-        let manifest = verified.manifest();
         let gran = vmm_granularity_bytes.max(4096);
         let mut chunk_bytes = gran;
-        let mut expert_min = 0u64;
-        let mut expert_max: Option<u64> = Some(0);
-        let mut shrink_tail_first = true;
-        let mut spill_policy = SpillPolicy::SpillCost;
-        let kv_state_name = proto.kv_state.clone();
-        let gdn_state_name = proto.per_seq_state.clone();
-        let expert_cache_state_name = proto.byte_pool_state.clone();
 
-        let mut update_chunk_from_arena = |arena_name: &str| {
-            if let Some(Arena::VramVmm { chunk_mib, .. }) = manifest.arenas.get(arena_name) {
-                let manifest_chunk = chunk_mib.saturating_mul(1024 * 1024);
+        let kv_info = proto
+            .kv_state_info()
+            .filter(|s| s.is_elastic())
+            .or_else(|| proto.paged_states.iter().find_map(|n| proto.state_info(n).filter(|s| s.is_elastic())));
+        let gdn_info = proto
+            .per_seq_state_info()
+            .filter(|s| s.is_elastic())
+            .or_else(|| proto.per_seq_states.iter().find_map(|n| proto.state_info(n).filter(|s| s.is_elastic())));
+        let ep_info = proto
+            .byte_pool_state_info()
+            .filter(|s| s.is_elastic())
+            .or_else(|| proto.byte_pool_states.iter().find_map(|n| proto.state_info(n).filter(|s| s.is_elastic())));
+
+        for info in proto.state_infos.values().filter(|s| s.is_elastic()) {
+            if let Some(manifest_chunk) = info.vmm_chunk_bytes() {
                 let aligned = align_up(manifest_chunk.max(gran), gran).unwrap_or_else(|| manifest_chunk.max(gran));
                 chunk_bytes = chunk_bytes.max(aligned);
             }
+        }
+
+        let max_seqs = proto
+            .decode
+            .as_ref()
+            .map(|d| d.max_seqs)
+            .or_else(|| proto.num_seqs.as_ref().map(|ns| ns.max))
+            .unwrap_or(1)
+            .max(1);
+        let mut secondary_vmm_state_names = Vec::new();
+        let mut secondary_vmm_fixed_bytes = 0u64;
+        for info in proto.state_infos.values().filter(|s| s.is_elastic()) {
+            let is_primary = kv_info.is_some_and(|k| k.name == info.name)
+                || gdn_info.is_some_and(|g| g.name == info.name)
+                || ep_info.is_some_and(|e| e.name == info.name);
+            if is_primary {
+                continue;
+            }
+            secondary_vmm_state_names.push(info.name.clone());
+            secondary_vmm_fixed_bytes =
+                secondary_vmm_fixed_bytes.saturating_add(estimate_secondary_vmm_bytes(info, max_seqs));
+        }
+
+        let expert_min = ep_info.and_then(|e| e.min_bytes).unwrap_or(0);
+        let expert_max = match ep_info {
+            Some(e) => e.max_bytes_resolved,
+            None => Some(0),
         };
+        let shrink_tail_first = ep_info.is_none_or(|e| e.shrink_tail_first);
+        let spill_policy = kv_info
+            .and_then(|s| s.spill_policy)
+            .or_else(|| proto.kv_state_info().and_then(|s| s.spill_policy))
+            .or_else(|| gdn_info.and_then(|s| s.spill_policy))
+            .or_else(|| proto.per_seq_state_info().and_then(|s| s.spill_policy))
+            .unwrap_or(SpillPolicy::SpillCost);
 
-        if let Some(name) = proto.kv_state.as_deref() {
-            if let Some(StateSpec::PagedTokens { arena, spill_policy: sp, .. }) = manifest.states.get(name) {
-                if let Some(p) = sp {
-                    spill_policy = *p;
-                }
-                update_chunk_from_arena(arena);
-            }
-        }
-
-        if let Some(name) = proto.per_seq_state.as_deref() {
-            if let Some(StateSpec::PerSeq { arena, .. }) = manifest.states.get(name) {
-                update_chunk_from_arena(arena);
-            }
-        }
-
-        if let Some(name) = proto.byte_pool_state.as_deref() {
-            if let Some(StateSpec::BytePool { arena, min_bytes, max_bytes, shrink_tail_first: stf, .. }) =
-                manifest.states.get(name)
-            {
-                expert_min = *min_bytes;
-                shrink_tail_first = *stf;
-                update_chunk_from_arena(arena);
-                expert_max = max_bytes.as_ref().and_then(|expr| {
-                    let (vars, calib) = build_eval_maps(manifest, machine, false)
-                        .or_else(|_| build_eval_maps(manifest, None, false))
-                        .ok()?;
-                    let env = EvalEnv { constants: &manifest.constants, vars: &vars, calib: &calib };
-                    expr.eval(&env).ok()
-                });
-            }
-        }
+        let calibrated_overlap_frac_q16 = machine
+            .and_then(|m| overlap_share_q16(m.bandwidth.pcie_h2d_overlap_gbps, m.bandwidth.cpu_moe_overlap_gbps));
 
         Self {
             total_vmm_bytes,
@@ -205,15 +251,27 @@ impl VmmLedgerConfig {
             kv_min_bytes: 0,
             kv_initial_bytes: None,
             kv_max_bytes: None,
+            kv_has_dram_backing: kv_info.is_some_and(|s| s.backing_arena.is_some()),
             gdn_min_bytes: 0,
             gdn_initial_bytes: None,
             gdn_max_bytes: None,
-            kv_state_name,
-            gdn_state_name,
-            expert_cache_state_name,
+            gdn_has_dram_backing: gdn_info.is_some_and(|s| s.backing_arena.is_some()),
+            kv_state_name: kv_info.map(|s| s.name.clone()),
+            gdn_state_name: gdn_info.map(|s| s.name.clone()),
+            expert_cache_state_name: ep_info.map(|s| s.name.clone()),
+            secondary_vmm_state_names,
+            secondary_vmm_fixed_bytes,
             shrink_tail_first,
             spill_policy,
+            calibrated_overlap_frac_q16,
         }
+    }
+
+    /// Configures calibrated PCIe-vs-CPU overlap bandwidths (GB/s) for dynamic
+    /// [`ElasticVmmLedger::recommended_offload_policy`] scaling.
+    pub fn with_overlap_bandwidths(mut self, pcie_overlap_gbps: f64, cpu_overlap_gbps: f64) -> Self {
+        self.calibrated_overlap_frac_q16 = overlap_share_q16(pcie_overlap_gbps, cpu_overlap_gbps);
+        self
     }
 }
 
@@ -297,9 +355,11 @@ impl ElasticVmmLedger {
 
         let kv_min = if kv_enabled { cfg.kv_min_bytes } else { 0 };
         let gdn_min = if gdn_enabled { cfg.gdn_min_bytes } else { 0 };
+        let secondary_fixed = cfg.secondary_vmm_fixed_bytes;
         let floor_state_bytes = kv_min
             .checked_add(gdn_min)
-            .ok_or_else(|| PoolError::InvalidConfig("kv_min_bytes + gdn_min_bytes overflow".into()))?;
+            .and_then(|s| s.checked_add(secondary_fixed))
+            .ok_or_else(|| PoolError::InvalidConfig("kv_min_bytes + gdn_min_bytes + secondary overflow".into()))?;
         if floor_state_bytes > cfg.total_vmm_bytes {
             return Err(PoolError::OutOfCapacity {
                 requested_bytes: floor_state_bytes,
@@ -356,15 +416,15 @@ impl ElasticVmmLedger {
         };
         let init_state_bytes = kv_mapped_bytes
             .checked_add(gdn_mapped_bytes)
+            .and_then(|s| s.checked_add(secondary_fixed))
             .ok_or_else(|| PoolError::InvalidConfig("kv_initial_bytes + gdn_initial_bytes overflow".into()))?;
-        if init_state_bytes > cfg.total_vmm_bytes {
-            return Err(PoolError::OutOfCapacity {
-                requested_bytes: init_state_bytes,
-                available_bytes: cfg.total_vmm_bytes,
-            });
+        if init_state_bytes > total_aligned {
+            return Err(PoolError::OutOfCapacity { requested_bytes: init_state_bytes, available_bytes: total_aligned });
         }
 
-        let remaining_for_experts = cfg.total_vmm_bytes.saturating_sub(init_state_bytes);
+        // Derive initial `expert_cache` strictly from `total_aligned` (not unaligned
+        // `total_vmm_bytes`) so `kv + gdn + secondary + expert <= total_aligned` holds at startup.
+        let remaining_for_experts = total_aligned.saturating_sub(init_state_bytes);
         let initial_expert = Self::cap_expert_bytes(remaining_for_experts, cfg.chunk_bytes, effective_expert_max);
 
         Ok(Self {
@@ -391,7 +451,20 @@ impl ElasticVmmLedger {
         }
     }
 
-    fn plan_target_bytes(required: u64, min_bytes: u64, max_bytes: Option<u64>, chunk: u64) -> Result<u64, PoolError> {
+    fn plan_target_bytes(
+        required: u64,
+        min_bytes: u64,
+        max_bytes: Option<u64>,
+        chunk: u64,
+        has_dram_backing: bool,
+    ) -> Result<u64, PoolError> {
+        if !has_dram_backing {
+            if let Some(max) = max_bytes {
+                if required > max {
+                    return Err(PoolError::OutOfCapacity { requested_bytes: required, available_bytes: max });
+                }
+            }
+        }
         let raw = if required <= min_bytes {
             min_bytes
         } else {
@@ -408,16 +481,22 @@ impl ElasticVmmLedger {
         })
     }
 
-    /// Minimum non-shrinkable VRAM bytes combined across declared `kv_state` and `gdn_state`.
+    /// Minimum non-shrinkable VRAM bytes combined across declared `kv_state`, `gdn_state`,
+    /// and any fixed secondary `vram_vmm` states.
     pub fn min_state_bytes(&self) -> u64 {
         let kv_min = if self.cfg.kv_state_name.is_some() { self.cfg.kv_min_bytes } else { 0 };
         let gdn_min = if self.cfg.gdn_state_name.is_some() { self.cfg.gdn_min_bytes } else { 0 };
-        kv_min.saturating_add(gdn_min)
+        kv_min.saturating_add(gdn_min).saturating_add(self.cfg.secondary_vmm_fixed_bytes)
+    }
+
+    /// Fixed non-shrinkable VRAM bytes accounted for secondary `vram_vmm` states.
+    pub fn secondary_vmm_fixed_bytes(&self) -> u64 {
+        self.cfg.secondary_vmm_fixed_bytes
     }
 
     /// Plans target mapped `(kv_bytes, gdn_bytes)` for `(required_kv_bytes, required_gdn_bytes)`
-    /// while respecting non-shrinkable floors, optional upper caps, declared state presence,
-    /// and `chunk_bytes`.
+    /// while respecting non-shrinkable floors, fail-closed VRAM-only ceilings (or explicit hybrid
+    /// DRAM-backing window caps), declared state presence, and `chunk_bytes`.
     pub fn plan_kv_gdn_targets(
         &self,
         required_kv_bytes: u64,
@@ -425,12 +504,24 @@ impl ElasticVmmLedger {
     ) -> Result<(u64, u64), PoolError> {
         let chunk = self.cfg.chunk_bytes;
         let want_kv = if self.cfg.kv_state_name.is_some() {
-            Self::plan_target_bytes(required_kv_bytes, self.cfg.kv_min_bytes, self.cfg.kv_max_bytes, chunk)?
+            Self::plan_target_bytes(
+                required_kv_bytes,
+                self.cfg.kv_min_bytes,
+                self.cfg.kv_max_bytes,
+                chunk,
+                self.cfg.kv_has_dram_backing,
+            )?
         } else {
             0
         };
         let want_gdn = if self.cfg.gdn_state_name.is_some() {
-            Self::plan_target_bytes(required_gdn_bytes, self.cfg.gdn_min_bytes, self.cfg.gdn_max_bytes, chunk)?
+            Self::plan_target_bytes(
+                required_gdn_bytes,
+                self.cfg.gdn_min_bytes,
+                self.cfg.gdn_max_bytes,
+                chunk,
+                self.cfg.gdn_has_dram_backing,
+            )?
         } else {
             0
         };
@@ -459,7 +550,7 @@ impl ElasticVmmLedger {
     }
 
     /// Effective elastic VRAM ceiling (`total_aligned_bytes - reserved_vram_bytes`) available
-    /// across `kv_vram + gdn_rec + expert_cache`.
+    /// across `kv_vram + gdn_rec + secondary_vmm + expert_cache`.
     pub fn effective_total_bytes(&self) -> u64 {
         self.total_aligned_bytes.saturating_sub(self.reserved_vram_bytes)
     }
@@ -490,10 +581,48 @@ impl ElasticVmmLedger {
         self.gdn_used_bytes
     }
 
+    /// Resynchronizes the ledger's physically mapped byte counts directly to live GPU VMM
+    /// state (e.g. queried from `MemoryManager` after any partial mid-plan `GrowState` failure).
+    ///
+    /// Disabled (`None`) states are clamped to `0`.
+    pub fn resync_active_bytes(&mut self, kv_active: u64, gdn_active: u64, expert_active: u64) {
+        self.kv_mapped_bytes = if self.cfg.kv_state_name.is_some() { kv_active } else { 0 };
+        self.gdn_mapped_bytes = if self.cfg.gdn_state_name.is_some() { gdn_active } else { 0 };
+        self.expert_mapped_bytes = if self.cfg.expert_cache_state_name.is_some() { expert_active } else { 0 };
+    }
+
+    /// Emits `UpdateStateCapacityScalar` actions matching the ledger's current mapped bytes for
+    /// all enabled elastic VMM states (useful immediately after [`Self::resync_active_bytes`] to
+    /// guarantee GPU `state_capacity` scalars match live physical mappings).
+    pub fn state_capacity_actions(&self) -> Vec<VmmResizeAction> {
+        let mut actions = Vec::new();
+        if let Some(ref name) = self.cfg.kv_state_name {
+            actions.push(VmmResizeAction::UpdateStateCapacityScalar {
+                state_name: name.clone(),
+                active_bytes: self.kv_mapped_bytes,
+            });
+        }
+        if let Some(ref name) = self.cfg.gdn_state_name {
+            actions.push(VmmResizeAction::UpdateStateCapacityScalar {
+                state_name: name.clone(),
+                active_bytes: self.gdn_mapped_bytes,
+            });
+        }
+        if let Some(ref name) = self.cfg.expert_cache_state_name {
+            actions.push(VmmResizeAction::UpdateStateCapacityScalar {
+                state_name: name.clone(),
+                active_bytes: self.expert_mapped_bytes,
+            });
+        }
+        actions
+    }
+
     /// Maximum combined chunk-aligned bytes available for `kv_vram + gdn_rec` without
-    /// violating `reserved_vram_bytes` or `expert_cache_min_bytes`.
+    /// violating `reserved_vram_bytes`, `secondary_vmm_fixed_bytes`, or `expert_cache_min_bytes`.
     pub fn max_kv_plus_gdn_bytes(&self) -> u64 {
-        self.effective_total_bytes().saturating_sub(self.expert_min_aligned_bytes)
+        self.effective_total_bytes()
+            .saturating_sub(self.expert_min_aligned_bytes)
+            .saturating_sub(self.cfg.secondary_vmm_fixed_bytes)
     }
 
     /// Returns the number of chunk-aligned bytes still available for KV+GDN growth
@@ -509,49 +638,104 @@ impl ElasticVmmLedger {
             total_bytes: self.total_aligned_bytes,
             reserved_vram_bytes: self.reserved_vram_bytes,
             effective_total_bytes: self.effective_total_bytes(),
-            kv_reserved_bytes: self.kv_mapped_bytes.saturating_add(self.gdn_mapped_bytes),
+            kv_reserved_bytes: self
+                .kv_mapped_bytes
+                .saturating_add(self.gdn_mapped_bytes)
+                .saturating_add(self.cfg.secondary_vmm_fixed_bytes),
             expert_cache_bytes: self.expert_mapped_bytes,
             spill_policy: self.cfg.spill_policy,
         }
     }
 
     /// Computes live `expert_cache` residency ratio in `[0.0, 1.0]` given the model's total
-    /// routed expert weight size in bytes (feeds concurrency gating).
-    pub fn expert_residency_ratio(&self, total_routed_expert_bytes: u64) -> f64 {
-        if total_routed_expert_bytes == 0 {
-            return 1.0;
-        }
-        (self.expert_mapped_bytes as f64 / total_routed_expert_bytes as f64).clamp(0.0, 1.0)
+    /// routed expert weight size in bytes (`None` or `Some(0)` when unknown / unconfigured).
+    ///
+    /// Returns `None` when `total_routed_expert_bytes` is `None` or `Some(0)` (or when no
+    /// elastic `expert_cache` state exists) so callers never confuse an omitted
+    /// `StateSpec::BytePool::max_bytes` with full VRAM residency (`r == 1.0`). Dense models
+    /// bypass MoE gating via [`crate::ConcurrencyGate::is_dense`] instead.
+    pub fn expert_residency_ratio(&self, total_routed_expert_bytes: Option<u64>) -> Option<f64> {
+        let total = total_routed_expert_bytes.filter(|&b| b > 0)?;
+        self.cfg.expert_cache_state_name.as_ref()?;
+        Some((self.expert_mapped_bytes as f64 / total as f64).clamp(0.0, 1.0))
     }
 
     /// Recommends a dynamic [`OffloadPolicy`] (`frac_q16`, `promote_min_k`) based on live
-    /// `expert_cache` residency `r = expert_mapped_bytes / total_experts_bytes`:
-    /// - `total_experts_bytes == 0` or `r < 0.55`: keeps calibrated `base_frac_q16` with
-    ///   `promote_min_k = 0`.
-    /// - `0.55 <= r < 0.95`: smoothly raises `frac_q16` toward `r * 65536` and sets
-    ///   `promote_min_k = 1` (`2` for `r >= 0.75`) to avoid high-residency hybrid crossover
-    ///   and small-`m` CPU starvation.
-    /// - `r >= 0.95`: shifts fully to GPU promotion (`frac_q16 = 65536`, `promote_min_k = 2`)
-    ///   to avoid wasteful tiny CPU dispatches.
-    pub fn recommended_offload_policy(&self, base_frac_q16: u32, total_experts_bytes: u64) -> OffloadPolicy {
-        let r = (self.expert_mapped_bytes as f64 / total_experts_bytes.max(1) as f64).clamp(0.0, 1.0);
-        if total_experts_bytes == 0 || r < 0.55 {
-            return OffloadPolicy { frac_q16: base_frac_q16.min(65_536), promote_min_k: 0 };
+    /// `expert_cache` residency `r = expert_mapped_bytes / total_experts_bytes` and the
+    /// ledger's calibrated PCIe-vs-CPU overlap ratio (when configured via `MachineConfig`):
+    ///
+    /// - Unknown residency (`None` / `Some(0)`) or `r < 0.55`: preserves calibrated
+    ///   `base_frac_q16` unchanged with `promote_min_k = 0`.
+    /// - `0.55 <= r < 0.95`: parameterizes scaling toward `r * 65536` by PCIe-vs-CPU overlap
+    ///   share `ov = p_ov / (p_ov + c_ov)` (falling back to `base_frac_q16 / 65536` when
+    ///   uncalibrated):
+    ///   - Fast-CPU hosts (`ov <= 0.25`, i.e. CPU >= 3x faster than PCIe): preserves calibrated
+    ///     `base_frac_q16` unchanged with `promote_min_k = 0`.
+    ///   - Balanced / PCIe-fast hosts (`ov > 0.25`): blends `base_frac_q16` toward `r * 65536`
+    ///     with weight `clamp((ov - 0.25) / 0.50, 0.0, 1.0)` and `promote_min_k = 1` (`2` for
+    ///     `r >= 0.75`).
+    /// - `r >= 0.95`: shifts fully to GPU promotion (`frac_q16 = 65536`, `promote_min_k = 2`).
+    pub fn recommended_offload_policy(&self, base_frac_q16: u32, total_experts_bytes: Option<u64>) -> OffloadPolicy {
+        self.recommended_offload_policy_inner(base_frac_q16, total_experts_bytes, self.cfg.calibrated_overlap_frac_q16)
+    }
+
+    /// Same as [`Self::recommended_offload_policy`], accepting explicit calibrated PCIe and CPU
+    /// overlap bandwidths (GB/s) that override the ledger config when both are positive and finite.
+    pub fn recommended_offload_policy_with_overlap(
+        &self,
+        base_frac_q16: u32,
+        total_experts_bytes: Option<u64>,
+        pcie_overlap_gbps: Option<f64>,
+        cpu_overlap_gbps: Option<f64>,
+    ) -> OffloadPolicy {
+        let explicit = pcie_overlap_gbps
+            .zip(cpu_overlap_gbps)
+            .and_then(|(p, c)| overlap_share_q16(p, c))
+            .or(self.cfg.calibrated_overlap_frac_q16);
+        self.recommended_offload_policy_inner(base_frac_q16, total_experts_bytes, explicit)
+    }
+
+    fn recommended_offload_policy_inner(
+        &self,
+        base_frac_q16: u32,
+        total_experts_bytes: Option<u64>,
+        calibrated_overlap_q16: Option<u32>,
+    ) -> OffloadPolicy {
+        let base = base_frac_q16.min(65_536);
+        let Some(r) = self.expert_residency_ratio(total_experts_bytes) else {
+            return OffloadPolicy { frac_q16: base, promote_min_k: 0 };
+        };
+        if r < 0.55 {
+            return OffloadPolicy { frac_q16: base, promote_min_k: 0 };
         }
         if r >= 0.95 {
             return OffloadPolicy { frac_q16: 65_536, promote_min_k: 2 };
         }
-        let frac_q16 = base_frac_q16.max((r * 65_536.0) as u32).min(65_536);
+        let ov_share = match calibrated_overlap_q16 {
+            Some(q16) => (q16.min(65_536) as f64) / 65_536.0,
+            None => (base as f64) / 65_536.0,
+        };
+        if ov_share <= 0.25 {
+            return OffloadPolicy { frac_q16: base, promote_min_k: 0 };
+        }
+        let weight = ((ov_share - 0.25) / 0.50).clamp(0.0, 1.0);
+        let target_r_q16 = (r * 65_536.0) as u32;
+        let frac_q16 = if target_r_q16 > base {
+            let delta = ((target_r_q16 - base) as f64 * weight).round() as u32;
+            base.saturating_add(delta).min(65_536)
+        } else {
+            base
+        };
         let promote_min_k = if r >= 0.75 { 2 } else { 1 };
         OffloadPolicy { frac_q16, promote_min_k }
     }
 
     /// Updates external VRAM reservation (`reserve_bytes`, rounded up to `chunk_bytes`) and
     /// emits ordered shrink-before-grow [`VmmResizeAction`]s to keep
-    /// `kv_mapped + gdn_mapped + expert_mapped <= total_aligned_bytes - reserved_aligned`.
+    /// `kv_mapped + gdn_mapped + secondary_vmm + expert_mapped <= total_aligned_bytes - reserved_aligned`.
     ///
     /// Fails closed with [`PoolError::OutOfCapacity`] (leaving ledger state unchanged) if
-    /// `effective_total < expert_min_aligned_bytes + kv_mapped + gdn_mapped`.
+    /// `effective_total < expert_min_aligned_bytes + secondary_vmm_fixed_bytes + kv_mapped + gdn_mapped`.
     pub fn set_reserved_vram_bytes(&mut self, reserve_bytes: u64) -> Result<Vec<VmmResizeAction>, PoolError> {
         self.set_reserved_and_reconcile(reserve_bytes, self.kv_used_bytes, self.gdn_used_bytes)
     }
@@ -585,7 +769,10 @@ impl ElasticVmmLedger {
 
         let new_effective = self.total_aligned_bytes - reserved_aligned;
         let want_state_total = want_kv.saturating_add(want_gdn);
-        let min_required = self.expert_min_aligned_bytes.saturating_add(want_state_total);
+        let min_required = self
+            .expert_min_aligned_bytes
+            .saturating_add(self.cfg.secondary_vmm_fixed_bytes)
+            .saturating_add(want_state_total);
         if new_effective < min_required {
             return Err(PoolError::OutOfCapacity { requested_bytes: min_required, available_bytes: new_effective });
         }
@@ -630,7 +817,8 @@ impl ElasticVmmLedger {
     ) -> Vec<VmmResizeAction> {
         let chunk = self.cfg.chunk_bytes;
         let want_state_total = want_kv.saturating_add(want_gdn);
-        let remaining_for_experts = effective_total.saturating_sub(want_state_total);
+        let remaining_for_experts =
+            effective_total.saturating_sub(want_state_total).saturating_sub(self.cfg.secondary_vmm_fixed_bytes);
         let effective_expert_max =
             if self.cfg.expert_cache_state_name.is_some() { self.cfg.expert_cache_max_bytes } else { Some(0) };
         let want_expert = Self::cap_expert_bytes(remaining_for_experts, chunk, effective_expert_max);
