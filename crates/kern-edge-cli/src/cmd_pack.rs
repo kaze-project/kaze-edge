@@ -7,10 +7,12 @@ use std::path::Path;
 use std::time::Instant;
 
 use kern_edge_exec::{Engine, EngineOptions, SharedMemoryManager};
-use kern_edge_manifest::{verify, ArenaTier, ConstValue, MachineConfig, Manifest};
+use kern_edge_manifest::{
+    safetensors_sources_digest, verify, ArenaTier, ConstValue, KewFingerprintContext, MachineConfig, Manifest,
+};
 use kern_edge_mem::{
-    pack_kew_from_memory, pack_kew_selective, parse_byte_size, LoadOptions, MemConfig, MemoryManager, PackMode,
-    PinMode, DEFAULT_MAX_SHARD_BYTES,
+    pack_kew_from_memory_with_context, pack_kew_selective_with_context, parse_byte_size, LoadOptions, MemConfig,
+    MemoryManager, PackMode, PinMode, DEFAULT_MAX_SHARD_BYTES,
 };
 
 use crate::common::{round2, round3};
@@ -43,6 +45,12 @@ pub fn parse_arena_tier(raw: &str) -> Result<ArenaTier, String> {
 }
 
 pub fn run(opts: PackOpts<'_>) -> Result<(), String> {
+    if opts.run_derive && opts.only_tier.is_some() {
+        return Err(
+            "`--run-derive` cannot be combined with `--only-tier`: post-derive `.kew` caches must pack all finalized `weight` buffers (omit `--only-tier` or pass `--all`)"
+                .to_string(),
+        );
+    }
     let manifest_bytes =
         std::fs::read(opts.manifest).map_err(|e| format!("read manifest `{}`: {e}", opts.manifest.display()))?;
     let m = Manifest::from_json_str(
@@ -60,6 +68,15 @@ pub fn run(opts: PackOpts<'_>) -> Result<(), String> {
         None => PackMode::All,
     };
 
+    let resolved_calib: BTreeMap<String, ConstValue> = if let Some(ref cfg) = machine {
+        cfg.resolve_calib(&m.calib).map_err(|e| e.to_string())?
+    } else {
+        m.calib.iter().map(|(k, v)| (k.clone(), v.default)).collect()
+    };
+    let source_digest = safetensors_sources_digest(Some(opts.weights), opts.draft_weights)?;
+    let kew_ctx =
+        KewFingerprintContext { resolved_calib: Some(&resolved_calib), source_digest: source_digest.as_deref() };
+
     let t0 = Instant::now();
     let overlays: Vec<(&str, &Path)> = opts.draft_weights.map(|d| vec![("draft::", d)]).unwrap_or_default();
 
@@ -67,11 +84,6 @@ pub fn run(opts: PackOpts<'_>) -> Result<(), String> {
         let kernels_dir = opts.kernels.ok_or_else(|| {
             "`--run-derive` requires `--kernels <DIR>` to execute `derive: true` programs on GPU".to_string()
         })?;
-        let resolved_calib: BTreeMap<String, ConstValue> = if let Some(ref cfg) = machine {
-            cfg.resolve_calib(&m.calib).map_err(|e| e.to_string())?
-        } else {
-            m.calib.iter().map(|(k, v)| (k.clone(), v.default)).collect()
-        };
         let ram_budget_bytes = match opts.ram_budget {
             Some(s) => parse_byte_size(s).map_err(|e| e.to_string())?,
             None => machine.as_ref().map(|cfg| cfg.host.ram_budget_mib * 1024 * 1024).unwrap_or(0),
@@ -117,14 +129,22 @@ pub fn run(opts: PackOpts<'_>) -> Result<(), String> {
         engine.run_derive_programs(false).map_err(|e| format!("derive execution failed: {e}"))?;
 
         let guard = shared.0.read().map_err(|_| "SharedMemoryManager lock poisoned".to_string())?;
-        let packed =
-            pack_kew_from_memory(engine.verified(), &guard, opts.out, DEFAULT_MAX_SHARD_BYTES, mode, true, None)
-                .map_err(|e| format!("pack (post-derive) failed: {e}"))?;
+        let packed = pack_kew_from_memory_with_context(
+            engine.verified(),
+            &guard,
+            opts.out,
+            DEFAULT_MAX_SHARD_BYTES,
+            mode,
+            true,
+            None,
+            &kew_ctx,
+        )
+        .map_err(|e| format!("pack (post-derive) failed: {e}"))?;
         drop(guard);
         drop(engine);
         packed
     } else {
-        pack_kew_selective(
+        pack_kew_selective_with_context(
             &verified,
             machine.as_ref(),
             opts.weights,
@@ -133,6 +153,7 @@ pub fn run(opts: PackOpts<'_>) -> Result<(), String> {
             DEFAULT_MAX_SHARD_BYTES,
             mode,
             None,
+            &kew_ctx,
         )
         .map_err(|e| format!("pack failed: {e}"))?
     };
@@ -164,4 +185,39 @@ pub fn run(opts: PackOpts<'_>) -> Result<(), String> {
         })
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pack_rejects_run_derive_combined_with_only_tier_fail_closed() {
+        let dummy = Path::new("/nonexistent");
+        let err = run(PackOpts {
+            manifest: dummy,
+            weights: dummy,
+            draft_weights: None,
+            out: dummy,
+            machine: None,
+            only_tier: Some(ArenaTier::NvmeDirect),
+            run_derive: true,
+            kernels: Some(dummy),
+            gpu: 0,
+            ram_budget: None,
+            nvme_dir: dummy,
+        })
+        .unwrap_err();
+        assert!(err.contains("--run-derive") && err.contains("--only-tier"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn parse_arena_tier_parses_all_five_tiers_and_rejects_unknown() {
+        assert_eq!(parse_arena_tier("vram_static").unwrap(), ArenaTier::VramStatic);
+        assert_eq!(parse_arena_tier("vram_vmm").unwrap(), ArenaTier::VramVmm);
+        assert_eq!(parse_arena_tier("host_pinned").unwrap(), ArenaTier::HostPinned);
+        assert_eq!(parse_arena_tier("host_mapped").unwrap(), ArenaTier::HostMapped);
+        assert_eq!(parse_arena_tier("nvme_direct").unwrap(), ArenaTier::NvmeDirect);
+        assert!(parse_arena_tier("unknown_tier").is_err());
+    }
 }

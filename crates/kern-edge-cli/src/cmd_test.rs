@@ -7,9 +7,11 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use kern_edge_exec::{sha256_hex, Engine, ExecError, ExecMemory};
-use kern_edge_manifest::{resolve_buffer_bytes, Arena, Call, ConstValue, EvalEnv, Manifest, Protocol, StateSpec};
+use kern_edge_manifest::{
+    resolve_buffer_bytes, Arena, Call, ConstValue, EvalEnv, GraphMode, Manifest, Protocol, StateSpec, VarRole,
+};
 use kern_edge_test::{
-    capture_span_reference, check_eager_vs_graph_invariance, check_forced_lru_eviction_invariance,
+    capture_span_reference_with_setup, check_eager_vs_graph_sequence_invariance, check_forced_lru_eviction_invariance,
     check_prefill_chunk_invariance, check_ram_budget_overflow_invariance, check_spill_cost_admissibility_invariant,
     check_vmm_resize_invariance, compare_dump_dirs, diff_manifests, evaluate_e2e_logits_gate,
     evaluate_e2e_logits_gate_in_memory, read_logits_recording, replay_span_candidate, write_logits_recording,
@@ -18,12 +20,36 @@ use kern_edge_test::{
 };
 
 use crate::common::{
-    build_engine, build_step_vars, encode_prompt_tokens, find_decode_program, find_logits_buffer, find_prefill_program,
-    format_json_output, is_variable_token_program, load_tokenizer_and_chat, load_verified_manifest,
-    manifest_vocab_size, max_total_tokens, populate_step_fills, program_tokens_per_seq, read_logits_last_row,
-    run_standalone_spill_cost_check, CliPinMode, EngineLoadOpts,
+    build_engine, build_step_vars_for_program, encode_prompt_tokens, find_decode_program, find_logits_buffer,
+    find_prefill_program, format_json_output, is_variable_token_program, kv_page_tokens, load_tokenizer_and_chat,
+    load_verified_manifest, manifest_vocab_size, max_context_limit, max_total_tokens, populate_step_fills,
+    program_tokens_per_seq, read_logits_last_row, read_logits_last_row_into, run_standalone_spill_cost_check,
+    CliPinMode, EngineLoadOpts, HistoryTail, StepFillPlan,
 };
 use crate::sampler::{sample_logits, Rng, SamplingParams};
+
+/// Upper bound on host-side direct state capture during `test span` (`256 MiB`) so huge multi-GiB
+/// `BytePool` states fall back cleanly to `Inconclusive` instead of OOMing host RAM.
+const MAX_DIRECT_STATE_CAPTURE_BYTES: u64 = 256 * 1024 * 1024;
+
+fn mem_supports_state_capture(mem: &dyn ExecMemory, state_name: &str) -> bool {
+    mem.state(state_name).is_some_and(|sr| sr.active_bytes > 0 && sr.active_bytes <= MAX_DIRECT_STATE_CAPTURE_BYTES)
+}
+
+fn mem_copy_state_d2h(mem: &dyn ExecMemory, state_name: &str) -> Result<Option<Vec<u8>>, TestError> {
+    let Some(sr) = mem.state(state_name) else {
+        return Ok(None);
+    };
+    if sr.active_bytes == 0 || sr.active_bytes > MAX_DIRECT_STATE_CAPTURE_BYTES {
+        return Ok(None);
+    }
+    let len = usize::try_from(sr.active_bytes).map_err(|_| {
+        TestError::Invalid(format!("state `{state_name}` active_bytes {} exceeds usize", sr.active_bytes))
+    })?;
+    let mut buf = vec![0u8; len];
+    mem.copy_state_slice_d2h(state_name, 0, &mut buf).map_err(|e| TestError::Exec(e.to_string()))?;
+    Ok(Some(buf))
+}
 
 /// Pure-CPU [`BufferAccess`] adapter over `&mut dyn ExecMemory` for `run_program_with_hook`.
 struct ExecMemBufferAccess<'a>(&'a mut dyn ExecMemory);
@@ -35,6 +61,14 @@ impl BufferAccess for ExecMemBufferAccess<'_> {
 
     fn copy_h2d(&mut self, buf_name: &str, src: &[u8]) -> Result<(), TestError> {
         self.0.copy_h2d(buf_name, src).map_err(|e| TestError::Exec(e.to_string()))
+    }
+
+    fn supports_state_capture(&self, state_name: &str) -> bool {
+        mem_supports_state_capture(self.0, state_name)
+    }
+
+    fn copy_state_d2h(&self, state_name: &str) -> Result<Option<Vec<u8>>, TestError> {
+        mem_copy_state_d2h(self.0, state_name)
     }
 }
 
@@ -49,6 +83,14 @@ impl BufferAccess for EngineReplayTarget<'_> {
 
     fn copy_h2d(&mut self, buf_name: &str, src: &[u8]) -> Result<(), TestError> {
         self.0.memory_mut().copy_h2d(buf_name, src).map_err(|e| TestError::Exec(e.to_string()))
+    }
+
+    fn supports_state_capture(&self, state_name: &str) -> bool {
+        mem_supports_state_capture(self.0.memory(), state_name)
+    }
+
+    fn copy_state_d2h(&self, state_name: &str) -> Result<Option<Vec<u8>>, TestError> {
+        mem_copy_state_d2h(self.0.memory(), state_name)
     }
 }
 
@@ -210,7 +252,9 @@ pub struct TestInvariantsOpts {
     pub kl_tol: f64,
     pub check_chunk_prefill: bool,
     pub check_lru_eviction: bool,
-    pub check_vmm_resize: bool,
+    /// `None` = auto (emits `NotApplicable` / exit 0 on dense models without `BytePool`);
+    /// `Some(true)` = explicitly required (emits `Skipped` / exit 2 if absent); `Some(false)` = disabled.
+    pub check_vmm_resize: Option<bool>,
     pub check_ram_budget_overflow: bool,
     pub check_spill_odirect: bool,
     pub spill_mib: u64,
@@ -222,14 +266,162 @@ fn synthetic_test_tokens(count: usize, vocab_size: usize) -> Vec<i64> {
     (0..count).map(|i| ((i * 13 + 1) % vocab) as i64).collect()
 }
 
-fn skipped_invariant(name: &str, detail: impl Into<String>) -> InvariantResult {
-    InvariantResult {
-        name: name.to_string(),
-        status: InvariantStatus::Skipped,
-        detail: detail.into(),
-        logits_metrics: None,
-        tensor_metrics: None,
+/// Computes the default invariant prompt length (`>= 2 * page_tokens + 7`, crossing at least two
+/// KV page boundaries while staying within `max_context`).
+fn default_invariant_prompt_len(page_tokens: usize, max_context: Option<usize>) -> usize {
+    let target = page_tokens.max(1).saturating_mul(2).saturating_add(7).max(8);
+    match max_context {
+        Some(mc) => target.min(mc.max(1)),
+        None => target,
     }
+}
+
+/// Plans `(prime_tokens, stage_toks, positions, seq_len, full_history)` for `test span`:
+/// for fixed-token `decode` / `spec_decode` spans, primes KV/recurrent state with a prefix so
+/// replay exercises `pos > 0` (catching RoPE / KV / recurrent bugs invisible at `pos = 0`).
+fn plan_span_replay_inputs(
+    is_var_prog: bool,
+    fixed_k: usize,
+    base_tokens: &[i64],
+    max_total: Option<usize>,
+    max_ctx: Option<usize>,
+    can_prime: bool,
+) -> (Vec<i64>, Vec<i64>, Vec<i32>, i32, Vec<i64>) {
+    if is_var_prog {
+        let lim = max_total.unwrap_or(base_tokens.len()).min(max_ctx.unwrap_or(usize::MAX)).max(1);
+        let toks = base_tokens[..base_tokens.len().min(lim)].to_vec();
+        let n = toks.len();
+        return (Vec::new(), toks.clone(), (0..n as i32).collect(), n as i32, toks);
+    }
+
+    let fixed_k = fixed_k.max(1);
+    let max_prime = max_ctx.map_or(usize::MAX, |mc| mc.saturating_sub(fixed_k));
+    if can_prime && base_tokens.len() > fixed_k && max_prime > 0 {
+        let prime_len = (base_tokens.len() - fixed_k).min(max_prime);
+        let prime_tokens = base_tokens[..prime_len].to_vec();
+        let stage_toks = base_tokens[prime_len..prime_len + fixed_k].to_vec();
+        let positions: Vec<i32> = (prime_len..prime_len + fixed_k).map(|p| p as i32).collect();
+        let seq_len = if fixed_k > 1 { (prime_len + 1) as i32 } else { (prime_len + fixed_k) as i32 };
+        let mut full_history = prime_tokens.clone();
+        full_history.extend_from_slice(&stage_toks);
+        (prime_tokens, stage_toks, positions, seq_len, full_history)
+    } else {
+        let toks: Vec<i64> = (0..fixed_k).map(|i| base_tokens[i % base_tokens.len()]).collect();
+        let seq_len = if fixed_k > 1 { 1 } else { fixed_k as i32 };
+        (Vec::new(), toks.clone(), (0..fixed_k as i32).collect(), seq_len, toks)
+    }
+}
+
+/// Symmetrically resets `target`, primes KV/recurrent state with `prime_tokens` (via `prefill` or
+/// sequential `decode`), and stages the target span's inputs.
+fn setup_engine_for_span(
+    target: &mut EngineReplayTarget<'_>,
+    prime_tokens: &[i64],
+    stage_toks: &[i64],
+    positions: &[i32],
+    seq_len: i32,
+    full_history: &[i64],
+) -> Result<(), TestError> {
+    target.0.reset_sequence_state(false).map_err(|e| TestError::Exec(e.to_string()))?;
+    let manifest = target.0.manifest().clone();
+    let proto = target.0.protocol().cloned();
+
+    if !prime_tokens.is_empty() {
+        if let Some(pprog) = find_prefill_program(&manifest, proto.as_ref()) {
+            let max_chunk = max_total_tokens(&manifest, proto.as_ref()).unwrap_or(prime_tokens.len().max(1));
+            let mut offset = 0usize;
+            while offset < prime_tokens.len() {
+                let end = (offset + max_chunk).min(prime_tokens.len());
+                let chunk = &prime_tokens[offset..end];
+                let pos: Vec<i32> = (offset..end).map(|i| i as i32).collect();
+                let sl = end as i32;
+                let vars = build_step_vars_for_program(
+                    &manifest,
+                    proto.as_ref(),
+                    Some(&pprog),
+                    chunk.len() as u64,
+                    1,
+                    sl as u64,
+                );
+                populate_step_fills(
+                    &manifest,
+                    proto.as_ref(),
+                    target.0.memory_mut(),
+                    chunk,
+                    &pos,
+                    sl,
+                    &prime_tokens[..end],
+                    SamplingParams::default(),
+                )
+                .map_err(TestError::Invalid)?;
+                target.0.run_program(&pprog, &vars).map_err(|e| TestError::Exec(e.to_string()))?;
+                offset = end;
+            }
+        } else if let Some(dprog) = find_decode_program(&manifest, proto.as_ref()) {
+            for (i, &tok) in prime_tokens.iter().enumerate() {
+                let pos = i as i32;
+                let sl = pos + 1;
+                let vars = build_step_vars_for_program(&manifest, proto.as_ref(), Some(&dprog), 1, 1, sl as u64);
+                populate_step_fills(
+                    &manifest,
+                    proto.as_ref(),
+                    target.0.memory_mut(),
+                    &[tok],
+                    &[pos],
+                    sl,
+                    &prime_tokens[..=i],
+                    SamplingParams::default(),
+                )
+                .map_err(TestError::Invalid)?;
+                target.0.run_program(&dprog, &vars).map_err(|e| TestError::Exec(e.to_string()))?;
+            }
+        }
+    }
+
+    populate_step_fills(
+        &manifest,
+        proto.as_ref(),
+        target.0.memory_mut(),
+        stage_toks,
+        positions,
+        seq_len,
+        full_history,
+        SamplingParams::default(),
+    )
+    .map_err(TestError::Invalid)?;
+    Ok(())
+}
+
+/// Builds a multi-step, multi-bucket var sequence for `check_eager_vs_graph_sequence_invariance`
+/// exercising persistent KV/recurrent carry across steps AND `update_node` / bucket transitions.
+fn build_eager_vs_graph_steps(
+    manifest: &Manifest,
+    protocol: Option<&Protocol>,
+    decode_prog: &str,
+    n_steps: usize,
+) -> Vec<BTreeMap<String, u64>> {
+    let n_steps = n_steps.max(2);
+    let mut steps = Vec::with_capacity(n_steps);
+    for s in 0..n_steps {
+        let seq_len = (s + 1) as u64;
+        let mut vars = build_step_vars_for_program(manifest, protocol, Some(decode_prog), 1, 1, seq_len);
+        // Exercise distinct buckets for `MaxContext` (`UpdateNode` or `Bucket`) across steps
+        // while keeping `bucket >= seq_len`.
+        for (vname, vspec) in &manifest.vars {
+            if vspec.role == Some(VarRole::MaxContext)
+                && matches!(vspec.graph_mode, GraphMode::UpdateNode | GraphMode::Bucket)
+                && vspec.buckets.len() >= 2
+            {
+                let valid_buckets: Vec<u64> = vspec.buckets.iter().copied().filter(|&b| b >= seq_len).collect();
+                if valid_buckets.len() >= 2 {
+                    let chosen = valid_buckets[s % valid_buckets.len()];
+                    vars.insert(vname.clone(), chosen);
+                }
+            }
+        }
+        steps.push(vars);
+    }
+    steps
 }
 
 pub fn run_span(opts: TestSpanOpts) -> Result<i32, String> {
@@ -239,16 +431,20 @@ pub fn run_span(opts: TestSpanOpts) -> Result<i32, String> {
 
     if opts.static_only || opts.kernels.is_none() {
         let total_spans: usize = diff.programs.iter().map(|p| p.spans.len()).sum();
+        let has_inconclusive =
+            diff.frontier_mismatch || !diff.global_diffs.is_empty() || !diff.program_diffs.is_empty();
         let out = serde_json::json!({
             "mode": "static_span_diff",
             "ref": opts.reference.display().to_string(),
             "cand": opts.cand.display().to_string(),
             "total_spans": total_spans,
+            "global_diffs": diff.global_diffs.len(),
+            "program_diffs": diff.program_diffs.len(),
             "frontier_mismatch": diff.frontier_mismatch,
             "diff": diff,
         });
         println!("{}", format_json_output(&out, opts.json)?);
-        return Ok(if diff.frontier_mismatch { 2 } else { 0 });
+        return Ok(if has_inconclusive { 2 } else { 0 });
     }
 
     let kdir_a = opts.kernels.as_deref().expect("checked is_some");
@@ -289,36 +485,48 @@ pub fn run_span(opts: TestSpanOpts) -> Result<i32, String> {
     let vocab_a = manifest_vocab_size(&manifest_a, proto_a.as_ref(), &eng_a.resolved_calib).unwrap_or(1024);
     let is_var_prog = is_variable_token_program(&manifest_a, proto_a.as_ref(), &program);
     let fixed_k = program_tokens_per_seq(&manifest_a, &program);
+    let max_ctx_a = max_context_limit(&manifest_a, proto_a.as_ref());
+    let max_ctx_b = max_context_limit(ver_b.manifest(), None);
+    let shared_max_ctx = match (max_ctx_a, max_ctx_b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    let can_prime = !is_var_prog
+        && (find_prefill_program(&manifest_a, proto_a.as_ref()).is_some()
+            || find_decode_program(&manifest_a, proto_a.as_ref()).is_some());
+
+    let default_tok_count = if is_var_prog {
+        4
+    } else if can_prime {
+        4 + fixed_k
+    } else {
+        fixed_k
+    };
     let base_tokens = match opts.tokens.as_deref() {
         Some(csv) => crate::common::parse_i64_csv(csv)?,
-        None => synthetic_test_tokens(if is_var_prog { 4 } else { fixed_k }, vocab_a),
+        None => synthetic_test_tokens(default_tok_count, vocab_a),
     };
     if base_tokens.is_empty() {
         return Err("`--tokens` produced an empty token sequence".to_string());
     }
 
-    let (stage_toks, positions, seq_len) = if is_var_prog {
-        let max_t = max_total_tokens(&manifest_a, proto_a.as_ref()).unwrap_or(base_tokens.len());
-        let toks = base_tokens[..base_tokens.len().min(max_t)].to_vec();
-        let n = toks.len();
-        (toks, (0..n as i32).collect::<Vec<_>>(), n as i32)
-    } else {
-        // Stage exact `tokens_per_seq` tokens (supports both 1-token decode and k-token spec_decode).
-        let toks: Vec<i64> = (0..fixed_k).map(|i| base_tokens[i % base_tokens.len()]).collect();
-        (toks, (0..fixed_k as i32).collect::<Vec<_>>(), fixed_k as i32)
-    };
-    let vars = build_step_vars(&manifest_a, stage_toks.len() as u64, 1, seq_len as u64);
-
-    populate_step_fills(
+    let (prime_tokens, stage_toks, positions, seq_len, full_history) = plan_span_replay_inputs(
+        is_var_prog,
+        fixed_k,
+        &base_tokens,
+        max_total_tokens(&manifest_a, proto_a.as_ref()),
+        shared_max_ctx,
+        can_prime,
+    );
+    let max_ctx_needed = (positions.last().copied().unwrap_or(0) + 1).max(seq_len) as u64;
+    let vars = build_step_vars_for_program(
         &manifest_a,
         proto_a.as_ref(),
-        eng_a.memory_mut(),
-        &stage_toks,
-        &positions,
-        seq_len,
-        &stage_toks,
-        SamplingParams::default(),
-    )?;
+        Some(&program),
+        stage_toks.len() as u64,
+        1,
+        max_ctx_needed,
+    );
 
     let cfg = SpanReplayConfig {
         program,
@@ -328,7 +536,14 @@ pub fn run_span(opts: TestSpanOpts) -> Result<i32, String> {
         noise_multiplier: opts.noise_multiplier,
         measure_self_noise: !opts.no_self_noise,
     };
-    let captured = capture_span_reference(&mut EngineReplayTarget(&mut eng_a), ver_b.manifest(), &cfg)
+
+    // Run symmetric `setup` (reset + prefill priming + fill staging) before BOTH the
+    // reference capture pass and the self-noise pass so decode spans execute at `pos > 0`.
+    let mut target_a = EngineReplayTarget(&mut eng_a);
+    let mut setup_a = |tgt: &mut EngineReplayTarget<'_>| -> Result<(), TestError> {
+        setup_engine_for_span(tgt, &prime_tokens, &stage_toks, &positions, seq_len, &full_history)
+    };
+    let captured = capture_span_reference_with_setup(&mut target_a, ver_b.manifest(), &cfg, &mut setup_a)
         .map_err(|e| e.to_string())?;
     drop(eng_a);
 
@@ -357,21 +572,17 @@ pub fn run_span(opts: TestSpanOpts) -> Result<i32, String> {
         })?;
         eng_b.run_derive_programs(tel_b.derive_already_completed).map_err(|e| e.to_string())?;
         eng_b.run_init_programs().map_err(|e| e.to_string())?;
-        let manifest_b = eng_b.manifest().clone();
-        let proto_b = eng_b.protocol().cloned();
-        populate_step_fills(
-            &manifest_b,
-            proto_b.as_ref(),
-            eng_b.memory_mut(),
-            &stage_toks,
-            &positions,
-            seq_len,
-            &stage_toks,
-            SamplingParams::default(),
-        )?;
-        replay_span_candidate(&captured, &mut EngineReplayTarget(&mut eng_b)).map_err(|e| e.to_string())?
+        let mut target_b = EngineReplayTarget(&mut eng_b);
+        setup_engine_for_span(&mut target_b, &prime_tokens, &stage_toks, &positions, seq_len, &full_history)
+            .map_err(|e| e.to_string())?;
+        replay_span_candidate(&captured, &mut target_b).map_err(|e| e.to_string())?
     };
 
+    if !report.inconclusive_reasons.is_empty() {
+        for reason in &report.inconclusive_reasons {
+            eprintln!("span replay inconclusive: {reason}");
+        }
+    }
     let code = report.exit_code();
     println!("{}", format_json_output(&report, opts.json)?);
     Ok(code)
@@ -525,18 +736,18 @@ pub fn run_invariants(opts: TestInvariantsOpts) -> Result<i32, String> {
     // instead of masking skipped GPU checks behind pure-CPU `spill_cost_admissibility`.
     let (Some(manifest_path), Some(kernels_dir)) = (opts.manifest.as_deref(), opts.kernels.as_deref()) else {
         let reason = "skipped: requires both `--manifest` and `--kernels`";
-        report.push(skipped_invariant("eager_vs_graph", reason));
+        report.push(InvariantResult::skipped("eager_vs_graph", reason));
         if opts.check_chunk_prefill {
-            report.push(skipped_invariant("prefill_chunk_invariance", reason));
+            report.push(InvariantResult::skipped("prefill_chunk_invariance", reason));
         }
         if opts.check_lru_eviction {
-            report.push(skipped_invariant("forced_lru_eviction_invariance", reason));
+            report.push(InvariantResult::skipped("forced_lru_eviction_invariance", reason));
         }
-        if opts.check_vmm_resize {
-            report.push(skipped_invariant("vmm_resize_invariance", reason));
+        if opts.check_vmm_resize != Some(false) {
+            report.push(InvariantResult::skipped("vmm_resize_invariance", reason));
         }
         if opts.check_ram_budget_overflow {
-            report.push(skipped_invariant("ram_budget_overflow_invariance", reason));
+            report.push(InvariantResult::skipped("ram_budget_overflow_invariance", reason));
         }
 
         let code = report.exit_code();
@@ -572,37 +783,43 @@ pub fn run_invariants(opts: TestInvariantsOpts) -> Result<i32, String> {
     let logits_buf = find_logits_buffer(&manifest, protocol.as_ref());
 
     let vocab = manifest_vocab_size(&manifest, protocol.as_ref(), &engine.resolved_calib).unwrap_or(1024);
+    let page_tokens = kv_page_tokens(&manifest, protocol.as_ref()) as usize;
+    let max_ctx = max_context_limit(&manifest, protocol.as_ref());
+    let default_len = default_invariant_prompt_len(page_tokens, max_ctx);
     let prompt_tokens = match opts.tokens.as_deref() {
         Some(csv) => crate::common::parse_i64_csv(csv)?,
-        None => synthetic_test_tokens(8, vocab),
+        None => synthetic_test_tokens(default_len, vocab),
     };
     if prompt_tokens.is_empty() {
         return Err("`--tokens` produced an empty token sequence".to_string());
     }
 
-    // 3a. Eager == CUDA Graph invariance on the decode program.
+    // 3a. Multi-step + multi-bucket Eager == CUDA Graph sequence invariance.
     if let (Some(ref dprog), Some(ref lbuf)) = (&decode_prog, &logits_buf) {
         let dtype = manifest.buffers[lbuf].dtype;
-        let vars = build_step_vars(&manifest, 1, 1, 1);
-        let tok0 = prompt_tokens[0];
+        let n_steps = prompt_tokens.len().min(4).min(max_ctx.unwrap_or(usize::MAX)).max(2);
+        let step_toks: Vec<i64> = (0..n_steps).map(|i| prompt_tokens[i % prompt_tokens.len()]).collect();
+        let step_vars = build_eager_vs_graph_steps(&manifest, protocol.as_ref(), dprog, n_steps);
         let mut target = EngineReplayTarget(&mut engine);
-        let res = check_eager_vs_graph_invariance(
+        let res = check_eager_vs_graph_sequence_invariance(
             &mut target,
             dprog,
-            &vars,
+            &step_vars,
             lbuf,
             dtype,
             opts.cos_tol,
             opts.kl_tol,
-            &mut |tgt| {
+            &mut |tgt, sidx| {
+                let pos = sidx as i32;
+                let seq_len = pos + 1;
                 populate_step_fills(
                     &manifest,
                     protocol.as_ref(),
                     tgt.0.memory_mut(),
-                    &[tok0],
-                    &[0],
-                    1,
-                    &[tok0],
+                    &[step_toks[sidx]],
+                    &[pos],
+                    seq_len,
+                    &step_toks[..=sidx],
                     SamplingParams::default(),
                 )
                 .map_err(TestError::Invalid)
@@ -611,11 +828,13 @@ pub fn run_invariants(opts: TestInvariantsOpts) -> Result<i32, String> {
         .map_err(|e| e.to_string())?;
         report.push(res);
     } else {
-        report
-            .push(skipped_invariant("eager_vs_graph", "manifest lacks a decode program or `fill: \"logits\"` buffer"));
+        report.push(InvariantResult::skipped(
+            "eager_vs_graph",
+            "manifest lacks a decode program or `fill: \"logits\"` buffer",
+        ));
     }
 
-    // 3b. Single-chunk == multi-chunk prefill invariance.
+    // 3b. Single-chunk == multi-chunk prefill invariance (crossing >= 2 KV page boundaries by default).
     if opts.check_chunk_prefill {
         if let (Some(ref pprog), Some(ref lbuf)) = (&prefill_prog, &logits_buf) {
             if prompt_tokens.len() >= 2 {
@@ -630,46 +849,85 @@ pub fn run_invariants(opts: TestInvariantsOpts) -> Result<i32, String> {
                     lbuf,
                     &prompt_tokens,
                     single_chunk,
+                    true,
                 )?;
                 let half = (single_chunk / 2).max(1);
-                let multi =
-                    run_prefill_chunks(&mut engine, &manifest, protocol.as_ref(), pprog, lbuf, &prompt_tokens, half)?;
+                let multi = run_prefill_chunks(
+                    &mut engine,
+                    &manifest,
+                    protocol.as_ref(),
+                    pprog,
+                    lbuf,
+                    &prompt_tokens,
+                    half,
+                    true,
+                )?;
                 report.push(check_prefill_chunk_invariance(dtype, &single, &multi, opts.cos_tol, opts.kl_tol));
             } else {
-                report.push(skipped_invariant(
+                report.push(InvariantResult::skipped(
                     "prefill_chunk_invariance",
                     "requires at least 2 prompt tokens to compare single-chunk vs multi-chunk prefill",
                 ));
             }
         } else {
-            report.push(skipped_invariant(
+            report.push(InvariantResult::skipped(
                 "prefill_chunk_invariance",
                 "manifest lacks a prefill program or `fill: \"logits\"` buffer",
             ));
         }
     }
 
-    // 3c. Forced LRU eviction invariance (warm cache vs completely reset cache).
+    // 3c. Multi-step forced LRU eviction invariance (warm populated cache vs completely wiped cache).
     let mut cached_baseline_logits: Option<Vec<u8>> = None;
+    let eviction_len = prompt_tokens.len().min(16).min(max_ctx.unwrap_or(usize::MAX)).max(1);
+    let eviction_tokens = &prompt_tokens[..eviction_len];
     if opts.check_lru_eviction {
         if let (Some(ref dprog), Some(ref lbuf)) = (&decode_prog, &logits_buf) {
             let dtype = manifest.buffers[lbuf].dtype;
-            let warm =
-                run_one_decode_logits(&mut engine, &manifest, protocol.as_ref(), dprog, lbuf, prompt_tokens[0], true)?;
-            let cold =
-                run_one_decode_logits(&mut engine, &manifest, protocol.as_ref(), dprog, lbuf, prompt_tokens[0], false)?;
+            // Prime expert cache with a full multi-token workload so warm vs cold exercises real evictions.
+            let _ = run_multi_step_sequence_logits(
+                &mut engine,
+                &manifest,
+                protocol.as_ref(),
+                prefill_prog.as_deref(),
+                dprog,
+                lbuf,
+                eviction_tokens,
+                true,
+            )?;
+            let warm = run_multi_step_sequence_logits(
+                &mut engine,
+                &manifest,
+                protocol.as_ref(),
+                prefill_prog.as_deref(),
+                dprog,
+                lbuf,
+                eviction_tokens,
+                true,
+            )?;
+            let cold = run_multi_step_sequence_logits(
+                &mut engine,
+                &manifest,
+                protocol.as_ref(),
+                prefill_prog.as_deref(),
+                dprog,
+                lbuf,
+                eviction_tokens,
+                false,
+            )?;
             cached_baseline_logits = Some(cold.clone());
             report.push(check_forced_lru_eviction_invariance(dtype, &warm, &cold, opts.cos_tol, opts.kl_tol));
         } else {
-            report.push(skipped_invariant(
+            report.push(InvariantResult::skipped(
                 "forced_lru_eviction_invariance",
                 "manifest lacks a decode program or `fill: \"logits\"` buffer",
             ));
         }
     }
 
-    // 3d. Elastic VMM shrink/regrow invariance (`base_dev_ptr` + logits).
-    if opts.check_vmm_resize {
+    // 3d. Elastic VMM shrink/regrow invariance (`base_dev_ptr` + cache-preserving logits).
+    if opts.check_vmm_resize != Some(false) {
+        let explicitly_requested = opts.check_vmm_resize == Some(true);
         if let (Some(ref dprog), Some(ref lbuf)) = (&decode_prog, &logits_buf) {
             let byte_pool_state = protocol
                 .as_ref()
@@ -683,20 +941,41 @@ pub fn run_invariants(opts: TestInvariantsOpts) -> Result<i32, String> {
                         StateSpec::BytePool { min_bytes, .. } => Some((k.clone(), *min_bytes)),
                         _ => None,
                     })
-                });
+                })
+                .filter(|(sname, _)| engine.memory().is_state_vmm(sname));
             if let Some((sname, min_bytes)) = byte_pool_state {
                 let dtype = manifest.buffers[lbuf].dtype;
                 let cur_active = engine.memory().state(&sname).map_or(0, |s| s.active_bytes);
                 let shrink_target = (cur_active / 2).max(min_bytes);
-                let tok0 = prompt_tokens[0];
+                // Populate the expert cache BEFORE baseline/shrink/regrow and preserve it across
+                // resize via `reset_sequence_state(true)` so tail-shrink survival is actually tested!
+                let _ = run_multi_step_sequence_logits(
+                    &mut engine,
+                    &manifest,
+                    protocol.as_ref(),
+                    prefill_prog.as_deref(),
+                    dprog,
+                    lbuf,
+                    eviction_tokens,
+                    true,
+                )?;
                 let mut target = EngineReplayTarget(&mut engine);
                 let res = check_vmm_resize_invariance(
                     &mut target,
                     &sname,
                     shrink_target,
                     &mut |tgt| {
-                        run_one_decode_logits(tgt.0, &manifest, protocol.as_ref(), dprog, lbuf, tok0, false)
-                            .map_err(TestError::Invalid)
+                        run_multi_step_sequence_logits(
+                            tgt.0,
+                            &manifest,
+                            protocol.as_ref(),
+                            prefill_prog.as_deref(),
+                            dprog,
+                            lbuf,
+                            eviction_tokens,
+                            true,
+                        )
+                        .map_err(TestError::Invalid)
                     },
                     dtype,
                     opts.cos_tol,
@@ -704,16 +983,26 @@ pub fn run_invariants(opts: TestInvariantsOpts) -> Result<i32, String> {
                 )
                 .map_err(|e| e.to_string())?;
                 report.push(res);
-            } else {
-                report.push(skipped_invariant(
+            } else if explicitly_requested {
+                report.push(InvariantResult::skipped(
                     "vmm_resize_invariance",
-                    "manifest declares no elastic `byte_pool` state to shrink/regrow",
+                    "manifest declares no elastic `vram_vmm` `byte_pool` state to shrink/regrow",
+                ));
+            } else {
+                report.push(InvariantResult::not_applicable(
+                    "vmm_resize_invariance",
+                    "not applicable: dense model manifest declares no elastic `vram_vmm` `byte_pool` state",
                 ));
             }
-        } else {
-            report.push(skipped_invariant(
+        } else if explicitly_requested {
+            report.push(InvariantResult::skipped(
                 "vmm_resize_invariance",
                 "manifest lacks a decode program or `fill: \"logits\"` buffer",
+            ));
+        } else {
+            report.push(InvariantResult::not_applicable(
+                "vmm_resize_invariance",
+                "not applicable: manifest lacks a decode program or `fill: \"logits\"` buffer",
             ));
         }
     }
@@ -723,7 +1012,7 @@ pub fn run_invariants(opts: TestInvariantsOpts) -> Result<i32, String> {
         let has_overflowable = manifest.buffers.values().any(|b| b.overflow_arena.is_some());
         if let (Some(ref dprog), Some(ref lbuf)) = (&decode_prog, &logits_buf) {
             if !has_overflowable {
-                report.push(skipped_invariant(
+                report.push(InvariantResult::skipped(
                     "ram_budget_overflow_invariance",
                     "manifest declares no buffers with `overflow_arena`",
                 ));
@@ -731,13 +1020,14 @@ pub fn run_invariants(opts: TestInvariantsOpts) -> Result<i32, String> {
                 let dtype = manifest.buffers[lbuf].dtype;
                 let first_logits = match cached_baseline_logits {
                     Some(v) => v,
-                    None => run_one_decode_logits(
+                    None => run_multi_step_sequence_logits(
                         &mut engine,
                         &manifest,
                         protocol.as_ref(),
+                        prefill_prog.as_deref(),
                         dprog,
                         lbuf,
-                        prompt_tokens[0],
+                        eviction_tokens,
                         false,
                     )?,
                 };
@@ -754,7 +1044,7 @@ pub fn run_invariants(opts: TestInvariantsOpts) -> Result<i32, String> {
                 // otherwise compute a tight budget that fits mandatory `respect_ram_budget: true` buffers
                 // while forcing at least one overflowable buffer to spill to `nvme_direct`.
                 let Some(second_budget) = overflow_probe_budget else {
-                    report.push(skipped_invariant(
+                    report.push(InvariantResult::skipped(
                         "ram_budget_overflow_invariance",
                         "manifest declares `overflow_arena` buffers only on arenas with `respect_ram_budget: false` (cannot trigger overflow)",
                     ));
@@ -782,7 +1072,7 @@ pub fn run_invariants(opts: TestInvariantsOpts) -> Result<i32, String> {
                 })?;
                 let second_overflowed = !tel2.overflowed_buffers.is_empty();
                 if first_overflowed == second_overflowed {
-                    report.push(skipped_invariant(
+                    report.push(InvariantResult::skipped(
                         "ram_budget_overflow_invariance",
                         format!(
                             "could not produce both full-RAM and overflowed configurations (pass1_overflowed={first_overflowed}, pass2_overflowed={second_overflowed})"
@@ -792,13 +1082,14 @@ pub fn run_invariants(opts: TestInvariantsOpts) -> Result<i32, String> {
                     eng2.run_derive_programs(tel2.derive_already_completed)
                         .map_err(|e| format!("overflow derive failed: {e}"))?;
                     eng2.run_init_programs().map_err(|e| format!("overflow init failed: {e}"))?;
-                    let second_logits = run_one_decode_logits(
+                    let second_logits = run_multi_step_sequence_logits(
                         &mut eng2,
                         &manifest,
                         protocol.as_ref(),
+                        prefill_prog.as_deref(),
                         dprog,
                         lbuf,
-                        prompt_tokens[0],
+                        eviction_tokens,
                         false,
                     )?;
                     let (full_ram, overflow) = if first_overflowed {
@@ -816,7 +1107,7 @@ pub fn run_invariants(opts: TestInvariantsOpts) -> Result<i32, String> {
                 }
             }
         } else {
-            report.push(skipped_invariant(
+            report.push(InvariantResult::skipped(
                 "ram_budget_overflow_invariance",
                 "manifest lacks a decode program or `fill: \"logits\"` buffer",
             ));
@@ -828,6 +1119,7 @@ pub fn run_invariants(opts: TestInvariantsOpts) -> Result<i32, String> {
     Ok(code)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_prefill_chunks(
     engine: &mut Engine,
     manifest: &Manifest,
@@ -836,8 +1128,9 @@ fn run_prefill_chunks(
     logits_buf: &str,
     tokens: &[i64],
     chunk_size: usize,
+    preserve_expert_cache: bool,
 ) -> Result<Vec<u8>, String> {
-    engine.reset_sequence_state(true).map_err(|e| e.to_string())?;
+    engine.reset_sequence_state(preserve_expert_cache).map_err(|e| e.to_string())?;
     let max_chunk = max_total_tokens(manifest, protocol).unwrap_or(chunk_size.max(1));
     let eff_chunk = chunk_size.clamp(1, max_chunk);
     let mut offset = 0usize;
@@ -847,7 +1140,8 @@ fn run_prefill_chunks(
         let slice = &tokens[offset..end];
         let positions: Vec<i32> = (offset..end).map(|p| p as i32).collect();
         let seq_len = end as i32;
-        let vars = build_step_vars(manifest, slice.len() as u64, 1, seq_len as u64);
+        let vars =
+            build_step_vars_for_program(manifest, protocol, Some(prefill_prog), slice.len() as u64, 1, seq_len as u64);
         populate_step_fills(
             manifest,
             protocol,
@@ -865,28 +1159,87 @@ fn run_prefill_chunks(
     read_logits_last_row(manifest, engine, logits_buf, last_chunk_len)
 }
 
-fn run_one_decode_logits(
+/// Runs a multi-token sequence (prefill prefix if available + trailing decode step, or sequential
+/// decode steps on decode-only manifests) returning final logits while honoring `preserve_expert_cache`.
+#[allow(clippy::too_many_arguments)]
+fn run_multi_step_sequence_logits(
     engine: &mut Engine,
     manifest: &Manifest,
     protocol: Option<&Protocol>,
+    prefill_prog: Option<&str>,
     decode_prog: &str,
     logits_buf: &str,
-    token: i64,
+    tokens: &[i64],
     preserve_expert_cache: bool,
 ) -> Result<Vec<u8>, String> {
+    if tokens.is_empty() {
+        return Err("run_multi_step_sequence_logits received empty token slice".to_string());
+    }
     engine.reset_sequence_state(preserve_expert_cache).map_err(|e| e.to_string())?;
-    let vars = build_step_vars(manifest, 1, 1, 1);
-    populate_step_fills(
-        manifest,
-        protocol,
-        engine.memory_mut(),
-        &[token],
-        &[0],
-        1,
-        &[token],
-        SamplingParams::default(),
-    )?;
-    engine.run_program(decode_prog, &vars).map_err(|e| format!("decode invariant step failed: {e}"))?;
+    let mut history: Vec<i64> = Vec::with_capacity(tokens.len());
+
+    if let (Some(pprog), true) = (prefill_prog, tokens.len() >= 2) {
+        let prefix = &tokens[..tokens.len() - 1];
+        let max_chunk = max_total_tokens(manifest, protocol).unwrap_or(prefix.len().max(1));
+        let mut offset = 0usize;
+        while offset < prefix.len() {
+            let end = (offset + max_chunk).min(prefix.len());
+            let slice = &prefix[offset..end];
+            let positions: Vec<i32> = (offset..end).map(|p| p as i32).collect();
+            let seq_len = end as i32;
+            let vars =
+                build_step_vars_for_program(manifest, protocol, Some(pprog), slice.len() as u64, 1, seq_len as u64);
+            history.extend_from_slice(slice);
+            populate_step_fills(
+                manifest,
+                protocol,
+                engine.memory_mut(),
+                slice,
+                &positions,
+                seq_len,
+                &history,
+                SamplingParams::default(),
+            )?;
+            engine.run_program(pprog, &vars).map_err(|e| format!("invariant prefill `{pprog}` failed: {e}"))?;
+            offset = end;
+        }
+        let last_tok = tokens[tokens.len() - 1];
+        let pos = history.len() as i32;
+        history.push(last_tok);
+        let seq_len = history.len() as i32;
+        let vars = build_step_vars_for_program(manifest, protocol, Some(decode_prog), 1, 1, seq_len as u64);
+        populate_step_fills(
+            manifest,
+            protocol,
+            engine.memory_mut(),
+            &[last_tok],
+            &[pos],
+            seq_len,
+            &history,
+            SamplingParams::default(),
+        )?;
+        engine.run_program(decode_prog, &vars).map_err(|e| format!("invariant decode `{decode_prog}` failed: {e}"))?;
+    } else {
+        for (i, &tok) in tokens.iter().enumerate() {
+            let pos = i as i32;
+            history.push(tok);
+            let seq_len = history.len() as i32;
+            let vars = build_step_vars_for_program(manifest, protocol, Some(decode_prog), 1, 1, seq_len as u64);
+            populate_step_fills(
+                manifest,
+                protocol,
+                engine.memory_mut(),
+                &[tok],
+                &[pos],
+                seq_len,
+                &history,
+                SamplingParams::default(),
+            )?;
+            engine
+                .run_program(decode_prog, &vars)
+                .map_err(|e| format!("invariant decode `{decode_prog}` step {i} failed: {e}"))?;
+        }
+    }
     read_logits_last_row(manifest, engine, logits_buf, 1)
 }
 
@@ -968,12 +1321,15 @@ fn capture_logits_recording(
         .ok_or_else(|| "manifest has no logits output buffer (`fill: \"logits\"`)".to_string())?;
     let dtype = manifest.buffers[&logits_buf].dtype;
 
+    let mut fill_plan = StepFillPlan::new(&manifest, protocol.as_ref(), engine.memory());
+    let ngram_width = fill_plan.ngram_width();
+    let mut logits_scratch: Vec<u8> = Vec::new();
     let mut step_bytes: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut history: Vec<i64> = Vec::new();
     let mut teacher_used: Vec<i64> = Vec::new();
-    let mut rng = Rng::new(42);
+    let mut rng = Rng::new(SamplingParams::default().seed);
     let mut next_tok = forced_decode.first().copied().unwrap_or(prompt_tokens[0]);
-    let mut vocab_size = 0usize;
+    let mut vocab_size: usize;
 
     if let Some(ref pprog) = prefill_prog {
         let max_chunk = max_total_tokens(&manifest, protocol.as_ref()).unwrap_or(prompt_tokens.len().max(1));
@@ -984,31 +1340,68 @@ fn capture_logits_recording(
             let chunk = &prompt_tokens[offset..end];
             let positions: Vec<i32> = (offset..end).map(|i| i as i32).collect();
             let seq_len = end as i32;
-            let vars = build_step_vars(&manifest, chunk.len() as u64, 1, seq_len as u64);
-            history.extend_from_slice(chunk);
-            populate_step_fills(
+            let vars = build_step_vars_for_program(
                 &manifest,
                 protocol.as_ref(),
-                engine.memory_mut(),
+                Some(pprog),
+                chunk.len() as u64,
+                1,
+                seq_len as u64,
+            );
+            fill_plan.stage_async(
+                engine,
                 chunk,
                 &positions,
                 seq_len,
-                &history,
+                1,
+                chunk.len(),
+                HistoryTail::tail_with_extra(&history, chunk, ngram_width),
                 SamplingParams::default(),
             )?;
+            history.extend_from_slice(chunk);
             engine.run_program(pprog, &vars).map_err(|e| format!("prefill `{pprog}` failed: {e}"))?;
             last_chunk_len = chunk.len();
             offset = end;
         }
 
-        let row = read_logits_last_row(&manifest, engine, &logits_buf, last_chunk_len)?;
-        vocab_size = row.len() / (dtype.bytes() as usize);
+        read_logits_last_row_into(&manifest, engine, &logits_buf, last_chunk_len, &mut logits_scratch)?;
+        vocab_size = logits_scratch.len() / (dtype.bytes() as usize);
         if forced_decode.is_empty() {
-            next_tok = sample_logits(dtype, &row, SamplingParams::default(), &mut rng) as i64;
+            next_tok = sample_logits(dtype, &logits_scratch, SamplingParams::default(), &mut rng)
+                .map_err(|e| format!("prefill logits sampling failed: {e}"))? as i64;
         }
-        step_bytes.insert("prefill_last_logits".to_string(), row);
+        step_bytes.insert("prefill_last_logits".to_string(), logits_scratch.clone());
+    } else if let Some(ref dprog) = decode_prog {
+        // Decode-only manifest — step every prompt token through `decode_prog` so KV /
+        // recurrent state is genuinely populated before capturing decode steps.
+        for (pidx, &ptok) in prompt_tokens.iter().enumerate() {
+            let pos = pidx as i32;
+            let seq_len = pos + 1;
+            let vars = build_step_vars_for_program(&manifest, protocol.as_ref(), Some(dprog), 1, 1, seq_len as u64);
+            fill_plan.stage_async(
+                engine,
+                &[ptok],
+                &[pos],
+                seq_len,
+                1,
+                1,
+                HistoryTail::tail_with_extra(&history, &[ptok], ngram_width),
+                SamplingParams::default(),
+            )?;
+            history.push(ptok);
+            engine
+                .run_program(dprog, &vars)
+                .map_err(|e| format!("decode-only prompt `{dprog}` pos {pidx} failed: {e}"))?;
+        }
+        read_logits_last_row_into(&manifest, engine, &logits_buf, 1, &mut logits_scratch)?;
+        vocab_size = logits_scratch.len() / (dtype.bytes() as usize);
+        if forced_decode.is_empty() {
+            next_tok = sample_logits(dtype, &logits_scratch, SamplingParams::default(), &mut rng)
+                .map_err(|e| format!("decode-only prompt logits sampling failed: {e}"))? as i64;
+        }
+        step_bytes.insert("prefill_last_logits".to_string(), logits_scratch.clone());
     } else {
-        history.extend_from_slice(prompt_tokens);
+        return Err("manifest has neither a `prefill` nor a `decode` program for logits recording".to_string());
     }
 
     if let Some(ref dprog) = decode_prog {
@@ -1016,27 +1409,29 @@ fn capture_logits_recording(
             let tok = if step < forced_decode.len() { forced_decode[step] } else { next_tok };
             teacher_used.push(tok);
             let pos = history.len() as i32;
-            history.push(tok);
-            let seq_len = history.len() as i32;
-            let vars = build_step_vars(&manifest, 1, 1, seq_len as u64);
-            populate_step_fills(
-                &manifest,
-                protocol.as_ref(),
-                engine.memory_mut(),
+            let seq_len = pos + 1;
+            let vars = build_step_vars_for_program(&manifest, protocol.as_ref(), Some(dprog), 1, 1, seq_len as u64);
+            fill_plan.stage_async(
+                engine,
                 &[tok],
                 &[pos],
                 seq_len,
-                &history,
+                1,
+                1,
+                HistoryTail::tail_with_extra(&history, &[tok], ngram_width),
                 SamplingParams::default(),
             )?;
+            history.push(tok);
             engine.run_program(dprog, &vars).map_err(|e| format!("decode `{dprog}` step {step} failed: {e}"))?;
 
-            let row = read_logits_last_row(&manifest, engine, &logits_buf, 1)?;
-            vocab_size = row.len() / (dtype.bytes() as usize);
+            read_logits_last_row_into(&manifest, engine, &logits_buf, 1, &mut logits_scratch)?;
+            vocab_size = logits_scratch.len() / (dtype.bytes() as usize);
             if step + 1 >= forced_decode.len() {
-                next_tok = sample_logits(dtype, &row, SamplingParams::default(), &mut rng) as i64;
+                next_tok = sample_logits(dtype, &logits_scratch, SamplingParams::default(), &mut rng)
+                    .map_err(|e| format!("decode step {step} logits sampling failed: {e}"))?
+                    as i64;
             }
-            step_bytes.insert(format!("step_{step}_logits"), row);
+            step_bytes.insert(format!("step_{step}_logits"), logits_scratch.clone());
         }
     }
 
@@ -1140,17 +1535,36 @@ mod tests {
     #[test]
     fn overflow_probe_budget_preserves_mandatory_ram_and_triggers_spill() {
         let gib = 1024u64 * 1024 * 1024;
-        // 1. Only overflowable buffer (no mandatory RAM): cap strictly below buffer size.
         assert_eq!(select_overflow_probe_budget_bytes(0, 0, 16 * 1024 * 1024, 16 * 1024 * 1024), Some(8 * 1024 * 1024));
-        // 2. Mandatory ram_pool (16 GiB) + overflowable cold table (19 GiB), no state backing.
         assert_eq!(select_overflow_probe_budget_bytes(16 * gib, 0, 19 * gib, 19 * gib), Some(16 * gib));
-        // 3. Mandatory ram_pool (16 GiB) + budgeted KV backing (2 GiB) + overflowable cold table (19 GiB).
         assert_eq!(select_overflow_probe_budget_bytes(16 * gib, 2 * gib, 19 * gib, 19 * gib), Some(18 * gib));
-        // 4. Tiny overflowable buffer (4 MiB) + huge state backing (2 GiB): fall back to mandatory_buf_bytes.
         let mib = 1024u64 * 1024;
         assert_eq!(select_overflow_probe_budget_bytes(16 * gib, 2 * gib, 4 * mib, 4 * mib), Some(16 * gib));
-        // 5. No budgeted overflowable buffers -> None.
         assert_eq!(select_overflow_probe_budget_bytes(16 * gib, 0, 0, 0), None);
+    }
+
+    #[test]
+    fn invariant_prompt_len_crosses_two_kv_page_boundaries_and_span_primes_decode() {
+        assert_eq!(default_invariant_prompt_len(16, Some(4096)), 39);
+        assert_eq!(default_invariant_prompt_len(64, Some(4096)), 135);
+        assert_eq!(default_invariant_prompt_len(64, Some(100)), 100);
+
+        // Decode span priming splits `[10, 20, 30, 40, 50]` -> prime `[10, 20, 30, 40]`, decode `[50]` at pos=4, seq_len=5.
+        let (prime, stage, pos, sl, hist) =
+            plan_span_replay_inputs(false, 1, &[10, 20, 30, 40, 50], None, Some(128), true);
+        assert_eq!(prime, vec![10, 20, 30, 40]);
+        assert_eq!(stage, vec![50]);
+        assert_eq!(pos, vec![4]);
+        assert_eq!(sl, 5);
+        assert_eq!(hist, vec![10, 20, 30, 40, 50]);
+
+        // Spec decode (K=4) span priming uses `seq_len = prime_len + 1`.
+        let (prime_s, stage_s, pos_s, sl_s, _) =
+            plan_span_replay_inputs(false, 4, &[1, 2, 3, 4, 5, 6, 7, 8], None, Some(128), true);
+        assert_eq!(prime_s, vec![1, 2, 3, 4]);
+        assert_eq!(stage_s, vec![5, 6, 7, 8]);
+        assert_eq!(pos_s, vec![4, 5, 6, 7]);
+        assert_eq!(sl_s, 5);
     }
 
     #[test]
@@ -1168,19 +1582,16 @@ mod tests {
                 .expect("build recording");
         write_logits_recording(&dir, &rec).expect("write recording");
 
-        // Valid recording resolves prompt/teacher/steps cleanly.
         let (prompt, teacher, steps) = resolve_logits_check_inputs(&dir, None, None, None).expect("valid recording");
         assert_eq!(prompt, vec![10, 20]);
         assert_eq!(teacher, vec![30]);
         assert_eq!(steps, 1);
 
-        // Corrupt a step payload -> must fail closed with SHA-256 / recording error, NOT fall through to "pass --tokens".
         let step_file = dir.join(&rec.meta.steps[0].file);
         std::fs::write(&step_file, [0u8; 16]).expect("tamper payload");
         let err = resolve_logits_check_inputs(&dir, None, None, None).unwrap_err();
         assert!(!err.contains("pass `--tokens`"), "must propagate recording corruption, got: {err}");
 
-        // Corrupt recording.json itself -> must also fail closed immediately.
         std::fs::write(dir.join(LOGITS_RECORDING_META_FILE), "{ not valid json").expect("corrupt json");
         let err_json = resolve_logits_check_inputs(&dir, None, None, None).unwrap_err();
         assert!(!err_json.contains("pass `--tokens`"), "must propagate JSON corruption, got: {err_json}");

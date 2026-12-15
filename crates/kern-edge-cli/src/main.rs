@@ -284,10 +284,16 @@ enum Command {
         tokenizer: Option<PathBuf>,
         #[arg(long)]
         tokens: Option<String>,
+        /// Optional CSV decode token IDs to feed after prefill priming (teacher-forced decode debugging).
+        #[arg(long)]
+        decode_tokens: Option<String>,
         #[arg(long)]
         prompt: Option<String>,
         #[arg(long)]
         program: Option<String>,
+        /// Run `prefill` over `--tokens`/`--prompt` before stepping `decode`/`spec_decode` (defaults to `true` when `prefill` exists and `prompt.len() > 1` or `--decode-tokens` is provided).
+        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+        prefill_first: Option<bool>,
         #[arg(long, default_value_t = 1)]
         steps: usize,
         /// `call_label:buffer_name` hook(s) to dump immediately after matching calls (repeatable or CSV).
@@ -325,6 +331,18 @@ enum Command {
         /// Optional JSON output path (always printed to stdout as well).
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Optional tokenizer directory for `--prompt` encoding in `spec_decode` benchmarks.
+        #[arg(long)]
+        tokenizer: Option<PathBuf>,
+        /// Optional CSV prompt token IDs used to prime `spec_decode` scenarios with real acceptance rates.
+        #[arg(long)]
+        tokens: Option<String>,
+        /// Optional prompt text encoded via `--tokenizer` for realistic `spec_decode` acceptance benchmarking.
+        #[arg(long)]
+        prompt: Option<String>,
+        /// Allow synthetic draft verification tokens when benchmarking `spec_decode` without `--prompt`/`--tokens`.
+        #[arg(long, default_value_t = false)]
+        synthetic_verify: bool,
         /// Optional candidate manifest for thermal-prewarmed ABBA paired speedup comparison.
         #[arg(long)]
         compare: Option<PathBuf>,
@@ -344,11 +362,11 @@ enum Command {
         /// Optional workload TOML for `--compare` (defaults to `--compare-target` or `--workload`).
         #[arg(long)]
         compare_workload: Option<PathBuf>,
-        /// Skip the brief thermal prewarm on pass 0 during `--compare`.
+        /// Skip symmetric thermal prewarm before each pass during `--compare` (enforces minimum 2 warmup iters).
         #[arg(long, default_value_t = false)]
         no_prewarm: bool,
-        /// Number of ABBA pairs when `--compare` is set (default 2 -> A,B,B,A).
-        #[arg(long, default_value_t = 2)]
+        /// Number of palindromic ABBA blocks when `--compare` is set (default 1 -> A,B,B,A; 2 -> A,B,B,A,A,B,B,A).
+        #[arg(long, default_value_t = 1)]
         abba_rounds: usize,
     },
     /// Execute a manifest against compiled kernels and weights.
@@ -437,6 +455,9 @@ enum Command {
         /// Optional override for `manifest.chat.reasoning_parser` (`none|think_tags|auto`).
         #[arg(long)]
         reasoning_parser: Option<ReasoningParser>,
+        /// Optional deterministic base RNG seed for unseeded (`seed: null`) requests.
+        #[arg(long)]
+        seed: Option<u64>,
     },
 }
 
@@ -481,16 +502,17 @@ enum TestCommand {
         paths: CommonPathsArgs,
         #[arg(long)]
         tokens: Option<String>,
-        #[arg(long, default_value_t = 0.99)]
+        #[arg(long, default_value_t = kern_edge_test::DEFAULT_INVARIANT_COS_TOL)]
         cos_tol: f64,
-        #[arg(long, default_value_t = 0.01)]
+        #[arg(long, default_value_t = kern_edge_test::DEFAULT_INVARIANT_KL_TOL)]
         kl_tol: f64,
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         check_chunk_prefill: bool,
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         check_lru_eviction: bool,
-        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-        check_vmm_resize: bool,
+        /// Verify VMM shrink/regrow invariance (omit for auto: `NotApplicable` / exit 0 on dense models without `BytePool`; pass `--check-vmm-resize` or `=true` to require it, `=false` to disable).
+        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+        check_vmm_resize: Option<bool>,
         /// Verify logits invariance across `--ram-budget` NVMe weight overflow.
         #[arg(long, default_value_t = false)]
         check_ram_budget_overflow: bool,
@@ -619,6 +641,12 @@ fn dispatch(cli: Cli) -> Result<i32, String> {
             if all && only_tier.is_some() {
                 return Err("`--all` and `--only-tier` are mutually exclusive".to_string());
             }
+            if run_derive && only_tier.is_some() {
+                return Err(
+                    "`--run-derive` cannot be combined with `--only-tier`: derived `weight` buffers span all tiers and must be packed as a complete post-derive cache"
+                        .to_string(),
+                );
+            }
             let manifest_path = require_path(manifest, target_cfg.manifest, "--manifest")?;
             let weights_path = require_path(weights, target_cfg.weights, "--weights")?;
             let draft_weights = draft_weights.or(target_cfg.draft_weights);
@@ -642,7 +670,20 @@ fn dispatch(cli: Cli) -> Result<i32, String> {
             })?;
             Ok(0)
         }
-        Command::Dump { engine, tokenizer, tokens, prompt, program, steps, after, buffers, out, trace_workers } => {
+        Command::Dump {
+            engine,
+            tokenizer,
+            tokens,
+            decode_tokens,
+            prompt,
+            program,
+            prefill_first,
+            steps,
+            after,
+            buffers,
+            out,
+            trace_workers,
+        } => {
             let eng = engine.resolve(&target_cfg)?;
             cmd_dump::run(DumpOpts {
                 manifest: eng.paths.manifest,
@@ -663,8 +704,10 @@ fn dispatch(cli: Cli) -> Result<i32, String> {
                 pre_evict_cache: eng.pre_evict_cache,
                 tokenizer: tokenizer.or(target_cfg.tokenizer),
                 tokens,
+                decode_tokens,
                 prompt,
                 program,
+                prefill_first,
                 steps,
                 after,
                 buffers,
@@ -682,6 +725,10 @@ fn dispatch(cli: Cli) -> Result<i32, String> {
             warmup,
             iters,
             out,
+            tokenizer,
+            tokens,
+            prompt,
+            synthetic_verify,
             compare,
             compare_target,
             compare_kernels,
@@ -770,6 +817,10 @@ fn dispatch(cli: Cli) -> Result<i32, String> {
                 warmup,
                 iters,
                 out,
+                tokenizer: tokenizer.or(target_cfg.tokenizer),
+                tokens,
+                prompt,
+                synthetic_verify,
                 compare: eff_compare,
                 compare_kernels: eff_compare_kernels,
                 compare_weights: eff_compare_weights,
@@ -816,6 +867,21 @@ fn dispatch(cli: Cli) -> Result<i32, String> {
             reset_expert_cache,
         } => {
             let eng = engine.resolve(&target_cfg)?;
+            let sampling = SamplingParams::validated(
+                temperature,
+                top_k,
+                top_p,
+                min_p,
+                seed,
+                0.0,
+                0.0,
+                1.0,
+                0,
+                ignore_eos,
+                false,
+                0,
+            )
+            .map_err(|e| e.to_string())?;
             cmd_run::run(RunOpts {
                 manifest: eng.paths.manifest,
                 kernels: eng.paths.kernels,
@@ -844,7 +910,7 @@ fn dispatch(cli: Cli) -> Result<i32, String> {
                 chat,
                 system,
                 no_think,
-                sampling: SamplingParams { temperature, top_k, top_p, min_p, seed },
+                sampling,
                 ignore_eos,
                 steps,
                 second_prompt,
@@ -862,7 +928,16 @@ fn dispatch(cli: Cli) -> Result<i32, String> {
             })?;
             Ok(0)
         }
-        Command::Serve { engine, tokenizer, host, port, max_concurrent_offload, tool_parser, reasoning_parser } => {
+        Command::Serve {
+            engine,
+            tokenizer,
+            host,
+            port,
+            max_concurrent_offload,
+            tool_parser,
+            reasoning_parser,
+            seed,
+        } => {
             let eng = engine.resolve(&target_cfg)?;
             cmd_serve::run(ServeOpts {
                 manifest: eng.paths.manifest,
@@ -887,6 +962,7 @@ fn dispatch(cli: Cli) -> Result<i32, String> {
                 max_concurrent_offload,
                 tool_parser,
                 reasoning_parser,
+                seed,
             })?;
             Ok(0)
         }
@@ -1089,13 +1165,16 @@ ram_budget = "48G"
             "16G",
             "--port",
             "9090",
+            "--seed",
+            "1337",
         ])
         .expect("parse serve override");
         assert_eq!(cli_override.target.as_deref(), Some("prod"));
-        let Command::Serve { engine, port, .. } = cli_override.command else {
+        let Command::Serve { engine, port, seed, .. } = cli_override.command else {
             panic!("expected Serve");
         };
         assert_eq!(port, 9090);
+        assert_eq!(seed, Some(1337));
         let res_ov = engine.resolve(&target_cfg).expect("resolve overrides");
         assert_eq!(res_ov.paths.manifest, Path::new("/override/m.json"));
         assert_eq!(res_ov.paths.kernels, Path::new("/override/k"));
@@ -1148,5 +1227,91 @@ ram_budget = "48G"
             serde_json::from_str::<serde_json::Value>(&compact).unwrap(),
             serde_json::from_str::<serde_json::Value>(&pretty).unwrap()
         );
+    }
+
+    #[test]
+    fn cli_new_flags_and_fail_closed_guards_parse_cleanly() {
+        // 1. `test invariants`: tighter default tolerances + auto/explicit `--check-vmm-resize`.
+        let inv_default = Cli::try_parse_from(["kern-edge", "test", "invariants"]).expect("parse default invariants");
+        match inv_default.command {
+            Command::Test { sub: TestCommand::Invariants { cos_tol, kl_tol, check_vmm_resize, .. } } => {
+                assert!((cos_tol - kern_edge_test::DEFAULT_INVARIANT_COS_TOL).abs() < 1e-12);
+                assert!((kl_tol - kern_edge_test::DEFAULT_INVARIANT_KL_TOL).abs() < 1e-12);
+                assert_eq!(check_vmm_resize, None);
+            }
+            _ => panic!("expected Test::Invariants"),
+        }
+        let inv_bare = Cli::try_parse_from(["kern-edge", "test", "invariants", "--check-vmm-resize"])
+            .expect("parse bare --check-vmm-resize");
+        match inv_bare.command {
+            Command::Test { sub: TestCommand::Invariants { check_vmm_resize, .. } } => {
+                assert_eq!(check_vmm_resize, Some(true));
+            }
+            _ => panic!("expected Test::Invariants"),
+        }
+        let inv_false = Cli::try_parse_from(["kern-edge", "test", "invariants", "--check-vmm-resize=false"])
+            .expect("parse --check-vmm-resize=false");
+        match inv_false.command {
+            Command::Test { sub: TestCommand::Invariants { check_vmm_resize, .. } } => {
+                assert_eq!(check_vmm_resize, Some(false));
+            }
+            _ => panic!("expected Test::Invariants"),
+        }
+
+        // 2. `pack --run-derive --only-tier` rejected fail-closed in `dispatch`.
+        let pack_bad = Cli::try_parse_from([
+            "kern-edge",
+            "pack",
+            "--manifest",
+            "m.json",
+            "--weights",
+            "w",
+            "--out",
+            "o",
+            "--run-derive",
+            "--only-tier",
+            "nvme_direct",
+        ])
+        .expect("parse pack");
+        let err = dispatch(pack_bad).expect_err("--run-derive + --only-tier must fail closed");
+        assert!(err.contains("--run-derive") && err.contains("--only-tier"), "unexpected error: {err}");
+
+        // 3. `dump --prefill-first` & `--decode-tokens`.
+        let dump_cli = Cli::try_parse_from([
+            "kern-edge",
+            "dump",
+            "--out",
+            "out",
+            "--decode-tokens",
+            "10,20",
+            "--prefill-first=false",
+        ])
+        .expect("parse dump");
+        match dump_cli.command {
+            Command::Dump { decode_tokens, prefill_first, .. } => {
+                assert_eq!(decode_tokens.as_deref(), Some("10,20"));
+                assert_eq!(prefill_first, Some(false));
+            }
+            _ => panic!("expected Dump"),
+        }
+
+        // 4. `bench`: default 1 palindromic ABBA block + `--synthetic-verify` + `--tokens`.
+        let bench_cli = Cli::try_parse_from(["kern-edge", "bench", "--synthetic-verify", "--tokens", "1,2,3"])
+            .expect("parse bench");
+        match bench_cli.command {
+            Command::Bench { abba_rounds, synthetic_verify, tokens, .. } => {
+                assert_eq!(abba_rounds, 1);
+                assert!(synthetic_verify);
+                assert_eq!(tokens.as_deref(), Some("1,2,3"));
+            }
+            _ => panic!("expected Bench"),
+        }
+
+        // 5. `run --temperature NaN` rejected fail-closed via `SamplingParams::validated`.
+        let run_nan =
+            Cli::try_parse_from(["kern-edge", "run", "--manifest", "m.json", "--kernels", "k", "--temperature", "NaN"])
+                .expect("parse run NaN");
+        let err = dispatch(run_nan).expect_err("NaN temperature must fail closed");
+        assert!(err.contains("temperature"), "unexpected error: {err}");
     }
 }

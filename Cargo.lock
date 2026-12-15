@@ -602,7 +602,6 @@ dependencies = [
  "kern-edge-test",
  "serde",
  "serde_json",
- "tokio",
  "toml",
 ]
 

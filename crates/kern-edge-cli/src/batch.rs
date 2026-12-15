@@ -21,6 +21,8 @@ pub struct BatchPromptItem {
     pub temperature: Option<f32>,
     pub top_k: Option<usize>,
     pub top_p: Option<f32>,
+    pub min_p: Option<f32>,
+    pub stop: Option<Vec<String>>,
     pub seed: Option<u64>,
     pub ignore_eos: Option<bool>,
 }
@@ -163,6 +165,37 @@ pub fn parse_prompts_jsonl_str(raw: &str, source_label: &str) -> Result<Vec<Batc
         };
         let temperature = parse_opt_f32("temperature")?;
         let top_p = parse_opt_f32("top_p")?;
+        let min_p = parse_opt_f32("min_p")?;
+
+        let stop = match obj.get("stop").or_else(|| obj.get("stop_sequences")) {
+            Some(Value::String(s)) => {
+                if s.is_empty() {
+                    None
+                } else {
+                    Some(vec![s.clone()])
+                }
+            }
+            Some(Value::Array(arr)) => {
+                let mut seqs = Vec::with_capacity(arr.len());
+                for (si, sv) in arr.iter().enumerate() {
+                    let s = sv
+                        .as_str()
+                        .ok_or_else(|| format!("{source_label}:{line_no}: `stop[{si}]` must be a string"))?;
+                    if !s.is_empty() {
+                        seqs.push(s.to_string());
+                    }
+                }
+                if seqs.is_empty() {
+                    None
+                } else {
+                    Some(seqs)
+                }
+            }
+            Some(Value::Null) | None => None,
+            Some(_) => {
+                return Err(format!("{source_label}:{line_no}: field `stop` must be a string or array of strings"));
+            }
+        };
 
         let top_k = match obj.get("top_k") {
             Some(v) if !v.is_null() => {
@@ -196,6 +229,8 @@ pub fn parse_prompts_jsonl_str(raw: &str, source_label: &str) -> Result<Vec<Batc
             temperature,
             top_k,
             top_p,
+            min_p,
+            stop,
             seed,
             ignore_eos,
         });
@@ -304,12 +339,12 @@ mod tests {
 
     #[test]
     fn parses_prompts_jsonl_with_defaults_and_overrides() {
-        let raw = r#"
-{"id": 0, "prompt": "What is 2+2?", "system": "Reasoning effort is set to off.", "max_tokens": 512}
+        let raw = r####"
+{"id": 0, "prompt": "What is 2+2?", "system": "Reasoning effort is set to off.", "max_tokens": 512, "stop": "END"}
 
-{"id": "q-1", "tokens": [10, 20, 30], "temperature": 0.6, "top_k": 40, "top_p": 0.9, "seed": 7, "chat": false, "no_think": true, "ignore_eos": true}
+{"id": "q-1", "tokens": [10, 20, 30], "temperature": 0.6, "top_k": 40, "top_p": 0.9, "min_p": 0.05, "stop": ["\n\n", "###"], "seed": 7, "chat": false, "no_think": true, "ignore_eos": true}
 {"prompt": "No explicit id"}
-"#;
+"####;
         let items = parse_prompts_jsonl_str(raw, "test.jsonl").expect("parse");
         assert_eq!(items.len(), 3);
 
@@ -318,6 +353,8 @@ mod tests {
         assert_eq!(items[0].prompt.as_deref(), Some("What is 2+2?"));
         assert_eq!(items[0].system.as_deref(), Some("Reasoning effort is set to off."));
         assert_eq!(items[0].max_tokens, Some(512));
+        assert_eq!(items[0].min_p, None);
+        assert_eq!(items[0].stop.as_deref(), Some(&["END".to_string()][..]));
 
         assert_eq!(items[1].id, serde_json::json!("q-1"));
         assert_eq!(items[1].id_key, "\"q-1\"");
@@ -325,6 +362,8 @@ mod tests {
         assert_eq!(items[1].temperature, Some(0.6));
         assert_eq!(items[1].top_k, Some(40));
         assert_eq!(items[1].top_p, Some(0.9));
+        assert_eq!(items[1].min_p, Some(0.05));
+        assert_eq!(items[1].stop.as_deref(), Some(&["\n\n".to_string(), "###".to_string()][..]));
         assert_eq!(items[1].seed, Some(7));
         assert_eq!(items[1].chat, Some(false));
         assert_eq!(items[1].no_think, Some(true));
@@ -332,6 +371,21 @@ mod tests {
 
         assert_eq!(items[2].id, serde_json::json!(2));
         assert_eq!(items[2].prompt.as_deref(), Some("No explicit id"));
+        assert_eq!(items[2].min_p, None);
+        assert_eq!(items[2].stop, None);
+    }
+
+    #[test]
+    fn rejects_invalid_min_p_and_stop_fields() {
+        let err_min_p = parse_prompts_jsonl_str("{\"prompt\": \"hi\", \"min_p\": \"bad\"}\n", "bad.jsonl").unwrap_err();
+        assert!(err_min_p.contains("min_p"));
+
+        let err_stop = parse_prompts_jsonl_str("{\"prompt\": \"hi\", \"stop\": 123}\n", "bad.jsonl").unwrap_err();
+        assert!(err_stop.contains("stop"));
+
+        let err_stop_elem =
+            parse_prompts_jsonl_str("{\"prompt\": \"hi\", \"stop\": [\"ok\", 42]}\n", "bad.jsonl").unwrap_err();
+        assert!(err_stop_elem.contains("stop[1]"));
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use kern_edge_manifest::{Protocol, ReasoningParser, ToolParser};
-use kern_edge_mem::parse_byte_size;
+use kern_edge_mem::RamBudgetLedger;
 use kern_edge_pool::DEFAULT_VMM_GRANULARITY_BYTES;
 use kern_edge_serve::{describe_server, run_server, ServeConfig};
 
@@ -37,12 +37,19 @@ pub struct ServeOpts {
     pub max_concurrent_offload: Option<usize>,
     pub tool_parser: Option<ToolParser>,
     pub reasoning_parser: Option<ReasoningParser>,
+    pub seed: Option<u64>,
 }
 
 pub fn run(opts: ServeOpts) -> Result<(), String> {
+    // Ensure configured NVMe spill directory exists upfront so O_DIRECT never hits ENOENT.
+    if !opts.nvme_dir.as_os_str().is_empty() {
+        std::fs::create_dir_all(&opts.nvme_dir)
+            .map_err(|e| format!("create nvme_dir `{}`: {e}", opts.nvme_dir.display()))?;
+    }
+
     let (tokenizer, chat_renderer) = load_tokenizer_and_chat(opts.tokenizer.as_deref(), opts.weights.as_deref())?;
 
-    let (engine, load_tel) = build_engine(&EngineLoadOpts {
+    let (mut engine, mut load_tel) = build_engine(&EngineLoadOpts {
         manifest_path: &opts.manifest,
         machine_path: opts.machine.as_deref(),
         gpu: opts.gpu,
@@ -61,59 +68,63 @@ pub fn run(opts: ServeOpts) -> Result<(), String> {
         pre_evict_cache: opts.pre_evict_cache,
     })?;
 
+    // Run `derive` (releasing `BufferKind::Source` & reclaiming `BytePool` VRAM)
+    // and `init` BEFORE reading live VMM bounds and post-`derive` remaining `--ram-budget`!
+    engine
+        .run_derive_programs(load_tel.derive_already_completed)
+        .map_err(|e| format!("serve derive init failed: {e}"))?;
+    engine.run_init_programs().map_err(|e| format!("serve init program failed: {e}"))?;
+    load_tel.refresh_post_derive(&engine);
+
     let protocol = engine.protocol().cloned().ok_or_else(|| {
-        Protocol::check_with_machine(engine.verified(), engine.machine.as_ref())
+        Protocol::check_with_calib(engine.verified(), &engine.resolved_calib)
             .err()
             .map(|e| format!("manifest does not satisfy serving Protocol:\n{e}"))
             .unwrap_or_else(|| "manifest does not satisfy serving Protocol".to_string())
     })?;
 
+    // Filter strictly to live `vram_vmm` states (`is_state_vmm`), excluding `vram_static`.
     let vmm_gran = resolve_vmm_granularity(engine.memory().vmm_granularity_bytes());
-    let live_chunk_bytes =
-        [protocol.kv_state.as_deref(), protocol.per_seq_state.as_deref(), protocol.byte_pool_state.as_deref()]
-            .into_iter()
-            .flatten()
-            .filter_map(|sname| engine.memory().state_vmm_chunk_bytes(sname))
-            .max();
+    let live_states: BTreeMap<String, (u64, u64)> = protocol
+        .state_infos
+        .keys()
+        .filter(|sname| engine.memory().is_state_vmm(sname))
+        .filter_map(|sname| {
+            engine.memory().state(sname).map(|st| (sname.clone(), (st.active_bytes, st.reserved_bytes)))
+        })
+        .collect();
+    let live_chunk_bytes = live_states.keys().filter_map(|sname| engine.memory().state_vmm_chunk_bytes(sname)).max();
     let min_vmm_chunk = live_chunk_bytes.unwrap_or(vmm_gran);
-    let live_states: BTreeMap<String, (u64, u64)> =
-        [protocol.kv_state.as_deref(), protocol.per_seq_state.as_deref(), protocol.byte_pool_state.as_deref()]
-            .into_iter()
-            .flatten()
-            .filter_map(|sname| {
-                engine.memory().state(sname).map(|st| (sname.to_string(), (st.active_bytes, st.reserved_bytes)))
-            })
-            .collect();
     let managed_vmm_active: u64 = live_states.values().map(|&(active, _)| active).sum();
     let live_vmm_active =
         if managed_vmm_active > 0 { managed_vmm_active } else { engine.memory().vram_vmm_active_bytes() };
     let total_vmm_bytes = if live_vmm_active > 0 { live_vmm_active.max(min_vmm_chunk) } else { min_vmm_chunk };
 
-    // Derive KV/session DRAM budget from `--ram-budget`, `machine.toml`, or live host OS RAM probe
-    // (never hardcode a fixed GiB constant).
-    let used_host_ram_bytes = ((load_tel.host_pinned_mib + load_tel.host_mapped_mib) * 1024.0 * 1024.0) as u64;
-    let configured_ram_budget = if let Some(ref s) = opts.ram_budget {
-        Some(parse_byte_size(s).map_err(|e| e.to_string())?)
-    } else if let Some(ref mcfg) = engine.machine {
-        (mcfg.host.ram_budget_mib > 0).then_some(mcfg.host.ram_budget_mib.saturating_mul(1024 * 1024))
-    } else {
-        None
-    };
-    let dram_budget_bytes = match configured_ram_budget {
-        Some(total_ram) if total_ram > 0 => total_ram.saturating_sub(used_host_ram_bytes).max(1),
-        _ => probe_host_available_ram_bytes().map(|avail| avail / 2).unwrap_or(0),
-    };
+    // Derive serving DRAM budget strictly from `RamBudgetLedger::remaining_bytes()` AFTER
+    // `run_derive_programs` releases `Source` (never subtracting `FileMmapReadOnly` or
+    // double-granting budget independently to both `SessionPoolManager` and `SessionStore`).
+    let ram_budget_ledger = load_tel.ram_budget().cloned();
+    let (pool_dram_budget_bytes, session_dram_budget_bytes) =
+        derive_serve_dram_budgets(ram_budget_ledger.as_deref(), probe_host_available_ram_bytes(), false);
 
     let mut serve_cfg = ServeConfig::from_protocol_with_machine(
-        engine.verified(),
         &protocol,
         engine.machine.as_ref(),
         opts.host.clone(),
         opts.port,
         total_vmm_bytes,
         vmm_gran,
-        dram_budget_bytes,
+        pool_dram_budget_bytes,
     );
+    // Single-slot `CliServeBackend` keeps warm VRAM (`VramIdle`) rather than demoting
+    // full device KV/GDN states to DRAM.
+    serve_cfg.lifecycle_config.supports_device_state_demote = false;
+    // Explicitly wire calibrated PCIe/CPU overlap bandwidths into `VmmLedgerConfig`.
+    if let Some(ref mcfg) = engine.machine {
+        serve_cfg.vmm_config = serve_cfg
+            .vmm_config
+            .with_overlap_bandwidths(mcfg.bandwidth.pcie_h2d_overlap_gbps, mcfg.bandwidth.cpu_moe_overlap_gbps);
+    }
     apply_live_vmm_bounds(&mut serve_cfg, &protocol, &live_states, live_chunk_bytes, min_vmm_chunk);
     if let Some(max_conc) = opts.max_concurrent_offload {
         let cap = max_conc.max(1);
@@ -123,27 +134,59 @@ pub fn run(opts: ServeOpts) -> Result<(), String> {
     serve_cfg.lifecycle_config.spill_dir = opts.nvme_dir.to_string_lossy().into_owned();
 
     let model_name = engine.manifest().model.clone();
-    let backend = Arc::new(CliServeBackend::new(
+    let mut backend = CliServeBackend::new(
         engine,
         protocol,
         load_tel.derive_already_completed,
-        dram_budget_bytes,
+        true,
+        session_dram_budget_bytes,
+        ram_budget_ledger,
         opts.tool_parser,
         opts.reasoning_parser,
         tokenizer,
         chat_renderer,
-    )?);
+    )?;
+    if let Some(seed) = opts.seed {
+        backend = backend.with_base_seed(seed);
+    }
+    let backend = Arc::new(backend);
 
     eprintln!(
         "{} vram_vmm={} MiB dram_budget={} MiB load_ms={:.1} kew_bufs={}",
         describe_server(&model_name, &serve_cfg),
         backend.total_vmm_active_bytes() / (1024 * 1024),
-        dram_budget_bytes / (1024 * 1024),
+        session_dram_budget_bytes / (1024 * 1024),
         load_tel.total_ms,
         load_tel.kew_buffers_loaded,
     );
 
+    // `run_server` extracts pure-CPU `PromptFrontend` and moves `backend` exclusively into
+    // `SchedulerActor` so `Engine` / VMM / workers run `Drop` deterministically on SIGINT/SIGTERM.
     run_server(serve_cfg, backend).map_err(|e| format!("serve error: {e}"))
+}
+
+/// Computes `(pool_dram_budget_bytes, session_dram_budget_bytes)` from the live post-`derive`
+/// [`RamBudgetLedger`] (or half of probed host available RAM when unrestricted), guaranteeing
+/// zero double-granting across `SessionPoolManager` and `SessionStore`.
+fn derive_serve_dram_budgets(
+    ram_budget: Option<&RamBudgetLedger>,
+    probed_available_ram: Option<u64>,
+    supports_device_state_demote: bool,
+) -> (u64, u64) {
+    let total_available = match ram_budget {
+        Some(ledger) if !ledger.is_unrestricted() => ledger.remaining_bytes(),
+        _ => probed_available_ram.map(|avail| avail / 2).unwrap_or(0),
+    };
+    if supports_device_state_demote {
+        // Split budget cleanly between pool cold-session accounting and backend checkpoints.
+        let pool_share = total_available / 2;
+        let session_share = total_available.saturating_sub(pool_share);
+        (pool_share, session_share)
+    } else {
+        // Pool never demotes sessions to `DramCold` when `supports_device_state_demote == false`,
+        // so 100% of remaining RAM budget is governed by `SessionStore` + `RamBudgetLedger`.
+        (0, total_available)
+    }
 }
 
 /// Resolves hardware VMM granularity, falling back to [`DEFAULT_VMM_GRANULARITY_BYTES`] ONLY when
@@ -155,15 +198,18 @@ fn resolve_vmm_granularity(probed: u64) -> u64 {
     }
 }
 
-/// Synchronizes [`ServeConfig::vmm_config`] against live physical GPU Pass A/B state regions
-/// (`(active_bytes, reserved_bytes)`):
-/// - Always sets `kv_initial_bytes` / `gdn_initial_bytes` to live `active_bytes` so
-///   `ElasticVmmLedger` initializes in exact parity with physical GPU VRAM (preserving
-///   shrink-before-grow and strictly shrinking VRAM on idle `/v1/vram` reservations).
-/// - Always sets `kv_max_bytes` / `gdn_max_bytes` (and caps `expert_cache_max_bytes`) to
-///   `reserved_bytes.max(active_bytes)` regardless of whether `fill: "state_capacity"` is present.
-/// - Pins `kv_min_bytes` / `gdn_min_bytes` to `active_bytes` for fixed-layout states lacking
-///   `fill: "state_capacity"`, and `0` for elastic `state_capacity` states.
+/// Synchronizes [`ServeConfig::vmm_config`] against live physical GPU Pass A/B `vram_vmm` state
+/// regions (`(active_bytes, reserved_bytes)`, filtered strictly to `is_state_vmm`):
+/// - Sets `chunk_bytes = live_chunk_bytes` in BOTH directions (not only upward), matching actual
+///   GPU `VramVmmPool::chunk_bytes()`.
+/// - Always sets `kv_initial_bytes` / `gdn_initial_bytes` to live `active_bytes` and
+///   `kv_max_bytes` / `gdn_max_bytes` to `reserved_bytes.max(active_bytes)` for elastic VMM states
+///   (never touching `vram_static` states).
+/// - Keeps `kv_min_bytes` / `gdn_min_bytes` consistent with `state_capacities` and
+///   `supports_device_state_demote`: `0` for elastic `fill: "state_capacity"` states (with
+///   `SessionState::VramIdle` preserving warm Turn-2 state while allowing `/v1/vram` reclaim),
+///   and `active_bytes` for fixed-layout states lacking `fill: "state_capacity"`.
+/// - Updates `secondary_vmm_fixed_bytes` from live `active_bytes` of any secondary VMM states.
 fn apply_live_vmm_bounds(
     serve_cfg: &mut ServeConfig,
     protocol: &Protocol,
@@ -171,30 +217,57 @@ fn apply_live_vmm_bounds(
     live_chunk_bytes: Option<u64>,
     min_vmm_chunk: u64,
 ) {
+    // Always align `chunk_bytes` to the actual live GPU VMM chunk step (up OR down).
     if let Some(chunk) = live_chunk_bytes {
-        if chunk.is_power_of_two() && chunk > serve_cfg.vmm_config.chunk_bytes {
+        if chunk.is_power_of_two() && chunk > 0 {
             serve_cfg.vmm_config.chunk_bytes = chunk;
             if serve_cfg.vmm_config.total_vmm_bytes < chunk {
                 serve_cfg.vmm_config.total_vmm_bytes = chunk;
             }
         }
     }
-    if let Some(kv_name) = protocol.kv_state.as_deref() {
-        if let Some(&(active_bytes, reserved_bytes)) = live_states.get(kv_name) {
+
+    // Only apply bounds to states that are genuinely elastic `vram_vmm` (filtered both by
+    // `VmmLedgerConfig::from_protocol_with_machine` and live `is_state_vmm` `live_states`).
+    if let Some(kv_name) = serve_cfg.vmm_config.kv_state_name.clone() {
+        if let Some(&(active_bytes, reserved_bytes)) = live_states.get(&kv_name) {
             serve_cfg.vmm_config.kv_initial_bytes = Some(active_bytes);
             serve_cfg.vmm_config.kv_max_bytes = Some(reserved_bytes.max(active_bytes));
             serve_cfg.vmm_config.kv_min_bytes =
-                if protocol.state_capacities.contains_key(kv_name) { 0 } else { active_bytes };
+                if protocol.state_capacities.contains_key(&kv_name) { 0 } else { active_bytes };
+        } else {
+            serve_cfg.vmm_config.kv_state_name = None;
+            serve_cfg.vmm_config.kv_initial_bytes = None;
+            serve_cfg.vmm_config.kv_max_bytes = None;
+            serve_cfg.vmm_config.kv_min_bytes = 0;
         }
     }
-    if let Some(gdn_name) = protocol.per_seq_state.as_deref() {
-        if let Some(&(active_bytes, reserved_bytes)) = live_states.get(gdn_name) {
+
+    if let Some(gdn_name) = serve_cfg.vmm_config.gdn_state_name.clone() {
+        if let Some(&(active_bytes, reserved_bytes)) = live_states.get(&gdn_name) {
             serve_cfg.vmm_config.gdn_initial_bytes = Some(active_bytes);
             serve_cfg.vmm_config.gdn_max_bytes = Some(reserved_bytes.max(active_bytes));
             serve_cfg.vmm_config.gdn_min_bytes =
-                if protocol.state_capacities.contains_key(gdn_name) { 0 } else { active_bytes };
+                if protocol.state_capacities.contains_key(&gdn_name) { 0 } else { active_bytes };
+        } else {
+            serve_cfg.vmm_config.gdn_state_name = None;
+            serve_cfg.vmm_config.gdn_initial_bytes = None;
+            serve_cfg.vmm_config.gdn_max_bytes = None;
+            serve_cfg.vmm_config.gdn_min_bytes = 0;
         }
     }
+
+    // Sync any secondary `vram_vmm` states from actual live `active_bytes`.
+    if !serve_cfg.vmm_config.secondary_vmm_state_names.is_empty() {
+        let mut live_sec = 0u64;
+        for sname in &serve_cfg.vmm_config.secondary_vmm_state_names {
+            if let Some(&(active_bytes, _)) = live_states.get(sname) {
+                live_sec = live_sec.saturating_add(active_bytes);
+            }
+        }
+        serve_cfg.vmm_config.secondary_vmm_fixed_bytes = live_sec;
+    }
+
     if serve_cfg.vmm_config.kv_min_bytes == 0
         && serve_cfg.vmm_config.gdn_min_bytes == 0
         && serve_cfg.vmm_config.total_vmm_bytes < serve_cfg.vmm_config.chunk_bytes
@@ -203,8 +276,9 @@ fn apply_live_vmm_bounds(
     {
         serve_cfg.vmm_config.chunk_bytes = min_vmm_chunk;
     }
-    if let Some(ep_name) = protocol.byte_pool_state.as_deref() {
-        if let Some(&(active_bytes, reserved_bytes)) = live_states.get(ep_name) {
+
+    if let Some(ep_name) = serve_cfg.vmm_config.expert_cache_state_name.clone() {
+        if let Some(&(active_bytes, reserved_bytes)) = live_states.get(&ep_name) {
             let ep_cap = reserved_bytes.max(active_bytes);
             serve_cfg.vmm_config.expert_cache_max_bytes = Some(match serve_cfg.vmm_config.expert_cache_max_bytes {
                 Some(existing) => existing.min(ep_cap),
@@ -212,11 +286,15 @@ fn apply_live_vmm_bounds(
             });
             let chunk = serve_cfg.vmm_config.chunk_bytes;
             let aligned_ep_active = if chunk.is_power_of_two() { active_bytes & !(chunk - 1) } else { active_bytes };
-            if !protocol.state_capacities.contains_key(ep_name)
+            if !protocol.state_capacities.contains_key(&ep_name)
                 || serve_cfg.vmm_config.expert_cache_min_bytes > aligned_ep_active
             {
                 serve_cfg.vmm_config.expert_cache_min_bytes = aligned_ep_active;
             }
+        } else {
+            serve_cfg.vmm_config.expert_cache_state_name = None;
+            serve_cfg.vmm_config.expert_cache_min_bytes = 0;
+            serve_cfg.vmm_config.expert_cache_max_bytes = Some(0);
         }
     }
 }
@@ -225,11 +303,11 @@ fn apply_live_vmm_bounds(
 mod tests {
     use super::*;
     use kern_edge_manifest::{verify, Manifest};
-    use kern_edge_pool::{ElasticVmmLedger, VmmResizeAction};
+    use kern_edge_pool::{ElasticVmmLedger, PoolError, VmmResizeAction};
 
     const MIB: u64 = 1024 * 1024;
 
-    fn build_vmm_serve_manifest(elastic_kv_and_gdn: bool) -> Manifest {
+    fn build_vmm_serve_manifest(elastic_kv_and_gdn: bool, kv_in_vram_static: bool) -> Manifest {
         let sha = "0".repeat(64);
         let mut buffers = serde_json::json!({
             "in_toks": { "arena": "vram", "kind": "input", "fill": "input_tokens", "dtype": "i32", "shape": ["t"] },
@@ -274,6 +352,7 @@ mod tests {
             args.push(serde_json::json!({ "buf": "kv_cap" }));
             args.push(serde_json::json!({ "buf": "gdn_cap" }));
         }
+        let kv_arena = if kv_in_vram_static { "vram" } else { "elastic" };
         let raw = serde_json::json!({
             "schema_version": "edge-1",
             "model": "serve-vmm-test",
@@ -288,7 +367,7 @@ mod tests {
                 "elastic": { "tier": "vram_vmm", "chunk_mib": 64, "min_mib": 64 }
             },
             "states": {
-                "kv_cache": { "kind": "paged_tokens", "arena": "elastic", "bytes_per_token": 1024, "page_tokens": 16, "initial_pages": 16 },
+                "kv_cache": { "kind": "paged_tokens", "arena": kv_arena, "bytes_per_token": 1024, "page_tokens": 16, "initial_pages": 16 },
                 "gdn_rec": { "kind": "per_seq", "arena": "elastic", "bytes_per_seq": 67108864 },
                 "expert_cache": { "kind": "byte_pool", "arena": "elastic", "min_bytes": 67108864, "max_bytes": 2147483648u64, "shrink_tail_first": true }
             },
@@ -323,8 +402,8 @@ mod tests {
     }
 
     #[test]
-    fn apply_live_vmm_bounds_syncs_elastic_startup_caps_and_prevents_idle_vram_inversion() {
-        let m = build_vmm_serve_manifest(true);
+    fn apply_live_vmm_bounds_syncs_elastic_caps_bidirectional_growth_and_fail_closed_ceiling() {
+        let m = build_vmm_serve_manifest(true, false);
         let verified = verify(&m, None).expect("verify");
         let proto = Protocol::check_with_machine(&verified, None).expect("proto");
 
@@ -336,7 +415,6 @@ mod tests {
         ]);
         let total_vmm = (256 + 128 + 1024) * MIB;
         let mut cfg = ServeConfig::from_protocol_with_machine(
-            &verified,
             &proto,
             None,
             "127.0.0.1".into(),
@@ -345,9 +423,9 @@ mod tests {
             2 * MIB,
             1024 * MIB,
         );
+        cfg.lifecycle_config.supports_device_state_demote = false;
         apply_live_vmm_bounds(&mut cfg, &proto, &live_states, Some(64 * MIB), 64 * MIB);
 
-        // Elastic states keep min_bytes = 0 while ALWAYS recording live initial_bytes and reserved max_bytes.
         assert_eq!(cfg.vmm_config.kv_min_bytes, 0);
         assert_eq!(cfg.vmm_config.kv_initial_bytes, Some(256 * MIB));
         assert_eq!(cfg.vmm_config.kv_max_bytes, Some(512 * MIB));
@@ -361,8 +439,7 @@ mod tests {
         assert_eq!(ledger.gdn_mapped_bytes(), 128 * MIB);
         assert_eq!(ledger.expert_mapped_bytes(), 1024 * MIB);
 
-        // Idle `/v1/vram` reservation of 128 MiB (< kv_init + gdn_init) MUST shrink kv/gdn BEFORE any expert adjust
-        // and NEVER grow physical VRAM past `total_vmm`.
+        // Idle `/v1/vram` reservation of 128 MiB shrinks kv/gdn BEFORE expert adjust without oversubscribing.
         let actions = ledger.set_reserved_vram_bytes(128 * MIB).expect("reserve vram");
         let mut live_kv = 256 * MIB;
         let mut live_gdn = 128 * MIB;
@@ -378,29 +455,50 @@ mod tests {
                 },
                 VmmResizeAction::UpdateStateCapacityScalar { .. } => {}
             }
-            assert!(
-                live_kv + live_gdn + live_ep <= total_vmm,
-                "intermediate VRAM oversubscribed: kv={live_kv}, gdn={live_gdn}, ep={live_ep}"
-            );
+            assert!(live_kv + live_gdn + live_ep <= total_vmm);
         }
         assert!(live_kv + live_gdn + live_ep <= total_vmm - 128 * MIB);
 
-        // Requesting KV above `kv_max_bytes` (512 MiB) caps `kv_mapped_bytes` at `reserved_bytes`
-        // (never emitting a GrowState past `kv_cache`'s virtual reservation ceiling).
-        let grow_actions = ledger.reconcile(640 * MIB, 0).expect("capped reconcile");
+        // Release reservation, then grow KV from 0 -> 512 MiB (bidirectional elasticity).
+        let _ = ledger.set_reserved_vram_bytes(0).expect("release vram");
+        let grow_actions = ledger.reconcile(512 * MIB, 0).expect("grow to 512 MiB");
         assert_eq!(ledger.kv_mapped_bytes(), 512 * MIB);
-        for act in &grow_actions {
-            if let VmmResizeAction::GrowState { state_name, target_bytes, .. } = act {
-                if state_name == "kv_cache" {
-                    assert!(*target_bytes <= 512 * MIB, "kv grow {target_bytes} exceeded reserved_bytes");
-                }
-            }
-        }
+        assert!(grow_actions
+            .iter()
+            .any(|a| matches!(a, VmmResizeAction::GrowState { state_name, target_bytes, .. } if state_name == "kv_cache" && *target_bytes == 512 * MIB)));
+
+        // Requesting KV above `kv_max_bytes` (640 MiB > 512 MiB) on VRAM-only KV MUST fail closed!
+        let err = ledger.reconcile(640 * MIB, 0).expect_err("VRAM-only KV past reserved_bytes must fail closed");
+        assert!(matches!(err, PoolError::OutOfCapacity { .. }));
+    }
+
+    #[test]
+    fn apply_live_vmm_bounds_tracks_downward_chunk_bytes_and_excludes_vram_static() {
+        // `kv_cache` in `vram_static` must NOT appear in `ElasticVmmLedger`, and
+        // `live_chunk_bytes = 2 MiB` must adjust `chunk_bytes` DOWNWARD from `64 MiB`!
+        let m = build_vmm_serve_manifest(true, true);
+        let verified = verify(&m, None).expect("verify");
+        let proto = Protocol::check_with_machine(&verified, None).expect("proto");
+
+        let live_states = BTreeMap::from([
+            ("gdn_rec".to_string(), (128 * MIB, 256 * MIB)),
+            ("expert_cache".to_string(), (1024 * MIB, 2048 * MIB)),
+        ]);
+        let total_vmm = (128 + 1024) * MIB;
+        let mut cfg =
+            ServeConfig::from_protocol_with_machine(&proto, None, "127.0.0.1".into(), 8000, total_vmm, 2 * MIB, 0);
+        assert_eq!(cfg.vmm_config.chunk_bytes, 64 * MIB, "manifest chunk_mib starts at 64 MiB");
+        assert!(cfg.vmm_config.kv_state_name.is_none(), "vram_static kv_cache must be excluded from VmmLedgerConfig");
+
+        apply_live_vmm_bounds(&mut cfg, &proto, &live_states, Some(2 * MIB), 2 * MIB);
+        assert_eq!(cfg.vmm_config.chunk_bytes, 2 * MIB, "live_chunk_bytes must adjust chunk_bytes downward to 2 MiB");
+        assert!(cfg.vmm_config.kv_state_name.is_none());
+        assert_eq!(cfg.vmm_config.gdn_initial_bytes, Some(128 * MIB));
     }
 
     #[test]
     fn apply_live_vmm_bounds_pins_min_bytes_for_fixed_layout_states_without_state_capacity() {
-        let m = build_vmm_serve_manifest(false);
+        let m = build_vmm_serve_manifest(false, false);
         let verified = verify(&m, None).expect("verify");
         let proto = Protocol::check_with_machine(&verified, None).expect("proto");
 
@@ -410,16 +508,8 @@ mod tests {
             ("expert_cache".to_string(), (1024 * MIB, 2048 * MIB)),
         ]);
         let total_vmm = (256 + 128 + 1024) * MIB;
-        let mut cfg = ServeConfig::from_protocol_with_machine(
-            &verified,
-            &proto,
-            None,
-            "127.0.0.1".into(),
-            8000,
-            total_vmm,
-            2 * MIB,
-            1024 * MIB,
-        );
+        let mut cfg =
+            ServeConfig::from_protocol_with_machine(&proto, None, "127.0.0.1".into(), 8000, total_vmm, 2 * MIB, 0);
         apply_live_vmm_bounds(&mut cfg, &proto, &live_states, Some(64 * MIB), 64 * MIB);
 
         assert_eq!(cfg.vmm_config.kv_min_bytes, 256 * MIB);
@@ -428,5 +518,23 @@ mod tests {
         assert_eq!(cfg.vmm_config.gdn_min_bytes, 128 * MIB);
         assert_eq!(cfg.vmm_config.gdn_initial_bytes, Some(128 * MIB));
         assert_eq!(cfg.vmm_config.gdn_max_bytes, Some(256 * MIB));
+    }
+
+    #[test]
+    fn derive_serve_dram_budgets_reads_remaining_ledger_without_double_granting() {
+        // Under `--ram-budget 1024 MiB` with 256 MiB host weights reserved, remaining is 768 MiB.
+        // With `supports_device_state_demote == false`, pool gets 0 and session store gets 768 MiB.
+        let ledger = RamBudgetLedger::new(1024 * MIB);
+        let _guard = ledger.try_reserve(256 * MIB).expect("reserve weights");
+        let (pool_b, sess_b) = derive_serve_dram_budgets(Some(&ledger), Some(64 * 1024 * MIB), false);
+        assert_eq!(pool_b, 0);
+        assert_eq!(sess_b, 768 * MIB);
+        assert_eq!(pool_b + sess_b, 768 * MIB, "must never double-grant remaining RAM budget");
+
+        // When unrestricted (`limit_bytes == 0`), fall back to half of probed available RAM.
+        let unres = RamBudgetLedger::new(0);
+        let (pool_u, sess_u) = derive_serve_dram_budgets(Some(&unres), Some(16 * 1024 * MIB), false);
+        assert_eq!(pool_u, 0);
+        assert_eq!(sess_u, 8 * 1024 * MIB);
     }
 }

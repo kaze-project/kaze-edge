@@ -20,10 +20,17 @@ pub fn run(gpu: u32, nvme_dir: Option<&Path>, out_path: &Path) -> Result<(), Str
             "out": out_path.display().to_string(),
             "gpu": cfg.gpu.name,
             "sm": cfg.gpu.sm,
+            "vram_mib": cfg.gpu.vram_mib,
+            "pcie_gen": cfg.gpu.pcie_gen,
+            "pcie_lanes": cfg.gpu.pcie_lanes,
             "numa_node": cfg.gpu.numa_node,
+            "max_shared_mem_bytes": cfg.gpu.max_shared_mem_bytes,
             "supports_memop_u64": cfg.gpu.supports_memop_u64,
             "supports_vmm": cfg.gpu.supports_vmm,
             "isa": cfg.host.isa,
+            "total_ram_mib": cfg.host.total_ram_mib,
+            "pinned_limit_mib": cfg.host.pinned_limit_mib,
+            "numa_nodes": cfg.host.numa_nodes,
             "gpu_local_cores": cfg.host.gpu_local_cores,
             "bandwidth": {
                 "vram_gbps": cfg.bandwidth.vram_gbps,
@@ -36,6 +43,7 @@ pub fn run(gpu: u32, nvme_dir: Option<&Path>, out_path: &Path) -> Result<(), Str
                 "nvme_odirect_write_gbps": cfg.bandwidth.nvme_odirect_write_gbps,
             },
             "calib": cfg.calib,
+            "calib_roles": cfg.calib_roles,
         })
     );
     Ok(())

@@ -1,21 +1,24 @@
 //! `kern-edge bench`: workload.toml throughput benchmarking with per-scenario 4-engine
-//! `StepTelemetry` (`GPU / PCIe DMA / CPU / NVMe`) and optional thermal-prewarmed ABBA
-//! `--compare <CAND_MANIFEST>` comparison.
+//! `StepTelemetry` (`GPU / PCIe DMA / CPU / NVMe`) and optional thermal-prewarmed palindromic
+//! ABBA `--compare <CAND_MANIFEST>` comparison.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use kern_edge_exec::{Engine, StepTelemetry};
 use kern_edge_manifest::{sha256_file, CalibRole, Manifest, Protocol, VarRole};
-use kern_edge_test::compute_median;
+use kern_edge_serve::EdgeTokenizer;
+use kern_edge_test::{compute_median, compute_percentile};
 
 use crate::common::{
-    build_engine_from_verified, build_step_vars, calib_name_for_role, find_decode_program, find_prefill_program,
-    find_spec_decode_program, kv_page_tokens, load_verified_manifest, manifest_vocab_size, populate_step_fills_batched,
-    program_tokens_per_seq, read_proc_rss_hwm_mib, round2, round3, run_engine_spill_cost_check, CliPinMode,
-    EngineLoadOpts, LoadTelemetry,
+    build_engine_from_verified, build_step_vars_for_program, calib_name_for_role, encode_prompt_tokens,
+    find_auxiliary_draft_program, find_decode_program, find_device_output_tokens_buffer, find_logits_buffer,
+    find_prefill_program, find_spec_decode_program, find_spec_decode_programs, kv_page_tokens, load_tokenizer_and_chat,
+    load_verified_manifest, manifest_vocab_size, max_context_limit, max_total_tokens, program_tokens_per_seq,
+    read_int_buffer, read_logits_last_row_into, read_proc_rss_hwm_mib, round2, round3, run_engine_spill_cost_check,
+    CliPinMode, EngineLoadOpts, HistoryTail, LoadTelemetry, SpecDecodeStep, StepFillPlan,
 };
-use crate::sampler::SamplingParams;
+use crate::sampler::{sample_logits_with_scratch, Rng, SamplerScratch, SamplingContext, SamplingParams};
 
 #[derive(Clone)]
 pub struct BenchOpts {
@@ -41,6 +44,10 @@ pub struct BenchOpts {
     pub warmup: usize,
     pub iters: usize,
     pub out: Option<PathBuf>,
+    pub tokenizer: Option<PathBuf>,
+    pub tokens: Option<String>,
+    pub prompt: Option<String>,
+    pub synthetic_verify: bool,
     pub compare: Option<PathBuf>,
     pub compare_kernels: Option<PathBuf>,
     pub compare_weights: Option<PathBuf>,
@@ -76,7 +83,16 @@ struct ScenarioRun {
     weight: f64,
     median_us: f64,
     p95_us: f64,
+    spread_pct: f64,
+    cv_pct: f64,
     tokens_per_sec: f64,
+    mean_accepted_tokens: Option<f64>,
+    verify_tok_s: Option<f64>,
+    effective_tok_s: Option<f64>,
+    synthetic_verify: bool,
+    /// Unrounded paired telemetry snapshot from the median-latency iteration.
+    telemetry_raw: StepTelemetry,
+    /// Display-rounded telemetry derived from `telemetry_raw` (GB/s computed before rounding).
     telemetry_median: StepTelemetry,
     graph_captures: u64,
     node_updates: u64,
@@ -99,7 +115,7 @@ fn load_and_validate_workload(path: &Path) -> Result<Vec<toml::Value>, String> {
     }
 
     // Validate scenario names and phases up front (fail closed before allocating GPU arenas).
-    let mut seen_names = std::collections::BTreeSet::new();
+    let mut seen_names = BTreeSet::new();
     for (idx, sc) in scenarios.iter().enumerate() {
         let name = sc.get("name").and_then(|v| v.as_str()).unwrap_or("unnamed");
         if !seen_names.insert(name) {
@@ -166,7 +182,7 @@ fn init_bench_engine(opts: &BenchOpts, side: BenchSide<'_>) -> Result<(Engine, L
     let effective_kv_backing =
         compute_effective_kv_backing(opts, side.ram_budget, verified.manifest(), proto.as_ref(), side.scenarios);
 
-    let (mut engine, load_tel) = build_engine_from_verified(
+    let (mut engine, mut load_tel) = build_engine_from_verified(
         verified,
         machine,
         Some(manifest_sha256),
@@ -191,6 +207,7 @@ fn init_bench_engine(opts: &BenchOpts, side: BenchSide<'_>) -> Result<(Engine, L
     )?;
     engine.run_derive_programs(load_tel.derive_already_completed).map_err(|e| e.to_string())?;
     engine.run_init_programs().map_err(|e| e.to_string())?;
+    load_tel.refresh_post_derive(&engine);
     Ok((engine, load_tel))
 }
 
@@ -198,41 +215,146 @@ fn scenario_weight(sc: &toml::Value) -> f64 {
     sc.get("weight").and_then(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64))).unwrap_or(1.0)
 }
 
-fn validate_compare_workloads(ref_scenarios: &[toml::Value], cand_scenarios: &[toml::Value]) -> Result<(), String> {
-    let ref_weights: BTreeMap<&str, f64> = ref_scenarios
-        .iter()
-        .map(|sc| (sc.get("name").and_then(|v| v.as_str()).unwrap_or("unnamed"), scenario_weight(sc)))
-        .collect();
-    let mut matched = 0usize;
-    for sc in cand_scenarios {
-        let name = sc.get("name").and_then(|v| v.as_str()).unwrap_or("unnamed");
-        if let Some(&rw) = ref_weights.get(name) {
-            let cw = scenario_weight(sc);
-            if (rw - cw).abs() > 1e-6 {
-                return Err(format!(
-                    "scenario `{name}` weight mismatch between reference ({rw}) and candidate ({cw}) workloads"
-                ));
-            }
-            matched += 1;
-        }
+fn scenario_declared_seqs(sc: &toml::Value) -> u64 {
+    sc.get("seqs").and_then(|v| v.as_integer()).unwrap_or(1).max(1) as u64
+}
+
+fn scenario_declared_context(sc: &toml::Value) -> u64 {
+    let phase = sc.get("phase").and_then(|v| v.as_str()).unwrap_or("decode");
+    if phase == "prefill" {
+        let rows = sc
+            .get("rows")
+            .or_else(|| sc.get("tokens").filter(|v| v.is_integer()))
+            .and_then(|v| v.as_integer())
+            .map(|r| r.max(1) as u64)
+            .unwrap_or(1);
+        sc.get("context").and_then(|v| v.as_integer()).map(|c| c.max(rows as i64) as u64).unwrap_or(rows)
+    } else {
+        sc.get("context").and_then(|v| v.as_integer()).unwrap_or(16).max(1) as u64
     }
-    if matched == 0 {
-        return Err("no matching scenario names between reference and candidate workloads for `--compare`".to_string());
+}
+
+/// Enforces exact scenario-name set equality plus exact `(weight, context, seqs)` equality
+/// across reference and candidate workloads fail-closed (zero silent drops).
+fn validate_compare_workloads(ref_scenarios: &[toml::Value], cand_scenarios: &[toml::Value]) -> Result<(), String> {
+    let ref_map: BTreeMap<&str, &toml::Value> =
+        ref_scenarios.iter().map(|sc| (sc.get("name").and_then(|v| v.as_str()).unwrap_or("unnamed"), sc)).collect();
+    let cand_map: BTreeMap<&str, &toml::Value> =
+        cand_scenarios.iter().map(|sc| (sc.get("name").and_then(|v| v.as_str()).unwrap_or("unnamed"), sc)).collect();
+
+    let missing_in_cand: Vec<&str> = ref_map.keys().filter(|k| !cand_map.contains_key(*k)).copied().collect();
+    let extra_in_cand: Vec<&str> = cand_map.keys().filter(|k| !ref_map.contains_key(*k)).copied().collect();
+    if !missing_in_cand.is_empty() || !extra_in_cand.is_empty() {
+        return Err(format!(
+            "scenario set mismatch between reference and candidate workloads for `--compare` (missing in candidate: [{}], extra in candidate: [{}])",
+            missing_in_cand.join(", "),
+            extra_in_cand.join(", ")
+        ));
+    }
+    if ref_map.is_empty() {
+        return Err("no scenarios in reference and candidate workloads for `--compare`".to_string());
+    }
+
+    for (name, rsc) in &ref_map {
+        let csc = cand_map[name];
+        let rw = scenario_weight(rsc);
+        let cw = scenario_weight(csc);
+        if (rw - cw).abs() > 1e-6 {
+            return Err(format!(
+                "scenario `{name}` weight mismatch between reference ({rw}) and candidate ({cw}) workloads"
+            ));
+        }
+        let rctx = scenario_declared_context(rsc);
+        let cctx = scenario_declared_context(csc);
+        if rctx != cctx {
+            return Err(format!(
+                "scenario `{name}` context mismatch between reference ({rctx}) and candidate ({cctx}) workloads"
+            ));
+        }
+        let rseqs = scenario_declared_seqs(rsc);
+        let cseqs = scenario_declared_seqs(csc);
+        if rseqs != cseqs {
+            return Err(format!(
+                "scenario `{name}` seqs mismatch between reference ({rseqs}) and candidate ({cseqs}) workloads"
+            ));
+        }
     }
     Ok(())
 }
 
-/// Runs thermal-prewarmed ABBA interleaved comparison (`A, B, B, A` when `abba_rounds >= 2`,
-/// or `A, B` when `abba_rounds == 1`) safely dropping each engine between passes so full
-/// multi-layer models never exceed single-GPU VRAM. Prewarm runs in-place on pass 0's loaded
-/// engine (then resets sequence/cache state) to avoid an extra full-model disk reload.
+/// Emits strictly palindromic `A, B, B, A` blocks per round (`rounds = 1 -> A, B, B, A`,
+/// `rounds = 2 -> A, B, B, A, A, B, B, A`), guaranteeing exact linear-drift position balance.
+fn build_abba_schedule<T: Copy>(rounds: usize, ref_side: T, cand_side: T) -> Vec<(&'static str, T)> {
+    let rounds = rounds.clamp(1, 4);
+    let mut seq = Vec::with_capacity(rounds * 4);
+    for _ in 0..rounds {
+        seq.push(("ref", ref_side));
+        seq.push(("cand", cand_side));
+        seq.push(("cand", cand_side));
+        seq.push(("ref", ref_side));
+    }
+    seq
+}
+
+/// Computes `(spread_pct, cv_pct)` over a latency/metric slice (`(max-min)/median * 100`,
+/// sample `stddev/mean * 100`).
+fn compute_spread_and_cv_pct(values: &[f64]) -> (f64, f64) {
+    if values.len() < 2 {
+        return (0.0, 0.0);
+    }
+    let mut min_v = f64::INFINITY;
+    let mut max_v = f64::NEG_INFINITY;
+    let mut sum = 0.0f64;
+    for &v in values {
+        if v < min_v {
+            min_v = v;
+        }
+        if v > max_v {
+            max_v = v;
+        }
+        sum += v;
+    }
+    let med = compute_median(values);
+    let spread_pct = if med > 0.0 { ((max_v - min_v) / med) * 100.0 } else { 0.0 };
+    let n = values.len() as f64;
+    let mean = sum / n;
+    let var = values.iter().map(|&v| (v - mean) * (v - mean)).sum::<f64>() / (n - 1.0);
+    let cv_pct = if mean > 0.0 { (var.sqrt() / mean) * 100.0 } else { 0.0 };
+    (spread_pct, cv_pct)
+}
+
+/// Computes `(mean_accepted_tokens, verify_tok_s, effective_tok_s)` for `spec_decode`.
+fn compute_spec_throughput(block_k: u64, seqs: u64, median_us: f64, accepted_counts: &[usize]) -> (f64, f64, f64) {
+    let mean_acc = if accepted_counts.is_empty() {
+        1.0
+    } else {
+        (accepted_counts.iter().sum::<usize>() as f64) / (accepted_counts.len() as f64)
+    };
+    let verify_tok_s = if median_us > 0.0 { (block_k.saturating_mul(seqs) as f64) / (median_us * 1e-6) } else { 0.0 };
+    let effective_tok_s = if median_us > 0.0 { (mean_acc * (seqs as f64)) / (median_us * 1e-6) } else { 0.0 };
+    (mean_acc, verify_tok_s, effective_tok_s)
+}
+
+/// Plans `(prefill_rows, prefix_len, eff_ctx)` for a `prefill` scenario:
+/// when `context > prefill_rows`, `prefix_len = eff_ctx - prefill_rows` is pre-populated before
+/// timing the tail chunk at `offset = prefix_len..eff_ctx` (`max_context = eff_ctx`).
+fn plan_prefill_window(rows: u64, context: u64, max_context_var: Option<u64>) -> (u64, u64, u64) {
+    let rows = rows.max(1);
+    let prefill_rows = max_context_var.map_or(rows, |mc| rows.min(mc.max(1)));
+    let eff_ctx = max_context_var.map_or(context.max(prefill_rows), |mc| context.min(mc.max(1)).max(prefill_rows));
+    let prefix_len = eff_ctx.saturating_sub(prefill_rows);
+    (prefill_rows, prefix_len, eff_ctx)
+}
+
+/// Runs symmetrically prewarmed palindromic ABBA comparison (`rounds * [A, B, B, A]`), safely
+/// dropping each engine between passes so full multi-layer models never exceed single-GPU VRAM.
 fn run_compare_abba(
     opts: &BenchOpts,
     ref_scenarios: &[toml::Value],
     cand_manifest: &Path,
     cand_scenarios: &[toml::Value],
 ) -> Result<serde_json::Value, String> {
-    // Fail closed on disjoint scenario sets or weight mismatches before loading any GPU engine.
+    // Fail closed on scenario set, weight, context, or seqs mismatches before loading any GPU engine.
     validate_compare_workloads(ref_scenarios, cand_scenarios)?;
     let ref_side = BenchSide {
         manifest: opts.manifest.as_path(),
@@ -253,21 +375,10 @@ fn run_compare_abba(
         scenarios: cand_scenarios,
     };
     let rounds = opts.abba_rounds.clamp(1, 4);
-    let schedule: Vec<(&str, BenchSide<'_>)> = if rounds == 1 {
-        vec![("ref", ref_side), ("cand", cand_side)]
-    } else {
-        let mut seq = Vec::with_capacity(rounds * 2);
-        for r in 0..rounds {
-            if r % 2 == 0 {
-                seq.push(("ref", ref_side));
-                seq.push(("cand", cand_side));
-            } else {
-                seq.push(("cand", cand_side));
-                seq.push(("ref", ref_side));
-            }
-        }
-        seq
-    };
+    let schedule = build_abba_schedule(rounds, ref_side, cand_side);
+    // Symmetric prewarm on EVERY pass; if `--no-prewarm`, enforce >= 2 warmup iters per scenario.
+    let do_prewarm = !opts.no_prewarm;
+    let min_warmup = if opts.no_prewarm { 2 } else { 0 };
 
     let mut ref_runs: BTreeMap<String, Vec<ScenarioRun>> = BTreeMap::new();
     let mut cand_runs: BTreeMap<String, Vec<ScenarioRun>> = BTreeMap::new();
@@ -276,8 +387,7 @@ fn run_compare_abba(
     let mut pass_summaries = Vec::new();
 
     for (idx, &(side_label, side)) in schedule.iter().enumerate() {
-        let do_prewarm = idx == 0 && !opts.no_prewarm;
-        let (model_name, sc_runs, weighted_score) = measure_manifest_scenarios(opts, side, do_prewarm)?;
+        let (model_name, sc_runs, weighted_score) = measure_manifest_scenarios(opts, side, do_prewarm, min_warmup)?;
         if side_label == "ref" {
             ref_model = model_name.clone();
             for sr in &sc_runs {
@@ -304,17 +414,42 @@ fn run_compare_abba(
 
     for (name, r_list) in &ref_runs {
         let Some(c_list) = cand_runs.get(name) else {
-            continue;
+            return Err(format!("internal ABBA mismatch: scenario `{name}` missing from candidate runs"));
         };
-        let ref_med_us = compute_median(&r_list.iter().map(|s| s.median_us).collect::<Vec<_>>());
-        let cand_med_us = compute_median(&c_list.iter().map(|s| s.median_us).collect::<Vec<_>>());
+        let ref_pass_us: Vec<f64> = r_list.iter().map(|s| s.median_us).collect();
+        let cand_pass_us: Vec<f64> = c_list.iter().map(|s| s.median_us).collect();
+        let ref_med_us = compute_median(&ref_pass_us);
+        let cand_med_us = compute_median(&cand_pass_us);
+        let (ref_spread_pct, ref_cv_pct) = compute_spread_and_cv_pct(&ref_pass_us);
+        let (cand_spread_pct, cand_cv_pct) = compute_spread_and_cv_pct(&cand_pass_us);
+
         let ref_first = r_list.first();
         let cand_first = c_list.first();
+
+        let ref_mean_acc: Option<f64> = if ref_first.is_some_and(|s| s.phase == "spec_decode") {
+            let accs: Vec<f64> = r_list.iter().filter_map(|s| s.mean_accepted_tokens).collect();
+            Some(if accs.is_empty() { 1.0 } else { compute_median(&accs) })
+        } else {
+            None
+        };
+        let cand_mean_acc: Option<f64> = if cand_first.is_some_and(|s| s.phase == "spec_decode") {
+            let accs: Vec<f64> = c_list.iter().filter_map(|s| s.mean_accepted_tokens).collect();
+            Some(if accs.is_empty() { 1.0 } else { compute_median(&accs) })
+        } else {
+            None
+        };
+
+        let ref_seqs = ref_first.map_or(1, |s| s.seqs) as f64;
+        let cand_seqs = cand_first.map_or(1, |s| s.seqs) as f64;
         let ref_rows = ref_first.map_or(1, |s| s.total_rows) as f64;
         let cand_rows = cand_first.map_or(1, |s| s.total_rows) as f64;
-        // Derive tok/s directly from exact median latency so median_ms and tok_s are always consistent.
-        let ref_tps = if ref_med_us > 0.0 { ref_rows / (ref_med_us * 1e-6) } else { 0.0 };
-        let cand_tps = if cand_med_us > 0.0 { cand_rows / (cand_med_us * 1e-6) } else { 0.0 };
+
+        // Effective tok/s: for `spec_decode`, use real `mean_accepted_tokens * seqs / median_s`
+        // (NEVER raw `K * seqs / median_s`).
+        let ref_eff_tokens = ref_mean_acc.map_or(ref_rows, |ma| ma * ref_seqs);
+        let cand_eff_tokens = cand_mean_acc.map_or(cand_rows, |ma| ma * cand_seqs);
+        let ref_tps = if ref_med_us > 0.0 { ref_eff_tokens / (ref_med_us * 1e-6) } else { 0.0 };
+        let cand_tps = if cand_med_us > 0.0 { cand_eff_tokens / (cand_med_us * 1e-6) } else { 0.0 };
         let speedup = if ref_tps > 0.0 { cand_tps / ref_tps } else { 0.0 };
         let w = cand_first.or(ref_first).map_or(1.0, |s| s.weight);
         if ref_tps > 0.0 && cand_tps > 0.0 && w > 0.0 {
@@ -322,8 +457,12 @@ fn run_compare_abba(
             cand_log_sum += w * cand_tps.ln();
             weight_total += w;
         }
-        let ref_tel = median_telemetry(&r_list.iter().map(|s| s.telemetry_median.clone()).collect::<Vec<_>>());
-        let cand_tel = median_telemetry(&c_list.iter().map(|s| s.telemetry_median.clone()).collect::<Vec<_>>());
+        let ref_tel =
+            select_median_telemetry(&ref_pass_us, &r_list.iter().map(|s| s.telemetry_raw.clone()).collect::<Vec<_>>())
+                .1;
+        let cand_tel =
+            select_median_telemetry(&cand_pass_us, &c_list.iter().map(|s| s.telemetry_raw.clone()).collect::<Vec<_>>())
+                .1;
         let geom = cand_first.or(ref_first);
         let mut entry = serde_json::json!({
             "name": name,
@@ -338,11 +477,27 @@ fn run_compare_abba(
             "cand_median_ms": round3(cand_med_us / 1e3),
             "ref_tok_s": round2(ref_tps),
             "cand_tok_s": round2(cand_tps),
+            "ref_spread_pct": round2(ref_spread_pct),
+            "ref_cv_pct": round2(ref_cv_pct),
+            "cand_spread_pct": round2(cand_spread_pct),
+            "cand_cv_pct": round2(cand_cv_pct),
             "speedup": round3(speedup),
             "delta_pct": round2((speedup - 1.0) * 100.0),
             "ref_telemetry": ref_tel,
             "cand_telemetry": cand_tel,
         });
+        if let Some(rma) = ref_mean_acc {
+            let ref_verify = if ref_med_us > 0.0 { ref_rows / (ref_med_us * 1e-6) } else { 0.0 };
+            entry["ref_mean_accepted_tokens"] = serde_json::json!(round3(rma));
+            entry["ref_verify_tok_s"] = serde_json::json!(round2(ref_verify));
+            entry["ref_effective_tok_s"] = serde_json::json!(round2(ref_tps));
+        }
+        if let Some(cma) = cand_mean_acc {
+            let cand_verify = if cand_med_us > 0.0 { cand_rows / (cand_med_us * 1e-6) } else { 0.0 };
+            entry["cand_mean_accepted_tokens"] = serde_json::json!(round3(cma));
+            entry["cand_verify_tok_s"] = serde_json::json!(round2(cand_verify));
+            entry["cand_effective_tok_s"] = serde_json::json!(round2(cand_tps));
+        }
         if let (Some(rf), Some(cf)) = (ref_first, cand_first) {
             if rf.phase != cf.phase || rf.rows != cf.rows || rf.total_rows != cf.total_rows {
                 entry["ref_phase"] = serde_json::json!(rf.phase);
@@ -362,10 +517,6 @@ fn run_compare_abba(
         comparisons.push(entry);
     }
 
-    if comparisons.is_empty() {
-        return Err("no matching scenario names between reference and candidate workloads for `--compare`".to_string());
-    }
-
     let ref_score = if weight_total > 0.0 { (ref_log_sum / weight_total).exp() } else { 0.0 };
     let cand_score = if weight_total > 0.0 { (cand_log_sum / weight_total).exp() } else { 0.0 };
     let overall_speedup = if ref_score > 0.0 { cand_score / ref_score } else { 0.0 };
@@ -374,6 +525,7 @@ fn run_compare_abba(
         "status": "ok",
         "mode": "abba_compare",
         "abba_rounds": rounds,
+        "abba_passes": schedule.len(),
         "ref_manifest": opts.manifest.display().to_string(),
         "cand_manifest": cand_manifest.display().to_string(),
         "ref_model": ref_model,
@@ -391,7 +543,7 @@ fn run_single_manifest(opts: &BenchOpts, side: BenchSide<'_>) -> Result<serde_js
     let (mut engine, load_tel) = init_bench_engine(opts, side)?;
     let manifest = engine.manifest().clone();
 
-    let (sc_runs, weighted_score) = execute_scenarios(&mut engine, opts, side.scenarios)?;
+    let (sc_runs, weighted_score) = execute_scenarios(&mut engine, opts, side.weights, side.scenarios, 0)?;
 
     let spill_json = if opts.test_spill_cost {
         Some(run_engine_spill_cost_check(&manifest, &mut engine, &opts.nvme_dir)?)
@@ -411,7 +563,7 @@ fn run_single_manifest(opts: &BenchOpts, side: BenchSide<'_>) -> Result<serde_js
     let results: Vec<serde_json::Value> = sc_runs
         .iter()
         .map(|s| {
-            serde_json::json!({
+            let mut obj = serde_json::json!({
                 "name": s.name,
                 "phase": s.phase,
                 "program": s.program,
@@ -425,6 +577,8 @@ fn run_single_manifest(opts: &BenchOpts, side: BenchSide<'_>) -> Result<serde_js
                 "median_ms": round3(s.median_us / 1e3),
                 "p95_us": round2(s.p95_us),
                 "p95_ms": round3(s.p95_us / 1e3),
+                "spread_pct": round2(s.spread_pct),
+                "cv_pct": round2(s.cv_pct),
                 "tokens_per_sec": round2(s.tokens_per_sec),
                 "telemetry": s.telemetry_median,
                 "graph_captures": s.graph_captures,
@@ -432,7 +586,20 @@ fn run_single_manifest(opts: &BenchOpts, side: BenchSide<'_>) -> Result<serde_js
                 "dma_bytes_transferred": s.dma_bytes_transferred,
                 "nvme_bytes_read": s.nvme_bytes_read,
                 "nvme_unique_sectors": s.nvme_unique_sectors,
-            })
+            });
+            if let Some(ma) = s.mean_accepted_tokens {
+                obj["mean_accepted_tokens"] = serde_json::json!(round3(ma));
+            }
+            if let Some(vt) = s.verify_tok_s {
+                obj["verify_tok_s"] = serde_json::json!(round2(vt));
+            }
+            if let Some(et) = s.effective_tok_s {
+                obj["effective_tok_s"] = serde_json::json!(round2(et));
+            }
+            if s.phase == "spec_decode" {
+                obj["synthetic_verify"] = serde_json::json!(s.synthetic_verify);
+            }
+            obj
         })
         .collect();
 
@@ -454,10 +621,14 @@ fn run_single_manifest(opts: &BenchOpts, side: BenchSide<'_>) -> Result<serde_js
             "read_ms": load_tel.read_ms,
             "pin_ms": load_tel.pin_ms,
             "h2d_ms": load_tel.h2d_ms,
+            "alloc_ms": load_tel.alloc_ms,
+            "init_ms": load_tel.init_ms,
             "total_ms": load_tel.total_ms,
             "vram_static_mib": load_tel.vram_static_mib,
             "vram_vmm_mib": load_tel.vram_vmm_mib,
             "host_pinned_mib": load_tel.host_pinned_mib,
+            "host_unpinned_anon_mib": load_tel.host_unpinned_anon_mib,
+            "host_file_mmap_mib": load_tel.host_file_mmap_mib,
             "host_mapped_mib": load_tel.host_mapped_mib,
             "rss_mib": round2(rss_now_mib.max(load_tel.rss_mib)),
             "hwm_mib": round2(hwm_now_mib.max(load_tel.hwm_mib)),
@@ -483,6 +654,7 @@ fn measure_manifest_scenarios(
     opts: &BenchOpts,
     side: BenchSide<'_>,
     do_prewarm: bool,
+    min_warmup: usize,
 ) -> Result<(String, Vec<ScenarioRun>, f64), String> {
     let (mut engine, _load_tel) = init_bench_engine(opts, side)?;
     if do_prewarm {
@@ -509,19 +681,19 @@ fn measure_manifest_scenarios(
                 abba_rounds: 1,
                 ..opts.clone()
             };
-            let _ = execute_scenarios(&mut engine, &prewarm_opts, std::slice::from_ref(&prewarm_sc))?;
+            let _ = execute_scenarios(&mut engine, &prewarm_opts, side.weights, std::slice::from_ref(&prewarm_sc), 0)?;
             engine
                 .reset_sequence_state(false)
                 .map_err(|e| format!("reset_sequence_state after thermal prewarm failed: {e}"))?;
         }
     }
     let model = engine.manifest().model.clone();
-    let (runs, score) = execute_scenarios(&mut engine, opts, side.scenarios)?;
+    let (runs, score) = execute_scenarios(&mut engine, opts, side.weights, side.scenarios, min_warmup)?;
     Ok((model, runs, score))
 }
 
-/// Computes `(pos_start, seq_len)` for one decode / `spec_decode` benchmark step,
-/// guaranteeing `pos_start + eff_rows_per_seq == seq_len <= eff_ctx` and `seq_len <= max_context_var`
+/// Computes `(pos_start, seq_len, eff_ctx)` for one decode / `spec_decode` benchmark step,
+/// guaranteeing `pos_start + eff_rows_per_seq <= eff_ctx` and `seq_len <= max_context_var`
 /// across every warmup and timed iteration.
 fn decode_step_window(
     context: u64,
@@ -550,6 +722,41 @@ fn decode_step_window(
     (pos_start, seq_len, eff_ctx)
 }
 
+#[inline]
+fn synthetic_token_at(pos: u64, seq: u64, vocab_size: u64) -> i64 {
+    let v = vocab_size.max(2);
+    // Keep synthetic tokens strictly in `[1, vocab_size)` so `Fill::NgramIds` is never all zeros.
+    ((((pos.wrapping_add(seq.wrapping_mul(31))).wrapping_mul(7919).wrapping_add(42)) % (v - 1)) + 1) as i64
+}
+
+fn resolve_scenario_prompt_tokens(
+    sc: &toml::Value,
+    opts: &BenchOpts,
+    tokenizer: Option<&EdgeTokenizer>,
+) -> Result<Option<Vec<i64>>, String> {
+    if let Some(arr) = sc.get("tokens").and_then(|v| v.as_array()) {
+        let mut out = Vec::with_capacity(arr.len());
+        for (i, item) in arr.iter().enumerate() {
+            let v = item.as_integer().ok_or_else(|| format!("scenario `tokens[{i}]` must be an integer"))?;
+            out.push(v);
+        }
+        if out.is_empty() {
+            return Err("scenario `tokens` array must not be empty".to_string());
+        }
+        return Ok(Some(out));
+    }
+    if let Some(prompt_str) = sc.get("prompt").and_then(|v| v.as_str()) {
+        let toks = encode_prompt_tokens(tokenizer, None, None, Some(prompt_str), false, None, false)?;
+        return Ok(Some(toks));
+    }
+    if opts.tokens.is_some() || opts.prompt.is_some() {
+        let toks =
+            encode_prompt_tokens(tokenizer, None, opts.tokens.as_deref(), opts.prompt.as_deref(), false, None, false)?;
+        return Ok(Some(toks));
+    }
+    Ok(None)
+}
+
 fn compute_effective_kv_backing(
     opts: &BenchOpts,
     side_ram_budget: Option<&str>,
@@ -565,11 +772,14 @@ fn compute_effective_kv_backing(
     }
     let backing_calib_name = calib_name_for_role(manifest, protocol, CalibRole::KvBackingPages)?;
     let page_tokens = kv_page_tokens(manifest, protocol).max(1);
-    let max_seqs_var =
-        manifest.vars.values().find(|v| v.role == Some(VarRole::NumSeqs)).map(|v| v.max.max(1)).unwrap_or(1);
-    let max_tokens_var =
-        manifest.vars.values().find(|v| v.role == Some(VarRole::TotalTokens)).map(|v| v.max.max(1)).unwrap_or(4096);
-    let max_context_var = manifest.vars.values().find(|v| v.role == Some(VarRole::MaxContext)).map(|v| v.max.max(1));
+    let max_seqs_var = protocol
+        .as_ref()
+        .and_then(|p| p.num_seqs.as_ref())
+        .map(|v| v.max.max(1))
+        .or_else(|| manifest.vars.values().find(|v| v.role == Some(VarRole::NumSeqs)).map(|v| v.max.max(1)))
+        .unwrap_or(1);
+    let max_tokens_var = max_total_tokens(manifest, protocol).map(|v| v as u64).unwrap_or(4096);
+    let max_context_var = max_context_limit(manifest, protocol).map(|v| v as u64);
     let spec_default_rows =
         find_spec_decode_program(manifest, protocol).map(|p| program_tokens_per_seq(manifest, &p) as u64).unwrap_or(1);
 
@@ -577,11 +787,11 @@ fn compute_effective_kv_backing(
         .iter()
         .map(|sc| {
             let phase = sc.get("phase").and_then(|v| v.as_str()).unwrap_or("decode");
-            let s = (sc.get("seqs").and_then(|v| v.as_integer()).unwrap_or(1).max(1) as u64).min(max_seqs_var);
+            let s = scenario_declared_seqs(sc).min(max_seqs_var);
             let default_rows = if phase == "spec_decode" { spec_default_rows } else { 1 };
             let rows = sc
                 .get("rows")
-                .or_else(|| sc.get("tokens"))
+                .or_else(|| sc.get("tokens").filter(|v| v.is_integer()))
                 .and_then(|v| v.as_integer())
                 .map(|r| r.max(1) as u64)
                 .unwrap_or(default_rows);
@@ -614,18 +824,34 @@ fn compute_effective_kv_backing(
 fn execute_scenarios(
     engine: &mut Engine,
     opts: &BenchOpts,
+    side_weights: Option<&Path>,
     scenarios: &[toml::Value],
+    min_warmup: usize,
 ) -> Result<(Vec<ScenarioRun>, f64), String> {
     let manifest = engine.manifest().clone();
     let protocol = engine.protocol().cloned();
 
-    let max_seqs_var =
-        manifest.vars.values().find(|v| v.role == Some(VarRole::NumSeqs)).map(|v| v.max.max(1)).unwrap_or(1);
-    let max_tokens_var =
-        manifest.vars.values().find(|v| v.role == Some(VarRole::TotalTokens)).map(|v| v.max.max(1)).unwrap_or(4096);
-    let max_context_var = manifest.vars.values().find(|v| v.role == Some(VarRole::MaxContext)).map(|v| v.max.max(1));
+    let max_seqs_var = protocol
+        .as_ref()
+        .and_then(|p| p.num_seqs.as_ref())
+        .map(|v| v.max.max(1))
+        .or_else(|| manifest.vars.values().find(|v| v.role == Some(VarRole::NumSeqs)).map(|v| v.max.max(1)))
+        .unwrap_or(1);
+    let max_tokens_var = max_total_tokens(&manifest, protocol.as_ref()).map(|v| v as u64).unwrap_or(4096);
+    let max_context_var = max_context_limit(&manifest, protocol.as_ref()).map(|v| v as u64);
     let vocab_size =
         manifest_vocab_size(&manifest, protocol.as_ref(), &engine.resolved_calib).unwrap_or(65_536).max(1) as u64;
+
+    let needs_tok = opts.prompt.is_some()
+        || opts.tokenizer.is_some()
+        || scenarios.iter().any(|sc| sc.get("prompt").and_then(|v| v.as_str()).is_some());
+    let tokenizer = if needs_tok { load_tokenizer_and_chat(opts.tokenizer.as_deref(), side_weights)?.0 } else { None };
+
+    let mut fill_plan = StepFillPlan::new(&manifest, protocol.as_ref(), engine.memory());
+    let ngram_width = fill_plan.ngram_width();
+    let mut logits_scratch: Vec<u8> = Vec::new();
+    let mut sampler_scratch = SamplerScratch::new();
+    let mut rng = Rng::new(SamplingParams::default().seed);
 
     let mut runs = Vec::new();
     let mut weighted_log_sum = 0.0f64;
@@ -636,21 +862,33 @@ fn execute_scenarios(
             engine
                 .reset_sequence_state(true)
                 .map_err(|e| format!("reset_sequence_state before scenario #{sc_idx} failed: {e}"))?;
+            fill_plan.invalidate_cache();
         }
 
         let name = sc.get("name").and_then(|v| v.as_str()).unwrap_or("unnamed");
         let phase = sc.get("phase").and_then(|v| v.as_str()).ok_or_else(|| {
             format!("bench scenario `{name}` missing required `phase` (expected `prefill`, `decode`, or `spec_decode`)")
         })?;
+        let requested_rows_opt = sc
+            .get("rows")
+            .or_else(|| sc.get("tokens").filter(|v| v.is_integer()))
+            .and_then(|v| v.as_integer())
+            .map(|r| r.max(1) as u64);
         let prog_name = match phase {
             "prefill" => find_prefill_program(&manifest, protocol.as_ref()).ok_or_else(|| {
                 format!("bench scenario `{name}` requires a `prefill` program, but manifest has none")
             })?,
             "decode" => find_decode_program(&manifest, protocol.as_ref())
                 .ok_or_else(|| format!("bench scenario `{name}` requires a `decode` program, but manifest has none"))?,
-            "spec_decode" => find_spec_decode_program(&manifest, protocol.as_ref()).ok_or_else(|| {
-                format!("bench scenario `{name}` requires a `spec_decode` program, but manifest has none")
-            })?,
+            "spec_decode" => {
+                let all_spec = find_spec_decode_programs(&manifest, protocol.as_ref());
+                requested_rows_opt
+                    .and_then(|req| all_spec.iter().find(|(k, _)| *k as u64 == req).map(|(_, n)| n.clone()))
+                    .or_else(|| find_spec_decode_program(&manifest, protocol.as_ref()))
+                    .ok_or_else(|| {
+                        format!("bench scenario `{name}` requires a `spec_decode` program, but manifest has none")
+                    })?
+            }
             other => {
                 return Err(format!(
                     "bench scenario `{name}` has unknown phase `{other}` (expected `prefill`, `decode`, or `spec_decode`)"
@@ -660,14 +898,8 @@ fn execute_scenarios(
 
         let default_rows =
             if phase == "spec_decode" { program_tokens_per_seq(&manifest, &prog_name) as u64 } else { 1 };
-        let rows = sc
-            .get("rows")
-            .or_else(|| sc.get("tokens"))
-            .and_then(|v| v.as_integer())
-            .map(|r| r.max(1) as u64)
-            .unwrap_or(default_rows);
-        let seqs_raw = sc.get("seqs").and_then(|v| v.as_integer()).unwrap_or(1).max(1) as u64;
-        let seqs = seqs_raw.min(max_seqs_var);
+        let rows = requested_rows_opt.unwrap_or(default_rows);
+        let seqs = scenario_declared_seqs(sc).min(max_seqs_var);
         let context = if phase == "prefill" {
             sc.get("context").and_then(|v| v.as_integer()).map(|c| c.max(rows as i64) as u64).unwrap_or(rows)
         } else {
@@ -675,47 +907,77 @@ fn execute_scenarios(
                 .unwrap_or_else(|| sc.get("context").and_then(|v| v.as_integer()).unwrap_or(16).max(1) as u64)
         };
         let weight = scenario_weight(sc);
-        let sc_warmup = sc.get("warmup").and_then(|v| v.as_integer()).map(|x| x.max(0) as usize).unwrap_or(opts.warmup);
+        let sc_warmup = sc
+            .get("warmup")
+            .and_then(|v| v.as_integer())
+            .map(|x| x.max(0) as usize)
+            .unwrap_or(opts.warmup)
+            .max(min_warmup);
         let sc_iters = sc.get("iters").and_then(|v| v.as_integer()).map(|x| x.max(1) as usize).unwrap_or(opts.iters);
 
         let max_rows_per_seq_chunk = (max_tokens_var / seqs).max(1);
-        let prefill_rows = if phase == "prefill" { max_context_var.map_or(rows, |mc| rows.min(mc)) } else { rows };
+        let (prefill_rows, prefill_prefix_len, prefill_eff_ctx) =
+            if phase == "prefill" { plan_prefill_window(rows, context, max_context_var) } else { (rows, 0, context) };
         let num_chunks = if phase == "prefill" { prefill_rows.div_ceil(max_rows_per_seq_chunk) } else { 1 };
 
         let st_before = engine.stats().clone();
         let mut latencies_us = Vec::with_capacity(sc_iters);
         let mut telemetries = Vec::with_capacity(sc_iters);
+        let mut accepted_counts: Vec<usize> = Vec::new();
+        let mut used_synthetic_verify = false;
 
         let (executed_rows_per_seq, actual_total_rows, effective_context) = if phase == "prefill" {
-            let eff_ctx = max_context_var.map_or(context.max(prefill_rows), |mc| context.min(mc).max(prefill_rows));
-            let run_prefill_once = |engine: &mut Engine, label: &str| -> Result<(f64, StepTelemetry), String> {
+            let run_prefill_range = |engine: &mut Engine,
+                                     fill_plan: &mut StepFillPlan,
+                                     start_offset: u64,
+                                     end_offset: u64,
+                                     max_ctx_val: u64,
+                                     label: &str|
+             -> Result<(f64, StepTelemetry), String> {
                 let mut iter_us = 0.0f64;
                 let mut agg_tel = StepTelemetry::default();
-                let mut offset = 0u64;
-                while offset < prefill_rows {
-                    let chunk_rows = (prefill_rows - offset).min(max_rows_per_seq_chunk);
+                let mut offset = start_offset;
+                let mut prefix_tail = Vec::with_capacity(ngram_width);
+                while offset < end_offset {
+                    let chunk_rows = (end_offset - offset).min(max_rows_per_seq_chunk);
                     let chunk_total_rows = chunk_rows.saturating_mul(seqs);
                     let chunk_seq_len = (offset + chunk_rows) as i32;
-                    let vars = build_step_vars(&manifest, chunk_total_rows, seqs, chunk_seq_len as u64);
+                    let vars = build_step_vars_for_program(
+                        &manifest,
+                        protocol.as_ref(),
+                        Some(&prog_name),
+                        chunk_total_rows,
+                        seqs,
+                        max_ctx_val.max(chunk_seq_len as u64),
+                    );
                     let mut tokens_chunk = Vec::with_capacity(chunk_total_rows as usize);
                     let mut positions_chunk = Vec::with_capacity(chunk_total_rows as usize);
                     for s in 0..seqs {
                         for i in 0..chunk_rows {
                             let pos = offset + i;
-                            tokens_chunk.push((((pos + s * 31) * 7919 + 42) % vocab_size) as i64);
+                            tokens_chunk.push(synthetic_token_at(pos, s, vocab_size));
                             positions_chunk.push(pos as i32);
                         }
                     }
-                    populate_step_fills_batched(
-                        &manifest,
-                        protocol.as_ref(),
-                        engine.memory_mut(),
+                    // Rolling `>= ngram_width` history tail anchored at `offset - ngram_width`.
+                    let hist_start = offset.saturating_sub(ngram_width as u64);
+                    prefix_tail.clear();
+                    for p in hist_start..offset {
+                        prefix_tail.push(synthetic_token_at(p, 0, vocab_size));
+                    }
+                    let hist_tail = HistoryTail {
+                        base_pos: hist_start as usize,
+                        prefix: &prefix_tail,
+                        extra: &tokens_chunk[..chunk_rows as usize],
+                    };
+                    fill_plan.stage_async(
+                        engine,
                         &tokens_chunk,
                         &positions_chunk,
                         chunk_seq_len,
                         seqs as usize,
                         chunk_rows as usize,
-                        &tokens_chunk,
+                        hist_tail,
                         SamplingParams::default(),
                     )?;
                     engine
@@ -729,19 +991,288 @@ fn execute_scenarios(
                 Ok((iter_us, agg_tel))
             };
 
+            // When `context > prefill_rows`, pre-populate cached prefix `[0..prefix_len)`
+            // before timing the tail chunk at `[prefix_len..eff_ctx)` with `max_context = eff_ctx`.
+            if prefill_prefix_len > 0 {
+                engine
+                    .reset_sequence_state(true)
+                    .map_err(|e| format!("reset_sequence_state before cached-prefix prefill failed: {e}"))?;
+                fill_plan.invalidate_cache();
+                let _ =
+                    run_prefill_range(engine, &mut fill_plan, 0, prefill_prefix_len, prefill_eff_ctx, "prefix_prime")?;
+            }
+
             for w in 0..sc_warmup {
-                let _ = run_prefill_once(engine, &format!("warmup {w}"))?;
+                if prefill_prefix_len == 0 {
+                    engine
+                        .reset_sequence_state(true)
+                        .map_err(|e| format!("reset_sequence_state before prefill warmup {w} failed: {e}"))?;
+                    fill_plan.invalidate_cache();
+                }
+                let _ = run_prefill_range(
+                    engine,
+                    &mut fill_plan,
+                    prefill_prefix_len,
+                    prefill_eff_ctx,
+                    prefill_eff_ctx,
+                    &format!("warmup {w}"),
+                )?;
             }
             for it in 0..sc_iters {
-                let (iter_us, tel) = run_prefill_once(engine, &format!("iter {it}"))?;
+                if prefill_prefix_len == 0 {
+                    engine
+                        .reset_sequence_state(true)
+                        .map_err(|e| format!("reset_sequence_state before prefill iter {it} failed: {e}"))?;
+                    fill_plan.invalidate_cache();
+                }
+                let (iter_us, tel) = run_prefill_range(
+                    engine,
+                    &mut fill_plan,
+                    prefill_prefix_len,
+                    prefill_eff_ctx,
+                    prefill_eff_ctx,
+                    &format!("iter {it}"),
+                )?;
                 latencies_us.push(iter_us);
                 telemetries.push(tel);
             }
-            (prefill_rows, prefill_rows.saturating_mul(seqs), eff_ctx)
+            (prefill_rows, prefill_rows.saturating_mul(seqs), prefill_eff_ctx)
+        } else if phase == "spec_decode" {
+            // Execute `draft_prog` + `spec_prog` via canonical `SpecDecodeStep`, read real
+            // `Fill::AcceptedCount`, and fail closed without real prompt inputs unless `--synthetic-verify`.
+            let scenario_prompt = resolve_scenario_prompt_tokens(sc, opts, tokenizer.as_deref())?;
+            let has_real_prompt = scenario_prompt.is_some();
+            if !has_real_prompt && !opts.synthetic_verify {
+                return Err(format!(
+                    "bench scenario `{name}` (`phase = \"spec_decode\"`) requires real prompt inputs (`--prompt`, `--tokens`, or scenario `tokens`) to measure genuine acceptance via `Fill::AcceptedCount`, or pass `--synthetic-verify` to benchmark synthetic verification throughput"
+                ));
+            }
+            used_synthetic_verify = !has_real_prompt;
+
+            let spec_step_res = SpecDecodeStep::for_program(&manifest, protocol.as_ref(), &prog_name);
+            let block_k = program_tokens_per_seq(&manifest, &prog_name) as u64;
+            let total_rows = block_k.saturating_mul(seqs);
+            let total_steps = sc_warmup.saturating_add(sc_iters);
+            let (_, _, eff_ctx) = decode_step_window(context, max_context_var, block_k, total_steps, 0);
+
+            match spec_step_res {
+                Ok(spec_step) => {
+                    if let Some(prompt_toks) = scenario_prompt {
+                        let prefill_prog = find_prefill_program(&manifest, protocol.as_ref());
+                        let logits_buf = find_logits_buffer(&manifest, protocol.as_ref());
+                        let prime_budget = (eff_ctx as usize).saturating_sub(spec_step.block_k).max(1);
+                        let prime_slice = &prompt_toks[..prompt_toks.len().min(prime_budget)];
+
+                        let mut prime_prompt = |engine: &mut Engine,
+                                                fill_plan: &mut StepFillPlan,
+                                                history: &mut Vec<i64>|
+                         -> Result<i64, String> {
+                            engine
+                                .reset_sequence_state(true)
+                                .map_err(|e| format!("reset_sequence_state before spec_decode prompt failed: {e}"))?;
+                            fill_plan.invalidate_cache();
+                            history.clear();
+                            if let Some(ref pprog) = prefill_prog {
+                                let max_chunk =
+                                    max_total_tokens(&manifest, protocol.as_ref()).unwrap_or(prime_slice.len().max(1));
+                                let mut off = 0usize;
+                                let mut last_len = 1usize;
+                                while off < prime_slice.len() {
+                                    let end = (off + max_chunk).min(prime_slice.len());
+                                    let chunk = &prime_slice[off..end];
+                                    let pos: Vec<i32> = (off..end).map(|i| i as i32).collect();
+                                    let seq_len = end as i32;
+                                    let vars = build_step_vars_for_program(
+                                        &manifest,
+                                        protocol.as_ref(),
+                                        Some(pprog),
+                                        chunk.len() as u64,
+                                        1,
+                                        seq_len as u64,
+                                    );
+                                    fill_plan.stage_async(
+                                        engine,
+                                        chunk,
+                                        &pos,
+                                        seq_len,
+                                        1,
+                                        chunk.len(),
+                                        HistoryTail::tail_with_extra(history, chunk, ngram_width),
+                                        SamplingParams::default(),
+                                    )?;
+                                    history.extend_from_slice(chunk);
+                                    engine
+                                        .run_program(pprog, &vars)
+                                        .map_err(|e| format!("spec_decode prompt prefill `{pprog}` failed: {e}"))?;
+                                    last_len = chunk.len();
+                                    off = end;
+                                }
+                                if let Some(obuf) = find_device_output_tokens_buffer(
+                                    &manifest,
+                                    protocol.as_ref(),
+                                    pprog,
+                                    SamplingParams::default(),
+                                    logits_buf.is_some(),
+                                )? {
+                                    if let Some(tok) = read_int_buffer(&manifest, engine.memory(), &obuf)?.first() {
+                                        return Ok(*tok);
+                                    }
+                                }
+                                if let Some(ref lbuf) = logits_buf {
+                                    read_logits_last_row_into(&manifest, engine, lbuf, last_len, &mut logits_scratch)?;
+                                    let s = sample_logits_with_scratch(
+                                        manifest.buffers[lbuf].dtype,
+                                        &logits_scratch,
+                                        SamplingParams::default(),
+                                        SamplingContext::default(),
+                                        &mut rng,
+                                        &mut sampler_scratch,
+                                    )
+                                    .map_err(|e| format!("spec_decode prompt sampling failed: {e}"))?;
+                                    return Ok(s.token_id as i64);
+                                }
+                            } else {
+                                history.extend_from_slice(prime_slice);
+                            }
+                            Ok(*prime_slice.last().unwrap_or(&1))
+                        };
+
+                        let mut history = Vec::with_capacity(eff_ctx as usize);
+                        let mut cur_tok = prime_prompt(engine, &mut fill_plan, &mut history)?;
+                        for step_i in 0..total_steps {
+                            let base_pos = history.len();
+                            if !spec_step.fits_context(base_pos) || base_pos + spec_step.block_k > eff_ctx as usize {
+                                cur_tok = prime_prompt(engine, &mut fill_plan, &mut history)?;
+                            }
+                            let round_pos = history.len();
+                            let res = spec_step.execute_round_batched(
+                                engine,
+                                &manifest,
+                                protocol.as_ref(),
+                                &mut fill_plan,
+                                round_pos,
+                                seqs as usize,
+                                cur_tok,
+                                &history,
+                                SamplingParams::default(),
+                            )?;
+                            history.push(cur_tok);
+                            for &tok in res.accepted_tokens.iter().take(res.accepted_count.saturating_sub(1)) {
+                                history.push(tok);
+                            }
+                            cur_tok = *res.accepted_tokens.last().unwrap_or(&cur_tok);
+                            if step_i >= sc_warmup {
+                                latencies_us.push(res.round_us);
+                                telemetries.push(res.telemetry);
+                                accepted_counts.push(res.accepted_count);
+                            }
+                        }
+                    } else {
+                        // `--synthetic-verify` with full `SpecDecodeStep` contract (`draft + spec + AcceptedCount`).
+                        let synth_history: Vec<i64> =
+                            (0..eff_ctx).map(|p| synthetic_token_at(p, 0, vocab_size)).collect();
+                        for step_i in 0..total_steps {
+                            let (pos_start, _, _) =
+                                decode_step_window(context, max_context_var, block_k, total_steps, step_i);
+                            let base_pos = pos_start as usize;
+                            let seed_tok = synth_history.get(base_pos).copied().unwrap_or(1);
+                            let res = spec_step.execute_round_batched(
+                                engine,
+                                &manifest,
+                                protocol.as_ref(),
+                                &mut fill_plan,
+                                base_pos,
+                                seqs as usize,
+                                seed_tok,
+                                &synth_history[..base_pos],
+                                SamplingParams::default(),
+                            )?;
+                            if step_i >= sc_warmup {
+                                latencies_us.push(res.round_us);
+                                telemetries.push(res.telemetry);
+                                accepted_counts.push(res.accepted_count);
+                            }
+                        }
+                    }
+                }
+                Err(err) if !opts.synthetic_verify => {
+                    return Err(format!("bench scenario `{name}`: {err}"));
+                }
+                Err(_) => {
+                    // Explicit `--synthetic-verify` fallback when manifest lacks `OutputTokens`/`AcceptedCount`:
+                    // execute `draft_prog? + spec_prog` with unified `Fill::SeqLen = (pos_start + 1)` and
+                    // rolling `HistoryTail`, reporting conservative `mean_accepted_tokens = 1.0`.
+                    let draft_prog = find_auxiliary_draft_program(&manifest, protocol.as_ref());
+                    let mut prefix_tail = Vec::with_capacity(ngram_width);
+                    let tokens_vec: Vec<i64> = (0..total_rows).map(|i| synthetic_token_at(i, 0, vocab_size)).collect();
+                    for step_i in 0..total_steps {
+                        let (pos_start, seq_len_max, _) =
+                            decode_step_window(context, max_context_var, block_k, total_steps, step_i);
+                        let mut pos_vec = Vec::with_capacity(total_rows as usize);
+                        for _s in 0..seqs {
+                            for i in 0..block_k {
+                                pos_vec.push((pos_start + i) as i32);
+                            }
+                        }
+                        let hist_start = pos_start.saturating_sub(ngram_width as u64);
+                        prefix_tail.clear();
+                        for p in hist_start..pos_start {
+                            prefix_tail.push(synthetic_token_at(p, 0, vocab_size));
+                        }
+                        let hist_tail = HistoryTail {
+                            base_pos: hist_start as usize,
+                            prefix: &prefix_tail,
+                            extra: &tokens_vec[..1],
+                        };
+                        let vars = build_step_vars_for_program(
+                            &manifest,
+                            protocol.as_ref(),
+                            Some(&prog_name),
+                            total_rows,
+                            seqs,
+                            seq_len_max,
+                        );
+                        fill_plan.stage_async(
+                            engine,
+                            &tokens_vec,
+                            &pos_vec,
+                            (pos_start + 1) as i32,
+                            seqs as usize,
+                            block_k as usize,
+                            hist_tail,
+                            SamplingParams::default(),
+                        )?;
+                        let t0 = std::time::Instant::now();
+                        if let Some(ref dprog) = draft_prog {
+                            let dvars = build_step_vars_for_program(
+                                &manifest,
+                                protocol.as_ref(),
+                                Some(dprog),
+                                total_rows,
+                                seqs,
+                                seq_len_max,
+                            );
+                            engine
+                                .run_program(dprog, &dvars)
+                                .map_err(|e| format!("bench scenario `{name}` draft `{dprog}` failed: {e}"))?;
+                        }
+                        engine
+                            .run_program(&prog_name, &vars)
+                            .map_err(|e| format!("bench scenario `{name}` spec_decode step {step_i} failed: {e}"))?;
+                        let round_us = t0.elapsed().as_secs_f64() * 1e6;
+                        if step_i >= sc_warmup {
+                            latencies_us.push(round_us);
+                            telemetries.push(engine.last_telemetry().clone());
+                            accepted_counts.push(1);
+                        }
+                    }
+                }
+            }
+            (block_k, total_rows, eff_ctx)
         } else {
             let eff_rows_per_seq = rows.min(max_rows_per_seq_chunk);
             let total_rows = eff_rows_per_seq.saturating_mul(seqs);
-            let tokens_vec: Vec<i64> = (0..total_rows).map(|i| ((i * 7919 + 42) % vocab_size) as i64).collect();
+            let tokens_vec: Vec<i64> = (0..total_rows).map(|i| synthetic_token_at(i, 0, vocab_size)).collect();
             let total_steps = sc_warmup.saturating_add(sc_iters);
             let (_, _, eff_ctx) = decode_step_window(context, max_context_var, eff_rows_per_seq, total_steps, 0);
 
@@ -755,62 +1286,68 @@ fn execute_scenarios(
                 out
             };
 
-            for w in 0..sc_warmup {
-                let (pos_start, seq_len_w, _) =
-                    decode_step_window(context, max_context_var, eff_rows_per_seq, total_steps, w);
-                let pos_w = build_positions(pos_start);
-                let vars = build_step_vars(&manifest, total_rows, seqs, seq_len_w);
-                populate_step_fills_batched(
+            let mut prefix_tail = Vec::with_capacity(ngram_width);
+            for step_i in 0..total_steps {
+                let (pos_start, seq_len_step, _) =
+                    decode_step_window(context, max_context_var, eff_rows_per_seq, total_steps, step_i);
+                let pos_step = build_positions(pos_start);
+                let vars = build_step_vars_for_program(
                     &manifest,
                     protocol.as_ref(),
-                    engine.memory_mut(),
+                    Some(&prog_name),
+                    total_rows,
+                    seqs,
+                    seq_len_step,
+                );
+                let hist_start = pos_start.saturating_sub(ngram_width as u64);
+                prefix_tail.clear();
+                for p in hist_start..pos_start {
+                    prefix_tail.push(synthetic_token_at(p, 0, vocab_size));
+                }
+                let hist_tail = HistoryTail {
+                    base_pos: hist_start as usize,
+                    prefix: &prefix_tail,
+                    extra: &tokens_vec[..eff_rows_per_seq as usize],
+                };
+                fill_plan.stage_async(
+                    engine,
                     &tokens_vec,
-                    &pos_w,
-                    seq_len_w as i32,
+                    &pos_step,
+                    seq_len_step as i32,
                     seqs as usize,
                     eff_rows_per_seq as usize,
-                    &tokens_vec,
+                    hist_tail,
                     SamplingParams::default(),
                 )?;
-                engine
-                    .run_program(&prog_name, &vars)
-                    .map_err(|e| format!("bench scenario `{name}` warmup {w} failed: {e}"))?;
-            }
-            for it in 0..sc_iters {
-                let (pos_start, seq_len_it, _) =
-                    decode_step_window(context, max_context_var, eff_rows_per_seq, total_steps, sc_warmup + it);
-                let pos_it = build_positions(pos_start);
-                let vars = build_step_vars(&manifest, total_rows, seqs, seq_len_it);
-                populate_step_fills_batched(
-                    &manifest,
-                    protocol.as_ref(),
-                    engine.memory_mut(),
-                    &tokens_vec,
-                    &pos_it,
-                    seq_len_it as i32,
-                    seqs as usize,
-                    eff_rows_per_seq as usize,
-                    &tokens_vec,
-                    SamplingParams::default(),
-                )?;
-                engine
-                    .run_program(&prog_name, &vars)
-                    .map_err(|e| format!("bench scenario `{name}` iter {it} failed: {e}"))?;
-                latencies_us.push(engine.stats().last_step_us);
-                telemetries.push(engine.last_telemetry().clone());
+                engine.run_program(&prog_name, &vars).map_err(|e| {
+                    let kind = if step_i < sc_warmup { "warmup" } else { "iter" };
+                    let idx_lbl = if step_i < sc_warmup { step_i } else { step_i - sc_warmup };
+                    format!("bench scenario `{name}` {kind} {idx_lbl} failed: {e}")
+                })?;
+                if step_i >= sc_warmup {
+                    latencies_us.push(engine.stats().last_step_us);
+                    telemetries.push(engine.last_telemetry().clone());
+                }
             }
             (eff_rows_per_seq, total_rows, eff_ctx)
         };
 
         let st_after = engine.stats().clone();
         let median_us = compute_median(&latencies_us);
-        latencies_us.sort_by(|a, b| a.total_cmp(b));
-        let p95_us = latencies_us[(latencies_us.len() * 95 / 100).min(latencies_us.len() - 1)];
-        let tok_per_s = if median_us > 0.0 { (actual_total_rows as f64) / (median_us * 1e-6) } else { 0.0 };
+        let p95_us = compute_percentile(&latencies_us, 0.95);
+        let (spread_pct, cv_pct) = compute_spread_and_cv_pct(&latencies_us);
+        let (tok_per_s, mean_accepted_tokens, verify_tok_s, effective_tok_s) = if phase == "spec_decode" {
+            let (ma, vt, et) = compute_spec_throughput(executed_rows_per_seq, seqs, median_us, &accepted_counts);
+            (et, Some(ma), Some(vt), Some(et))
+        } else {
+            let tps = if median_us > 0.0 { (actual_total_rows as f64) / (median_us * 1e-6) } else { 0.0 };
+            (tps, None, None, None)
+        };
         if tok_per_s > 0.0 && weight > 0.0 {
             weighted_log_sum += weight * tok_per_s.ln();
             weight_total += weight;
         }
+        let (telemetry_raw, telemetry_median) = select_median_telemetry(&latencies_us, &telemetries);
         runs.push(ScenarioRun {
             name: name.to_string(),
             phase: phase.to_string(),
@@ -823,8 +1360,15 @@ fn execute_scenarios(
             weight,
             median_us,
             p95_us,
+            spread_pct,
+            cv_pct,
             tokens_per_sec: tok_per_s,
-            telemetry_median: median_telemetry(&telemetries),
+            mean_accepted_tokens,
+            verify_tok_s,
+            effective_tok_s,
+            synthetic_verify: used_synthetic_verify,
+            telemetry_raw,
+            telemetry_median,
             graph_captures: st_after.graph_captures.saturating_sub(st_before.graph_captures),
             node_updates: st_after.node_updates.saturating_sub(st_before.node_updates),
             dma_bytes_transferred: st_after.dma_bytes_transferred.saturating_sub(st_before.dma_bytes_transferred),
@@ -839,12 +1383,18 @@ fn execute_scenarios(
 
 fn accumulate_telemetry(acc: &mut StepTelemetry, step: &StepTelemetry) {
     acc.step_wall_ms += step.step_wall_ms;
+    acc.gpu_stream_wall_ms += step.gpu_stream_wall_ms;
     acc.gpu_compute_ms += step.gpu_compute_ms;
+    acc.gpu_wait_ms += step.gpu_wait_ms;
+    acc.gpu_active_ms += step.gpu_active_ms;
     acc.pcie_transfer_ms += step.pcie_transfer_ms;
+    acc.pcie_transfer_sum_ms += step.pcie_transfer_sum_ms;
     acc.pcie_bytes = acc.pcie_bytes.saturating_add(step.pcie_bytes);
     acc.cpu_worker_ms += step.cpu_worker_ms;
+    acc.cpu_worker_sum_ms += step.cpu_worker_sum_ms;
     acc.cpu_dispatches = acc.cpu_dispatches.saturating_add(step.cpu_dispatches);
     acc.nvme_io_ms += step.nvme_io_ms;
+    acc.nvme_io_sum_ms += step.nvme_io_sum_ms;
     acc.nvme_unique_sectors = acc.nvme_unique_sectors.saturating_add(step.nvme_unique_sectors);
     acc.nvme_bytes = acc.nvme_bytes.saturating_add(step.nvme_bytes);
     acc.vram_vmm_mib = acc.vram_vmm_mib.max(step.vram_vmm_mib);
@@ -857,43 +1407,49 @@ fn finalize_telemetry_bw(tel: &mut StepTelemetry) {
     tel.nvme_gbps = if tel.nvme_io_ms > 0.0 { (tel.nvme_bytes as f64) / (tel.nvme_io_ms * 1e6) } else { 0.0 };
 }
 
-fn median_u64(vals: &[u64]) -> u64 {
-    if vals.is_empty() {
-        return 0;
-    }
-    let mut v = vals.to_vec();
-    v.sort_unstable();
-    let mid = v.len() / 2;
-    if v.len() % 2 == 1 {
-        v[mid]
-    } else {
-        v[mid - 1] + (v[mid] - v[mid - 1]) / 2
+fn round_telemetry_for_display(raw: &StepTelemetry) -> StepTelemetry {
+    let mut unrounded = raw.clone();
+    finalize_telemetry_bw(&mut unrounded);
+    StepTelemetry {
+        step_wall_ms: round3(unrounded.step_wall_ms),
+        gpu_stream_wall_ms: round3(unrounded.gpu_stream_wall_ms),
+        gpu_compute_ms: round3(unrounded.gpu_compute_ms),
+        gpu_wait_ms: round3(unrounded.gpu_wait_ms),
+        gpu_active_ms: round3(unrounded.gpu_active_ms),
+        pcie_transfer_ms: round3(unrounded.pcie_transfer_ms),
+        pcie_transfer_sum_ms: round3(unrounded.pcie_transfer_sum_ms),
+        pcie_bytes: unrounded.pcie_bytes,
+        pcie_gbps: round2(unrounded.pcie_gbps),
+        cpu_worker_ms: round3(unrounded.cpu_worker_ms),
+        cpu_worker_sum_ms: round3(unrounded.cpu_worker_sum_ms),
+        cpu_dispatches: unrounded.cpu_dispatches,
+        nvme_io_ms: round3(unrounded.nvme_io_ms),
+        nvme_io_sum_ms: round3(unrounded.nvme_io_sum_ms),
+        nvme_unique_sectors: unrounded.nvme_unique_sectors,
+        nvme_bytes: unrounded.nvme_bytes,
+        nvme_gbps: round2(unrounded.nvme_gbps),
+        vram_vmm_mib: round2(unrounded.vram_vmm_mib),
+        rss_hwm_mib: round2(unrounded.rss_hwm_mib),
     }
 }
 
-fn median_telemetry(samples: &[StepTelemetry]) -> StepTelemetry {
+/// Selects the paired [`StepTelemetry`] snapshot from the median-latency iteration, computing
+/// `pcie_gbps` / `nvme_gbps` from UNROUNDED floats BEFORE applying `round3`/`round2` display
+/// rounding. Returns `(unrounded_snapshot, display_rounded_snapshot)`.
+fn select_median_telemetry(latencies_us: &[f64], samples: &[StepTelemetry]) -> (StepTelemetry, StepTelemetry) {
     if samples.is_empty() {
-        return StepTelemetry::default();
+        return (StepTelemetry::default(), StepTelemetry::default());
     }
-    let mut out = StepTelemetry {
-        step_wall_ms: round3(compute_median(&samples.iter().map(|s| s.step_wall_ms).collect::<Vec<_>>())),
-        gpu_compute_ms: round3(compute_median(&samples.iter().map(|s| s.gpu_compute_ms).collect::<Vec<_>>())),
-        pcie_transfer_ms: round3(compute_median(&samples.iter().map(|s| s.pcie_transfer_ms).collect::<Vec<_>>())),
-        pcie_bytes: median_u64(&samples.iter().map(|s| s.pcie_bytes).collect::<Vec<_>>()),
-        pcie_gbps: 0.0,
-        cpu_worker_ms: round3(compute_median(&samples.iter().map(|s| s.cpu_worker_ms).collect::<Vec<_>>())),
-        cpu_dispatches: median_u64(&samples.iter().map(|s| s.cpu_dispatches).collect::<Vec<_>>()),
-        nvme_io_ms: round3(compute_median(&samples.iter().map(|s| s.nvme_io_ms).collect::<Vec<_>>())),
-        nvme_unique_sectors: median_u64(&samples.iter().map(|s| s.nvme_unique_sectors).collect::<Vec<_>>()),
-        nvme_bytes: median_u64(&samples.iter().map(|s| s.nvme_bytes).collect::<Vec<_>>()),
-        nvme_gbps: 0.0,
-        vram_vmm_mib: round2(compute_median(&samples.iter().map(|s| s.vram_vmm_mib).collect::<Vec<_>>())),
-        rss_hwm_mib: round2(compute_median(&samples.iter().map(|s| s.rss_hwm_mib).collect::<Vec<_>>())),
-    };
-    finalize_telemetry_bw(&mut out);
-    out.pcie_gbps = round2(out.pcie_gbps);
-    out.nvme_gbps = round2(out.nvme_gbps);
-    out
+    let mut order: Vec<usize> = (0..samples.len()).collect();
+    if latencies_us.len() == samples.len() {
+        order.sort_by(|&a, &b| latencies_us[a].total_cmp(&latencies_us[b]));
+    } else {
+        order.sort_by(|&a, &b| samples[a].step_wall_ms.total_cmp(&samples[b].step_wall_ms));
+    }
+    let mut raw = samples[order[order.len() / 2]].clone();
+    finalize_telemetry_bw(&mut raw);
+    let display = round_telemetry_for_display(&raw);
+    (raw, display)
 }
 
 #[cfg(test)]
@@ -925,6 +1481,10 @@ mod tests {
             warmup: 3,
             iters: 20,
             out: None,
+            tokenizer: None,
+            tokens: None,
+            prompt: None,
+            synthetic_verify: false,
             compare: None,
             compare_kernels: None,
             compare_weights: None,
@@ -932,7 +1492,7 @@ mod tests {
             compare_kew_cache: None,
             compare_ram_budget: None,
             compare_workload: None,
-            abba_rounds: 2,
+            abba_rounds: 1,
             no_prewarm: false,
         }
     }
@@ -996,7 +1556,6 @@ mod tests {
 
     #[test]
     fn decode_step_window_never_overshoots_max_context_or_target_context() {
-        // 1. Decode right at `max_context_var = 16384`: must end at seq_len == 16384, never > 16384.
         let total_steps = 3 + 20;
         let mut last_seq_len = 0;
         for step in 0..total_steps {
@@ -1009,7 +1568,6 @@ mod tests {
         }
         assert_eq!(last_seq_len, 16_384);
 
-        // 2. Speculative decode (K=5) at `max_context_var = 16384`: max position < 16384, seq_len <= 16384.
         for step in 0..total_steps {
             let (pos_start, seq_len, eff_ctx) = decode_step_window(16_384, Some(16_384), 5, total_steps, step);
             assert_eq!(eff_ctx, 16_384);
@@ -1017,13 +1575,11 @@ mod tests {
             assert_eq!(seq_len, pos_start + 5);
         }
 
-        // 3. Oversized `--context-override = 32768` clamps to `max_context_var = 16384`.
         let (pos_start, seq_len, eff_ctx) = decode_step_window(32_768, Some(16_384), 1, total_steps, total_steps - 1);
         assert_eq!(eff_ctx, 16_384);
         assert_eq!(pos_start, 16_383);
         assert_eq!(seq_len, 16_384);
 
-        // 4. Small context (16) with warmup+iters = 23 wraps cleanly within [0, 16).
         for step in 0..total_steps {
             let (pos_start, seq_len, eff_ctx) = decode_step_window(16, Some(16_384), 1, total_steps, step);
             assert_eq!(eff_ctx, 16);
@@ -1037,9 +1593,8 @@ mod tests {
         let m = build_kv_backing_test_manifest(2048, 4);
         let verified = verify(&m, None).expect("verify");
         let proto = Protocol::check(&verified).expect("proto");
-        let opts = test_bench_opts(); // warmup = 3, iters = 20
+        let opts = test_bench_opts();
 
-        // Context 64 (exactly 4 pages) + warmup(3) + iters(20) = 87 tokens -> ceil(87/16) = 6 pages > default 4.
         let sc_small: toml::Value = toml::from_str(
             r#"
             name = "decode_64"
@@ -1052,7 +1607,6 @@ mod tests {
         let pages = compute_effective_kv_backing(&opts, opts.ram_budget.as_deref(), &m, Some(&proto), &[sc_small]);
         assert_eq!(pages, Some(6), "must include warmup+iters beyond page-aligned context");
 
-        // Context 2048 at max_context_var=2048 with seqs=2 clamps per-seq peak to 2048 -> 2*2048/16 = 256 pages.
         let sc_max: toml::Value = toml::from_str(
             r#"
             name = "decode_max"
@@ -1067,58 +1621,174 @@ mod tests {
     }
 
     #[test]
-    fn validate_compare_workloads_fails_closed_before_gpu_load() {
-        let a: Vec<toml::Value> = toml::from_str::<toml::Value>(
+    fn validate_compare_workloads_enforces_exact_set_weight_context_and_seqs() {
+        let parse = |s: &str| -> Vec<toml::Value> {
+            toml::from_str::<toml::Value>(s).unwrap()["scenarios"].as_array().unwrap().clone()
+        };
+        let a = parse(
             r#"
             [[scenarios]]
             name = "s1"
             phase = "decode"
+            context = 4096
+            seqs = 1
             weight = 0.4
             "#,
-        )
-        .unwrap()["scenarios"]
-            .as_array()
-            .unwrap()
-            .clone();
-        let b_ok: Vec<toml::Value> = toml::from_str::<toml::Value>(
+        );
+        let b_ok = parse(
             r#"
             [[scenarios]]
             name = "s1"
             phase = "spec_decode"
+            context = 4096
+            seqs = 1
             weight = 0.4
             "#,
-        )
-        .unwrap()["scenarios"]
-            .as_array()
-            .unwrap()
-            .clone();
-        let b_disjoint: Vec<toml::Value> = toml::from_str::<toml::Value>(
-            r#"
-            [[scenarios]]
-            name = "s_other"
-            phase = "decode"
-            weight = 0.4
-            "#,
-        )
-        .unwrap()["scenarios"]
-            .as_array()
-            .unwrap()
-            .clone();
-        let b_weight: Vec<toml::Value> = toml::from_str::<toml::Value>(
+        );
+        let b_extra = parse(
             r#"
             [[scenarios]]
             name = "s1"
             phase = "decode"
+            context = 4096
+            seqs = 1
+            weight = 0.4
+            [[scenarios]]
+            name = "s2"
+            phase = "decode"
+            context = 4096
+            seqs = 1
+            weight = 0.6
+            "#,
+        );
+        let b_weight = parse(
+            r#"
+            [[scenarios]]
+            name = "s1"
+            phase = "decode"
+            context = 4096
+            seqs = 1
             weight = 0.7
             "#,
-        )
-        .unwrap()["scenarios"]
-            .as_array()
-            .unwrap()
-            .clone();
+        );
+        let b_ctx = parse(
+            r#"
+            [[scenarios]]
+            name = "s1"
+            phase = "decode"
+            context = 8192
+            seqs = 1
+            weight = 0.4
+            "#,
+        );
+        let b_seqs = parse(
+            r#"
+            [[scenarios]]
+            name = "s1"
+            phase = "decode"
+            context = 4096
+            seqs = 2
+            weight = 0.4
+            "#,
+        );
 
         assert!(validate_compare_workloads(&a, &b_ok).is_ok());
-        assert!(validate_compare_workloads(&a, &b_disjoint).unwrap_err().contains("no matching scenario names"));
+        assert!(validate_compare_workloads(&a, &b_extra).unwrap_err().contains("scenario set mismatch"));
         assert!(validate_compare_workloads(&a, &b_weight).unwrap_err().contains("weight mismatch"));
+        assert!(validate_compare_workloads(&a, &b_ctx).unwrap_err().contains("context mismatch"));
+        assert!(validate_compare_workloads(&a, &b_seqs).unwrap_err().contains("seqs mismatch"));
+    }
+
+    #[test]
+    fn abba_schedule_is_strictly_palindromic_with_balanced_position_sums_for_all_rounds() {
+        for rounds in 1..=4 {
+            let sched = build_abba_schedule(rounds, "A", "B");
+            assert_eq!(sched.len(), rounds * 4);
+            let labels: Vec<&str> = sched.iter().map(|&(l, _)| l).collect();
+            let rev: Vec<&str> = labels.iter().rev().copied().collect();
+            assert_eq!(labels, rev, "rounds={rounds} must be strictly palindromic");
+
+            let ref_pos_sum: usize =
+                sched.iter().enumerate().filter(|(_, (l, _))| *l == "ref").map(|(i, _)| i + 1).sum();
+            let cand_pos_sum: usize =
+                sched.iter().enumerate().filter(|(_, (l, _))| *l == "cand").map(|(i, _)| i + 1).sum();
+            assert_eq!(ref_pos_sum, cand_pos_sum, "rounds={rounds} position sums must balance exactly");
+        }
+        assert_eq!(
+            build_abba_schedule(1, 0, 1).into_iter().map(|(l, _)| l).collect::<Vec<_>>(),
+            vec!["ref", "cand", "cand", "ref"]
+        );
+    }
+
+    #[test]
+    fn prefill_window_plans_cached_prefix_offset_for_context_gt_rows() {
+        // rows=128, context=32768 -> prefill_rows=128, prefix_len=32640, eff_ctx=32768.
+        let (rows, prefix, eff_ctx) = plan_prefill_window(128, 32_768, Some(65_536));
+        assert_eq!(rows, 128);
+        assert_eq!(prefix, 32_640);
+        assert_eq!(eff_ctx, 32_768);
+        // Cold prefill rows == context -> prefix_len == 0.
+        let (rows2, prefix2, eff_ctx2) = plan_prefill_window(2048, 2048, Some(65_536));
+        assert_eq!((rows2, prefix2, eff_ctx2), (2048, 0, 2048));
+    }
+
+    #[test]
+    fn telemetry_computes_unrounded_gbps_on_median_latency_paired_snapshot_before_display_rounding() {
+        // Sub-microsecond transfer (`0.0004 ms` = 400 ns) would round to `0.000 ms` if rounded first!
+        let mut fast = StepTelemetry {
+            step_wall_ms: 0.5,
+            gpu_stream_wall_ms: 0.4,
+            gpu_wait_ms: 0.1,
+            gpu_active_ms: 0.3,
+            gpu_compute_ms: 0.3,
+            pcie_transfer_ms: 0.0004,
+            pcie_transfer_sum_ms: 0.0008,
+            pcie_bytes: 16_000, // 16_000 / (0.0004 * 1e6) = 40.0 GB/s
+            cpu_worker_ms: 0.1,
+            cpu_worker_sum_ms: 0.2,
+            cpu_dispatches: 2,
+            nvme_io_ms: 0.0002,
+            nvme_io_sum_ms: 0.0002,
+            nvme_bytes: 4_096, // 4_096 / (0.0002 * 1e6) = 20.48 GB/s
+            ..StepTelemetry::default()
+        };
+        let slow =
+            StepTelemetry { step_wall_ms: 2.0, pcie_transfer_ms: 1.0, pcie_bytes: 1_000_000, ..Default::default() };
+        let med_iter = fast.clone();
+        fast.step_wall_ms = 0.2;
+        let samples = vec![fast, med_iter, slow];
+        let lats = vec![200.0, 500.0, 2000.0];
+
+        let (raw, disp) = select_median_telemetry(&lats, &samples);
+        assert!((raw.pcie_gbps - 40.0).abs() < 1e-6);
+        assert!((raw.nvme_gbps - 20.48).abs() < 1e-6);
+        assert_eq!(disp.pcie_transfer_ms, 0.0, "sub-0.5us rounds to 0.000 ms for display");
+        assert_eq!(disp.pcie_gbps, 40.0, "GB/s MUST be computed BEFORE display rounding");
+        assert_eq!(disp.nvme_gbps, 20.48, "NVMe GB/s MUST be computed BEFORE display rounding");
+        assert_eq!(disp.gpu_wait_ms, 0.1);
+        assert_eq!(disp.gpu_active_ms, 0.3);
+        assert_eq!(disp.pcie_transfer_sum_ms, 0.001);
+        assert_eq!(disp.cpu_worker_sum_ms, 0.2);
+    }
+
+    #[test]
+    fn p95_percentile_and_spec_decode_throughput_avoid_off_by_one_and_k_fabrication() {
+        // 20 sorted latencies 1..=20: true P95 (linear interpolation) is strictly < max (20.0).
+        let lats: Vec<f64> = (1..=20).map(|x| x as f64 * 100.0).collect();
+        let p95 = compute_percentile(&lats, 0.95);
+        assert!(p95 < 2000.0 && p95 > 1900.0, "expected true P95 in (1900, 2000), got {p95}");
+
+        // K=4, AcceptedCount=1 on 1000 us round -> mean_acc=1.0, verify=4000 tok/s, effective=1000 tok/s.
+        let (ma, vt, et) = compute_spec_throughput(4, 1, 1000.0, &[1, 1, 1, 1]);
+        assert_eq!(ma, 1.0);
+        assert!((vt - 4000.0).abs() < 1e-6);
+        assert!((et - 1000.0).abs() < 1e-6);
+
+        let (spread, cv) = compute_spread_and_cv_pct(&[100.0, 100.0, 100.0]);
+        assert_eq!(spread, 0.0);
+        assert_eq!(cv, 0.0);
+        let (spread2, cv2) = compute_spread_and_cv_pct(&[90.0, 100.0, 110.0]);
+        assert!((spread2 - 20.0).abs() < 1e-6);
+        assert!(cv2 > 9.0 && cv2 < 11.0);
     }
 }
