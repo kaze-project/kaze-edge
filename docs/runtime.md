@@ -12,7 +12,7 @@
 | :--- | :--- | :--- | :--- |
 | `vram_static` | `cuMemAlloc_v2` | GPU | Fixed lifetime; dense weights and scratch |
 | `vram_vmm` | `cuMemAddressReserve` + `cuMemCreate`/`cuMemMap`/`cuMemSetAccess` | GPU | Invariant virtual base address; power-of-two `chunk_mib` aligned to device VMM granularity (e.g., 2–256 MiB) tail-shrink/grow without breaking CUDA Graphs |
-| `host_pinned` | Anonymous `mmap` + `mbind` (NUMA) → `pread`/`O_DIRECT` → `cuMemHostRegister_v2` | GPU (UVA/DMA) + CPU | `Pin-After-Fill` avoids `cuMemHostAlloc` zero-fill latency; bounded by `--ram-budget` |
+| `host_pinned` | Anonymous `mmap` + `mbind` (NUMA) → `pread`/`O_DIRECT` → `cuMemHostRegister_v2` (or alignment-checked lazy read-only file `mmap` for `pin_strategy: "none"` contiguous non-`derive`-written weights / lazy `MADV_DONTNEED`-reset unpinned state backing) | GPU (UVA/DMA) + CPU | `Pin-After-Fill` avoids `cuMemHostAlloc` zero-fill latency; file-backed `mmap` avoids startup disk read and upfront RSS for cold tables (excluded from pinned DRAM budget); pinned allocations bounded by `--ram-budget` |
 | `host_mapped` | Anonymous `mmap` + `mbind` (NUMA) + `cuMemHostRegister_v2(..., DEVICEMAP \| PORTABLE)` + `cuMemHostGetDevicePointer_v2` (fallback: `cuMemHostAlloc`) | GPU (`CUdeviceptr`) + CPU (`host_ptr`) | 64B cache-line isolated NUMA-local doorbells and activation bridges |
 | `nvme_direct` | `O_DIRECT` file + `io_uring` (AIO / `pread` fallback) | `nvme` worker | LBA-sorted sector deduplication, fixed buffers, cooperative cancellation |
 
