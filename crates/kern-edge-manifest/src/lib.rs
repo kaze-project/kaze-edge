@@ -25,7 +25,8 @@ pub use layout::{
 };
 pub use machine::{BandwidthInfo, GpuInfo, HostInfo, MachineConfig, MachineError, MACHINE_SCHEMA_VERSION};
 pub use protocol::{
-    FilledBuffer, ForwardProgram, IndexTable, Protocol, ProtocolError, VarBound, Verified, VerifiedLoadError,
+    program_reads_buffer, program_writes_buffer_unconditional, FilledBuffer, ForwardProgram, IndexTable, Protocol,
+    ProtocolError, VarBound, Verified, VerifiedLoadError,
 };
 pub use sha256::{sha256_file, sha256_hex, Sha256};
 pub use types::*;

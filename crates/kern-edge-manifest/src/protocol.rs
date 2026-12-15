@@ -738,19 +738,96 @@ fn project_programs(
     }
 }
 
+fn launch_is_unconditional(launch: &crate::Launch) -> bool {
+    match launch {
+        crate::Launch::Module(m) => m.when.is_none(),
+        crate::Launch::Builtin(b) => b.when.is_none(),
+    }
+}
+
 fn written_buffers_of_program(m: &Manifest, pspec: &ProgramSpec) -> BTreeSet<String> {
     let mut written = BTreeSet::new();
     for call in &pspec.calls {
-        let Some(op) = m.ops.get(&call.op) else {
-            continue;
-        };
-        for (param, arg) in op.params.iter().zip(call.args.iter()) {
-            if matches!(param.dir(), Some(Dir::Out | Dir::InOut)) {
-                if let CallArg::Buf { buf, .. } = arg {
-                    written.insert(buf.clone());
+        if let Some(op) = m.ops.get(&call.op) {
+            for (param, arg) in op.params.iter().zip(call.args.iter()) {
+                if matches!(param.dir(), Some(Dir::Out | Dir::InOut)) {
+                    if let CallArg::Buf { buf, .. } = arg {
+                        written.insert(buf.clone());
+                    }
+                }
+            }
+        }
+        if let Some(ref wname) = call.triggers_worker {
+            if let Some(w) = m.workers.get(wname) {
+                for b in &w.writes {
+                    written.insert(b.clone());
                 }
             }
         }
     }
     written
+}
+
+/// Returns `true` if program `prog_name` unconditionally writes buffer `buf_name`
+/// (either via an `out`/`inout` op argument with at least one unguarded launch, or via a
+/// `triggers_worker` whose `writes` list contains `buf_name` on an unguarded trigger launch).
+pub fn program_writes_buffer_unconditional(m: &Manifest, prog_name: &str, buf_name: &str) -> bool {
+    let Some(prog) = m.programs.get(prog_name) else {
+        return false;
+    };
+    for call in &prog.calls {
+        let has_unconditional_launch =
+            m.ops.get(&call.op).is_some_and(|op| op.implementation.launches.iter().any(launch_is_unconditional));
+        if !has_unconditional_launch {
+            continue;
+        }
+        if let Some(op) = m.ops.get(&call.op) {
+            for (param, arg) in op.params.iter().zip(call.args.iter()) {
+                if matches!(param.dir(), Some(Dir::Out | Dir::InOut)) {
+                    if let CallArg::Buf { buf, .. } = arg {
+                        if buf == buf_name {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(ref wname) = call.triggers_worker {
+            if let Some(w) = m.workers.get(wname) {
+                if w.writes.iter().any(|b| b == buf_name) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` if program `prog_name` reads buffer `buf_name` (via an `in`/`inout` op
+/// argument or via a triggered worker's `reads` list).
+pub fn program_reads_buffer(m: &Manifest, prog_name: &str, buf_name: &str) -> bool {
+    let Some(prog) = m.programs.get(prog_name) else {
+        return false;
+    };
+    for call in &prog.calls {
+        if let Some(op) = m.ops.get(&call.op) {
+            for (param, arg) in op.params.iter().zip(call.args.iter()) {
+                if matches!(param.dir(), Some(Dir::In | Dir::InOut)) {
+                    if let CallArg::Buf { buf, .. } = arg {
+                        if buf == buf_name {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(ref wname) = call.triggers_worker {
+            if let Some(w) = m.workers.get(wname) {
+                if w.reads.iter().any(|b| b == buf_name) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
