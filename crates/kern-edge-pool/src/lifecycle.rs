@@ -1561,11 +1561,16 @@ impl SessionPoolManager {
             }
             return Err(err);
         }
+        // When restoring from cold DRAM/NVMe (`!promote_actions.is_empty()`), allocate exclusive
+        // writable pages (`matched = 0`) so `PromoteFromDram` H2D uploads never overwrite a live
+        // sibling's CoW-shared KV pages or trigger post-promote `cow_copies` clobbers.
+        let (bind_matched, bind_prev_matched) =
+            if promote_actions.is_empty() { (token_count, prev_matched_tokens) } else { (0, 0) };
         let (binding, cow_copies) = match self.bind_session_physical_resources(
             session_id,
-            token_count,
+            bind_matched,
             &prev_pages,
-            prev_matched_tokens,
+            bind_prev_matched,
             now_ms,
             &mut actions,
             None,
@@ -1938,11 +1943,16 @@ impl SessionPoolManager {
             }
             return Err(err);
         }
+        // When restoring from cold DRAM/NVMe (`!promote_actions.is_empty()`), allocate exclusive
+        // writable pages (`matched = 0`) so `PromoteFromDram` H2D uploads never overwrite a live
+        // sibling's CoW-shared KV pages or trigger post-promote `cow_copies` clobbers.
+        let (bind_matched, bind_prev_matched) =
+            if promote_actions.is_empty() { (prefix_match.matched_tokens, prev_matched_tokens) } else { (0, 0) };
         let (binding, cow_copies) = match self.bind_session_physical_resources(
             session_id,
-            prefix_match.matched_tokens,
+            bind_matched,
             &prev_pages,
-            prev_matched_tokens,
+            bind_prev_matched,
             now_ms,
             &mut actions,
             None,

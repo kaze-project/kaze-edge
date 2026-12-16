@@ -4360,4 +4360,196 @@ prefill_cpu_threshold = 256
         assert_eq!(pool.vmm().gdn_mapped_bytes(), 16 * MIB);
         assert_eq!(pool.vmm().expert_mapped_bytes(), initial_experts);
     }
+
+    #[test]
+    fn vmm_retains_idle_kv_up_to_initial_surplus_when_experts_at_max_and_shrinks_under_pressure() {
+        // MoE host where 100% routed experts (`17_280 MiB`) fit inside `18_180 MiB` VMM alongside
+        // `330 MiB` fixed secondary state, `144 MiB` active GDN, and `426 MiB` `kv_initial_bytes`
+        // (`kv_min_bytes = 0`).
+        let moe_cfg = VmmLedgerConfig {
+            total_vmm_bytes: 18_180 * MIB,
+            chunk_bytes: 2 * MIB,
+            expert_cache_min_bytes: 64 * MIB,
+            expert_cache_max_bytes: Some(17_280 * MIB),
+            kv_min_bytes: 0,
+            kv_initial_bytes: Some(426 * MIB),
+            kv_max_bytes: Some(4 * GIB),
+            kv_has_dram_backing: true,
+            kv_backing_bytes: 4 * GIB,
+            gdn_min_bytes: 0,
+            gdn_initial_bytes: Some(72 * MIB),
+            gdn_max_bytes: Some(360 * MIB),
+            kv_state_name: Some("kv_cache".into()),
+            gdn_state_name: Some("rec_state".into()),
+            expert_cache_state_name: Some("expert_cache".into()),
+            secondary_vmm_state_names: vec!["qsa_idx_cache".into()],
+            secondary_vmm_fixed_bytes: 330 * MIB,
+            ..VmmLedgerConfig::default()
+        };
+        let mut ledger = ElasticVmmLedger::new(moe_cfg).unwrap();
+        assert_eq!(ledger.kv_mapped_bytes(), 426 * MIB);
+        assert_eq!(ledger.expert_mapped_bytes(), 17_280 * MIB);
+
+        // 1. Short requests (`14 MiB` -> `28 MiB` -> `10 MiB` KV with `144 MiB` GDN):
+        //    GDN grows 72 -> 144 MiB once, while KV MUST stay parked at `426 MiB` with ZERO
+        //    pointless ShrinkState / GrowState churn because `expert_cache` is already 100% full!
+        let a1 = ledger.reconcile(28 * MIB, 144 * MIB).unwrap();
+        assert_eq!(ledger.kv_mapped_bytes(), 426 * MIB);
+        assert_eq!(ledger.gdn_mapped_bytes(), 144 * MIB);
+        assert_eq!(ledger.expert_mapped_bytes(), 17_280 * MIB);
+        assert!(
+            !a1.iter()
+                .any(|a| matches!(a, VmmResizeAction::ShrinkState { state_name, .. } if state_name == "kv_cache")),
+            "must not shrink kv_cache when expert_cache is already capped at max_bytes: {a1:?}"
+        );
+        assert!(ledger.reconcile(10 * MIB, 144 * MIB).unwrap().is_empty());
+        assert!(ledger.reconcile(350 * MIB, 144 * MIB).unwrap().is_empty());
+        assert!(ledger.reconcile(0, 144 * MIB).unwrap().is_empty());
+        assert_eq!(ledger.kv_mapped_bytes(), 426 * MIB);
+
+        // 2. Concurrent second GDN slot (`216 MiB` GDN) leaves `354 MiB` idle surplus above 100%
+        //    experts: KV immediately shrinks 426 -> 354 MiB so `expert_cache` stays at 100%!
+        let a2 = ledger.reconcile(24 * MIB, 216 * MIB).unwrap();
+        assert_eq!(ledger.kv_mapped_bytes(), 354 * MIB);
+        assert_eq!(ledger.gdn_mapped_bytes(), 216 * MIB);
+        assert_eq!(ledger.expert_mapped_bytes(), 17_280 * MIB);
+        assert!(a2.iter().any(|a| matches!(
+            a,
+            VmmResizeAction::ShrinkState { state_name, target_bytes, .. }
+            if state_name == "kv_cache" && *target_bytes == 354 * MIB
+        )));
+
+        // 3. Long 224K spike (`2_530 MiB` KV, `144 MiB` GDN) borrows from `expert_cache`, and on
+        //    completion shrinks KV back to `426 MiB` (NOT 0!) while restoring `expert_cache` to 100%!
+        let _ = ledger.reconcile(2_530 * MIB, 144 * MIB).unwrap();
+        assert_eq!(ledger.kv_mapped_bytes(), 2_530 * MIB);
+        assert!(ledger.expert_mapped_bytes() < 17_280 * MIB);
+        let a3 = ledger.reconcile(10 * MIB, 144 * MIB).unwrap();
+        assert_eq!(ledger.kv_mapped_bytes(), 426 * MIB);
+        assert_eq!(ledger.expert_mapped_bytes(), 17_280 * MIB);
+        assert!(a3.iter().any(|a| matches!(
+            a,
+            VmmResizeAction::GrowState { state_name, target_bytes, .. }
+            if state_name == "expert_cache" && *target_bytes == 17_280 * MIB
+        )));
+
+        // 4. External `/v1/vram` reservation (`512 MiB`) shrinks `effective_total` so idle surplus
+        //    drops to 0: KV MUST immediately shrink below `kv_initial_bytes` down to actual demand!
+        let _ = ledger.set_reserved_vram_bytes(512 * MIB).unwrap();
+        assert_eq!(ledger.kv_mapped_bytes(), 10 * MIB);
+        assert_eq!(
+            ledger.kv_mapped_bytes()
+                + ledger.gdn_mapped_bytes()
+                + ledger.expert_mapped_bytes()
+                + ledger.secondary_vmm_fixed_bytes()
+                + ledger.reserved_vram_bytes(),
+            ledger.total_aligned_bytes()
+        );
+
+        // 5. Dense model (`expert_cache_state_name: None`) retains `kv_initial_bytes` across short
+        //    requests, shrinks long spikes back to `kv_initial_bytes`, and yields on `/v1/vram`.
+        let dense_cfg = VmmLedgerConfig {
+            total_vmm_bytes: 4 * GIB,
+            chunk_bytes: 2 * MIB,
+            kv_min_bytes: 0,
+            kv_initial_bytes: Some(256 * MIB),
+            kv_max_bytes: Some(4 * GIB),
+            kv_state_name: Some("kv_cache".into()),
+            ..VmmLedgerConfig::default()
+        };
+        let mut dense = ElasticVmmLedger::new(dense_cfg).unwrap();
+        assert_eq!(dense.kv_mapped_bytes(), 256 * MIB);
+        assert!(dense.reconcile(16 * MIB, 0).unwrap().is_empty());
+        assert_eq!(dense.kv_mapped_bytes(), 256 * MIB);
+        let _ = dense.reconcile(1024 * MIB, 0).unwrap();
+        assert_eq!(dense.kv_mapped_bytes(), 1024 * MIB);
+        let _ = dense.reconcile(16 * MIB, 0).unwrap();
+        assert_eq!(dense.kv_mapped_bytes(), 256 * MIB);
+        let _ = dense.set_reserved_vram_bytes(4 * GIB - 64 * MIB).unwrap();
+        assert_eq!(dense.kv_mapped_bytes(), 64 * MIB);
+    }
+
+    #[test]
+    fn cold_promotion_allocates_exclusive_pages_without_sharing_live_sibling_or_cow_copies() {
+        let vmm_cfg = VmmLedgerConfig {
+            total_vmm_bytes: 2 * GIB,
+            chunk_bytes: 2 * MIB,
+            expert_cache_min_bytes: 256 * MIB,
+            expert_cache_max_bytes: Some(GIB),
+            kv_min_bytes: 2 * MIB,
+            kv_initial_bytes: Some(4 * MIB),
+            kv_max_bytes: Some(256 * MIB),
+            kv_state_name: Some("kv_cache".into()),
+            gdn_min_bytes: 0,
+            gdn_initial_bytes: Some(0),
+            gdn_max_bytes: Some(256 * MIB),
+            gdn_state_name: Some("gdn_rec".into()),
+            expert_cache_state_name: Some("expert_cache".into()),
+            ..VmmLedgerConfig::default()
+        };
+        let mut lcfg = LifecycleConfig {
+            max_resident_slots: 4,
+            page_tokens: 16,
+            bytes_per_kv_token: 4096,
+            gdn_bytes_per_seq: 16 * MIB,
+            dram_budget_bytes: 256 * MIB,
+            stop_idle_grace_ms: 0,
+            ..LifecycleConfig::default()
+        };
+        lcfg.supports_device_state_demote = true;
+
+        let mut pool = SessionPoolManager::new(vmm_cfg, lcfg).unwrap();
+
+        // 1. Cold donor `sess_b` has 40 tokens (2 full pages + 8 tokens on page 2) in `DramCold`.
+        let shared_40: Vec<u32> = (1..=40).collect();
+        pool.activate_session("sess_b", &shared_40, 100).unwrap();
+        pool.on_finish("sess_b", FinishReason::Stop, 150).unwrap();
+
+        // 2. Live VRAM sibling `sess_a` (`ToolCallsPinned`) holds `[1..=24, 500..516]` (shares 24
+        //    tokens = 1 full page + 8 mid-page tokens on page 1!).
+        let mut live_a: Vec<u32> = (1..=24).collect();
+        live_a.extend(500..516);
+        let act_a = pool.activate_session("sess_a", &live_a, 200).unwrap();
+        pool.on_finish("sess_a", FinishReason::ToolCalls, 250).unwrap();
+        let a_pages: std::collections::BTreeSet<u32> = act_a.binding.page_table.iter().copied().collect();
+        assert!(!a_pages.is_empty());
+
+        // 3. `sess_c` arrives matching all 40 tokens from preferred cold donor `sess_b` (mid-page
+        //    boundary on `sess_a`'s page 1!). Because `PromoteFromDram` will H2D-upload `sess_b`'s
+        //    full prefix, `sess_c` MUST receive 100% exclusive pages disjoint from `sess_a` AND
+        //    ZERO `cow_copies` (preventing both live shared-page H2D races and post-promote clobber!).
+        let mut prompt_c = shared_40.clone();
+        prompt_c.extend(900..908);
+        let keys_c: Vec<PrefixKey> = prompt_c.iter().copied().map(PrefixKey::text).collect();
+        let act_c = pool
+            .activate_session_keys_for_prefill_with_reusable_and_donor(
+                "sess_c",
+                &keys_c,
+                0,
+                Some(40),
+                Some("sess_b"),
+                300,
+            )
+            .unwrap();
+        assert!(
+            act_c
+                .actions
+                .iter()
+                .any(|a| matches!(a, PoolAction::PromoteFromDram { session_id, .. } if session_id == "sess_c")),
+            "expected PromoteFromDram for sess_c: {:?}",
+            act_c.actions
+        );
+        assert!(
+            act_c.cow_copies.is_empty(),
+            "cold promotion must NOT emit CoW copies from a live sibling: {:?}",
+            act_c.cow_copies
+        );
+        for &pid in &act_c.binding.page_table {
+            assert!(
+                !a_pages.contains(&pid),
+                "cold-promoted sess_c page {pid} must NOT alias live sibling sess_a pages {a_pages:?}"
+            );
+            assert_eq!(pool.page_allocator().refcount(pid), 1, "promoted page {pid} must be exclusively owned");
+        }
+    }
 }

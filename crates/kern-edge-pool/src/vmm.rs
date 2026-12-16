@@ -844,11 +844,48 @@ impl ElasticVmmLedger {
         required_gdn_bytes: u64,
     ) -> Vec<VmmResizeAction> {
         let chunk = self.cfg.chunk_bytes;
+        let effective_expert_max =
+            if self.cfg.expert_cache_state_name.is_some() { self.cfg.expert_cache_max_bytes } else { Some(0) };
+
+        // Avoid redundant `kv_cache` unmap/remap churn below `kv_initial_bytes` when shrinking
+        // yields zero additional VRAM to `expert_cache` (already capped at `expert_cache_max_bytes`,
+        // or absent on dense models) and satisfies `effective_total` (including `/v1/vram`
+        // reservations). Never grows `kv_cache` above `self.kv_mapped_bytes` and always shrinks
+        // immediately whenever `expert_cache`, `gdn`, or `/v1/vram` can use the freed chunks.
+        let want_kv = if self.cfg.kv_state_name.is_some() && want_kv < self.kv_mapped_bytes {
+            let raw_init = self.cfg.kv_initial_bytes.unwrap_or(0);
+            let kv_init = match self.cfg.kv_max_bytes {
+                Some(max) => raw_init.min(max),
+                None => raw_init,
+            };
+            if kv_init > want_kv {
+                let max_expert_demand = match effective_expert_max {
+                    Some(cap) => align_down(cap, chunk),
+                    None => u64::MAX,
+                };
+                let idle_surplus = effective_total
+                    .saturating_sub(self.cfg.secondary_vmm_fixed_bytes)
+                    .saturating_sub(want_gdn)
+                    .saturating_sub(max_expert_demand);
+                let raw_keep = kv_init.min(idle_surplus).min(self.kv_mapped_bytes);
+                if raw_keep == self.kv_mapped_bytes {
+                    raw_keep
+                } else if raw_keep > self.cfg.kv_min_bytes {
+                    let aligned = self.cfg.kv_min_bytes + align_down(raw_keep - self.cfg.kv_min_bytes, chunk);
+                    aligned.min(self.kv_mapped_bytes).max(want_kv)
+                } else {
+                    want_kv
+                }
+            } else {
+                want_kv
+            }
+        } else {
+            want_kv
+        };
+
         let want_state_total = want_kv.saturating_add(want_gdn);
         let remaining_for_experts =
             effective_total.saturating_sub(want_state_total).saturating_sub(self.cfg.secondary_vmm_fixed_bytes);
-        let effective_expert_max =
-            if self.cfg.expert_cache_state_name.is_some() { self.cfg.expert_cache_max_bytes } else { Some(0) };
         let want_expert = Self::cap_expert_bytes(remaining_for_experts, chunk, effective_expert_max);
 
         let mut actions = Vec::new();
