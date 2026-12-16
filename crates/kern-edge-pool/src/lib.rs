@@ -30,7 +30,7 @@ pub mod vmm;
 pub use lifecycle::{
     ActivationResult, DropReason, FinishReason, LifecycleConfig, PoolAction, SessionId, SessionInfo,
     SessionPoolManager, SessionState, SpillCostParams, DEFAULT_MAX_TRACKED_SESSIONS, DEFAULT_SPILL_COST_MIN_RATIO,
-    DEFAULT_TOOL_CALLS_TTL_MS, DEFAULT_WARMING_TTL_MS,
+    DEFAULT_STOP_IDLE_GRACE_MS, DEFAULT_TOOL_CALLS_TTL_MS, DEFAULT_WARMING_TTL_MS,
 };
 pub use page_table::{PhysicalPageAllocator, SessionPhysicalBinding, SlotTable};
 pub use radix::{
@@ -3826,6 +3826,419 @@ prefill_cpu_threshold = 256
             )),
             "preferred cold donor sess_b must emit PromoteFromDram with GDN bytes: {:?}",
             act_c.actions
+        );
+    }
+
+    #[test]
+    fn dram_backing_kv_overflow_allocates_compacts_and_rolls_back_atomically_on_oob() {
+        // Hybrid KV: 2 MiB chunk, 2 MiB VRAM initial (= 32 pages @ 64 KiB/page, 16 tok/page = 512 tok),
+        // 4 MiB VRAM max (= 64 pages = 1024 tok), PLUS 4 MiB DRAM backing (= 64 overflow pages = 1024 tok)
+        // -> total capacity 128 pages = 2048 tokens!
+        let vmm_cfg = VmmLedgerConfig {
+            total_vmm_bytes: 12 * MIB,
+            chunk_bytes: 2 * MIB,
+            expert_cache_min_bytes: 4 * MIB,
+            expert_cache_max_bytes: Some(12 * MIB),
+            kv_min_bytes: 2 * MIB,
+            kv_initial_bytes: Some(2 * MIB),
+            kv_max_bytes: Some(4 * MIB),
+            kv_has_dram_backing: true,
+            kv_backing_bytes: 4 * MIB,
+            kv_state_name: Some("kv_cache".into()),
+            expert_cache_state_name: Some("expert_cache".into()),
+            ..VmmLedgerConfig::default()
+        };
+        let lc_cfg = LifecycleConfig {
+            bytes_per_kv_token: 4096, // 16 * 4096 = 64 KiB / page
+            page_tokens: 16,
+            max_resident_slots: 2,
+            supports_device_state_demote: true,
+            dram_budget_bytes: 64 * MIB,
+            has_spill_arena: false,
+            ..LifecycleConfig::default()
+        };
+        let mut pool = SessionPoolManager::new(vmm_cfg, lc_cfg).unwrap();
+        assert_eq!(pool.vmm().kv_mapped_bytes(), 2 * MIB);
+        assert_eq!(pool.page_allocator().total_pages(), 32 + 64);
+
+        // 1. 1536-token request (= 96 pages > 64 VRAM max, <= 128 VRAM+DRAM total) MUST succeed!
+        let long_prompt: Vec<u32> = (1..=1536).collect();
+        let act = pool.activate_session_for_prefill("long_512k", &long_prompt, 0, 100).unwrap();
+        assert_eq!(pool.vmm().kv_mapped_bytes(), 4 * MIB, "KV VRAM must grow to full ceiling before overflow");
+        assert_eq!(pool.vmm().expert_mapped_bytes(), 8 * MIB);
+        assert_eq!(act.binding.page_table.len(), 96);
+        assert_eq!(act.binding.page_table[0], 0, "VRAM pages allocated first");
+        assert_eq!(act.binding.page_table[63], 63);
+        assert_eq!(act.binding.page_table[64], 64, "overflow pages start at live_vram_pages=64");
+        assert_eq!(act.binding.page_table[95], 95);
+
+        // While live overflow pages exist, reserving VRAM that would shrink KV below 4 MiB fails closed
+        // (preserving `(pid - live_vram_pages)` invariant).
+        let shrink_err = pool.set_reserved_vram_bytes(6 * MIB, 110);
+        assert!(matches!(shrink_err, Err(PoolError::OutOfCapacity { .. })));
+        assert_eq!(pool.vmm().kv_mapped_bytes(), 4 * MIB);
+
+        // Finish and demote `long_512k` -> frees all 96 pages and returns KV VRAM back to 2 MiB (experts 10 MiB).
+        pool.commit_session_tokens("long_512k", &long_prompt, 120).unwrap();
+        let _ = pool.on_finish("long_512k", FinishReason::Stop, 130).unwrap();
+        assert_eq!(pool.vmm().kv_mapped_bytes(), 2 * MIB);
+        assert_eq!(pool.vmm().expert_mapped_bytes(), 10 * MIB);
+        assert_eq!(pool.page_allocator().allocated_pages(), 0);
+
+        // 2. Oversized request (2560 tokens = 160 pages > 128 total VRAM+DRAM) MUST return OutOfCapacity
+        //    AND roll back 100% atomically (NO zombie Active session, NO VMM desync)!
+        let huge_prompt: Vec<u32> = (10_000..12_560).collect();
+        let oom = pool.activate_session_for_prefill("too_big", &huge_prompt, 0, 200);
+        assert!(matches!(oom, Err(PoolError::OutOfCapacity { .. })));
+        assert!(pool.session("too_big").is_none(), "failed activation must NOT leak zombie Active session");
+        assert_eq!(pool.vmm().kv_mapped_bytes(), 2 * MIB, "VMM must roll back cleanly after 409");
+        assert_eq!(pool.vmm().expert_mapped_bytes(), 10 * MIB, "expert_cache must not stay desynced after 409");
+        assert_eq!(pool.page_allocator().allocated_pages(), 0);
+
+        // Very next normal request after 409 MUST succeed cleanly!
+        let small_prompt: Vec<u32> = (20_000..20_128).collect();
+        let ok_after = pool.activate_session_for_prefill("after_409", &small_prompt, 0, 210).unwrap();
+        assert_eq!(ok_after.binding.page_table.len(), 8);
+        assert_eq!(pool.vmm().kv_mapped_bytes(), 2 * MIB);
+        pool.commit_session_tokens("after_409", &small_prompt, 215).unwrap();
+        let _ = pool.on_finish("after_409", FinishReason::Stop, 220).unwrap();
+
+        // 3. VRAM tail-shrink compaction with `backing_pages > 0`:
+        //    Grow KV VRAM to 4 MiB (64 pages) with Session A holding pages 0..40 and Session B holding 40..50,
+        //    then finish Session A so KV VRAM shrinks back 64 -> 32 pages -> Session B's VRAM tail pages
+        //    40..50 MUST compact down into 0..10 BEFORE VRAM unmap!
+        let p_a: Vec<u32> = (30_000..30_640).collect(); // 40 pages
+        let p_b: Vec<u32> = (40_000..40_160).collect(); // 10 pages
+        let act_a = pool.activate_session_for_prefill("s_a", &p_a, 0, 300).unwrap();
+        pool.commit_session_tokens("s_a", &p_a, 305).unwrap();
+        let act_b = pool.activate_session_for_prefill("s_b", &p_b, 0, 310).unwrap();
+        pool.commit_session_tokens("s_b", &p_b, 315).unwrap();
+        assert_eq!(pool.vmm().kv_mapped_bytes(), 4 * MIB);
+        assert_eq!(act_a.binding.page_table[0], 0);
+        assert!(act_b.binding.page_table.iter().all(|&p| (40..64).contains(&p)));
+
+        let _ = pool.on_finish("s_a", FinishReason::Stop, 320).unwrap();
+        assert_eq!(pool.vmm().kv_mapped_bytes(), 2 * MIB, "KV VRAM should shrink back to 32 pages");
+        let moves = pool.take_kv_compaction_moves();
+        assert_eq!(moves.len(), 10, "all 10 VRAM tail pages of s_b must compact below new_vram_pages=32");
+        let b_pages = pool.session_page_table("s_b").unwrap();
+        assert!(b_pages.iter().all(|&p| p < 32), "compacted s_b pages must all sit < 32: {b_pages:?}");
+    }
+
+    #[test]
+    fn stop_idle_grace_reuses_warm_vram_for_multiturn_cow_and_reclaims_on_tick_or_unrelated_request() {
+        let vmm_cfg = VmmLedgerConfig {
+            total_vmm_bytes: 16 * MIB,
+            chunk_bytes: 2 * MIB,
+            expert_cache_min_bytes: 4 * MIB,
+            expert_cache_max_bytes: Some(16 * MIB),
+            kv_min_bytes: 2 * MIB,
+            kv_initial_bytes: Some(2 * MIB),
+            kv_max_bytes: Some(8 * MIB),
+            kv_state_name: Some("kv_cache".into()),
+            expert_cache_state_name: Some("expert_cache".into()),
+            ..VmmLedgerConfig::default()
+        };
+        let lc_cfg = LifecycleConfig {
+            bytes_per_kv_token: 4096, // 64 KiB/page @ 16 tok/page (32 pages = 512 tok = 2 MiB)
+            page_tokens: 16,
+            max_resident_slots: 4,
+            supports_device_state_demote: true,
+            stop_idle_grace_ms: 10_000,
+            dram_budget_bytes: 64 * MIB,
+            has_spill_arena: false,
+            ..LifecycleConfig::default()
+        };
+        let mut pool = SessionPoolManager::new(vmm_cfg, lc_cfg).unwrap();
+
+        // Turn 1 (`turn1`, 600 tokens = 38 pages -> grows KV VRAM 2 MiB -> 4 MiB, experts 12 MiB).
+        let t1_toks: Vec<u32> = (1..=600).collect();
+        let act1 = pool.activate_session_for_prefill("turn1", &t1_toks, 0, 1_000).unwrap();
+        pool.commit_session_tokens("turn1", &t1_toks, 1_050).unwrap();
+        assert_eq!(pool.vmm().kv_mapped_bytes(), 4 * MIB);
+
+        // FinishReason::Stop with `stop_idle_grace_ms = 10_000` parks in `VramIdle` with ZERO D2H demotion!
+        let fin1 = pool.on_finish("turn1", FinishReason::Stop, 1_100).unwrap();
+        assert!(
+            !fin1.iter().any(|a| matches!(a, PoolAction::DemoteToDram { .. })),
+            "Stop within grace window must NOT emit DemoteToDram: {fin1:?}"
+        );
+        assert!(matches!(pool.session("turn1").unwrap().state, SessionState::VramIdle { idle_since_ms: 1_100 }));
+        assert_eq!(pool.vmm().kv_mapped_bytes(), 4 * MIB);
+
+        // Turn 2 (`turn2`, anonymous different session_id!) arrives 50ms later with non-page-aligned
+        // shared prefix (580 tokens = 36 * 16 + 4 tokens, simulating `<think>` strip) + 20 new tokens:
+        // MUST hit live VRAM with ZERO PromoteFromDram AND emit partial-page CoW copy for page 36!
+        let mut t2_toks: Vec<u32> = (1..=580).collect();
+        t2_toks.extend(9_000..9_020);
+        let act2 = pool.activate_session_for_prefill("turn2", &t2_toks, 0, 1_150).unwrap();
+        assert_eq!(act2.prefix_match.matched_tokens, 580);
+        assert!(
+            !act2.actions.iter().any(|a| matches!(a, PoolAction::PromoteFromDram { .. })),
+            "anonymous Turn 2 hitting VramIdle donor must NOT pay H2D PromoteFromDram: {:?}",
+            act2.actions
+        );
+        assert_eq!(
+            act2.cow_copies.len(),
+            1,
+            "non-page-aligned cross-session VramIdle reuse MUST CoW-copy the partial boundary page 36"
+        );
+        assert_eq!(act2.cow_copies[0].0, act1.binding.page_table[36]);
+        assert_eq!(act2.binding.page_table[..36], act1.binding.page_table[..36]);
+        pool.commit_session_tokens("turn2", &t2_toks, 1_200).unwrap();
+        let _ = pool.on_finish("turn2", FinishReason::Stop, 1_250).unwrap();
+
+        // Unrelated short request (`other_4k`) arriving immediately while `turn1`/`turn2` hold > kv_initial
+        // MUST demote unrelated VramIdle sessions and restore 100% expert_cache immediately!
+        let other_toks: Vec<u32> = (50_000..50_064).collect();
+        let act_other = pool.activate_session_for_prefill("other_4k", &other_toks, 0, 1_300).unwrap();
+        assert!(
+            act_other
+                .actions
+                .iter()
+                .any(|a| matches!(a, PoolAction::DemoteToDram { session_id, .. } if session_id == "turn1")),
+            "unrelated request must demote oversized VramIdle turn1: {:?}",
+            act_other.actions
+        );
+        assert!(
+            act_other
+                .actions
+                .iter()
+                .any(|a| matches!(a, PoolAction::DemoteToDram { session_id, .. } if session_id == "turn2")),
+            "unrelated request must demote oversized VramIdle turn2: {:?}",
+            act_other.actions
+        );
+        assert_eq!(pool.vmm().kv_mapped_bytes(), 2 * MIB, "KV VRAM returns to initial floor");
+        assert_eq!(pool.vmm().expert_mapped_bytes(), 14 * MIB, "expert_cache returns to 100%");
+        pool.commit_session_tokens("other_4k", &other_toks, 1_350).unwrap();
+        let _ = pool.on_finish("other_4k", FinishReason::Stop, 1_400).unwrap();
+        assert!(matches!(pool.session("other_4k").unwrap().state, SessionState::VramIdle { idle_since_ms: 1_400 }));
+
+        // Tick before grace expiry keeps `other_4k` warm in `VramIdle`.
+        let tick_early = pool.on_tick(5_000).unwrap();
+        assert!(tick_early.is_empty());
+        assert!(matches!(pool.session("other_4k").unwrap().state, SessionState::VramIdle { .. }));
+
+        // Tick after `1_400 + 10_000` expires `VramIdle` -> `DramCold`!
+        let tick_exp = pool.on_tick(11_400).unwrap();
+        assert!(tick_exp
+            .iter()
+            .any(|a| matches!(a, PoolAction::DemoteToDram { session_id, .. } if session_id == "other_4k")));
+        assert!(matches!(pool.session("other_4k").unwrap().state, SessionState::DramCold { .. }));
+
+        // Explicit `on_tab_blur` (`/v1/kv/blur`) demotes a grace-window `VramIdle` session immediately!
+        let blur_toks: Vec<u32> = (60_000..60_064).collect();
+        pool.activate_session_for_prefill("tab_blur_s", &blur_toks, 0, 12_000).unwrap();
+        pool.commit_session_tokens("tab_blur_s", &blur_toks, 12_010).unwrap();
+        let _ = pool.on_finish("tab_blur_s", FinishReason::Stop, 12_020).unwrap();
+        assert!(matches!(pool.session("tab_blur_s").unwrap().state, SessionState::VramIdle { .. }));
+        let blur_acts = pool.on_tab_blur("tab_blur_s", 12_050).unwrap();
+        assert!(blur_acts
+            .iter()
+            .any(|a| matches!(a, PoolAction::DemoteToDram { session_id, .. } if session_id == "tab_blur_s")));
+        assert!(matches!(pool.session("tab_blur_s").unwrap().state, SessionState::DramCold { .. }));
+    }
+
+    #[test]
+    fn dram_backing_grows_vram_before_overflow_and_protects_live_pages_from_hybrid_clamp() {
+        // Subtest A: Partial-page CoW pushing allocated pages past `kv_vram_pages` while Radix
+        // deduplicated demand stays <= `kv_initial_bytes` MUST grow `kv_vram` FIRST instead of
+        // spilling prematurely into DRAM backing and pinning `kv_vram` below `kv_max_bytes`!
+        let vmm_a = VmmLedgerConfig {
+            total_vmm_bytes: 12 * MIB,
+            chunk_bytes: 2 * MIB,
+            expert_cache_min_bytes: 4 * MIB,
+            expert_cache_max_bytes: Some(12 * MIB),
+            kv_min_bytes: 2 * MIB,
+            kv_initial_bytes: Some(2 * MIB),
+            kv_max_bytes: Some(4 * MIB),
+            kv_has_dram_backing: true,
+            kv_backing_bytes: 4 * MIB,
+            kv_state_name: Some("kv_cache".into()),
+            expert_cache_state_name: Some("expert_cache".into()),
+            ..VmmLedgerConfig::default()
+        };
+        let lc_a = LifecycleConfig {
+            bytes_per_kv_token: 4096, // 64 KiB/page @ 16 tok/page (32 pages = 2 MiB)
+            page_tokens: 16,
+            max_resident_slots: 2,
+            supports_device_state_demote: true,
+            stop_idle_grace_ms: 10_000,
+            dram_budget_bytes: 64 * MIB,
+            has_spill_arena: false,
+            ..LifecycleConfig::default()
+        };
+        let mut pool_a = SessionPoolManager::new(vmm_a, lc_a).unwrap();
+        let p1: Vec<u32> = (1..=480).collect(); // 30 pages
+        pool_a.activate_session_for_prefill("s1", &p1, 0, 10).unwrap();
+        pool_a.commit_session_tokens("s1", &p1, 15).unwrap();
+        let _ = pool_a.on_finish("s1", FinishReason::Stop, 20).unwrap();
+        assert_eq!(pool_a.vmm().kv_mapped_bytes(), 2 * MIB);
+
+        // s2 shares 470 tokens (29 full + 1 partial boundary page) + 27 new tokens (497 total -> 32 pages):
+        // Radix deduplicated demand is 480 + 27 = 507 tokens (< 512 = 2 MiB), YET physical allocation
+        // needs 30 (s1) + 1 (CoW) + 2 (fresh) = 33 pages > 32 kv_vram_pages!
+        let mut p2: Vec<u32> = (1..=470).collect();
+        p2.extend(9_000..9_027);
+        let act2 = pool_a.activate_session_for_prefill("s2", &p2, 0, 30).unwrap();
+        assert_eq!(pool_a.vmm().kv_mapped_bytes(), 4 * MIB, "KV VRAM must grow to 4 MiB before allocating overflow");
+        assert!(
+            act2.binding.page_table.iter().all(|&pid| pid < 64),
+            "all s2 pages must reside in grown VRAM (0..64), not DRAM backing: {:?}",
+            act2.binding.page_table
+        );
+
+        // Subtest B: Concurrent GDN growth MUST NOT clamp/shrink `kv_vram` underneath live
+        // DRAM-backed overflow pages (`pid >= kv_vram_pages`) — must fail closed & roll back!
+        let vmm_b = VmmLedgerConfig {
+            total_vmm_bytes: 12 * MIB,
+            chunk_bytes: 2 * MIB,
+            expert_cache_min_bytes: 4 * MIB, // max_state = 8 MiB
+            expert_cache_max_bytes: Some(12 * MIB),
+            kv_min_bytes: 2 * MIB,
+            kv_initial_bytes: Some(2 * MIB),
+            kv_max_bytes: Some(6 * MIB),
+            kv_has_dram_backing: true,
+            kv_backing_bytes: 6 * MIB,
+            gdn_min_bytes: 0,
+            gdn_initial_bytes: Some(2 * MIB),
+            gdn_max_bytes: Some(6 * MIB),
+            kv_state_name: Some("kv_cache".into()),
+            gdn_state_name: Some("gdn_rec".into()),
+            expert_cache_state_name: Some("expert_cache".into()),
+            ..VmmLedgerConfig::default()
+        };
+        let lc_b = LifecycleConfig {
+            bytes_per_kv_token: 4096, // 64 KiB/page (32 pages / 2 MiB)
+            page_tokens: 16,
+            gdn_bytes_per_seq: MIB, // 1 slot -> (1+1)*1MiB = 2 MiB; 2 slots -> (2+1)*1MiB = 3MiB -> 4 MiB aligned!
+            max_resident_slots: 2,
+            supports_device_state_demote: true,
+            stop_idle_grace_ms: 10_000,
+            dram_budget_bytes: 64 * MIB,
+            has_spill_arena: false,
+            ..LifecycleConfig::default()
+        };
+        let mut pool_b = SessionPoolManager::new(vmm_b, lc_b).unwrap();
+        // s_ov needs 112 pages (> 96 VRAM max @ 6 MiB, uses 16 DRAM overflow pages 96..112).
+        let ov_prompt: Vec<u32> = (1..=1792).collect();
+        let act_ov = pool_b.activate_session_for_prefill("s_ov", &ov_prompt, 0, 100).unwrap();
+        assert_eq!(pool_b.vmm().kv_mapped_bytes(), 6 * MIB);
+        assert_eq!(pool_b.vmm().gdn_mapped_bytes(), 2 * MIB);
+        assert!(act_ov.binding.page_table.iter().any(|&p| p >= 96), "must hold live overflow pages");
+
+        // Concurrent s_b would require GDN 2 -> 4 MiB, which would force kv_vram 6 -> 4 MiB via hybrid clamp:
+        // MUST fail closed with OutOfCapacity and roll back cleanly without shifting live overflow offsets!
+        let b_prompt: Vec<u32> = (50_000..50_064).collect();
+        let err_b = pool_b.activate_session_for_prefill("s_b", &b_prompt, 0, 110);
+        assert!(matches!(err_b, Err(PoolError::OutOfCapacity { .. })), "must reject GDN growth shrinking overflow KV");
+        assert!(pool_b.session("s_b").is_none(), "failed activation must roll back cleanly");
+        assert_eq!(pool_b.vmm().kv_mapped_bytes(), 6 * MIB, "live overflow KV VRAM size must remain strictly pinned");
+        assert_eq!(pool_b.vmm().gdn_mapped_bytes(), 2 * MIB);
+
+        // Subtest C: `/v1/vram` reservation MUST NOT hybrid-clamp `kv_vram` below live allocated
+        // VRAM pages (40 live pages cannot fit in 32 pages!), yet MUST succeed once that session
+        // transitions to `VramIdle` by demoting it cleanly first!
+        pool_b.commit_session_tokens("s_ov", &ov_prompt, 120).unwrap();
+        let _ = pool_b.on_finish("s_ov", FinishReason::Stop, 130).unwrap();
+        let _ = pool_b.on_tab_blur("s_ov", 140).unwrap();
+
+        let p40: Vec<u32> = (70_000..70_640).collect(); // 40 pages -> kv_vram = 4 MiB (64 pages), gdn = 2 MiB
+        pool_b.activate_session_for_prefill("s_40", &p40, 0, 200).unwrap();
+        pool_b.commit_session_tokens("s_40", &p40, 210).unwrap();
+        assert_eq!(pool_b.vmm().kv_mapped_bytes(), 4 * MIB);
+        assert_eq!(pool_b.page_allocator().allocated_pages(), 40);
+
+        // Reserve 4 MiB -> leaves max_state = 4 MiB (gdn=2 MiB + kv=2 MiB=32 pages < 40 live Active pages!):
+        // MUST fail closed and preserve all 40 live VRAM pages!
+        let res_err = pool_b.set_reserved_vram_bytes(4 * MIB, 220);
+        assert!(
+            matches!(res_err, Err(PoolError::OutOfCapacity { .. })),
+            "must refuse VRAM reserve that would unmap live Active pages: {res_err:?}"
+        );
+        assert_eq!(pool_b.vmm().kv_mapped_bytes(), 4 * MIB);
+        assert_eq!(pool_b.page_allocator().allocated_pages(), 40);
+
+        // Finish `s_40` into `VramIdle` grace window -> now the EXACT SAME 4 MiB `/v1/vram`
+        // reservation MUST demote `VramIdle` `s_40`, shrink KV to 2 MiB, and succeed!
+        let _ = pool_b.on_finish("s_40", FinishReason::Stop, 230).unwrap();
+        assert!(matches!(pool_b.session("s_40").unwrap().state, SessionState::VramIdle { .. }));
+        let res_ok = pool_b.set_reserved_vram_bytes(4 * MIB, 240).expect("reserve must demote VramIdle and succeed");
+        assert!(res_ok
+            .iter()
+            .any(|a| matches!(a, PoolAction::DemoteToDram { session_id, .. } if session_id == "s_40")));
+        assert_eq!(pool_b.vmm().kv_mapped_bytes(), 2 * MIB);
+        assert_eq!(pool_b.vmm().reserved_vram_bytes(), 4 * MIB);
+    }
+
+    #[test]
+    fn cross_session_nvme_donor_promotion_never_drops_donor_in_same_activation_batch() {
+        let vmm_cfg = VmmLedgerConfig {
+            total_vmm_bytes: 16 * MIB,
+            chunk_bytes: 2 * MIB,
+            expert_cache_min_bytes: 4 * MIB,
+            expert_cache_max_bytes: Some(16 * MIB),
+            kv_min_bytes: 2 * MIB,
+            kv_initial_bytes: Some(2 * MIB),
+            kv_max_bytes: Some(8 * MIB),
+            kv_state_name: Some("kv_cache".into()),
+            expert_cache_state_name: Some("expert_cache".into()),
+            ..VmmLedgerConfig::default()
+        };
+        let lc_cfg = LifecycleConfig {
+            bytes_per_kv_token: 4096,
+            page_tokens: 16,
+            max_resident_slots: 2,
+            supports_device_state_demote: true,
+            dram_budget_bytes: 1, // Force immediate NVMe spill on demote
+            has_spill_arena: true,
+            spill_policy: SpillPolicy::Always,
+            max_tracked_sessions: 2,
+            ..LifecycleConfig::default()
+        };
+        let mut pool = SessionPoolManager::new(vmm_cfg, lc_cfg).unwrap();
+
+        // 1. Donor session spills to NVMe (`NvmeSpilled`).
+        let prefix: Vec<u32> = (1..=64).collect();
+        pool.activate_session_for_prefill("donor", &prefix, 0, 10).unwrap();
+        pool.commit_session_tokens("donor", &prefix, 20).unwrap();
+        let fin_d = pool.on_finish("donor", FinishReason::Stop, 30).unwrap();
+        assert!(fin_d.iter().any(|a| matches!(a, PoolAction::SpillToNvme { session_id, .. } if session_id == "donor")));
+        assert!(matches!(pool.session("donor").unwrap().state, SessionState::NvmeSpilled { .. }));
+
+        // 2. Second unrelated session fills `max_tracked_sessions = 2` (also spilled later).
+        let other: Vec<u32> = (10_000..10_064).collect();
+        pool.activate_session_for_prefill("other", &other, 0, 40).unwrap();
+        pool.commit_session_tokens("other", &other, 50).unwrap();
+        let _ = pool.on_finish("other", FinishReason::Stop, 60).unwrap();
+
+        // 3. Anonymous Turn 2 hits `donor`'s NVMe prefix at `max_tracked_sessions = 2`:
+        //    MUST emit `PromoteFromNvme` for `turn2` and MUST NOT emit `DropColdSession("donor")`
+        //    in the same batch (which would unlink `donor`'s `.spill` file before async I/O reads it!).
+        let mut turn2 = prefix.clone();
+        turn2.extend(20_000..20_016);
+        let act2 = pool.activate_session_for_prefill("turn2", &turn2, 0, 70).unwrap();
+        assert!(
+            act2.actions
+                .iter()
+                .any(|a| matches!(a, PoolAction::PromoteFromNvme { session_id, .. } if session_id == "turn2")),
+            "expected PromoteFromNvme for turn2: {:?}",
+            act2.actions
+        );
+        assert!(
+            !act2
+                .actions
+                .iter()
+                .any(|a| matches!(a, PoolAction::DropColdSession { session_id, .. } if session_id == "donor")),
+            "MUST NEVER drop promoted NVMe donor in the same activation batch: {:?}",
+            act2.actions
+        );
+        assert!(
+            act2.actions
+                .iter()
+                .any(|a| matches!(a, PoolAction::DropColdSession { session_id, .. } if session_id == "other")),
+            "unrelated oldest session `other` should absorb session-limit eviction instead: {:?}",
+            act2.actions
         );
     }
 }

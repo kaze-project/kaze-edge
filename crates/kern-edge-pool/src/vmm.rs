@@ -79,6 +79,13 @@ pub struct VmmLedgerConfig {
     /// - `true` (hybrid DRAM-backed): `kv_max_bytes` acts as the VRAM resident window ceiling while
     ///   logical demand overflows into host DRAM backing.
     pub kv_has_dram_backing: bool,
+    /// Physical host DRAM backing capacity in bytes allocated for `kv_state` overflow pages
+    /// (`0` when no `backing_arena` is configured).
+    ///
+    /// Physical page IDs `0..vram_pages` reside in GPU VRAM while
+    /// `vram_pages..vram_pages + backing_pages` reside in host DRAM backing at offset
+    /// `(pid - vram_pages) * page_bytes`.
+    pub kv_backing_bytes: u64,
     /// Minimum non-shrinkable VRAM bytes kept mapped for `gdn_state` (default `0`).
     ///
     /// Set to the initialized physical `active_bytes` when the manifest does not declare a
@@ -129,6 +136,7 @@ impl Default for VmmLedgerConfig {
             kv_initial_bytes: None,
             kv_max_bytes: None,
             kv_has_dram_backing: false,
+            kv_backing_bytes: 0,
             gdn_min_bytes: 0,
             gdn_initial_bytes: None,
             gdn_max_bytes: None,
@@ -231,6 +239,12 @@ impl VmmLedgerConfig {
         let calibrated_overlap_frac_q16 = machine
             .and_then(|m| overlap_share_q16(m.bandwidth.pcie_h2d_overlap_gbps, m.bandwidth.cpu_moe_overlap_gbps));
 
+        let kv_backing_bytes = kv_info.filter(|s| s.backing_arena.is_some()).map_or(0, |s| {
+            s.backing_pages_resolved
+                .and_then(|bp| s.page_bytes().and_then(|pb| bp.checked_mul(pb)))
+                .unwrap_or(s.initial_bytes_resolved)
+        });
+
         Self {
             total_vmm_bytes,
             chunk_bytes,
@@ -240,6 +254,7 @@ impl VmmLedgerConfig {
             kv_initial_bytes,
             kv_max_bytes,
             kv_has_dram_backing: kv_info.is_some_and(|s| s.backing_arena.is_some()),
+            kv_backing_bytes,
             gdn_min_bytes,
             gdn_initial_bytes,
             gdn_max_bytes,
@@ -516,10 +531,30 @@ impl ElasticVmmLedger {
         Ok((want_kv, want_gdn))
     }
 
+    /// Clamps `want_kv` down to fit within `max_state - want_gdn` (aligned down to `chunk_bytes`
+    /// above `kv_min_bytes`) ONLY when `kv_has_dram_backing == true` and `kv_min_bytes + want_gdn <= max_state`.
+    pub(crate) fn clamp_hybrid_kv_target(&self, want_kv: u64, want_gdn: u64, max_state: u64) -> u64 {
+        if !self.cfg.kv_has_dram_backing || self.cfg.kv_state_name.is_none() {
+            return want_kv;
+        }
+        if want_kv.saturating_add(want_gdn) <= max_state {
+            return want_kv;
+        }
+        let avail_for_kv = max_state.saturating_sub(want_gdn);
+        if avail_for_kv < self.cfg.kv_min_bytes {
+            return want_kv;
+        }
+        let above_min = align_down(avail_for_kv - self.cfg.kv_min_bytes, self.cfg.chunk_bytes);
+        self.cfg.kv_min_bytes.saturating_add(above_min).min(want_kv)
+    }
+
     /// Combined planned mapped bytes (`want_kv + want_gdn`) for capacity/reclamation checks.
     pub fn planned_state_bytes(&self, required_kv_bytes: u64, required_gdn_bytes: u64) -> u64 {
         match self.plan_kv_gdn_targets(required_kv_bytes, required_gdn_bytes) {
-            Ok((k, g)) => k.saturating_add(g),
+            Ok((k, g)) => {
+                let eff_k = self.clamp_hybrid_kv_target(k, g, self.max_kv_plus_gdn_bytes());
+                eff_k.saturating_add(g)
+            }
             Err(_) => u64::MAX,
         }
     }
@@ -753,9 +788,13 @@ impl ElasticVmmLedger {
             });
         }
 
-        let (want_kv, want_gdn) = self.plan_kv_gdn_targets(required_kv_bytes, required_gdn_bytes)?;
+        let (raw_want_kv, want_gdn) = self.plan_kv_gdn_targets(required_kv_bytes, required_gdn_bytes)?;
 
         let new_effective = self.total_aligned_bytes - reserved_aligned;
+        let new_max_state = new_effective
+            .saturating_sub(self.expert_min_aligned_bytes)
+            .saturating_sub(self.cfg.secondary_vmm_fixed_bytes);
+        let want_kv = self.clamp_hybrid_kv_target(raw_want_kv, want_gdn, new_max_state);
         let want_state_total = want_kv.saturating_add(want_gdn);
         let min_required = self
             .expert_min_aligned_bytes
@@ -783,10 +822,11 @@ impl ElasticVmmLedger {
         required_kv_bytes: u64,
         required_gdn_bytes: u64,
     ) -> Result<Vec<VmmResizeAction>, PoolError> {
-        let (want_kv, want_gdn) = self.plan_kv_gdn_targets(required_kv_bytes, required_gdn_bytes)?;
+        let (raw_want_kv, want_gdn) = self.plan_kv_gdn_targets(required_kv_bytes, required_gdn_bytes)?;
 
-        let want_state_total = want_kv.saturating_add(want_gdn);
         let max_state = self.max_kv_plus_gdn_bytes();
+        let want_kv = self.clamp_hybrid_kv_target(raw_want_kv, want_gdn, max_state);
+        let want_state_total = want_kv.saturating_add(want_gdn);
         if want_state_total > max_state {
             return Err(PoolError::OutOfCapacity { requested_bytes: want_state_total, available_bytes: max_state });
         }
