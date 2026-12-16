@@ -14,7 +14,8 @@ pub mod os;
 pub mod safetensors;
 
 pub use arena::{
-    HostMappedArena, HostPinnedRegion, MappedRegion, PinMode, RamBudgetGuard, RamBudgetLedger, VramBuffer, VramVmmPool,
+    HostMappedArena, HostPinnedRegion, MappedRegion, PinMode, RamBudgetGuard, RamBudgetLedger, SegmentedFileMmap,
+    VramBuffer, VramVmmPool,
 };
 pub use cuda_driver::{
     CUcontext, CUdevice, CUdeviceptr, CUevent, CUfunction, CUgraph, CUgraphExec, CUgraphNode, CUmodule, CUresult,
@@ -25,8 +26,8 @@ pub use kew::{
     pack_kew_selective_with_context, KewReader, KewVramLoadItem, PackMode, DEFAULT_MAX_SHARD_BYTES,
 };
 pub use manager::{
-    peek_kew_derive_completed, AllocateOptions, BufferAddr, LoadOptions, MemoryManager, StateRegion,
-    TierBytesBreakdown, WeightLoadStats,
+    peek_kew_derive_completed, plan_staged_derive_deferred_weights, AllocateOptions, BufferAddr, LoadOptions,
+    MemoryManager, StateRegion, TierBytesBreakdown, WeightLoadFilter, WeightLoadStats,
 };
 pub use numa::{
     advise_hugepage, cached_numa_topology, detect_gpu_numa_node, detect_numa_topology, fadvise_dontneed, mbind_pages,
@@ -39,7 +40,7 @@ pub use numa::{
 pub use nvme::{
     read_bytes_odirect, restore_aligned_buf, restore_region_odirect, spill_aligned_buf, spill_region_odirect,
     write_bytes_odirect_atomic, AlignedBuf, DirectFile, NvmeBacking, NvmeDirectEngine, NvmeGatherStats,
-    SPILL_CHUNK_BYTES,
+    NvmeShardSegment, SegmentedNvmeBacking, SPILL_CHUNK_BYTES,
 };
 pub use safetensors::{CopyOp, SafetensorsIndex, TensorMeta};
 
@@ -1434,8 +1435,9 @@ mod tests {
         let calib = BTreeMap::new();
         let tight_cfg = MemConfig { ram_budget_bytes: 8192, ..MemConfig::default() };
 
-        // 1. Test raw `.safetensors` overflow materialization + sector-dedup `nvme_gather_fixed` + cancel
-        let backing_file_path;
+        // 1. Test raw `.safetensors` zero-copy direct `O_DIRECT` overflow (`SegmentedNvmeBacking`,
+        //    zero startup temp file copy!) + sector-dedup `nvme_gather_fixed` + cancel, AND
+        //    explicitly test `materialize_nvme_backing` temp-file RAII cleanup.
         {
             let mut mgr = MemoryManager::allocate_on_gpu(gpu, &verified, tight_cfg, &calib, None).unwrap();
             mgr.set_nvme_spill_dir(&spill_dir);
@@ -1446,12 +1448,17 @@ mod tests {
             let stats = mgr.load_weights(&verified, &st_dir).unwrap();
             assert_eq!(stats.nvme_overflow_buffers, 1);
             assert_eq!(stats.host_pinned_bytes, 4096);
-            let backing = mgr.nvme_backing("ram.aa_lookup").expect("materialized NvmeBacking");
-            assert!(backing.temp_owned);
-            backing_file_path = backing.file_path.clone();
-            assert!(backing_file_path.is_file());
+            // Direct zero-copy `O_DIRECT` over original `.safetensors` shard: 0 temp files in `spill_dir`!
+            let seg_backing = mgr.segmented_nvme_backing("ram.aa_lookup").expect("zero-copy SegmentedNvmeBacking");
+            assert_eq!(seg_backing.shard_count(), 1);
+            assert!(mgr.nvme_backing("ram.aa_lookup").is_none(), "direct shard O_DIRECT avoids temp file");
+            assert_eq!(
+                fs::read_dir(&spill_dir).unwrap().count(),
+                0,
+                "zero temp spill files created for contiguous raw safetensors overflow"
+            );
 
-            // Request 6 UNSORTED rows of 128B across 3 unique 4096B sectors.
+            // Request 6 UNSORTED rows of 128B spanning low + high sectors.
             let row_ids = [511u64, 32, 31, 5, 1, 0];
             let byte_offs: Vec<u64> = row_ids.iter().map(|&r| r * 128).collect();
             let mut dst = vec![0u8; row_ids.len() * 128];
@@ -1460,12 +1467,21 @@ mod tests {
                 unsafe { mgr.nvme_gather_fixed("ram.aa_lookup", &byte_offs, 128, dst.as_mut_ptr(), None) }.unwrap();
             assert!(!gstats.cancelled);
             assert_eq!(gstats.rows_requested, 6);
-            assert_eq!(gstats.unique_sectors_read, 3, "must deduplicate sectors!");
-            assert_eq!(gstats.bytes_read_odirect, 3 * 4096);
+            assert!(
+                gstats.unique_sectors_read <= 4 && gstats.unique_sectors_read >= 3,
+                "must deduplicate overlapping sectors (got {})",
+                gstats.unique_sectors_read
+            );
+            assert_eq!(gstats.bytes_read_odirect, (gstats.unique_sectors_read as u64) * 4096);
             for (i, &r) in row_ids.iter().enumerate() {
                 let rs = (r as usize) * 128;
                 assert_eq!(&dst[i * 128..(i + 1) * 128], &table_bytes[rs..rs + 128]);
             }
+
+            // `copy_range_from_buffer` must transparently read from `SegmentedNvmeBacking` too.
+            let mut slice_back = vec![0u8; 512];
+            mgr.copy_range_from_buffer("ram.aa_lookup", 31 * 128, &mut slice_back).unwrap();
+            assert_eq!(&slice_back[..], &table_bytes[31 * 128..35 * 128]);
 
             // Cooperative cancellation test
             let cancel = std::sync::atomic::AtomicBool::new(true);
@@ -1476,8 +1492,17 @@ mod tests {
             assert!(cstats.cancelled);
             assert_eq!(cstats.bytes_read_odirect, 0);
         }
-        // Temp materialized backing file must be auto-deleted on Drop!
-        assert!(!backing_file_path.exists());
+        // Verify materialized temp-file fallback (`materialize_nvme_backing`) auto-deletes on Drop!
+        let mat_path = spill_dir.join("explicit_mat.bin");
+        {
+            let st_idx = SafetensorsIndex::open(&st_dir).unwrap();
+            let copies = st_idx.plan_buffer_copies("ram.aa_lookup", &m.buffers["ram.aa_lookup"], 512 * 128).unwrap();
+            let eng = NvmeDirectEngine::new(kern_edge_manifest::IoEngine::Auto, 16, 4096).unwrap();
+            let backing = st_idx.materialize_nvme_backing(&copies, 512 * 128, &mat_path, &eng, 2).unwrap();
+            assert!(backing.temp_owned);
+            assert!(mat_path.is_file());
+        }
+        assert!(!mat_path.exists(), "temp materialized backing file must be auto-deleted on Drop");
 
         // 2. Test zero-copy `.kew` overflow backing (`temp_owned == false`, 0 disk copy!)
         pack_kew(&verified, None, &st_dir, &kew_dir, DEFAULT_MAX_SHARD_BYTES).unwrap();
@@ -3355,11 +3380,23 @@ mod tests {
         mgr.load_weights(&verified, &st_dir).unwrap();
 
         let bd = mgr.tier_bytes_breakdown();
-        assert_eq!(bd.host_pinned, 65_536, "pinned host_backing included in host_pinned");
+        // `kv` backing on `PinStrategy::PinAfterFill` starts lazily unpinned (0 physical RSS)
+        // while still reserving its mandatory `--ram-budget` slot; pinning on first overflow
+        // transitions `backing_dev_ptr` from `0` to live UVA and moves bytes into `host_pinned`.
+        assert_eq!(mgr.state("kv").unwrap().backing_dev_ptr, 0, "PinAfterFill PagedTokens backing starts lazy");
+        assert_eq!(bd.host_pinned, 0, "lazy unpinned host_backing must not count as pinned before overflow");
         assert_eq!(bd.host_file_mmap, 65_536, "FileMmapReadOnly tracked separately");
-        assert_eq!(bd.host_unpinned_anon, 65_536, "unpinned workspace tracked separately");
+        assert_eq!(bd.host_unpinned_anon, 65_536 + 65_536, "unpinned workspace + lazy backing tracked separately");
         assert_eq!(bd.host_mapped, 4096);
-        assert_eq!(mgr.ram_budget().used_bytes(), 65_536 + 4096, "HostMappedArena charged & FileMmapReadOnly free");
+        assert_eq!(mgr.ram_budget().used_bytes(), 65_536 + 4096, "HostMappedArena + mandatory backing charged");
+
+        assert!(mgr.ensure_state_backing_pinned("kv").unwrap(), "first overflow pin must transition 0 -> live");
+        assert!(!mgr.ensure_state_backing_pinned("kv").unwrap(), "second pin call must be idempotent no-op");
+        assert_ne!(mgr.state("kv").unwrap().backing_dev_ptr, 0, "pinned host_backing must expose live dev_ptr");
+        let bd_after = mgr.tier_bytes_breakdown();
+        assert_eq!(bd_after.host_pinned, 65_536, "pinned host_backing included in host_pinned");
+        assert_eq!(bd_after.host_file_mmap, 65_536, "FileMmapReadOnly tracked separately");
+        assert_eq!(bd_after.host_unpinned_anon, 65_536, "only unpinned workspace remains unpinned");
 
         // Budget too small for mandatory KV backing must fail closed with RamBudgetExceeded!
         let too_small = MemConfig { ram_budget_bytes: 4096 + 32_768, ..MemConfig::default() };
@@ -4898,5 +4935,335 @@ mod tests {
         let mut dst_pages = vec![0u8; total_page_bytes];
         mgr.copy_state_pages_d2h("kv_cache", &pages, &mut dst_pages).expect("pipelined pages d2h");
         assert_eq!(dst_pages, src_pages, "pipelined state pages H2D/D2H roundtrip mismatch");
+    }
+
+    #[test]
+    fn gpu_segmented_file_mmap_and_direct_odirect_multishard_and_unaligned_eof() {
+        let dir = spill_test_dir("seg_mmap_odirect");
+        let st_dir = dir.join("st");
+        let spill_dir = dir.join("spill");
+        fs::create_dir_all(&st_dir).unwrap();
+        fs::create_dir_all(&spill_dir).unwrap();
+
+        // Build 3 distinct `.safetensors` shard files with deliberately NON-4096-multiple file
+        // sizes (5 tensors total across 3 shards) so we exercise:
+        // - multi-shard `SegmentedFileMmap` (1 VMA per shard, 0 anonymous RSS),
+        // - cross-shard / cross-segment row gathers,
+        // - direct `O_DIRECT` (`SegmentedNvmeBacking`) on unaligned headers AND unaligned EOF tails
+        //   across `io_uring`, Linux AIO, and `pread`!
+        let s0_a: Vec<u8> = (0..2560usize).map(|i| ((i * 7 + 1) & 0xFF) as u8).collect();
+        let s0_b: Vec<u8> = (0..1792usize).map(|i| ((i * 11 + 3) & 0xFF) as u8).collect();
+        let s1_a: Vec<u8> = (0..3072usize).map(|i| ((i * 13 + 5) & 0xFF) as u8).collect();
+        let s1_b: Vec<u8> = (0..1280usize).map(|i| ((i * 17 + 9) & 0xFF) as u8).collect();
+        let s2_a: Vec<u8> = (0..1536usize).map(|i| ((i * 19 + 15) & 0xFF) as u8).collect();
+        let total_tbl_bytes = s0_a.len() + s0_b.len() + s1_a.len() + s1_b.len() + s2_a.len(); // 10,240 B = 40 rows * 256 B
+        let mut full_tbl = Vec::with_capacity(total_tbl_bytes);
+        full_tbl.extend_from_slice(&s0_a);
+        full_tbl.extend_from_slice(&s0_b);
+        full_tbl.extend_from_slice(&s1_a);
+        full_tbl.extend_from_slice(&s1_b);
+        full_tbl.extend_from_slice(&s2_a);
+
+        // Non-gather multi-tensor weight (consumed by a program call -> MUST NOT use SegmentedFileMmap!)
+        let prog_a: Vec<u8> = (0..1024usize).map(|i| ((i * 23 + 2) & 0xFF) as u8).collect();
+        let prog_b: Vec<u8> = (0..1024usize).map(|i| ((i * 29 + 4) & 0xFF) as u8).collect();
+
+        write_safetensors_file(
+            &st_dir.join("model-00001-of-00003.safetensors"),
+            &[("t0", "U8", &[s0_a.len() as u64], &s0_a), ("t1", "U8", &[s0_b.len() as u64], &s0_b)],
+        );
+        write_safetensors_file(
+            &st_dir.join("model-00002-of-00003.safetensors"),
+            &[
+                ("t2", "U8", &[s1_a.len() as u64], &s1_a),
+                ("t3", "U8", &[s1_b.len() as u64], &s1_b),
+                ("pa", "U8", &[prog_a.len() as u64], &prog_a),
+            ],
+        );
+        write_safetensors_file(
+            &st_dir.join("model-00003-of-00003.safetensors"),
+            &[("t4", "U8", &[s2_a.len() as u64], &s2_a), ("pb", "U8", &[prog_b.len() as u64], &prog_b)],
+        );
+        // Verify shard files genuinely have non-4096-multiple lengths (unaligned EOF tail test!).
+        assert_ne!(fs::metadata(st_dir.join("model-00003-of-00003.safetensors")).unwrap().len() % 4096, 0);
+
+        let make_manifest = |tbl_arena: &str, io_engine: &str| {
+            let overflow_field = if tbl_arena == "ple_ram" { r#", "overflow_arena": "ssd_ro""# } else { "" };
+            format!(
+                r#"{{
+              "schema_version": "edge-1",
+              "model": "test-seg-gather",
+              "arenas": {{
+                "ple_ram":  {{ "tier": "host_pinned", "numa": "any", "pin_strategy": "none", "respect_ram_budget": true }},
+                "ssd_ro":   {{ "tier": "nvme_direct", "io_engine": "{io_engine}", "align_bytes": 4096 }},
+                "mailbox":  {{ "tier": "host_mapped", "numa": "gpu_local", "coherent": true }}
+              }},
+              "buffers": {{
+                "w.gather_tbl": {{
+                  "arena": "{tbl_arena}"{overflow_field}, "dtype": "u8", "shape": [{total_tbl_bytes}], "align": 4096,
+                  "kind": "weight", "bind": ["t0", "t1", "t2", "t3", "t4"]
+                }},
+                "w.prog_multi": {{
+                  "arena": "ple_ram", "dtype": "u8", "shape": [2048],
+                  "kind": "weight", "bind": ["pa", "pb"]
+                }},
+                "ram.stg": {{ "arena": "ple_ram", "dtype": "u8", "shape": [4096], "align": 4096, "kind": "workspace" }},
+                "mb.req":  {{ "arena": "mailbox", "dtype": "u32", "shape": [1], "align": 64, "reset_before_exec": 0, "kind": "workspace" }},
+                "mb.done": {{ "arena": "mailbox", "dtype": "u32", "shape": [1], "align": 64, "reset_before_exec": 0, "kind": "workspace" }},
+                "mb.ids":  {{ "arena": "mailbox", "dtype": "i64", "shape": [8], "align": 64, "kind": "input", "fill": "ngram_ids" }}
+              }},
+              "modules": {{
+                "c": {{ "target": "cpu_cabi", "source": "c.so", "sha256": "2222222222222222222222222222222222222222222222222222222222222222" }}
+              }},
+              "ops": {{
+                "ring": {{ "params": ["out buffer<u32>@mailbox"], "impl": {{ "launches": [{{ "entry": "memop:write_u32", "args": [{{ "param": 0 }}, {{ "u32": 1 }}] }}] }} }},
+                "wait": {{ "params": ["in buffer<u32>@mailbox"], "impl": {{ "launches": [{{ "entry": "memop:wait_u32_ge", "args": [{{ "param": 0 }}, {{ "u32": 1 }}] }}] }} }},
+                "use_w": {{ "params": ["in buffer<u8>@ple_ram"], "impl": {{ "launches": [{{ "module": "c", "entry": "c", "params": ["bytes<8>"], "args": [{{ "pack": {{ "size": 8, "fields": [{{ "at": 0, "param": 0 }}] }} }}] }}] }} }}
+              }},
+              "workers": {{
+                "nv": {{
+                  "device": "nvme",
+                  "watch":  {{ "buf": "mb.req", "mode": "monotonic_u32" }},
+                  "reads":  ["w.gather_tbl", "mb.ids"],
+                  "writes": ["ram.stg"],
+                  "op":     "extern:nvme_gather_fixed",
+                  "args":   [{{ "buf": "w.gather_tbl" }}, {{ "buf": "mb.ids" }}, {{ "buf": "ram.stg" }}, {{ "watch_value": true }}],
+                  "signal": {{ "buf": "mb.done", "mode": "stream_write_u32", "value": "watch_seq" }}
+                }}
+              }},
+              "programs": {{
+                "p": {{
+                  "step": {{ "max_seqs": 1, "tokens_per_seq": 1 }},
+                  "active_workers": ["nv"],
+                  "calls": [
+                    {{ "op": "ring", "triggers_worker": "nv", "bypass_signals": ["mb.done"], "args": [{{ "buf": "mb.req" }}] }},
+                    {{ "op": "wait", "args": [{{ "buf": "mb.done" }}] }},
+                    {{ "op": "use_w", "args": [{{ "buf": "w.prog_multi" }}] }}
+                  ]
+                }}
+              }}
+            }}"#
+            )
+        };
+
+        let gpu = test_gpu_index();
+
+        // Offsets covering: start of shard 0, straddling shard0->shard1 (4352), straddling
+        // shard1->shard2 (8704), and very tail of shard 2 (unaligned EOF!).
+        let test_offs: [u64; 5] = [0, 2432, 4224, 8576, (total_tbl_bytes - 256) as u64];
+
+        // Case A: RAM `pin_strategy: "none"` -> `SegmentedFileMmap` (3 shards, 0 B anon RSS for table).
+        {
+            let m = Manifest::from_json_str(&make_manifest("ple_ram", "auto")).unwrap();
+            let v = verify(&m, None).unwrap();
+            let mut mgr =
+                MemoryManager::allocate_on_gpu(gpu, &v, MemConfig::default(), &BTreeMap::new(), None).unwrap();
+            mgr.load_weights(&v, &st_dir).unwrap();
+
+            let seg = mgr.segmented_file_mmap("w.gather_tbl").expect("gather-only table must use SegmentedFileMmap");
+            assert_eq!(seg.shard_count(), 3, "must map each unique shard file exactly once");
+            assert!(mgr.buffer("w.gather_tbl").unwrap().host_ptr.is_none());
+            // Non-gather multi-tensor weight MUST keep a contiguous `host_ptr` (NOT segmented!).
+            assert!(mgr.segmented_file_mmap("w.prog_multi").is_none());
+            assert!(mgr.buffer("w.prog_multi").unwrap().host_ptr.is_some());
+            let bd = mgr.tier_bytes_breakdown();
+            assert_eq!(bd.host_file_mmap, total_tbl_bytes as u64);
+
+            let mut dst = vec![0u8; test_offs.len() * 256];
+            // SAFETY: `dst` owns `test_offs.len() * 256` writable bytes.
+            let gstats =
+                unsafe { mgr.nvme_gather_fixed("w.gather_tbl", &test_offs, 256, dst.as_mut_ptr(), None) }.unwrap();
+            assert_eq!(gstats.rows_requested, test_offs.len());
+            assert_eq!(gstats.bytes_read_odirect, 0);
+            for (i, &off) in test_offs.iter().enumerate() {
+                let s = off as usize;
+                assert_eq!(&dst[i * 256..(i + 1) * 256], &full_tbl[s..s + 256], "mmap mismatch at off={off}");
+            }
+            // Full cross-shard `copy_range_from_buffer` check + OOB fail-closed check.
+            let mut all_back = vec![0u8; total_tbl_bytes];
+            mgr.copy_range_from_buffer("w.gather_tbl", 0, &mut all_back).unwrap();
+            assert_eq!(all_back, full_tbl);
+            assert!(mgr.copy_range_from_buffer("w.gather_tbl", (total_tbl_bytes - 10) as u64, &mut [0u8; 16]).is_err());
+
+            // Explicit tight `--ram-budget` on a `PinStrategy::None` weight WITH `overflow_arena`
+            // MUST honor the budget by spilling to zero-copy `SegmentedNvmeBacking` (`O_DIRECT`,
+            // 0 temp files, 0 Page Cache) rather than bypassing `--ram-budget`!
+            // 12 KiB fits mandatory `mailbox (4 KiB) + ram.stg (4 KiB) + w.prog_multi (2 KiB)`
+            // while forcing `w.gather_tbl` (`total_tbl_bytes` > 12 KiB) to overflow to `ssd_ro`.
+            let tight_budget = MemConfig { ram_budget_bytes: 12_288, ..MemConfig::default() };
+            let mut mgr_ov = MemoryManager::allocate_on_gpu(gpu, &v, tight_budget, &BTreeMap::new(), None).unwrap();
+            mgr_ov.set_nvme_spill_dir(&spill_dir);
+            assert!(mgr_ov.is_overflowed("w.gather_tbl"), "tight --ram-budget must overflow overflow_arena weight");
+            mgr_ov.load_weights(&v, &st_dir).unwrap();
+            assert!(
+                mgr_ov.segmented_nvme_backing("w.gather_tbl").is_some(),
+                "overflowed gather weight must use zero-copy SegmentedNvmeBacking"
+            );
+            assert_eq!(fs::read_dir(&spill_dir).unwrap().count(), 0, "0 temp files on budgeted overflow");
+            let mut ov_dst = vec![0u8; test_offs.len() * 256];
+            // SAFETY: `ov_dst` owns `test_offs.len() * 256` writable bytes.
+            let ov_stats =
+                unsafe { mgr_ov.nvme_gather_fixed("w.gather_tbl", &test_offs, 256, ov_dst.as_mut_ptr(), None) }
+                    .unwrap();
+            assert!(ov_stats.bytes_read_odirect > 0);
+            for (i, &off) in test_offs.iter().enumerate() {
+                let s = off as usize;
+                assert_eq!(&ov_dst[i * 256..(i + 1) * 256], &full_tbl[s..s + 256]);
+            }
+        }
+
+        // Case B: Direct `nvme_direct` (`SegmentedNvmeBacking`) across `io_uring`, `aio`, and `pread`
+        // with 0 temp files created in `spill_dir` and unaligned EOF tail reads!
+        for io_eng in ["io_uring", "aio", "pread"] {
+            let m = Manifest::from_json_str(&make_manifest("ssd_ro", io_eng)).unwrap();
+            let v = verify(&m, None).unwrap();
+            let mut mgr = match MemoryManager::allocate_on_gpu(gpu, &v, MemConfig::default(), &BTreeMap::new(), None) {
+                Ok(m) => m,
+                Err(_) if io_eng != "pread" => continue, // skip io_uring/aio if kernel disables syscall
+                Err(e) => panic!("allocate failed for {io_eng}: {e}"),
+            };
+            mgr.set_nvme_spill_dir(&spill_dir);
+            mgr.load_weights(&v, &st_dir).unwrap();
+
+            let seg = mgr
+                .segmented_nvme_backing("w.gather_tbl")
+                .expect("nvme_direct raw safetensors must use zero-copy SegmentedNvmeBacking");
+            assert_eq!(seg.shard_count(), 3);
+            assert_eq!(fs::read_dir(&spill_dir).unwrap().count(), 0, "0 temp files on {io_eng}");
+
+            let mut dst = vec![0u8; test_offs.len() * 256];
+            // SAFETY: `dst` owns `test_offs.len() * 256` writable bytes.
+            let gstats =
+                unsafe { mgr.nvme_gather_fixed("w.gather_tbl", &test_offs, 256, dst.as_mut_ptr(), None) }.unwrap();
+            assert!(!gstats.cancelled);
+            assert!(gstats.bytes_read_odirect > 0);
+            for (i, &off) in test_offs.iter().enumerate() {
+                let s = off as usize;
+                assert_eq!(&dst[i * 256..(i + 1) * 256], &full_tbl[s..s + 256], "{io_eng} mismatch at off={off}");
+            }
+            let mut all_back = vec![0u8; total_tbl_bytes];
+            mgr.copy_range_from_buffer("w.gather_tbl", 0, &mut all_back).unwrap();
+            assert_eq!(all_back, full_tbl, "copy_range_from_buffer mismatch on {io_eng}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_staged_derive_deferred_weights_and_filtered_loading() {
+        let dir = spill_test_dir("staged_derive_filter");
+        let st_dir = dir.join("st");
+        fs::create_dir_all(&st_dir).unwrap();
+
+        let src_bytes: Vec<u8> = (0..4096usize).map(|i| ((i * 5 + 3) & 0xFF) as u8).collect();
+        let used_bytes: Vec<u8> = (0..4096usize).map(|i| ((i * 9 + 7) & 0xFF) as u8).collect();
+        let def_bytes: Vec<u8> = (0..8192usize).map(|i| ((i * 13 + 11) & 0xFF) as u8).collect();
+        write_safetensors_file(
+            &st_dir.join("model.safetensors"),
+            &[
+                ("src.w", "U8", &[4096], &src_bytes),
+                ("used.w", "U8", &[4096], &used_bytes),
+                ("def.w", "U8", &[8192], &def_bytes),
+            ],
+        );
+
+        let manifest_json = r#"{
+          "schema_version": "edge-1",
+          "model": "test-staged-derive",
+          "arenas": {
+            "vram":     { "tier": "vram_static" },
+            "ram_pin":  { "tier": "host_pinned", "numa": "gpu_local", "pin_strategy": "pin_after_fill" },
+            "ram_none": { "tier": "host_pinned", "numa": "any",       "pin_strategy": "none" }
+          },
+          "buffers": {
+            "src.in":       { "arena": "ram_pin",  "dtype": "u8", "shape": [4096], "kind": "source", "bind": ["src.w"] },
+            "w.derive_dep": { "arena": "ram_pin",  "dtype": "u8", "shape": [4096], "kind": "weight", "bind": ["used.w"] },
+            "w.deferred":   { "arena": "ram_pin",  "dtype": "u8", "shape": [8192], "kind": "weight", "bind": ["def.w"] },
+            "w.ro_mmap":    { "arena": "ram_none", "dtype": "u8", "shape": [4096], "kind": "weight", "bind": ["used.w"] },
+            "w.derived":    { "arena": "vram",     "dtype": "u8", "shape": [4096], "kind": "weight" },
+            "vram.out":     { "arena": "vram",     "dtype": "u8", "shape": [8192], "kind": "output" }
+          },
+          "modules": {
+            "c": { "target": "cpu_cabi", "source": "c.so", "sha256": "2222222222222222222222222222222222222222222222222222222222222222" }
+          },
+          "ops": {
+            "cp": {
+              "params": ["in buffer<u8>@ram_pin", "out buffer<u8>@vram"],
+              "impl": { "launches": [{ "entry": "extern:dma_gather_2d" }] }
+            },
+            "use_ro": {
+              "params": ["in buffer<u8>@ram_none"],
+              "impl": { "launches": [{ "module": "c", "entry": "c", "params": ["bytes<8>"], "args": [{ "pack": { "size": 8, "fields": [{ "at": 0, "param": 0 }] } }] }] }
+            }
+          },
+          "programs": {
+            "derive_weights": {
+              "derive": true,
+              "calls": [
+                { "op": "cp", "args": [{ "buf": "src.in" }, { "buf": "w.derived" }] },
+                { "op": "cp", "args": [{ "buf": "w.derive_dep" }, { "buf": "w.derived" }] }
+              ]
+            },
+            "run_step": {
+              "calls": [
+                { "op": "cp", "args": [{ "buf": "w.deferred" }, { "buf": "vram.out" }] },
+                { "op": "use_ro", "args": [{ "buf": "w.ro_mmap" }] }
+              ]
+            }
+          }
+        }"#;
+
+        let m = Manifest::from_json_str(manifest_json).unwrap();
+        let v = verify(&m, None).unwrap();
+        let deferred = plan_staged_derive_deferred_weights(&m);
+        assert_eq!(
+            deferred,
+            std::collections::BTreeSet::from(["w.deferred".to_string()]),
+            "must defer ONLY independent PinAfterFill host weights"
+        );
+
+        let gpu = test_gpu_index();
+        let mut mgr = MemoryManager::allocate_on_gpu(gpu, &v, MemConfig::default(), &BTreeMap::new(), None).unwrap();
+        let load_opts = LoadOptions {
+            pin_mode: PinMode::PinAfterFill,
+            pre_evict_page_cache: false,
+            num_threads: Some(2),
+            manifest_sha256: None,
+        };
+        // Phase 1: exclude `w.deferred` -> `src.in` & `w.derive_dep` loaded + pinned; `w.deferred` stays unpinned!
+        let ws1 = mgr
+            .load_weights_hybrid_filtered(
+                &v,
+                &st_dir,
+                &[],
+                None,
+                load_opts.clone(),
+                None,
+                WeightLoadFilter::Exclude(&deferred),
+            )
+            .unwrap();
+        mgr.pin_host_pinned_excluding(&deferred).unwrap();
+        assert_ne!(mgr.buffer("src.in").unwrap().dev_ptr, 0, "Phase 1 must load and pin Source");
+        assert_ne!(mgr.buffer("w.derive_dep").unwrap().dev_ptr, 0, "Phase 1 must load derive dependency");
+        assert_eq!(mgr.buffer("w.deferred").unwrap().dev_ptr, 0, "Phase 1 must keep deferred weight unpinned");
+        assert_eq!(ws1.buffers_loaded, 3);
+
+        // Release `Source` buffers BEFORE Phase 2 loads `w.deferred`!
+        let freed = mgr.release_source_buffers().unwrap();
+        assert_eq!(freed, 4096);
+        assert!(mgr.buffer("src.in").is_none());
+
+        // Phase 2: load ONLY `w.deferred` and pin!
+        let ws2 = mgr
+            .load_weights_hybrid_filtered(&v, &st_dir, &[], None, load_opts, None, WeightLoadFilter::Only(&deferred))
+            .unwrap();
+        mgr.pin_all_host_pinned().unwrap();
+        assert_eq!(ws2.buffers_loaded, 1);
+        assert_ne!(mgr.buffer("w.deferred").unwrap().dev_ptr, 0, "Phase 2 must load and pin deferred weight");
+        let mut got = vec![0u8; 8192];
+        mgr.copy_range_from_buffer("w.deferred", 0, &mut got).unwrap();
+        assert_eq!(got, def_bytes);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

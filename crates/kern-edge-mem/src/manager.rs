@@ -4,7 +4,8 @@
 //! `reset_mailboxes()`, and pipelined multi-threaded `.kew`/`.safetensors` weight loading.
 
 use crate::arena::{
-    HostMappedArena, HostPinnedRegion, MappedRegion, PinMode, RamBudgetLedger, VramBuffer, VramVmmPool,
+    HostMappedArena, HostPinnedRegion, MappedRegion, PinMode, RamBudgetLedger, SegmentedFileMmap, VramBuffer,
+    VramVmmPool,
 };
 use crate::cuda_driver::{
     CUdeviceptr, CUevent, CUstream, CudaContext, CudaDriver, CU_EVENT_DISABLE_TIMING, CU_MEMHOSTALLOC_PORTABLE,
@@ -13,14 +14,15 @@ use crate::kew::{KewReader, KewVramLoadItem};
 use crate::numa::{page_size, probe_mem_available_bytes, read_proc_mem_status};
 use crate::nvme::{
     restore_region_odirect, spill_region_odirect, AlignedBuf, NvmeBacking, NvmeDirectEngine, NvmeGatherStats,
+    SegmentedNvmeBacking,
 };
 use crate::safetensors::{CopyOp, SafetensorsIndex};
 use crate::{MemConfig, MemError};
 use kern_edge_manifest::{
     align_up, buffer_allocation_order_key, compute_layout_with_calib, derive_written_buffers,
-    kew_fingerprint_matches_with_context, Arena, ArenaTier, BufferKind, BufferSpec, CalibRole, ConstValue, EvalEnv,
-    Fill, IoEngine, KewFingerprintContext, KewIndex, Manifest, PinStrategy, StateSpec, VarRole, Verified,
-    KEW_ALIGN_BYTES, KEW_INDEX_FILENAME, MAILBOX_CACHE_LINE_BYTES,
+    kew_fingerprint_matches_with_context, Arena, ArenaTier, BufferKind, BufferSpec, CalibRole, CallArg, ConstValue,
+    EvalEnv, Fill, IoEngine, KewFingerprintContext, KewIndex, Manifest, PinStrategy, StateSpec, VarRole, Verified,
+    WorkerArg, WorkerDevice, KEW_ALIGN_BYTES, KEW_INDEX_FILENAME, MAILBOX_CACHE_LINE_BYTES,
 };
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -315,11 +317,163 @@ fn effective_mmap_align(file_offset: u64) -> u64 {
     }
 }
 
-fn is_file_mmap_eligible(bname: &str, bspec: &BufferSpec, allow_pin: bool, derive_written: &BTreeSet<String>) -> bool {
+/// Filter selecting which bound buffers are loaded by [`MemoryManager::load_weights_hybrid_filtered`].
+#[derive(Debug, Clone, Copy)]
+pub enum WeightLoadFilter<'a> {
+    /// Load all bound `Weight` and `Source` buffers (default).
+    All,
+    /// Load every bound buffer EXCEPT those named in the set (Phase 1 of staged derive loading).
+    Exclude(&'a BTreeSet<String>),
+    /// Load ONLY the bound buffers named in the set (Phase 2 of staged derive loading).
+    Only(&'a BTreeSet<String>),
+}
+
+impl WeightLoadFilter<'_> {
+    #[inline]
+    pub fn includes(&self, name: &str) -> bool {
+        match self {
+            WeightLoadFilter::All => true,
+            WeightLoadFilter::Exclude(excluded) => !excluded.contains(name),
+            WeightLoadFilter::Only(included) => included.contains(name),
+        }
+    }
+}
+
+/// Statically identifies `PinStrategy::PinAfterFill` `host_pinned` `BufferKind::Weight` buffers
+/// that can be safely deferred until AFTER `derive: true` programs finish and
+/// [`MemoryManager::release_source_buffers`] frees `BufferKind::Source` allocations.
+///
+/// Deferring independent large host weights avoids overlapping transient `Source` buffers with
+/// resident host weights in peak host RSS (`VmHWM`). Returns an empty set whenever:
+/// - the manifest has no `derive: true` program,
+/// - the manifest has no `host_pinned` `BufferKind::Source` buffer to reclaim, or
+/// - any `derive: true` program writes to a resident worker's `watch.buf` doorbell.
+pub fn plan_staged_derive_deferred_weights(manifest: &Manifest) -> BTreeSet<String> {
+    let has_derive = manifest.programs.values().any(|p| p.derive);
+    if !has_derive {
+        return BTreeSet::new();
+    }
+    let has_host_source = manifest.buffers.values().any(|bspec| {
+        bspec.kind == BufferKind::Source && matches!(manifest.arenas.get(&bspec.arena), Some(Arena::HostPinned { .. }))
+    });
+    if !has_host_source {
+        return BTreeSet::new();
+    }
+
+    let mut derive_touched: BTreeSet<&str> = BTreeSet::new();
+    for prog in manifest.programs.values().filter(|p| p.derive) {
+        for call in &prog.calls {
+            for arg in &call.args {
+                if let CallArg::Buf { buf, .. } = arg {
+                    derive_touched.insert(buf.as_str());
+                }
+            }
+        }
+    }
+    // Fail safe to standard single-phase loading if any `derive` program interacts with a resident worker.
+    if manifest.programs.values().any(|p| p.derive && !p.active_workers.is_empty()) {
+        return BTreeSet::new();
+    }
+    for wspec in manifest.workers.values() {
+        if derive_touched.contains(wspec.watch.buf.as_str()) {
+            return BTreeSet::new();
+        }
+    }
+
+    let mut deferred = BTreeSet::new();
+    for (bname, bspec) in &manifest.buffers {
+        if bspec.kind != BufferKind::Weight || bspec.bind.is_empty() || derive_touched.contains(bname.as_str()) {
+            continue;
+        }
+        if matches!(
+            manifest.arenas.get(&bspec.arena),
+            Some(Arena::HostPinned { pin_strategy: PinStrategy::PinAfterFill, .. })
+        ) {
+            deferred.insert(bname.clone());
+        }
+    }
+    deferred
+}
+
+/// Returns the set of bound read-only `BufferKind::Weight` buffers accessed EXCLUSIVELY as
+/// `args[0]` (`src`) of `workers(device="nvme", op="extern:nvme_gather_fixed")`.
+///
+/// Such buffers never expose a contiguous raw pointer to any GPU program or CPU/DMA worker, so
+/// multi-tensor / multi-shard tables can be backed directly by zero-copy [`SegmentedFileMmap`]
+/// (in `pin_strategy: "none"` RAM mode) or zero-copy [`SegmentedNvmeBacking`] (in `nvme_direct`
+/// / `--ram-budget` overflow mode) without anonymous RSS allocation or startup temp-file copies.
+pub(crate) fn gather_only_weight_buffers(manifest: &Manifest, derive_written: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut forbidden: BTreeSet<&str> = BTreeSet::new();
+    for prog in manifest.programs.values() {
+        for call in &prog.calls {
+            for arg in &call.args {
+                if let CallArg::Buf { buf, .. } = arg {
+                    forbidden.insert(buf.as_str());
+                }
+            }
+        }
+    }
+    let mut gather_src_candidates: BTreeSet<&str> = BTreeSet::new();
+    for wspec in manifest.workers.values() {
+        forbidden.insert(wspec.watch.buf.as_str());
+        forbidden.insert(wspec.signal.buf.as_str());
+        for w in &wspec.writes {
+            forbidden.insert(w.as_str());
+        }
+        let is_nvme_gather = wspec.device == WorkerDevice::Nvme && wspec.op == "extern:nvme_gather_fixed";
+        if !is_nvme_gather {
+            for r in &wspec.reads {
+                forbidden.insert(r.as_str());
+            }
+            for arg in &wspec.args {
+                if let WorkerArg::Call(CallArg::Buf { buf, .. }) = arg {
+                    forbidden.insert(buf.as_str());
+                }
+            }
+        } else {
+            let mut src_name: Option<&str> = None;
+            for (idx, arg) in wspec.args.iter().enumerate() {
+                if let WorkerArg::Call(CallArg::Buf { buf, .. }) = arg {
+                    if idx == 0 {
+                        src_name = Some(buf.as_str());
+                        gather_src_candidates.insert(buf.as_str());
+                    } else {
+                        forbidden.insert(buf.as_str());
+                    }
+                }
+            }
+            for r in &wspec.reads {
+                if Some(r.as_str()) != src_name {
+                    forbidden.insert(r.as_str());
+                }
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    for bname in gather_src_candidates {
+        if forbidden.contains(bname) || derive_written.contains(bname) {
+            continue;
+        }
+        if let Some(bspec) = manifest.buffers.get(bname) {
+            if bspec.kind == BufferKind::Weight && !bspec.bind.is_empty() {
+                out.insert(bname.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn is_file_mmap_eligible(
+    bname: &str,
+    bspec: &BufferSpec,
+    allow_pin: bool,
+    derive_written: &BTreeSet<String>,
+    gather_only: &BTreeSet<String>,
+) -> bool {
     !allow_pin
         && bspec.kind == BufferKind::Weight
         && !derive_written.contains(bname)
-        && required_mmap_align(bspec) <= page_size() as u64
+        && (required_mmap_align(bspec) <= page_size() as u64 || gather_only.contains(bname))
 }
 
 #[inline]
@@ -811,12 +965,14 @@ pub struct MemoryManager {
     vram_buffers: BTreeMap<String, VramBuffer>,
     buffer_devices: BTreeMap<String, u32>,
     host_pinned_buffers: BTreeMap<String, HostPinnedRegion>,
+    segmented_file_mmaps: BTreeMap<String, SegmentedFileMmap>,
     host_mapped_arenas: BTreeMap<String, HostMappedArena>,
     host_mapped_buffer_arenas: BTreeMap<String, String>,
     nvme_engines: BTreeMap<String, NvmeDirectEngine>,
     default_nvme_engine: NvmeDirectEngine,
     nvme_spill_dir: PathBuf,
     nvme_backings: BTreeMap<String, NvmeBacking>,
+    segmented_nvme_backings: BTreeMap<String, SegmentedNvmeBacking>,
     nvme_buffer_arenas: BTreeMap<String, String>,
     states: BTreeMap<String, OwnedState>,
 
@@ -996,6 +1152,7 @@ impl MemoryManager {
         let layout = compute_layout_with_calib(verified, &vars_max, &effective_calib)
             .map_err(|e| MemError::InvalidArgument(e.to_string()))?;
         let derive_written = derive_written_buffers(manifest);
+        let gather_only = gather_only_weight_buffers(manifest, &derive_written);
 
         // Sort buffers in canonical `buffer_allocation_order_key` order,
         // optionally omitting `BufferKind::Source` when loading from a verified post-`derive` `.kew`.
@@ -1027,6 +1184,7 @@ impl MemoryManager {
             &mandatory_bufs,
             &overflowable_bufs,
             &derive_written,
+            &gather_only,
             gpu_numa_node,
             &budget,
             uma_unified_budget,
@@ -1056,6 +1214,7 @@ impl MemoryManager {
             gpu_numa_node,
             &budget,
             uma_unified_budget,
+            alloc_opts.pin_mode,
             &allocated,
         )?;
 
@@ -1067,6 +1226,7 @@ impl MemoryManager {
             manifest,
             &overflowable_bufs,
             &derive_written,
+            &gather_only,
             gpu_numa_node,
             &budget,
             uma_unified_budget,
@@ -1110,12 +1270,14 @@ impl MemoryManager {
             vram_buffers: allocated.vram_buffers,
             buffer_devices: allocated.buffer_devices,
             host_pinned_buffers: allocated.host_pinned_buffers,
+            segmented_file_mmaps: BTreeMap::new(),
             host_mapped_arenas: allocated.host_mapped_arenas,
             host_mapped_buffer_arenas: allocated.host_mapped_buffer_arenas,
             nvme_engines: allocated.nvme_engines,
             default_nvme_engine,
             nvme_spill_dir,
             nvme_backings: BTreeMap::new(),
+            segmented_nvme_backings: BTreeMap::new(),
             nvme_buffer_arenas: allocated.nvme_buffer_arenas,
             states,
             buffers: allocated.buffers,
@@ -1138,6 +1300,7 @@ impl MemoryManager {
         mandatory_bufs: &[(&String, &kern_edge_manifest::BufferLayout)],
         overflowable_bufs: &[(&String, &kern_edge_manifest::BufferLayout)],
         derive_written: &BTreeSet<String>,
+        gather_only: &BTreeSet<String>,
         gpu_numa_node: i32,
         budget: &Arc<RamBudgetLedger>,
         uma_unified_budget: Option<u64>,
@@ -1239,6 +1402,7 @@ impl MemoryManager {
             manifest,
             mandatory_bufs,
             derive_written,
+            gather_only,
             gpu_numa_node,
             budget,
             uma_unified_budget,
@@ -1257,6 +1421,7 @@ impl MemoryManager {
         manifest: &Manifest,
         slice: &[(&String, &kern_edge_manifest::BufferLayout)],
         derive_written: &BTreeSet<String>,
+        gather_only: &BTreeSet<String>,
         gpu_numa_node: i32,
         budget: &Arc<RamBudgetLedger>,
         uma_unified_budget: Option<u64>,
@@ -1326,8 +1491,14 @@ impl MemoryManager {
                 }
                 Arena::HostPinned { numa, pin_strategy, respect_ram_budget, .. } => {
                     let allow_pin = *pin_strategy != PinStrategy::None;
-                    let defer_budget_for_mmap =
-                        *respect_ram_budget && is_file_mmap_eligible(bname, bspec, allow_pin, derive_written);
+                    // Defer `--ram-budget` charge for zero-copy read-only `FileMmapReadOnly` weights
+                    // that have NO `overflow_arena` (so tight budgets never OOM read-only mappings).
+                    // When a weight explicitly declares `overflow_arena` on a budgeted arena AND an
+                    // explicit `--ram-budget` (or tight UMA cap) cannot fit it, honor the user's
+                    // budget by routing it straight to zero-copy `O_DIRECT` (`SegmentedNvmeBacking`)!
+                    let defer_budget_for_mmap = *respect_ram_budget
+                        && bl.overflow_arena.is_none()
+                        && is_file_mmap_eligible(bname, bspec, allow_pin, derive_written, gather_only);
 
                     if !defer_budget_for_mmap {
                         let enforce_ram = *respect_ram_budget && !budget.is_unrestricted();
@@ -1515,6 +1686,7 @@ impl MemoryManager {
         gpu_numa_node: i32,
         budget: &Arc<RamBudgetLedger>,
         uma_unified_budget: Option<u64>,
+        pin_mode: PinMode,
         allocated: &AllocatedBuffers,
     ) -> Result<(BTreeMap<String, OwnedState>, BTreeMap<String, StateRegion>, Vec<(&'a String, &'a StateSpec)>), MemError>
     {
@@ -1803,6 +1975,7 @@ impl MemoryManager {
                 eff_numa,
                 budget,
                 uma_fold_active,
+                pin_mode,
             )?;
             state_regions.insert(sname.clone(), owned.region);
             states.insert(sname.clone(), owned);
@@ -1993,6 +2166,7 @@ impl MemoryManager {
                 eff_numa,
                 budget,
                 uma_fold_active,
+                PinMode::PinAfterFill,
             )?;
             state_regions.insert(sname.clone(), owned.region);
             states.insert(sname.clone(), owned);
@@ -2021,6 +2195,7 @@ impl MemoryManager {
         gpu_numa_node: i32,
         budget: &Arc<RamBudgetLedger>,
         uma_fold_active: bool,
+        pin_mode: PinMode,
     ) -> Result<OwnedState, MemError> {
         let (primary, base_dev_ptr, reserved_bytes, active_bytes) = match arena {
             Arena::VramVmm { .. } => {
@@ -2061,6 +2236,10 @@ impl MemoryManager {
                             "state `{sname}` host backing size {backing_req_bytes} exceeds usize"
                         ))
                     })?;
+                    let defer_paged_backing_pin = matches!(st, StateSpec::PagedTokens { .. })
+                        && *pin_strategy == PinStrategy::PinAfterFill
+                        && pin_mode == PinMode::PinAfterFill
+                        && active_bytes > 0;
                     let hreg = if *pin_strategy == PinStrategy::None {
                         // Lazy zero-on-first-touch anonymous mapping without upfront page-faulting
                         // or `cuMemHostRegister` when the backing arena opts out of GPU pinning.
@@ -2068,6 +2247,12 @@ impl MemoryManager {
                             HostPinnedRegion::alloc_unpinned(Arc::clone(ctx), req_usize, *numa, gpu_numa_node, b_opt)?;
                         r.set_allow_pin(false);
                         r
+                    } else if defer_paged_backing_pin {
+                        // Lazy `PinAfterFill` for `PagedTokens` overflow backing: reserve virtual
+                        // address space & `--ram-budget` now (0 B physical RSS, 0 ms startup pin),
+                        // then touch + `cuMemHostRegister_v2` on first actual overflow via
+                        // `ensure_state_backing_pinned()`.
+                        HostPinnedRegion::alloc_unpinned(Arc::clone(ctx), req_usize, *numa, gpu_numa_node, b_opt)?
                     } else {
                         HostPinnedRegion::alloc_pinned_zeroed(Arc::clone(ctx), req_usize, *numa, gpu_numa_node, b_opt)?
                     };
@@ -2314,18 +2499,32 @@ impl MemoryManager {
     }
 
     /// Returns the active 4096B-aligned `O_DIRECT` [`NvmeBacking`] for an `nvme_direct`
-    /// or `--ram-budget`-overflowed buffer, if materialized/opened.
+    /// or `--ram-budget`-overflowed buffer, if materialized/opened as a single file.
     pub fn nvme_backing(&self, buf_name: &str) -> Option<&NvmeBacking> {
         self.nvme_backings.get(buf_name)
     }
 
+    /// Returns the active zero-copy multi-shard `O_DIRECT` [`SegmentedNvmeBacking`] for an
+    /// `nvme_direct` or `--ram-budget`-overflowed `.safetensors` weight buffer, if active.
+    pub fn segmented_nvme_backing(&self, buf_name: &str) -> Option<&SegmentedNvmeBacking> {
+        self.segmented_nvme_backings.get(buf_name)
+    }
+
+    /// Returns the active zero-copy multi-segment read-only file mapping [`SegmentedFileMmap`]
+    /// for a gather-only `PinStrategy::None` weight buffer, if active.
+    pub fn segmented_file_mmap(&self, buf_name: &str) -> Option<&SegmentedFileMmap> {
+        self.segmented_file_mmaps.get(buf_name)
+    }
+
     /// Executes `extern:nvme_gather_fixed` for `workers(device="nvme")`.
     ///
-    /// - If `buf_name` is backed on NVMe (native `nvme_direct` or `--ram-budget` overflow),
-    ///   performs batched 4096B sector-deduplicated `io_uring`/AIO `O_DIRECT` reads directly
-    ///   into `dst_host_ptr` with cooperative `cancel` support.
-    /// - If `buf_name` remained resident in `host_pinned` RAM (unrestricted budget), serves
-    ///   the gather directly via host `memcpy` with the exact same interface!
+    /// - If `buf_name` is backed on NVMe (single-file [`NvmeBacking`] or direct zero-copy
+    ///   [`SegmentedNvmeBacking`] over `.safetensors` shards), performs batched 4096B
+    ///   sector-deduplicated `io_uring`/AIO `O_DIRECT` reads directly into `dst_host_ptr`
+    ///   with cooperative `cancel` support.
+    /// - If `buf_name` is backed by a multi-segment read-only file mapping ([`SegmentedFileMmap`])
+    ///   or remained resident in `host_pinned` RAM, serves the gather directly via host `memcpy`
+    ///   with the exact same interface!
     ///
     /// # Safety
     /// `[dst_host_ptr, dst_host_ptr + byte_offsets.len() * row_bytes)` must be valid writable memory.
@@ -2345,6 +2544,21 @@ impl MemoryManager {
                 .unwrap_or(&self.default_nvme_engine);
             // SAFETY: Caller guarantees `dst_host_ptr` has room for `byte_offsets.len() * row_bytes` bytes.
             return unsafe { engine.gather_fixed(backing, byte_offsets, row_bytes, dst_host_ptr, cancel) };
+        }
+        if let Some(seg_backing) = self.segmented_nvme_backings.get(buf_name) {
+            let engine = self
+                .nvme_buffer_arenas
+                .get(buf_name)
+                .and_then(|aname| self.nvme_engines.get(aname))
+                .unwrap_or(&self.default_nvme_engine);
+            // SAFETY: Caller guarantees `dst_host_ptr` has room for `byte_offsets.len() * row_bytes` bytes.
+            return unsafe {
+                engine.gather_fixed_segmented(seg_backing, byte_offsets, row_bytes, dst_host_ptr, cancel)
+            };
+        }
+        if let Some(seg_mmap) = self.segmented_file_mmaps.get(buf_name) {
+            // SAFETY: Caller guarantees `dst_host_ptr` has room for `byte_offsets.len() * row_bytes` bytes.
+            return unsafe { seg_mmap.gather_fixed(byte_offsets, row_bytes, dst_host_ptr, cancel) };
         }
 
         // Transparent RAM fast-path when buffer did not overflow `--ram-budget`.
@@ -2462,19 +2676,28 @@ impl MemoryManager {
         logical_bytes: u64,
         path: &Path,
     ) -> Result<u64, MemError> {
-        let owned = self
-            .states
-            .get_mut(state_name)
-            .ok_or_else(|| MemError::InvalidArgument(format!("unknown state `{state_name}`")))?;
-        let hreg = owned.host_backing.as_mut().ok_or_else(|| {
-            MemError::InvalidArgument(format!("state `{state_name}` has no host_pinned backing pool allocated"))
-        })?;
-        let cap = owned.region.backing_bytes;
+        let cap = {
+            let owned = self
+                .states
+                .get(state_name)
+                .ok_or_else(|| MemError::InvalidArgument(format!("unknown state `{state_name}`")))?;
+            if owned.host_backing.is_none() {
+                return Err(MemError::InvalidArgument(format!(
+                    "state `{state_name}` has no host_pinned backing pool allocated"
+                )));
+            }
+            owned.region.backing_bytes
+        };
         if byte_offset.checked_add(logical_bytes).is_none_or(|e| e > cap) {
             return Err(MemError::InvalidArgument(format!(
                 "restore slice [{byte_offset}, +{logical_bytes}) exceeds state `{state_name}` backing ({cap} B)"
             )));
         }
+        if logical_bytes > 0 {
+            let _ = self.ensure_state_backing_pinned(state_name)?;
+        }
+        let owned = self.states.get_mut(state_name).expect("state validated above");
+        let hreg = owned.host_backing.as_mut().expect("host_backing validated above");
         // SAFETY: `&mut self` grants exclusive host access and bounds check verifies `[byte_offset, +logical_bytes) <= cap`.
         unsafe {
             restore_region_odirect(
@@ -2523,6 +2746,9 @@ impl MemoryManager {
                 out.host_unpinned_anon = out.host_unpinned_anon.saturating_add(bytes);
             }
         }
+        for seg in self.segmented_file_mmaps.values() {
+            out.host_file_mmap = out.host_file_mmap.saturating_add(seg.logical_bytes());
+        }
         for arena in self.host_mapped_arenas.values() {
             out.host_mapped = out.host_mapped.saturating_add(arena.capacity_bytes() as u64);
         }
@@ -2553,36 +2779,47 @@ impl MemoryManager {
     pub fn set_state_active_bytes(&mut self, name: &str, target_bytes: u64) -> Result<u64, MemError> {
         let current_uma_used = self.uma_unified_used_bytes();
         let uma_budget = self.uma_unified_budget;
-        let owned =
-            self.states.get_mut(name).ok_or_else(|| MemError::InvalidArgument(format!("unknown state `{name}`")))?;
-        match &mut owned.primary {
-            StateBacking::Vmm(pool) => {
-                if let Some(cap) = uma_budget {
-                    let aligned_target = align_up(target_bytes, pool.granularity())
-                        .ok_or_else(|| MemError::InvalidArgument("VMM grow_to target overflow".into()))?;
-                    if aligned_target > pool.active_bytes() {
-                        let delta = aligned_target - pool.active_bytes();
-                        check_uma_budget(Some(cap), current_uma_used, delta)?;
+        let (res, need_backing_pin) = {
+            let owned = self
+                .states
+                .get_mut(name)
+                .ok_or_else(|| MemError::InvalidArgument(format!("unknown state `{name}`")))?;
+            match &mut owned.primary {
+                StateBacking::Vmm(pool) => {
+                    if let Some(cap) = uma_budget {
+                        let aligned_target = align_up(target_bytes, pool.granularity())
+                            .ok_or_else(|| MemError::InvalidArgument("VMM grow_to target overflow".into()))?;
+                        if aligned_target > pool.active_bytes() {
+                            let delta = aligned_target - pool.active_bytes();
+                            check_uma_budget(Some(cap), current_uma_used, delta)?;
+                        }
                     }
+                    let res = pool.resize_to(target_bytes);
+                    let live = pool.active_bytes();
+                    owned.region.active_bytes = live;
+                    let need_pin = live == 0 && owned.region.backing_bytes > 0 && owned.region.backing_dev_ptr == 0;
+                    if let Some(sr) = self.state_regions.get_mut(name) {
+                        sr.active_bytes = live;
+                    }
+                    (res, need_pin)
                 }
-                let res = pool.resize_to(target_bytes);
-                let live = pool.active_bytes();
-                owned.region.active_bytes = live;
-                if let Some(sr) = self.state_regions.get_mut(name) {
-                    sr.active_bytes = live;
+                StateBacking::Static(vbuf) => {
+                    if target_bytes != vbuf.bytes() {
+                        return Err(MemError::InvalidArgument(format!(
+                            "static state `{name}` cannot resize from {} B to {target_bytes} B (requires `vram_vmm` arena)",
+                            vbuf.bytes()
+                        )));
+                    }
+                    (Ok(vbuf.bytes()), false)
                 }
-                res
             }
-            StateBacking::Static(vbuf) => {
-                if target_bytes != vbuf.bytes() {
-                    return Err(MemError::InvalidArgument(format!(
-                        "static state `{name}` cannot resize from {} B to {target_bytes} B (requires `vram_vmm` arena)",
-                        vbuf.bytes()
-                    )));
-                }
-                Ok(vbuf.bytes())
-            }
+        };
+        if need_backing_pin {
+            // Primary VRAM shrunk to 0: materialize lazy host backing pin immediately so
+            // GPU kernels accessing page 0.. in host backing observe a live `backing_dev_ptr`.
+            let _ = self.ensure_state_backing_pinned(name)?;
         }
+        res
     }
 
     /// Zeroes buffer `name` without eagerly faulting unpinned (`pin_strategy: "none"`) anonymous
@@ -2612,8 +2849,8 @@ impl MemoryManager {
     }
 
     /// Zeroes a persistent state's optional host `backing_arena` without faulting unpinned
-    /// (`pin_strategy: "none"`) pages into physical RSS (`madvise(MADV_DONTNEED)` for unpinned
-    /// anonymous mappings; in-place zeroing for CUDA-pinned backings).
+    /// (`pin_strategy: "none"` or lazy `PinAfterFill`) pages into physical RSS
+    /// (`madvise(MADV_DONTNEED)` for unpinned anonymous mappings; in-place zeroing for CUDA-pinned backings).
     pub fn zero_state_backing(&mut self, name: &str) -> Result<(), MemError> {
         let owned =
             self.states.get_mut(name).ok_or_else(|| MemError::InvalidArgument(format!("unknown state `{name}`")))?;
@@ -2621,6 +2858,30 @@ impl MemoryManager {
             hreg.reset_zero()?;
         }
         Ok(())
+    }
+
+    /// Lazily touches and pins a persistent state's `PinStrategy::PinAfterFill` `host_backing`
+    /// on first actual overflow (updating `backing_dev_ptr` in `states` and `state_regions`).
+    ///
+    /// Returns `Ok(true)` when `backing_dev_ptr` transitioned from `0` to a live CUDA device
+    /// pointer (callers with captured CUDA Graphs MUST invalidate cached graphs), or `Ok(false)`
+    /// if the state has no backing, is already pinned, or opts out of pinning (`PinStrategy::None`).
+    pub fn ensure_state_backing_pinned(&mut self, name: &str) -> Result<bool, MemError> {
+        let owned =
+            self.states.get_mut(name).ok_or_else(|| MemError::InvalidArgument(format!("unknown state `{name}`")))?;
+        let Some(hreg) = owned.host_backing.as_mut() else {
+            return Ok(false);
+        };
+        if !hreg.allows_pin() || hreg.is_pinned() {
+            return Ok(false);
+        }
+        hreg.touch_pages_zero();
+        let dp = hreg.pin()?;
+        owned.region.backing_dev_ptr = dp;
+        if let Some(sr) = self.state_regions.get_mut(name) {
+            sr.backing_dev_ptr = dp;
+        }
+        Ok(dp != 0)
     }
 
     /// Step 1 of the 5-step CUDA Graph execution lifecycle: resets ALL `reset_before_exec`
@@ -2634,7 +2895,18 @@ impl MemoryManager {
     /// Ensures any deferred `PinAfterFill` `host_pinned` buffers whose arena allows pinning
     /// (`pin_strategy != "none"`) are pinned and have valid `dev_ptr`.
     pub fn pin_all_host_pinned(&mut self) -> Result<(), MemError> {
+        let empty = BTreeSet::new();
+        self.pin_host_pinned_excluding(&empty)
+    }
+
+    /// Like [`Self::pin_all_host_pinned`], skipping buffers named in `excluded` (used during
+    /// Phase 1 of staged `Source -> derive -> release` loading so deferred host weights stay
+    /// unfaulted at 0 B RSS until Phase 2).
+    pub fn pin_host_pinned_excluding(&mut self, excluded: &BTreeSet<String>) -> Result<(), MemError> {
         for (name, reg) in &mut self.host_pinned_buffers {
+            if excluded.contains(name) {
+                continue;
+            }
             if reg.allows_pin() && !reg.is_pinned() {
                 reg.touch_pages_zero();
                 let dp = reg.pin()?;
@@ -2696,6 +2968,8 @@ impl MemoryManager {
                     freed_bytes = freed_bytes.saturating_add(backing.disk_bytes);
                 }
             }
+            self.segmented_nvme_backings.remove(&bname);
+            self.segmented_file_mmaps.remove(&bname);
             self.nvme_buffer_arenas.remove(&bname);
             self.overflowed_buffers.remove(&bname);
             self.deferred_budget_buffers.remove(&bname);
@@ -2920,6 +3194,30 @@ impl MemoryManager {
         opts: LoadOptions,
         kew_ctx: Option<&KewFingerprintContext<'_>>,
     ) -> Result<WeightLoadStats, MemError> {
+        self.load_weights_hybrid_filtered(
+            verified,
+            primary_dir,
+            overlays,
+            kew_cache,
+            opts,
+            kew_ctx,
+            WeightLoadFilter::All,
+        )
+    }
+
+    /// Like [`Self::load_weights_hybrid_with_context`], filtering which bound buffers are loaded
+    /// via [`WeightLoadFilter`] (enabling two-phase `Source -> derive -> release -> deferred host weights`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_weights_hybrid_filtered(
+        &mut self,
+        verified: &Verified,
+        primary_dir: &Path,
+        overlays: &[(&str, &Path)],
+        kew_cache: Option<&Path>,
+        opts: LoadOptions,
+        kew_ctx: Option<&KewFingerprintContext<'_>>,
+        filter: WeightLoadFilter<'_>,
+    ) -> Result<WeightLoadStats, MemError> {
         let manifest = verified.manifest();
         let threads = opts
             .num_threads
@@ -2951,7 +3249,7 @@ impl MemoryManager {
         let mut host_pinned_bytes_loaded = 0u64;
         let mut nvme_overflow_buffers = 0usize;
         let mut read_ms: u64 = 0;
-        let mut pin_ms: u64 = self.alloc_pin_ms;
+        let mut pin_ms: u64 = if matches!(filter, WeightLoadFilter::Only(_)) { 0 } else { self.alloc_pin_ms };
         let mut h2d_ms: u64 = 0;
         let mut derive_already_completed = false;
 
@@ -2981,6 +3279,9 @@ impl MemoryManager {
 
             for (bname, bspec) in &manifest.buffers {
                 if !matches!(bspec.kind, BufferKind::Weight | BufferKind::Source) {
+                    continue;
+                }
+                if !filter.includes(bname) {
                     continue;
                 }
                 let needed =
@@ -3020,7 +3321,8 @@ impl MemoryManager {
                     kew_nvme_work.push((bname.clone(), addr.bytes, bspec.dtype));
                 } else if self.vram_buffers.contains_key(bname) {
                     kew_vram_work.push((bname.clone(), addr.bytes, bspec.dtype));
-                } else if self.host_pinned_buffers.contains_key(bname) {
+                } else if self.host_pinned_buffers.contains_key(bname) || self.segmented_file_mmaps.contains_key(bname)
+                {
                     kew_host_work.push((bname.clone(), addr.bytes, bspec.dtype));
                 } else if addr.tier == ArenaTier::HostMapped && addr.host_ptr.is_some() {
                     kew_mapped_work.push((bname.clone(), addr.bytes, bspec.dtype));
@@ -3029,6 +3331,7 @@ impl MemoryManager {
 
             // 1. Native/overflowed `nvme_direct` zero-copy `.kew` shard backings.
             for (bname, expected_bytes, dtype) in kew_nvme_work {
+                self.segmented_nvme_backings.remove(&bname);
                 let backing = reader.open_buffer_nvme_backing_typed(&bname, expected_bytes, Some(dtype))?;
                 self.nvme_backings.insert(bname.clone(), backing);
                 if self.overflowed_buffers.contains(&bname) {
@@ -3046,6 +3349,39 @@ impl MemoryManager {
                 Vec::with_capacity(kew_host_work.len());
             for (bname, expected_bytes, dtype) in kew_host_work {
                 let bspec = &manifest.buffers[&bname];
+                if self.segmented_file_mmaps.remove(&bname).is_some() && !self.host_pinned_buffers.contains_key(&bname)
+                {
+                    let (numa, respect_ram_budget) = match manifest.arenas.get(&bspec.arena) {
+                        Some(Arena::HostPinned { numa, respect_ram_budget, .. }) => (*numa, *respect_ram_budget),
+                        _ => (kern_edge_manifest::NumaPolicy::Any, false),
+                    };
+                    let b_usize = usize::try_from(expected_bytes).map_err(|_| {
+                        MemError::InvalidArgument(format!("buffer `{bname}` size {expected_bytes} exceeds usize"))
+                    })?;
+                    let align_usize = usize::try_from(bspec.align.unwrap_or(1).max(1)).map_err(|_| {
+                        MemError::InvalidAlignment { tier: ArenaTier::HostPinned, align: bspec.align.unwrap_or(1) }
+                    })?;
+                    let mut reg = HostPinnedRegion::alloc_unpinned_aligned(
+                        Arc::clone(&self.ctx),
+                        b_usize,
+                        align_usize,
+                        numa,
+                        self.mem_config.gpu_numa_node,
+                        None,
+                    )?;
+                    reg.set_allow_pin(false);
+                    if respect_ram_budget {
+                        self.deferred_budget_buffers.insert(bname.clone());
+                        if let Some(ref ov) = bspec.overflow_arena {
+                            self.deferred_overflow_arenas.insert(bname.clone(), ov.clone());
+                        }
+                    }
+                    if let Some(addr) = self.buffers.get_mut(&bname) {
+                        addr.host_ptr = Some(reg.host_ptr());
+                        addr.dev_ptr = 0;
+                    }
+                    self.host_pinned_buffers.insert(bname.clone(), reg);
+                }
                 let req_align = required_mmap_align(bspec);
                 let eligible_mmap = bspec.kind == BufferKind::Weight
                     && (derive_already_completed || !derive_written.contains(&bname))
@@ -3253,8 +3589,10 @@ impl MemoryManager {
             let all_bound: Vec<String> = manifest
                 .buffers
                 .iter()
-                .filter(|(_, bspec)| {
-                    matches!(bspec.kind, BufferKind::Weight | BufferKind::Source) && !bspec.bind.is_empty()
+                .filter(|(bname, bspec)| {
+                    matches!(bspec.kind, BufferKind::Weight | BufferKind::Source)
+                        && !bspec.bind.is_empty()
+                        && filter.includes(bname)
                 })
                 .map(|(bname, _)| bname.clone())
                 .collect();
@@ -3325,6 +3663,7 @@ impl MemoryManager {
         buf_names: &[String],
         threads: usize,
     ) -> Result<(u64, u64, u64, u64, u64, usize, usize), MemError> {
+        let gather_only = gather_only_weight_buffers(manifest, derive_written);
         let mut host_work: Vec<(String, u64, Vec<CopyOp>)> = Vec::new();
         let mut mapped_work: Vec<(String, u64, Vec<CopyOp>)> = Vec::new();
         let mut vram_names: Vec<(String, Vec<CopyOp>)> = Vec::new();
@@ -3348,7 +3687,7 @@ impl MemoryManager {
 
             if is_overflow || is_nvme_tier {
                 nvme_work.push((bname.clone(), addr.bytes, copies, is_overflow));
-            } else if self.host_pinned_buffers.contains_key(bname) {
+            } else if self.host_pinned_buffers.contains_key(bname) || self.segmented_file_mmaps.contains_key(bname) {
                 host_work.push((bname.clone(), addr.bytes, copies));
             } else if self.vram_buffers.contains_key(bname) {
                 vram_names.push((bname.clone(), copies));
@@ -3361,26 +3700,32 @@ impl MemoryManager {
         // with NVMe reads of subsequent buffers and VRAM uploads.
         host_work.sort_by_key(|item| Reverse(item.1));
 
-        // Zero-copy read-only file `mmap` fast path for unpinned (`pin_strategy: "none"`)
-        // read-only `BufferKind::Weight` buffers backed by a single contiguous aligned shard slice.
+        // Zero-copy read-only file `mmap` fast paths for unpinned (`pin_strategy: "none"`)
+        // read-only `BufferKind::Weight` buffers:
+        // 1. Single contiguous aligned shard slice (`copies.len() == 1`, any consumer).
+        // 2. Multi-segment `SegmentedFileMmap` for `extern:nvme_gather_fixed`-only tables
+        //    (maps each referenced `.safetensors` shard once, 0 B anonymous RSS, 0 startup reads).
         let os_page_size = page_size() as u64;
         let mut eager_host_work: Vec<(String, u64, Vec<CopyOp>)> = Vec::with_capacity(host_work.len());
         for (bname, buf_bytes, copies) in host_work {
             let bspec = &manifest.buffers[&bname];
             let req_align = required_mmap_align(bspec);
-            let can_mmap = bspec.kind == BufferKind::Weight
+            let is_unpinned_none = self.segmented_file_mmaps.contains_key(&bname)
+                || self.host_pinned_buffers.get(&bname).is_some_and(|r| !r.allows_pin() && !r.is_pinned());
+            let can_single_mmap = bspec.kind == BufferKind::Weight
                 && !derive_written.contains(&bname)
-                && self.host_pinned_buffers.get(&bname).is_some_and(|r| !r.allows_pin() && !r.is_pinned())
+                && is_unpinned_none
                 && copies.len() == 1
                 && copies[0].is_contiguous()
                 && copies[0].dst_offset == 0
                 && copies[0].total_bytes() == buf_bytes
                 && req_align <= os_page_size
                 && copies[0].src_file_offset % req_align == 0;
-            if can_mmap {
+            if can_single_mmap {
                 if let Some(shard_file) = st.shard_file(copies[0].shard_idx) {
                     if let Some(hreg) = self.host_pinned_buffers.get_mut(&bname) {
                         if hreg.replace_with_file_mmap_readonly(shard_file, copies[0].src_file_offset).is_ok() {
+                            self.segmented_file_mmaps.remove(&bname);
                             if let Some(addr) = self.buffers.get_mut(&bname) {
                                 addr.host_ptr = Some(hreg.host_ptr());
                                 addr.dev_ptr = 0;
@@ -3393,6 +3738,59 @@ impl MemoryManager {
                     }
                 }
             }
+            let can_segmented_mmap = bspec.kind == BufferKind::Weight
+                && !derive_written.contains(&bname)
+                && is_unpinned_none
+                && gather_only.contains(&bname);
+            if can_segmented_mmap {
+                if let Some(seg_mmap) = SegmentedFileMmap::from_safetensors_copies(st, &copies, buf_bytes)? {
+                    // Release untouched placeholder VA reservation & any deferred budget tracking.
+                    self.host_pinned_buffers.remove(&bname);
+                    self.deferred_budget_buffers.remove(&bname);
+                    self.deferred_overflow_arenas.remove(&bname);
+                    self.segmented_file_mmaps.insert(bname.clone(), seg_mmap);
+                    if let Some(addr) = self.buffers.get_mut(&bname) {
+                        addr.host_ptr = None;
+                        addr.dev_ptr = 0;
+                    }
+                    host_pinned_bytes_loaded += buf_bytes;
+                    buffers_loaded += 1;
+                    continue;
+                }
+            }
+            if self.segmented_file_mmaps.remove(&bname).is_some() && !self.host_pinned_buffers.contains_key(&bname) {
+                // Reload fallback: recreate an unpinned writable region matching the declared arena.
+                let (numa, respect_ram_budget) = match manifest.arenas.get(&bspec.arena) {
+                    Some(Arena::HostPinned { numa, respect_ram_budget, .. }) => (*numa, *respect_ram_budget),
+                    _ => (kern_edge_manifest::NumaPolicy::Any, false),
+                };
+                let b_usize = usize::try_from(buf_bytes).map_err(|_| {
+                    MemError::InvalidArgument(format!("buffer `{bname}` size {buf_bytes} exceeds usize"))
+                })?;
+                let align_usize = usize::try_from(bspec.align.unwrap_or(1).max(1)).map_err(|_| {
+                    MemError::InvalidAlignment { tier: ArenaTier::HostPinned, align: bspec.align.unwrap_or(1) }
+                })?;
+                let mut reg = HostPinnedRegion::alloc_unpinned_aligned(
+                    Arc::clone(&self.ctx),
+                    b_usize,
+                    align_usize,
+                    numa,
+                    self.mem_config.gpu_numa_node,
+                    None,
+                )?;
+                reg.set_allow_pin(false);
+                if respect_ram_budget {
+                    self.deferred_budget_buffers.insert(bname.clone());
+                    if let Some(ref ov) = bspec.overflow_arena {
+                        self.deferred_overflow_arenas.insert(bname.clone(), ov.clone());
+                    }
+                }
+                if let Some(addr) = self.buffers.get_mut(&bname) {
+                    addr.host_ptr = Some(reg.host_ptr());
+                    addr.dev_ptr = 0;
+                }
+                self.host_pinned_buffers.insert(bname.clone(), reg);
+            }
             // Reconcile deferred `--ram-budget` and transition any prior `FileMmapReadOnly`
             // region back to writable anonymous memory.
             if !self.reconcile_host_pinned_for_write(&bname)? {
@@ -3402,22 +3800,46 @@ impl MemoryManager {
             eager_host_work.push((bname, buf_bytes, copies));
         }
 
-        // Stream any nvme_direct / --ram-budget-overflowed buffers into 4096B-aligned
-        // O_DIRECT backing files inside `self.nvme_spill_dir` using bounded 8 MiB RAM.
+        // For `nvme_direct` / `--ram-budget`-overflowed `BufferKind::Weight` buffers, prefer
+        // zero-copy `O_DIRECT` straight from the original `.safetensors` shards (`SegmentedNvmeBacking`,
+        // zero startup disk copy and zero temp file bloat), falling back cleanly to 8 MiB streaming
+        // temp materialization for `Source` buffers, strided 2D bindings, or `tmpfs` sources.
         let mut nvme_mat_ns: u128 = 0;
         for (bname, buf_bytes, copies, is_overflow) in nvme_work {
-            let seq = SPILL_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-            let safe_name: String = bname.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
-            let backing_path =
-                self.nvme_spill_dir.join(format!("kern_edge_nvme_{}_{}_{}.bin", std::process::id(), safe_name, seq));
+            let bspec = &manifest.buffers[&bname];
             let engine = self
                 .nvme_buffer_arenas
                 .get(&bname)
                 .and_then(|aname| self.nvme_engines.get(aname))
                 .unwrap_or(&self.default_nvme_engine);
+            let direct_ok = if bspec.kind == BufferKind::Weight && !derive_written.contains(&bname) {
+                SegmentedNvmeBacking::from_safetensors_copies(
+                    st,
+                    &copies,
+                    buf_bytes,
+                    engine.align_bytes().max(KEW_ALIGN_BYTES),
+                )?
+            } else {
+                None
+            };
+            if let Some(seg_backing) = direct_ok {
+                self.nvme_backings.remove(&bname);
+                self.segmented_nvme_backings.insert(bname, seg_backing);
+                if is_overflow {
+                    nvme_overflow_buffers += 1;
+                }
+                buffers_loaded += 1;
+                continue;
+            }
+
+            let seq = SPILL_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let safe_name: String = bname.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+            let backing_path =
+                self.nvme_spill_dir.join(format!("kern_edge_nvme_{}_{}_{}.bin", std::process::id(), safe_name, seq));
             let tm = Instant::now();
             let backing = st.materialize_nvme_backing(&copies, buf_bytes, &backing_path, engine, threads)?;
             nvme_mat_ns += tm.elapsed().as_nanos();
+            self.segmented_nvme_backings.remove(&bname);
             self.nvme_backings.insert(bname, backing);
             if is_overflow {
                 nvme_overflow_buffers += 1;
@@ -3803,6 +4225,8 @@ impl MemoryManager {
                 std::ptr::copy_nonoverlapping(hp.add(offset as usize), dst.as_mut_ptr(), dst.len());
             }
             Ok(())
+        } else if let Some(seg_mmap) = self.segmented_file_mmaps.get(name) {
+            seg_mmap.copy_range(offset, dst)
         } else if let Some(vbuf) = self.vram_buffers.get(name) {
             vbuf.copy_to_host(offset, dst)
         } else if let Some(backing) = self.nvme_backings.get(name) {
@@ -3838,6 +4262,13 @@ impl MemoryManager {
             }
             dst.copy_from_slice(&tmp.as_slice()[head_skip..head_skip + dst.len()]);
             Ok(())
+        } else if let Some(seg_backing) = self.segmented_nvme_backings.get(name) {
+            let engine = self
+                .nvme_buffer_arenas
+                .get(name)
+                .and_then(|aname| self.nvme_engines.get(aname))
+                .unwrap_or(&self.default_nvme_engine);
+            engine.read_range_segmented(seg_backing, offset, dst)
         } else {
             Err(MemError::InvalidArgument(format!(
                 "buffer `{name}` is on `{}` with no readable host/VRAM/NVMe backing",
@@ -4264,6 +4695,7 @@ impl MemoryManager {
             .map_err(|_| MemError::InvalidArgument(format!("state `{state_name}` page_bytes exceeds usize")))?;
 
         if needs_host {
+            let _ = self.ensure_state_backing_pinned(state_name)?;
             let owned = self.states.get_mut(state_name).expect("state validated above");
             let hreg = owned.host_backing.as_mut().expect("backing validated above");
             let hslice = hreg.try_as_mut_slice()?;
@@ -4528,6 +4960,7 @@ impl MemoryManager {
             return self.copy_state_slices_d2d(state_name, &copies);
         }
 
+        let _ = self.ensure_state_backing_pinned(state_name)?;
         let page_bytes_usize = usize::try_from(page_bytes)
             .map_err(|_| MemError::InvalidArgument(format!("state `{state_name}` page_bytes exceeds usize")))?;
         let needs_gpu =

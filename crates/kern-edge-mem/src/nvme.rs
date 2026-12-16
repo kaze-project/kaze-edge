@@ -7,8 +7,10 @@ use crate::os::{
     posix_memalign_raw, pread_fd, pwrite_fd, read_exact_at, MAP_FAILED, MAP_POPULATE, MAP_SHARED, O_CREAT, O_DIRECT,
     O_RDONLY, O_RDWR, O_TRUNC, PROT_READ, PROT_WRITE,
 };
+use crate::safetensors::{coalesce_contiguous_copies, CopyOp, SafetensorsIndex};
 use crate::MemError;
 use kern_edge_manifest::{align_up, ArenaTier, IoEngine, KEW_ALIGN_BYTES};
+use std::collections::BTreeMap;
 use std::ffi::{c_int, c_long, c_uint, c_ulong, c_void, CString};
 use std::fs::File;
 use std::io::Write;
@@ -45,6 +47,14 @@ static LEAKED_IN_FLIGHT_DMA_BUFS: std::sync::Mutex<Vec<AlignedBuf>> = std::sync:
 pub(crate) fn retain_in_flight_dma_buf(buf: AlignedBuf) {
     let mut guard = LEAKED_IN_FLIGHT_DMA_BUFS.lock().unwrap_or_else(|e| e.into_inner());
     guard.push(buf);
+}
+
+#[inline]
+fn expected_io_len(file_off: u64, req_len: usize, file_len_opt: Option<u64>) -> usize {
+    match file_len_opt {
+        Some(flen) => usize::try_from(flen.saturating_sub(file_off)).unwrap_or(usize::MAX).min(req_len),
+        None => req_len,
+    }
 }
 
 #[inline]
@@ -459,6 +469,7 @@ impl IoUringBackend {
         cq_mask: u32,
         cqes: *const IoUringCqe,
         chunk: &[(u64, u64, usize)],
+        file_len_opt: Option<u64>,
         first_err: &mut Option<MemError>,
     ) -> usize {
         // SAFETY: Caller guarantees CQ ring pointers and `cq_mask` are valid.
@@ -476,7 +487,8 @@ impl IoUringBackend {
                             op: "io_uring cqe",
                             source: std::io::Error::from_raw_os_error(-cqe.res),
                         });
-                    } else if let Some(&(_, _, expected)) = chunk.get(cqe.user_data as usize) {
+                    } else if let Some(&(file_off, _, req_len)) = chunk.get(cqe.user_data as usize) {
+                        let expected = expected_io_len(file_off, req_len, file_len_opt);
                         if (cqe.res as usize) != expected {
                             *first_err = Some(MemError::InvalidArgument(format!(
                                 "io_uring short I/O: expected {expected} B, got {} B",
@@ -514,6 +526,7 @@ impl IoUringBackend {
         fd: c_int,
         opcode: u8,
         ops: &[(u64, u64, usize)], // (file_offset, mem_addr, len)
+        file_len_opt: Option<u64>,
     ) -> Result<(), MemError> {
         if self.poisoned {
             return Err(MemError::InvalidArgument(
@@ -585,8 +598,15 @@ impl IoUringBackend {
                         // Retry transient EAGAIN/EBUSY regardless of `submitted_total` after draining
                         // any ready completions (bounded backoff avoids infinite spin on broken rings).
                         if matches!(raw_errno, Some(EAGAIN | EBUSY)) {
-                            let reaped =
-                                self.drain_ready_cqes(cq_head_ptr, cq_tail_ptr, cq_mask, cqes, chunk, &mut first_err);
+                            let reaped = self.drain_ready_cqes(
+                                cq_head_ptr,
+                                cq_tail_ptr,
+                                cq_mask,
+                                cqes,
+                                chunk,
+                                file_len_opt,
+                                &mut first_err,
+                            );
                             completed += reaped;
                             if reaped > 0 {
                                 eagain_retries = 0;
@@ -629,6 +649,7 @@ impl IoUringBackend {
                                     cq_mask,
                                     cqes,
                                     chunk,
+                                    file_len_opt,
                                     &mut first_err,
                                 );
                                 completed += reaped;
@@ -649,8 +670,15 @@ impl IoUringBackend {
                     } else if submit_now > 0 {
                         let just_submitted = rc as usize;
                         if just_submitted == 0 {
-                            let reaped =
-                                self.drain_ready_cqes(cq_head_ptr, cq_tail_ptr, cq_mask, cqes, chunk, &mut first_err);
+                            let reaped = self.drain_ready_cqes(
+                                cq_head_ptr,
+                                cq_tail_ptr,
+                                cq_mask,
+                                cqes,
+                                chunk,
+                                file_len_opt,
+                                &mut first_err,
+                            );
                             completed += reaped;
                             if reaped > 0 {
                                 eagain_retries = 0;
@@ -678,7 +706,15 @@ impl IoUringBackend {
                     }
 
                     // Always drain all ready CQEs and latch only the first error.
-                    let reaped = self.drain_ready_cqes(cq_head_ptr, cq_tail_ptr, cq_mask, cqes, chunk, &mut first_err);
+                    let reaped = self.drain_ready_cqes(
+                        cq_head_ptr,
+                        cq_tail_ptr,
+                        cq_mask,
+                        cqes,
+                        chunk,
+                        file_len_opt,
+                        &mut first_err,
+                    );
                     completed += reaped;
                     if reaped > 0 {
                         eagain_retries = 0;
@@ -788,7 +824,13 @@ impl LinuxAioBackend {
     ///
     /// # Safety
     /// Every `(file_off, addr, len)` in `ops` must reference valid 4096B-aligned memory for `opcode`.
-    unsafe fn submit_and_wait(&mut self, fd: c_int, opcode: u16, ops: &[(u64, u64, usize)]) -> Result<(), MemError> {
+    unsafe fn submit_and_wait(
+        &mut self,
+        fd: c_int,
+        opcode: u16,
+        ops: &[(u64, u64, usize)],
+        file_len_opt: Option<u64>,
+    ) -> Result<(), MemError> {
         if self.poisoned {
             self.destroy_and_reinit();
             if self.poisoned {
@@ -929,7 +971,8 @@ impl LinuxAioBackend {
                             op: "linux aio event",
                             source: std::io::Error::from_raw_os_error((-ev.res) as i32),
                         });
-                    } else if let Some(&(_, _, expected)) = chunk.get(ev.data as usize) {
+                    } else if let Some(&(file_off, _, req_len)) = chunk.get(ev.data as usize) {
+                        let expected = expected_io_len(file_off, req_len, file_len_opt);
                         if (ev.res as usize) != expected {
                             first_err = Some(MemError::InvalidArgument(format!(
                                 "linux aio short I/O: expected {expected} B, got {} B",
@@ -986,6 +1029,8 @@ struct GatherScratch {
     reqs: Vec<(u64, usize, usize)>,
     fast_seen: Vec<(u64, usize)>,
     dup_copies: Vec<(usize, usize)>,
+    seg_pieces: Vec<(usize, u64, usize, usize)>,
+    seg_sectors: Vec<(usize, u64)>,
 }
 
 /// High-throughput 4096B-aligned `O_DIRECT` NVMe I/O engine with automatic
@@ -1123,7 +1168,7 @@ impl NvmeDirectEngine {
         }
         self.check_alignment(file_offset, src as usize, len)?;
         // SAFETY: Alignment verified above and caller guarantees `[src, src + len)` is readable.
-        unsafe { self.exec_chunked_addrs(file.raw_fd(), true, &[(file_offset, src as usize, len)]) }
+        unsafe { self.exec_chunked_addrs(file.raw_fd(), true, &[(file_offset, src as usize, len)], None) }
     }
 
     /// Submits a batch of 4096B-aligned `O_DIRECT` reads (`(file_offset, dst_ptr, len)`).
@@ -1157,7 +1202,7 @@ impl NvmeDirectEngine {
             return Ok(());
         }
         // SAFETY: Alignment verified above and caller guarantees all buffers are valid & disjoint.
-        unsafe { Self::exec_backend(backend, file.raw_fd(), false, ops_scratch) }
+        unsafe { Self::exec_backend(backend, file.raw_fd(), false, ops_scratch, None) }
     }
 
     /// Internal zero-allocation batch read helper accepting integer addresses (avoids allocating
@@ -1167,7 +1212,22 @@ impl NvmeDirectEngine {
     /// Every `(addr, len)` in `reqs` must point to valid, writable, disjoint, `align_bytes`-aligned memory.
     unsafe fn read_batch_addrs(&self, file: &DirectFile, reqs: &[(u64, usize, usize)]) -> Result<(), MemError> {
         // SAFETY: Caller upholds buffer validity and alignment invariants for read operations.
-        unsafe { self.exec_chunked_addrs(file.raw_fd(), false, reqs) }
+        unsafe { self.exec_chunked_addrs(file.raw_fd(), false, reqs, None) }
+    }
+
+    /// Like [`Self::read_batch_addrs`], clamping expected read length on the final EOF-straddling
+    /// sector when reading unpadded files (e.g. raw `.safetensors` shards) of length `file_len`.
+    ///
+    /// # Safety
+    /// Every `(addr, len)` in `reqs` must point to valid, writable, disjoint, `align_bytes`-aligned memory.
+    unsafe fn read_batch_addrs_bounded(
+        &self,
+        file: &DirectFile,
+        file_len: u64,
+        reqs: &[(u64, usize, usize)],
+    ) -> Result<(), MemError> {
+        // SAFETY: Caller upholds buffer validity and alignment invariants for read operations.
+        unsafe { self.exec_chunked_addrs(file.raw_fd(), false, reqs, Some(file_len)) }
     }
 
     unsafe fn exec_chunked_addrs(
@@ -1175,6 +1235,7 @@ impl NvmeDirectEngine {
         fd: c_int,
         is_write: bool,
         reqs: &[(u64, usize, usize)],
+        file_len_opt: Option<u64>,
     ) -> Result<(), MemError> {
         let chunk = self.aligned_io_chunk_bytes()?;
         let mut guard =
@@ -1192,6 +1253,13 @@ impl NvmeDirectEngine {
                 let cur_file_off = foff
                     .checked_add(off as u64)
                     .ok_or_else(|| MemError::InvalidArgument("O_DIRECT batch file offset overflow".into()))?;
+                if let Some(flen) = file_len_opt {
+                    if cur_file_off >= flen {
+                        return Err(MemError::InvalidArgument(format!(
+                            "O_DIRECT read offset {cur_file_off} reaches or exceeds file length {flen}"
+                        )));
+                    }
+                }
                 let chunk_addr = addr
                     .checked_add(off)
                     .ok_or_else(|| MemError::InvalidArgument("O_DIRECT buffer address overflow".into()))?
@@ -1204,7 +1272,7 @@ impl NvmeDirectEngine {
             return Ok(());
         }
         // SAFETY: Alignment verified above and caller guarantees all buffers match `is_write` and are valid.
-        unsafe { Self::exec_backend(backend, fd, is_write, ops_scratch) }
+        unsafe { Self::exec_backend(backend, fd, is_write, ops_scratch, if is_write { None } else { file_len_opt }) }
     }
 
     unsafe fn exec_backend(
@@ -1212,17 +1280,18 @@ impl NvmeDirectEngine {
         fd: c_int,
         is_write: bool,
         ops: &[(u64, u64, usize)],
+        file_len_opt: Option<u64>,
     ) -> Result<(), MemError> {
         match backend {
             EngineImpl::IoUring(ring) => {
                 let opcode = if is_write { IORING_OP_WRITE } else { IORING_OP_READ };
                 // SAFETY: Caller guarantees `fd` and all `ops` buffers match `is_write` and alignment.
-                unsafe { ring.submit_and_wait(fd, opcode, ops) }
+                unsafe { ring.submit_and_wait(fd, opcode, ops, file_len_opt) }
             }
             EngineImpl::Aio(aio) => {
                 let opcode = if is_write { IOCB_CMD_PWRITE } else { IOCB_CMD_PREAD };
                 // SAFETY: Caller guarantees `fd` and all `ops` buffers match `is_write` and alignment.
-                unsafe { aio.submit_and_wait(fd, opcode, ops) }
+                unsafe { aio.submit_and_wait(fd, opcode, ops, file_len_opt) }
             }
             EngineImpl::Pread => {
                 for &(file_off, addr, len) in ops {
@@ -1249,9 +1318,10 @@ impl NvmeDirectEngine {
                         }
                         break r;
                     };
-                    if (rc as usize) != len {
+                    let expected = expected_io_len(file_off, len, file_len_opt);
+                    if (rc as usize) != expected {
                         return Err(MemError::InvalidArgument(format!(
-                            "short O_DIRECT I/O: expected {len} B, got {rc} B"
+                            "short O_DIRECT I/O: expected {expected} B, got {rc} B"
                         )));
                     }
                 }
@@ -1544,6 +1614,309 @@ impl NvmeDirectEngine {
             cancelled: false,
         })
     }
+
+    /// Gathers `byte_offsets.len()` rows of `row_bytes` each directly from a zero-copy multi-shard
+    /// [`SegmentedNvmeBacking`] (e.g. raw `.safetensors` shards) using sector-deduplicated `O_DIRECT`
+    /// `io_uring`/AIO/`pread`, with zero startup temp-file materialization and zero steady-state allocs.
+    ///
+    /// # Safety
+    /// `[dst_host_ptr, dst_host_ptr + byte_offsets.len() * row_bytes)` must be valid writable memory.
+    pub unsafe fn gather_fixed_segmented(
+        &self,
+        backing: &SegmentedNvmeBacking,
+        byte_offsets: &[u64],
+        row_bytes: usize,
+        dst_host_ptr: *mut u8,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<NvmeGatherStats, MemError> {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Ok(NvmeGatherStats {
+                rows_requested: byte_offsets.len(),
+                unique_sectors_read: 0,
+                bytes_read_odirect: 0,
+                cancelled: true,
+            });
+        }
+        if byte_offsets.is_empty() || row_bytes == 0 {
+            return Ok(NvmeGatherStats {
+                rows_requested: byte_offsets.len(),
+                unique_sectors_read: 0,
+                bytes_read_odirect: 0,
+                cancelled: false,
+            });
+        }
+
+        byte_offsets.len().checked_mul(row_bytes).ok_or_else(|| {
+            MemError::InvalidArgument("nvme_gather_fixed(segmented) destination byte extent overflow".into())
+        })?;
+
+        let align = self.align_bytes.max(backing.align_bytes).max(KEW_ALIGN_BYTES);
+        if !align.is_power_of_two() || align % KEW_ALIGN_BYTES != 0 {
+            return Err(MemError::InvalidAlignment { tier: ArenaTier::NvmeDirect, align });
+        }
+        let align_usize =
+            usize::try_from(align).map_err(|_| MemError::InvalidAlignment { tier: ArenaTier::NvmeDirect, align })?;
+        let row_u64 = row_bytes as u64;
+
+        for (i, &rel_off) in byte_offsets.iter().enumerate() {
+            let end = rel_off.checked_add(row_u64).ok_or_else(|| {
+                MemError::InvalidArgument(format!("nvme_gather_fixed(segmented) offset[{i}] overflow"))
+            })?;
+            if end > backing.logical_bytes {
+                return Err(MemError::InvalidArgument(format!(
+                    "nvme_gather_fixed(segmented) req[{i}] [{rel_off}, {end}) exceeds logical_bytes ({})",
+                    backing.logical_bytes
+                )));
+            }
+        }
+
+        let mut scratch = self
+            .gather_scratch
+            .lock()
+            .map_err(|_| MemError::InvalidArgument("nvme gather scratch mutex poisoned".into()))?;
+        scratch.seg_pieces.clear();
+        scratch.seg_sectors.clear();
+
+        // Decompose each row into contiguous `(local_shard_idx, abs_file_off, piece_len, dst_off)`
+        // pieces (1 piece per row in the common intra-segment case) and collect unique sectors.
+        for (req_idx, &rel_off) in byte_offsets.iter().enumerate() {
+            let dst_row_off = req_idx * row_bytes;
+            let mut seg_idx = backing.segments.partition_point(|s| s.dst_end <= rel_off);
+            let mut cursor = rel_off;
+            let mut copied = 0usize;
+            while copied < row_bytes {
+                let seg = &backing.segments[seg_idx];
+                let in_seg = cursor - seg.dst_start;
+                let avail = (seg.dst_end - cursor) as usize;
+                let take = (row_bytes - copied).min(avail);
+                let abs_start = seg.src_file_offset.checked_add(in_seg).ok_or_else(|| {
+                    MemError::InvalidArgument("nvme_gather_fixed(segmented) file offset overflow".into())
+                })?;
+                let abs_end = abs_start.checked_add(take as u64).ok_or_else(|| {
+                    MemError::InvalidArgument("nvme_gather_fixed(segmented) file end overflow".into())
+                })?;
+                scratch.seg_pieces.push((seg.shard_idx, abs_start, take, dst_row_off + copied));
+                let first_sec = (abs_start / align) * align;
+                let last_sec = ((abs_end - 1) / align) * align;
+                let mut sec = first_sec;
+                while sec <= last_sec {
+                    scratch.seg_sectors.push((seg.shard_idx, sec));
+                    match sec.checked_add(align) {
+                        Some(next) => sec = next,
+                        None => break,
+                    }
+                }
+                cursor += take as u64;
+                copied += take;
+                seg_idx += 1;
+            }
+        }
+
+        // Sort + deduplicate `(shard_idx, sector_off)` in ascending LBA order per shard.
+        scratch.seg_sectors.sort_unstable();
+        scratch.seg_sectors.dedup();
+        let unique_sector_count = scratch.seg_sectors.len();
+
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Ok(NvmeGatherStats {
+                rows_requested: byte_offsets.len(),
+                unique_sectors_read: 0,
+                bytes_read_odirect: 0,
+                cancelled: true,
+            });
+        }
+
+        let total_stage_bytes = unique_sector_count.checked_mul(align_usize).ok_or_else(|| {
+            MemError::InvalidArgument("nvme_gather_fixed(segmented) staging buffer size overflow".into())
+        })?;
+        let needs_realloc =
+            scratch.stage.as_ref().is_none_or(|b| b.len() < total_stage_bytes || b.align() < align_usize);
+        if needs_realloc {
+            let prev_len = scratch.stage.as_ref().map_or(0, AlignedBuf::len);
+            let target_len = align_up(total_stage_bytes.max(prev_len) as u64, align)
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or_else(|| {
+                    MemError::InvalidArgument("nvme_gather_fixed(segmented) staging size overflow".into())
+                })?;
+            scratch.stage = Some(AlignedBuf::new(target_len, align_usize)?);
+        }
+        let stage_ptr = scratch.stage.as_mut().expect("stage ensured above").as_mut_ptr();
+
+        // Issue coalesced `O_DIRECT` batches per shard (up to max(1 MiB, align) per SQE).
+        let max_coalesce = align_usize.max(1024 * 1024);
+        let mut idx = 0usize;
+        let mut sectors_read_so_far = 0usize;
+        while idx < unique_sector_count {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Ok(NvmeGatherStats {
+                    rows_requested: byte_offsets.len(),
+                    unique_sectors_read: sectors_read_so_far,
+                    bytes_read_odirect: (sectors_read_so_far as u64).saturating_mul(align),
+                    cancelled: true,
+                });
+            }
+            let shard_idx = scratch.seg_sectors[idx].0;
+            let (shard_file, shard_len) = &backing.shards[shard_idx];
+            let shard_start_idx = idx;
+            scratch.reqs.clear();
+            while idx < unique_sector_count && scratch.seg_sectors[idx].0 == shard_idx {
+                let run_start_sec = scratch.seg_sectors[idx].1;
+                let run_start_slot = idx;
+                let mut run_len = align_usize;
+                while idx + 1 < unique_sector_count
+                    && scratch.seg_sectors[idx + 1].0 == shard_idx
+                    && scratch.seg_sectors[idx].1.checked_add(align) == Some(scratch.seg_sectors[idx + 1].1)
+                    && run_len < max_coalesce
+                {
+                    let Some(next_run_len) = run_len.checked_add(align_usize) else {
+                        break;
+                    };
+                    idx += 1;
+                    run_len = next_run_len;
+                }
+                let stage_off = run_start_slot.checked_mul(align_usize).ok_or_else(|| {
+                    MemError::InvalidArgument("nvme_gather_fixed(segmented) stage offset overflow".into())
+                })?;
+                // SAFETY: `stage_off + run_len <= total_stage_bytes <= stage.len()`.
+                let dst_stage = unsafe { stage_ptr.add(stage_off) } as usize;
+                scratch.reqs.push((run_start_sec, dst_stage, run_len));
+                idx += 1;
+            }
+            // SAFETY: Coalesced runs target disjoint, `align`-aligned slices of `scratch.stage`.
+            if let Err(e) = unsafe { self.read_batch_addrs_bounded(shard_file, *shard_len, &scratch.reqs) } {
+                if self.is_poisoned() {
+                    if let Some(in_flight_buf) = scratch.stage.take() {
+                        retain_in_flight_dma_buf(in_flight_buf);
+                    }
+                }
+                return Err(e);
+            }
+            sectors_read_so_far += idx - shard_start_idx;
+        }
+
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Ok(NvmeGatherStats {
+                rows_requested: byte_offsets.len(),
+                unique_sectors_read: unique_sector_count,
+                bytes_read_odirect: total_stage_bytes as u64,
+                cancelled: true,
+            });
+        }
+
+        // Scatter exact piece bytes out of deduplicated sectors into `dst_host_ptr`.
+        for &(shard_idx, abs_start, piece_len, dst_off) in &scratch.seg_pieces {
+            // SAFETY: `dst_off + piece_len <= byte_offsets.len() * row_bytes` stays in caller's `dst_host_ptr`.
+            let dst_piece = unsafe { dst_host_ptr.add(dst_off) };
+            let mut abs_cur = abs_start;
+            let mut copied = 0usize;
+            while copied < piece_len {
+                let sec = (abs_cur / align) * align;
+                let in_sec = (abs_cur - sec) as usize;
+                let take = (align_usize - in_sec).min(piece_len - copied);
+                let slot = scratch.seg_sectors.binary_search(&(shard_idx, sec)).map_err(|_| {
+                    MemError::InvalidArgument(format!(
+                        "nvme_gather_fixed(segmented) missing deduplicated sector ({shard_idx}, {sec})"
+                    ))
+                })?;
+                let src_off = slot.checked_mul(align_usize).and_then(|b| b.checked_add(in_sec)).ok_or_else(|| {
+                    MemError::InvalidArgument("nvme_gather_fixed(segmented) stage read offset overflow".into())
+                })?;
+                // SAFETY: `scratch.stage` is privately owned (disjoint from `dst_host_ptr`), and
+                // `[src_off, +take)` lies in `stage` while `[copied, +take)` lies in `dst_piece`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(stage_ptr.add(src_off), dst_piece.add(copied), take);
+                }
+                abs_cur += take as u64;
+                copied += take;
+            }
+        }
+
+        Ok(NvmeGatherStats {
+            rows_requested: byte_offsets.len(),
+            unique_sectors_read: unique_sector_count,
+            bytes_read_odirect: total_stage_bytes as u64,
+            cancelled: false,
+        })
+    }
+
+    /// Reads byte range `[offset, offset + dst.len())` from a [`SegmentedNvmeBacking`] via
+    /// sector-aligned `O_DIRECT` (used by `copy_range_from_buffer` for `pack`, `dump`, and `test`).
+    pub fn read_range_segmented(
+        &self,
+        backing: &SegmentedNvmeBacking,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> Result<(), MemError> {
+        if offset.checked_add(dst.len() as u64).is_none_or(|e| e > backing.logical_bytes) {
+            return Err(MemError::InvalidArgument(format!(
+                "segmented nvme read [{offset}, +{}) exceeds logical_bytes ({})",
+                dst.len(),
+                backing.logical_bytes
+            )));
+        }
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let align = self.align_bytes.max(backing.align_bytes).max(KEW_ALIGN_BYTES);
+        let align_usize =
+            usize::try_from(align).map_err(|_| MemError::InvalidAlignment { tier: ArenaTier::NvmeDirect, align })?;
+        // Bound temporary O_DIRECT staging to <= ~16 MiB (avoiding RSS spikes and Linux MAX_RW_COUNT).
+        let max_io_bytes = align_up(SPILL_CHUNK_BYTES as u64, align)
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or_else(|| MemError::InvalidArgument("segmented nvme chunk size overflow".into()))?
+            .max(align_usize.saturating_mul(2));
+        let mut stage: Option<AlignedBuf> = None;
+        let mut seg_idx = backing.segments.partition_point(|s| s.dst_end <= offset);
+        let mut cursor = offset;
+        let mut written = 0usize;
+        while written < dst.len() {
+            let seg = &backing.segments[seg_idx];
+            let in_seg = cursor - seg.dst_start;
+            let avail = (seg.dst_end - cursor) as usize;
+            let seg_take = (dst.len() - written).min(avail);
+            let (shard_file, shard_len) = &backing.shards[seg.shard_idx];
+            let mut seg_done = 0usize;
+            while seg_done < seg_take {
+                let abs_start = seg
+                    .src_file_offset
+                    .checked_add(in_seg + seg_done as u64)
+                    .ok_or_else(|| MemError::InvalidArgument("segmented nvme range offset overflow".into()))?;
+                let aligned_start = (abs_start / align) * align;
+                let head_skip = (abs_start - aligned_start) as usize;
+                let max_payload = max_io_bytes.saturating_sub(head_skip).max(1);
+                let take = (seg_take - seg_done).min(max_payload);
+                let total_needed_u64 = align_up((head_skip + take) as u64, align)
+                    .ok_or_else(|| MemError::InvalidArgument("segmented nvme range align overflow".into()))?;
+                let total_needed = usize::try_from(total_needed_u64)
+                    .map_err(|_| MemError::InvalidArgument("segmented nvme range length exceeds usize".into()))?;
+                if stage.as_ref().is_none_or(|b| b.len() < total_needed || b.align() < align_usize) {
+                    stage = Some(AlignedBuf::new(total_needed, align_usize)?);
+                }
+                let buf = stage.as_mut().expect("stage allocated above");
+                // SAFETY: `buf` is `align`-aligned with `>= total_needed` writable bytes.
+                if let Err(e) = unsafe {
+                    self.read_batch_addrs_bounded(
+                        shard_file,
+                        *shard_len,
+                        &[(aligned_start, buf.as_mut_ptr() as usize, total_needed)],
+                    )
+                } {
+                    if self.is_poisoned() {
+                        if let Some(in_flight) = stage.take() {
+                            retain_in_flight_dma_buf(in_flight);
+                        }
+                    }
+                    return Err(e);
+                }
+                dst[written..written + take].copy_from_slice(&buf.as_slice()[head_skip..head_skip + take]);
+                cursor += take as u64;
+                written += take;
+                seg_done += take;
+            }
+            seg_idx += 1;
+        }
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1615,6 +1988,92 @@ impl Drop for NvmeBacking {
         if self.temp_owned {
             let _ = std::fs::remove_file(&self.file_path);
         }
+    }
+}
+
+/// One contiguous logical span inside a [`SegmentedNvmeBacking`] mapped directly into an
+/// original read-only `.safetensors` shard file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NvmeShardSegment {
+    pub dst_start: u64,
+    pub dst_end: u64,
+    pub shard_idx: usize,
+    pub src_file_offset: u64,
+}
+
+/// Zero-copy direct `O_DIRECT` backing spanning one or more original `.safetensors` shard files
+/// (eliminates startup temp-file materialization copies for `nvme_direct` / `--ram-budget`
+/// overflowed `Weight` tables).
+pub struct SegmentedNvmeBacking {
+    shards: Vec<(DirectFile, u64)>,
+    segments: Vec<NvmeShardSegment>,
+    pub logical_bytes: u64,
+    pub align_bytes: u64,
+}
+
+impl SegmentedNvmeBacking {
+    /// Opens original `.safetensors` shard files with `O_RDONLY | O_DIRECT` when `copies` are
+    /// contiguous, disjoint, and cover `[0, logical_bytes)` completely.
+    ///
+    /// Returns `Ok(None)` when `copies` contains strided 2D ops/gaps or when the source
+    /// filesystem rejects `O_DIRECT` (e.g. `tmpfs`), allowing callers to fall back transparently
+    /// to materialized temp backing in `nvme_spill_dir`.
+    pub fn from_safetensors_copies(
+        st: &SafetensorsIndex,
+        copies: &[CopyOp],
+        logical_bytes: u64,
+        align_bytes: u64,
+    ) -> Result<Option<Self>, MemError> {
+        let align = align_bytes.max(KEW_ALIGN_BYTES);
+        if !align.is_power_of_two() || align % KEW_ALIGN_BYTES != 0 {
+            return Err(MemError::InvalidAlignment { tier: ArenaTier::NvmeDirect, align });
+        }
+        let Some(coalesced) = coalesce_contiguous_copies(copies, logical_bytes) else {
+            return Ok(None);
+        };
+
+        let mut shard_to_local: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut shards: Vec<(DirectFile, u64)> = Vec::new();
+        for &(_, _, shard_idx, _) in &coalesced {
+            if shard_to_local.contains_key(&shard_idx) {
+                continue;
+            }
+            let Some(path) = st.shard_path(shard_idx) else {
+                return Ok(None);
+            };
+            let df = match DirectFile::open_readonly(path) {
+                Ok(f) => f,
+                Err(e) if is_einval(&e) => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            let flen = df.file_len()?;
+            let local_idx = shards.len();
+            shards.push((df, flen));
+            shard_to_local.insert(shard_idx, local_idx);
+        }
+
+        let mut segments: Vec<NvmeShardSegment> = Vec::with_capacity(coalesced.len());
+        for (dst_start, dst_end, shard_idx, src_off) in coalesced {
+            let local_idx = shard_to_local[&shard_idx];
+            let flen = shards[local_idx].1;
+            let seg_len = dst_end - dst_start;
+            if src_off.checked_add(seg_len).is_none_or(|e| e > flen) {
+                return Err(MemError::InvalidArgument(format!(
+                    "SegmentedNvmeBacking span [{src_off}, +{seg_len}) exceeds shard file length {flen}"
+                )));
+            }
+            segments.push(NvmeShardSegment { dst_start, dst_end, shard_idx: local_idx, src_file_offset: src_off });
+        }
+
+        Ok(Some(Self { shards, segments, logical_bytes, align_bytes: align }))
+    }
+
+    pub fn shard_count(&self) -> usize {
+        self.shards.len()
+    }
+
+    pub fn segment_count(&self) -> usize {
+        self.segments.len()
     }
 }
 

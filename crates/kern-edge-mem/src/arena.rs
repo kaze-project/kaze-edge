@@ -12,10 +12,13 @@ use crate::numa::{
     advise_hugepage, cached_numa_topology, mbind_pages, mmap_anonymous, mmap_file_readonly, munmap_region,
     page_align_up, page_size, NumaBindTarget,
 };
+use crate::nvme::NvmeGatherStats;
+use crate::safetensors::{coalesce_contiguous_copies, CopyOp, SafetensorsIndex};
 use crate::MemError;
 use kern_edge_manifest::{align_up, ArenaTier, NumaPolicy, MAILBOX_CACHE_LINE_BYTES};
+use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -1045,8 +1048,12 @@ impl HostPinnedRegion {
             let mut off = 0usize;
             while off < mapped_len {
                 // SAFETY: `off < self.mapped_len` stays inside the owned writable anonymous mapping.
+                // Reading then writing back faults untouched zero-pages without clobbering any
+                // already-populated data.
                 unsafe {
-                    std::ptr::write_volatile(self.host_ptr.add(off), 0u8);
+                    let p = self.host_ptr.add(off);
+                    let v = std::ptr::read_volatile(p);
+                    std::ptr::write_volatile(p, v);
                 }
                 off += ps;
             }
@@ -1074,7 +1081,9 @@ impl HostPinnedRegion {
                         // SAFETY: `[start_off, end_off)` is a thread-disjoint subrange strictly
                         // inside `[0, mapped_len)` of `&mut self`'s exclusively owned mapping.
                         unsafe {
-                            std::ptr::write_volatile(base.add(off), 0u8);
+                            let p = base.add(off);
+                            let v = std::ptr::read_volatile(p);
+                            std::ptr::write_volatile(p, v);
                         }
                         off += ps;
                     }
@@ -1783,6 +1792,250 @@ impl Drop for HostMappedArena {
                     let _ = (drv.cuMemFreeHost)(host_ptr.cast::<c_void>());
                 }
             }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Segment Zero-Copy Read-Only File Mmap (`extern:nvme_gather_fixed`)
+// ---------------------------------------------------------------------------
+
+struct MappedFileShard {
+    mmap_base: *mut u8,
+    data_ptr: *const u8,
+    mapped_len: usize,
+    base_file_offset: u64,
+    data_len: u64,
+}
+
+impl Drop for MappedFileShard {
+    fn drop(&mut self) {
+        if !self.mmap_base.is_null() && self.mapped_len > 0 {
+            // SAFETY: `self.mmap_base` and `self.mapped_len` were returned by `mmap_file_readonly`
+            // and are owned exclusively by this `MappedFileShard`.
+            unsafe {
+                munmap_region(self.mmap_base, self.mapped_len);
+            }
+        }
+    }
+}
+
+struct FileMmapSegment {
+    dst_start: u64,
+    dst_end: u64,
+    ptr: *const u8,
+}
+
+/// Zero-copy read-only multi-segment file `mmap` backing for `BufferKind::Weight` tables
+/// accessed exclusively via indexed gather (`extern:nvme_gather_fixed`) and `copy_range_from_buffer`.
+///
+/// Maps each distinct `.safetensors` shard file at most once (`PROT_READ | MAP_PRIVATE`) and
+/// serves arbitrary gathers with O(log S) binary search, zero anonymous RSS, and zero startup read I/O.
+pub struct SegmentedFileMmap {
+    _shards: Vec<MappedFileShard>,
+    segments: Vec<FileMmapSegment>,
+    logical_bytes: u64,
+}
+
+// SAFETY: All `MappedFileShard` regions are immutable `PROT_READ | MAP_PRIVATE` file mappings
+// kept alive for the lifetime of `SegmentedFileMmap`, and `segments` pointers strictly address
+// bytes inside `_shards`.
+unsafe impl Send for SegmentedFileMmap {}
+// SAFETY: Concurrent readers only perform read-only `copy_nonoverlapping` from immutable
+// `PROT_READ` mappings owned by `_shards`.
+unsafe impl Sync for SegmentedFileMmap {}
+
+impl SegmentedFileMmap {
+    /// Builds a zero-copy [`SegmentedFileMmap`] when `copies` are contiguous, disjoint, and cover
+    /// `[0, logical_bytes)` completely. Returns `Ok(None)` if `copies` contains strided 2D copies,
+    /// gaps, or overlaps so the caller falls back cleanly to eager anonymous loading.
+    pub fn from_safetensors_copies(
+        st: &SafetensorsIndex,
+        copies: &[CopyOp],
+        logical_bytes: u64,
+    ) -> Result<Option<Self>, MemError> {
+        let Some(coalesced) = coalesce_contiguous_copies(copies, logical_bytes) else {
+            return Ok(None);
+        };
+
+        // Compute minimal `[min_src, max_src_end)` span per unique referenced shard file (1 VMA/shard).
+        let mut shard_spans: BTreeMap<usize, (u64, u64)> = BTreeMap::new();
+        for &(dst_start, dst_end, shard_idx, src_off) in &coalesced {
+            let seg_len = dst_end - dst_start;
+            let src_end = src_off + seg_len;
+            shard_spans
+                .entry(shard_idx)
+                .and_modify(|span| {
+                    span.0 = span.0.min(src_off);
+                    span.1 = span.1.max(src_end);
+                })
+                .or_insert((src_off, src_end));
+        }
+
+        let mut shards: Vec<MappedFileShard> = Vec::with_capacity(shard_spans.len());
+        let mut shard_to_local: BTreeMap<usize, usize> = BTreeMap::new();
+        for (shard_idx, (min_off, max_end)) in shard_spans {
+            let Some(file) = st.shard_file(shard_idx) else {
+                return Ok(None);
+            };
+            let span_bytes_u64 = max_end - min_off;
+            let Ok(span_bytes) = usize::try_from(span_bytes_u64) else {
+                return Ok(None);
+            };
+            let (mmap_base, data_ptr, mapped_len) = match mmap_file_readonly(file, min_off, span_bytes) {
+                Ok(v) => v,
+                Err(_) => return Ok(None),
+            };
+            let local_idx = shards.len();
+            shards.push(MappedFileShard {
+                mmap_base,
+                data_ptr: data_ptr as *const u8,
+                mapped_len,
+                base_file_offset: min_off,
+                data_len: span_bytes_u64,
+            });
+            shard_to_local.insert(shard_idx, local_idx);
+        }
+
+        let mut segments: Vec<FileMmapSegment> = Vec::with_capacity(coalesced.len());
+        for (dst_start, dst_end, shard_idx, src_off) in coalesced {
+            let seg_len = dst_end - dst_start;
+            let local_idx = shard_to_local[&shard_idx];
+            let shard = &shards[local_idx];
+            let rel_off = src_off - shard.base_file_offset;
+            if rel_off.checked_add(seg_len).is_none_or(|e| e > shard.data_len) {
+                return Ok(None);
+            }
+            let Ok(rel_usize) = usize::try_from(rel_off) else {
+                return Ok(None);
+            };
+            // SAFETY: Bounds check above proves `[rel_off, rel_off + seg_len) <= shard.data_len`,
+            // which lies strictly inside `shard.data_ptr`'s read-only file mapping.
+            let ptr = unsafe { shard.data_ptr.add(rel_usize) };
+            segments.push(FileMmapSegment { dst_start, dst_end, ptr });
+        }
+
+        Ok(Some(Self { _shards: shards, segments, logical_bytes }))
+    }
+
+    pub fn logical_bytes(&self) -> u64 {
+        self.logical_bytes
+    }
+
+    pub fn segment_count(&self) -> usize {
+        self.segments.len()
+    }
+
+    pub fn shard_count(&self) -> usize {
+        self._shards.len()
+    }
+
+    /// Copies `[offset, offset + dst.len())` into `dst`, seamlessly spanning segment boundaries.
+    pub fn copy_range(&self, offset: u64, dst: &mut [u8]) -> Result<(), MemError> {
+        if offset.checked_add(dst.len() as u64).is_none_or(|end| end > self.logical_bytes) {
+            return Err(MemError::InvalidArgument(format!(
+                "segmented mmap read [{offset}, +{}) exceeds logical_bytes ({})",
+                dst.len(),
+                self.logical_bytes
+            )));
+        }
+        if dst.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: `dst.as_mut_ptr()` owns `dst.len()` writable bytes disjoint from read-only shards,
+        // and `[offset, offset + dst.len()) <= self.logical_bytes` was verified above.
+        unsafe {
+            self.copy_range_raw(offset, dst.as_mut_ptr(), dst.len());
+        }
+        Ok(())
+    }
+
+    /// Serves `extern:nvme_gather_fixed` directly out of read-only file-backed page-cache mappings
+    /// with O(log S) lookup and cooperative `cancel` support.
+    ///
+    /// # Safety
+    /// `[dst_host_ptr, dst_host_ptr + byte_offsets.len() * row_bytes)` must be valid writable memory.
+    pub unsafe fn gather_fixed(
+        &self,
+        byte_offsets: &[u64],
+        row_bytes: usize,
+        dst_host_ptr: *mut u8,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<NvmeGatherStats, MemError> {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Ok(NvmeGatherStats {
+                rows_requested: byte_offsets.len(),
+                unique_sectors_read: 0,
+                bytes_read_odirect: 0,
+                cancelled: true,
+            });
+        }
+        byte_offsets.len().checked_mul(row_bytes).ok_or_else(|| {
+            MemError::InvalidArgument("nvme_gather_fixed(mmap) destination byte extent overflow".into())
+        })?;
+        let row_u64 = row_bytes as u64;
+        for (i, &off) in byte_offsets.iter().enumerate() {
+            if off.checked_add(row_u64).is_none_or(|e| e > self.logical_bytes) {
+                return Err(MemError::InvalidArgument(format!(
+                    "nvme_gather_fixed(mmap) req[{i}] [{off}, +{row_u64}) exceeds logical_bytes ({})",
+                    self.logical_bytes
+                )));
+            }
+        }
+        if row_bytes == 0 || byte_offsets.is_empty() {
+            return Ok(NvmeGatherStats {
+                rows_requested: byte_offsets.len(),
+                unique_sectors_read: 0,
+                bytes_read_odirect: 0,
+                cancelled: false,
+            });
+        }
+        for (i, &off) in byte_offsets.iter().enumerate() {
+            if (i & 63) == 0 && cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Ok(NvmeGatherStats {
+                    rows_requested: byte_offsets.len(),
+                    unique_sectors_read: 0,
+                    bytes_read_odirect: 0,
+                    cancelled: true,
+                });
+            }
+            let dst_off = i * row_bytes;
+            // SAFETY: `[off, off + row_bytes) <= self.logical_bytes` and `dst_off + row_bytes <=
+            // byte_offsets.len() * row_bytes` were validated above.
+            unsafe {
+                self.copy_range_raw(off, dst_host_ptr.add(dst_off), row_bytes);
+            }
+        }
+        Ok(NvmeGatherStats {
+            rows_requested: byte_offsets.len(),
+            unique_sectors_read: 0,
+            bytes_read_odirect: 0,
+            cancelled: false,
+        })
+    }
+
+    /// Copies `len` bytes from logical `offset` into `dst`.
+    ///
+    /// # Safety
+    /// Caller must ensure `offset + len <= self.logical_bytes` and `[dst, dst + len)` is writable
+    /// and does not overlap any read-only mapped shard.
+    unsafe fn copy_range_raw(&self, offset: u64, dst: *mut u8, len: usize) {
+        let mut seg_idx = self.segments.partition_point(|s| s.dst_end <= offset);
+        let mut cursor = offset;
+        let mut copied = 0usize;
+        while copied < len {
+            let seg = &self.segments[seg_idx];
+            let in_seg = (cursor - seg.dst_start) as usize;
+            let avail = (seg.dst_end - cursor) as usize;
+            let take = (len - copied).min(avail);
+            // SAFETY: `seg.ptr` covers `[seg.dst_start, seg.dst_end)` inside a live read-only
+            // mapping, `in_seg + take <= seg.dst_end - seg.dst_start`, and `dst` is writable.
+            unsafe {
+                std::ptr::copy_nonoverlapping(seg.ptr.add(in_seg), dst.add(copied), take);
+            }
+            cursor += take as u64;
+            copied += take;
+            seg_idx += 1;
         }
     }
 }

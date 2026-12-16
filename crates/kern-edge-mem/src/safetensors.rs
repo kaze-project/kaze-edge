@@ -1145,6 +1145,59 @@ impl SafetensorsIndex {
     }
 }
 
+/// Validates that `copies` are contiguous, disjoint, and cover `[0, logical_bytes)` without gaps
+/// or overlaps, returning sorted coalesced `(dst_start, dst_end, shard_idx, src_file_offset)` runs.
+///
+/// Adjacent copies pointing to contiguous file offsets within the same shard are merged into a
+/// single run to minimize segment-table size for both [`crate::SegmentedFileMmap`] and
+/// [`crate::SegmentedNvmeBacking`].
+pub(crate) fn coalesce_contiguous_copies(copies: &[CopyOp], logical_bytes: u64) -> Option<Vec<(u64, u64, usize, u64)>> {
+    if logical_bytes == 0 || copies.is_empty() {
+        return None;
+    }
+    let mut sorted: Vec<(u64, u64, usize, u64)> = Vec::with_capacity(copies.len());
+    for op in copies {
+        if !op.is_contiguous() {
+            return None;
+        }
+        let len = op.checked_total_bytes()?;
+        if len == 0 {
+            continue;
+        }
+        let dst_end = op.dst_offset.checked_add(len)?;
+        op.src_file_offset.checked_add(len)?;
+        sorted.push((op.dst_offset, dst_end, op.shard_idx, op.src_file_offset));
+    }
+    if sorted.is_empty() {
+        return None;
+    }
+    sorted.sort_unstable_by_key(|&(dst_start, dst_end, _, _)| (dst_start, dst_end));
+
+    let mut cursor = 0u64;
+    for &(dst_start, dst_end, _, _) in &sorted {
+        if dst_start != cursor {
+            return None;
+        }
+        cursor = dst_end;
+    }
+    if cursor != logical_bytes {
+        return None;
+    }
+
+    let mut coalesced: Vec<(u64, u64, usize, u64)> = Vec::with_capacity(sorted.len());
+    for (dst_start, dst_end, shard_idx, src_off) in sorted {
+        if let Some(last) = coalesced.last_mut() {
+            let last_len = last.1 - last.0;
+            if last.2 == shard_idx && last.1 == dst_start && last.3.checked_add(last_len) == Some(src_off) {
+                last.1 = dst_end;
+                continue;
+            }
+        }
+        coalesced.push((dst_start, dst_end, shard_idx, src_off));
+    }
+    Some(coalesced)
+}
+
 /// Validates that every work item stays within `[0, dst_len)` without integer overflow AND
 /// that all destination byte ranges written across work items are pairwise disjoint (so parallel
 /// worker threads never construct aliasing `&mut [u8]` slices).
