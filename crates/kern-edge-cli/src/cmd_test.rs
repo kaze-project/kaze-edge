@@ -20,13 +20,34 @@ use kern_edge_test::{
 };
 
 use crate::common::{
-    build_engine, build_step_vars_for_program, dtype_elems_for_bytes, encode_prompt_tokens, find_decode_program,
-    find_logits_buffer, find_prefill_program, format_json_output, is_variable_token_program, kv_page_tokens,
-    load_tokenizer_and_chat, load_verified_manifest, manifest_vocab_size, max_context_limit, max_total_tokens,
-    populate_step_fills, program_tokens_per_seq, read_logits_last_row, read_logits_last_row_into,
-    run_standalone_spill_cost_check, CliPinMode, EngineLoadOpts, HistoryTail, StepFillPlan,
+    build_engine, build_step_vars_for_program, dtype_elems_for_bytes, encode_prompt_tokens,
+    ensure_paged_backings_pinned_if_overflow, find_decode_program, find_logits_buffer, find_prefill_program,
+    format_json_output, is_variable_token_program, kv_page_tokens, load_tokenizer_and_chat, load_verified_manifest,
+    manifest_vocab_size, max_context_limit, max_total_tokens, populate_step_fills, program_tokens_per_seq,
+    read_logits_last_row, read_logits_last_row_into, run_standalone_spill_cost_check, CliPinMode, EngineLoadOpts,
+    HistoryTail, StepFillPlan,
 };
 use crate::sampler::{sample_logits, Rng, SamplingParams};
+
+/// Stages test step inputs via `populate_step_fills` after ensuring any lazily pinned
+/// `PinStrategy::PinAfterFill` `PagedTokens` host `backing_arena` is materialized when
+/// `seq_len` / `positions` overflows live VRAM pages (even on manifests with bucketed `max_ctx`).
+#[allow(clippy::too_many_arguments)]
+fn stage_test_step_fills(
+    engine: &mut Engine,
+    manifest: &Manifest,
+    protocol: Option<&Protocol>,
+    tokens: &[i64],
+    positions: &[i32],
+    seq_len: i32,
+    history: &[i64],
+    sampling: SamplingParams,
+) -> Result<(), String> {
+    let max_pos_ctx = positions.iter().copied().max().map_or(0u64, |p| (p.max(0) as u64).saturating_add(1));
+    let max_ctx_tokens = (seq_len.max(0) as u64).max(max_pos_ctx);
+    ensure_paged_backings_pinned_if_overflow(engine, Some(max_ctx_tokens), None)?;
+    populate_step_fills(manifest, protocol, engine.memory_mut(), tokens, positions, seq_len, history, sampling)
+}
 
 /// Upper bound on host-side direct state capture during `test span` (`256 MiB`) so huge multi-GiB
 /// `BytePool` states fall back cleanly to `Inconclusive` instead of OOMing host RAM.
@@ -343,10 +364,10 @@ fn setup_engine_for_span(
                     1,
                     sl as u64,
                 );
-                populate_step_fills(
+                stage_test_step_fills(
+                    target.0,
                     &manifest,
                     proto.as_ref(),
-                    target.0.memory_mut(),
                     chunk,
                     &pos,
                     sl,
@@ -362,10 +383,10 @@ fn setup_engine_for_span(
                 let pos = i as i32;
                 let sl = pos + 1;
                 let vars = build_step_vars_for_program(&manifest, proto.as_ref(), Some(&dprog), 1, 1, sl as u64);
-                populate_step_fills(
+                stage_test_step_fills(
+                    target.0,
                     &manifest,
                     proto.as_ref(),
-                    target.0.memory_mut(),
                     &[tok],
                     &[pos],
                     sl,
@@ -378,10 +399,10 @@ fn setup_engine_for_span(
         }
     }
 
-    populate_step_fills(
+    stage_test_step_fills(
+        target.0,
         &manifest,
         proto.as_ref(),
-        target.0.memory_mut(),
         stage_toks,
         positions,
         seq_len,
@@ -812,10 +833,10 @@ pub fn run_invariants(opts: TestInvariantsOpts) -> Result<i32, String> {
             &mut |tgt, sidx| {
                 let pos = sidx as i32;
                 let seq_len = pos + 1;
-                populate_step_fills(
+                stage_test_step_fills(
+                    tgt.0,
                     &manifest,
                     protocol.as_ref(),
-                    tgt.0.memory_mut(),
                     &[step_toks[sidx]],
                     &[pos],
                     seq_len,
@@ -1142,10 +1163,10 @@ fn run_prefill_chunks(
         let seq_len = end as i32;
         let vars =
             build_step_vars_for_program(manifest, protocol, Some(prefill_prog), slice.len() as u64, 1, seq_len as u64);
-        populate_step_fills(
+        stage_test_step_fills(
+            engine,
             manifest,
             protocol,
-            engine.memory_mut(),
             slice,
             &positions,
             seq_len,
@@ -1190,10 +1211,10 @@ fn run_multi_step_sequence_logits(
             let vars =
                 build_step_vars_for_program(manifest, protocol, Some(pprog), slice.len() as u64, 1, seq_len as u64);
             history.extend_from_slice(slice);
-            populate_step_fills(
+            stage_test_step_fills(
+                engine,
                 manifest,
                 protocol,
-                engine.memory_mut(),
                 slice,
                 &positions,
                 seq_len,
@@ -1208,10 +1229,10 @@ fn run_multi_step_sequence_logits(
         history.push(last_tok);
         let seq_len = history.len() as i32;
         let vars = build_step_vars_for_program(manifest, protocol, Some(decode_prog), 1, 1, seq_len as u64);
-        populate_step_fills(
+        stage_test_step_fills(
+            engine,
             manifest,
             protocol,
-            engine.memory_mut(),
             &[last_tok],
             &[pos],
             seq_len,
@@ -1225,10 +1246,10 @@ fn run_multi_step_sequence_logits(
             history.push(tok);
             let seq_len = history.len() as i32;
             let vars = build_step_vars_for_program(manifest, protocol, Some(decode_prog), 1, 1, seq_len as u64);
-            populate_step_fills(
+            stage_test_step_fills(
+                engine,
                 manifest,
                 protocol,
-                engine.memory_mut(),
                 &[tok],
                 &[pos],
                 seq_len,

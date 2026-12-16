@@ -18,9 +18,9 @@ use kern_edge_manifest::{
     KEW_ALIGN_BYTES,
 };
 use kern_edge_mem::{
-    parse_byte_size, peek_kew_derive_completed, read_proc_mem_status, restore_aligned_buf, spill_aligned_buf,
-    AlignedBuf, AllocateOptions, LoadOptions, MemConfig, MemoryManager, NvmeDirectEngine, PinMode, RamBudgetLedger,
-    WeightLoadStats,
+    parse_byte_size, peek_kew_derive_completed, plan_staged_derive_deferred_weights, read_proc_mem_status,
+    restore_aligned_buf, spill_aligned_buf, AlignedBuf, AllocateOptions, LoadOptions, MemConfig, MemoryManager,
+    NvmeDirectEngine, PinMode, RamBudgetLedger, WeightLoadFilter, WeightLoadStats,
 };
 use kern_edge_pool::{
     ElasticVmmLedger, OffloadPolicy, SpillCostParams, VmmLedgerConfig, VmmResizeAction, DEFAULT_SPILL_COST_MIN_RATIO,
@@ -409,27 +409,24 @@ pub fn build_engine_from_verified(
     };
     let overlays: Vec<(&str, &Path)> = opts.draft_weights_dir.map(|d| vec![("draft::", d)]).unwrap_or_default();
 
-    let wstats: Option<WeightLoadStats> = match (opts.weights_dir, opts.kew_cache_dir) {
-        (Some(wdir), kdir) => {
-            let stats = mgr
-                .load_weights_hybrid_with_context(&verified, wdir, &overlays, kdir, load_opts, Some(&kew_ctx))
-                .map_err(|e| format!("weight load failed: {e}"))?;
-            Some(stats)
-        }
-        (None, Some(kdir)) => {
-            let stats = mgr
-                .load_weights_hybrid_with_context(&verified, kdir, &overlays, None, load_opts, Some(&kew_ctx))
-                .map_err(|e| format!("kew cache weight load failed: {e}"))?;
-            Some(stats)
-        }
-        (None, None) => None,
+    // Two-phase `Source -> derive -> release -> deferred host weights` staging: when loading
+    // pre-derive weights under `PinAfterFill` with host `Source` buffers AND independent
+    // `PinAfterFill` host weights, run `derive` and free `Source` BEFORE loading deferred host
+    // weights so transient `Source` buffers never stack on top of resident host weights in VmHWM.
+    let mut deferred_host_weights = if !skip_source_buffers
+        && mem_pin_mode == PinMode::PinAfterFill
+        && (opts.weights_dir.is_some() || opts.kew_cache_dir.is_some())
+    {
+        plan_staged_derive_deferred_weights(&manifest)
+    } else {
+        std::collections::BTreeSet::new()
     };
-    mgr.pin_all_host_pinned().map_err(|e| e.to_string())?;
+    // Prune any buffer that already overflowed to `nvme_direct` at allocation time so we do not
+    // enter two-phase loading if no deferred host-RAM weight remains.
+    deferred_host_weights
+        .retain(|b| mgr.buffer(b).is_some_and(|a| a.tier == kern_edge_manifest::ArenaTier::HostPinned));
 
-    let overflowed_buffers: Vec<String> = mgr.buffers().keys().filter(|b| mgr.is_overflowed(b)).cloned().collect();
     let ram_budget = Arc::clone(mgr.ram_budget());
-
-    let t_init = Instant::now();
     let eng_opts = EngineOptions {
         numa_node_override: opts.numa_node_override,
         cpu_threads_override: clamped_cpu_threads,
@@ -438,9 +435,141 @@ pub fn build_engine_from_verified(
         allow_non_protocol: false,
         cpu_scratch_bytes: None,
     };
-    let engine = Engine::init_with_options(verified, machine, opts.gpu, opts.kernels_dir, Box::new(mgr), eng_opts)
-        .map_err(|e| e.to_string())?;
-    let init_ms = t_init.elapsed().as_secs_f64() * 1e3;
+
+    let (engine, wstats, overflowed_buffers, init_ms) = if !deferred_host_weights.is_empty() {
+        let p1_filter = WeightLoadFilter::Exclude(&deferred_host_weights);
+        let ws1 = match (opts.weights_dir, opts.kew_cache_dir) {
+            (Some(wdir), kdir) => mgr
+                .load_weights_hybrid_filtered(
+                    &verified,
+                    wdir,
+                    &overlays,
+                    kdir,
+                    load_opts.clone(),
+                    Some(&kew_ctx),
+                    p1_filter,
+                )
+                .map_err(|e| format!("weight load (phase 1) failed: {e}"))?,
+            (None, Some(kdir)) => mgr
+                .load_weights_hybrid_filtered(
+                    &verified,
+                    kdir,
+                    &overlays,
+                    None,
+                    load_opts.clone(),
+                    Some(&kew_ctx),
+                    p1_filter,
+                )
+                .map_err(|e| format!("kew cache weight load (phase 1) failed: {e}"))?,
+            (None, None) => unreachable!("checked above"),
+        };
+        if ws1.derive_already_completed {
+            // Post-derive `.kew` discovered at load time: finish remaining weights directly.
+            let p2_opts = LoadOptions { pre_evict_page_cache: false, ..load_opts };
+            let p2_filter = WeightLoadFilter::Only(&deferred_host_weights);
+            let ws2 = match (opts.weights_dir, opts.kew_cache_dir) {
+                (Some(wdir), kdir) => mgr
+                    .load_weights_hybrid_filtered(&verified, wdir, &overlays, kdir, p2_opts, Some(&kew_ctx), p2_filter)
+                    .map_err(|e| format!("weight load (phase 2) failed: {e}"))?,
+                (None, Some(kdir)) => mgr
+                    .load_weights_hybrid_filtered(&verified, kdir, &overlays, None, p2_opts, Some(&kew_ctx), p2_filter)
+                    .map_err(|e| format!("kew cache weight load (phase 2) failed: {e}"))?,
+                (None, None) => unreachable!("checked above"),
+            };
+            mgr.pin_all_host_pinned().map_err(|e| e.to_string())?;
+            let overflowed: Vec<String> = mgr.buffers().keys().filter(|b| mgr.is_overflowed(b)).cloned().collect();
+            let t_init = Instant::now();
+            let engine =
+                Engine::init_with_options(verified, machine, opts.gpu, opts.kernels_dir, Box::new(mgr), eng_opts)
+                    .map_err(|e| e.to_string())?;
+            let init_ms = t_init.elapsed().as_secs_f64() * 1e3;
+            let merged = merge_weight_load_stats(ws1, ws2);
+            (engine, Some(merged), overflowed, init_ms)
+        } else {
+            mgr.pin_host_pinned_excluding(&deferred_host_weights).map_err(|e| e.to_string())?;
+            let verified_for_p2 = verified.clone();
+            let p2_opts = LoadOptions { pre_evict_page_cache: false, ..load_opts };
+            let p2_weights_dir = opts.weights_dir;
+            let p2_kew_dir = opts.kew_cache_dir;
+            let t_init = Instant::now();
+            let (engine, (ws2, overflowed, p2_wall_ms)) = Engine::init_with_post_derive_loader(
+                verified,
+                machine,
+                opts.gpu,
+                opts.kernels_dir,
+                mgr,
+                eng_opts,
+                |mgr_mut| {
+                    let t_p2 = Instant::now();
+                    let p2_filter = WeightLoadFilter::Only(&deferred_host_weights);
+                    let ws2 = match (p2_weights_dir, p2_kew_dir) {
+                        (Some(wdir), kdir) => mgr_mut
+                            .load_weights_hybrid_filtered(
+                                &verified_for_p2,
+                                wdir,
+                                &overlays,
+                                kdir,
+                                p2_opts,
+                                Some(&kew_ctx),
+                                p2_filter,
+                            )
+                            .map_err(|e| {
+                                kern_edge_exec::ExecError::InvalidArg(format!("weight load (phase 2) failed: {e}"))
+                            })?,
+                        (None, Some(kdir)) => mgr_mut
+                            .load_weights_hybrid_filtered(
+                                &verified_for_p2,
+                                kdir,
+                                &overlays,
+                                None,
+                                p2_opts,
+                                Some(&kew_ctx),
+                                p2_filter,
+                            )
+                            .map_err(|e| {
+                                kern_edge_exec::ExecError::InvalidArg(format!(
+                                    "kew cache weight load (phase 2) failed: {e}"
+                                ))
+                            })?,
+                        (None, None) => unreachable!("checked above"),
+                    };
+                    mgr_mut.pin_all_host_pinned().map_err(|e| kern_edge_exec::ExecError::InvalidArg(e.to_string()))?;
+                    let overflowed: Vec<String> =
+                        mgr_mut.buffers().keys().filter(|b| mgr_mut.is_overflowed(b)).cloned().collect();
+                    let p2_wall_ms = t_p2.elapsed().as_secs_f64() * 1e3;
+                    Ok((ws2, overflowed, p2_wall_ms))
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            let init_ms = (t_init.elapsed().as_secs_f64() * 1e3 - p2_wall_ms).max(0.0);
+            let merged = merge_weight_load_stats(ws1, ws2);
+            (engine, Some(merged), overflowed, init_ms)
+        }
+    } else {
+        let wstats: Option<WeightLoadStats> = match (opts.weights_dir, opts.kew_cache_dir) {
+            (Some(wdir), kdir) => {
+                let stats = mgr
+                    .load_weights_hybrid_with_context(&verified, wdir, &overlays, kdir, load_opts, Some(&kew_ctx))
+                    .map_err(|e| format!("weight load failed: {e}"))?;
+                Some(stats)
+            }
+            (None, Some(kdir)) => {
+                let stats = mgr
+                    .load_weights_hybrid_with_context(&verified, kdir, &overlays, None, load_opts, Some(&kew_ctx))
+                    .map_err(|e| format!("kew cache weight load failed: {e}"))?;
+                Some(stats)
+            }
+            (None, None) => None,
+        };
+        mgr.pin_all_host_pinned().map_err(|e| e.to_string())?;
+
+        let overflowed_buffers: Vec<String> = mgr.buffers().keys().filter(|b| mgr.is_overflowed(b)).cloned().collect();
+        let t_init = Instant::now();
+        let engine = Engine::init_with_options(verified, machine, opts.gpu, opts.kernels_dir, Box::new(mgr), eng_opts)
+            .map_err(|e| e.to_string())?;
+        let init_ms = t_init.elapsed().as_secs_f64() * 1e3;
+        (engine, wstats, overflowed_buffers, init_ms)
+    };
 
     // Read authoritative per-tier physical memory breakdown directly from `tier_bytes_breakdown()`
     // (never re-summing `FileMmapReadOnly` into `host_pinned_mib`), and include `alloc_ms + init_ms`
@@ -469,7 +598,7 @@ pub fn build_engine_from_verified(
             host_unpinned_anon_mib: round1_mib(bd.host_unpinned_anon),
             host_file_mmap_mib: round1_mib(bd.host_file_mmap),
             host_mapped_mib: round1_mib(bd.host_mapped),
-            rss_mib: round1_mib(ws.rss_bytes).max((rss_mib_now * 10.0).round() / 10.0),
+            rss_mib: (rss_mib_now * 10.0).round() / 10.0,
             hwm_mib: round1_mib(ws.peak_rss_bytes).max((hwm_mib_now * 10.0).round() / 10.0),
             ram_budget: Some(ram_budget),
         }
@@ -500,6 +629,29 @@ pub fn build_engine_from_verified(
     };
 
     Ok((engine, telemetry))
+}
+
+fn merge_weight_load_stats(p1: WeightLoadStats, p2: WeightLoadStats) -> WeightLoadStats {
+    WeightLoadStats {
+        format: if p1.format == p2.format { p1.format } else { "hybrid" },
+        pin_mode: p1.pin_mode,
+        buffers_loaded: p1.buffers_loaded + p2.buffers_loaded,
+        read_ms: p1.read_ms.saturating_add(p2.read_ms),
+        pin_ms: p1.pin_ms.saturating_add(p2.pin_ms),
+        h2d_ms: p1.h2d_ms.saturating_add(p2.h2d_ms),
+        total_ms: p1.total_ms.saturating_add(p2.total_ms),
+        vram_static_bytes: p2.vram_static_bytes,
+        vram_vmm_bytes: p2.vram_vmm_bytes,
+        host_pinned_bytes: p2.host_pinned_bytes,
+        host_mapped_bytes: p2.host_mapped_bytes,
+        vram_bytes_loaded: p1.vram_bytes_loaded.saturating_add(p2.vram_bytes_loaded),
+        host_pinned_bytes_loaded: p1.host_pinned_bytes_loaded.saturating_add(p2.host_pinned_bytes_loaded),
+        nvme_overflow_buffers: p1.nvme_overflow_buffers + p2.nvme_overflow_buffers,
+        kew_buffers_loaded: p1.kew_buffers_loaded + p2.kew_buffers_loaded,
+        derive_already_completed: p1.derive_already_completed || p2.derive_already_completed,
+        rss_bytes: p2.rss_bytes,
+        peak_rss_bytes: p1.peak_rss_bytes.max(p2.peak_rss_bytes),
+    }
 }
 
 /// Discovers HuggingFace [`EdgeTokenizer`] and optional Jinja2 [`ChatRenderer`] from `--tokenizer` / `--weights`.
@@ -1304,6 +1456,7 @@ enum TargetFillCache {
         stride: usize,
         rows: Vec<Vec<u32>>,
         row0_high_water: usize,
+        max_page_id: Option<u32>,
     },
 }
 
@@ -1393,6 +1546,7 @@ fn infer_position_layout(
 pub struct StepFillPlan {
     targets: Vec<FillTarget>,
     ngram_width: usize,
+    last_max_page_id: Option<u32>,
     scratch: Vec<u8>,
 }
 
@@ -1562,7 +1716,7 @@ impl StepFillPlan {
             }
         }
 
-        Self { targets, ngram_width, scratch: Vec::with_capacity(256) }
+        Self { targets, ngram_width, last_max_page_id: None, scratch: Vec::with_capacity(256) }
     }
 
     /// Pre-projects all runtime input `Fill` buffers once from a live [`ExecMemory`].
@@ -1605,6 +1759,7 @@ impl StepFillPlan {
     /// which zeroes `Input` buffers on device/host).
     #[inline]
     pub fn invalidate_cache(&mut self) {
+        self.last_max_page_id = None;
         for t in &mut self.targets {
             t.cache = TargetFillCache::Empty;
         }
@@ -1625,6 +1780,9 @@ impl StepFillPlan {
         history: HistoryTail<'_>,
         sampling: SamplingParams,
     ) -> Result<(), String> {
+        let max_pos_ctx = positions.iter().copied().max().map_or(0u64, |p| (p.max(0) as u64).saturating_add(1));
+        let max_ctx_tokens = (seq_len.max(0) as u64).max(max_pos_ctx).saturating_mul(seqs.max(1) as u64);
+        ensure_paged_backings_pinned_if_overflow(engine, Some(max_ctx_tokens), None)?;
         self.stage_with_writer(
             |bname, raw| engine.stage_fill_async(bname, raw).map_err(|e| e.to_string()),
             tokens,
@@ -1647,7 +1805,22 @@ impl StepFillPlan {
         self.stage_ragged_batch_with_writer(
             |bname, raw| engine.stage_fill_async(bname, raw).map_err(|e| e.to_string()),
             fills,
-        )
+        )?;
+        let (ctx_opt, pid_opt) = if let Some(max_pid) = self.last_max_page_id.filter(|_| !fills.page_tables.is_empty())
+        {
+            (None, Some(max_pid))
+        } else {
+            let max_sl = fills.seq_lens.iter().copied().max().unwrap_or(0).max(0) as u64;
+            let max_pos_1d =
+                fills.positions.iter().copied().max().map_or(0u64, |p| (p.max(0) as u64).saturating_add(1));
+            let max_pos_3d = fills
+                .positions_3d
+                .and_then(|p3| p3.iter().map(|p| p[0]).max())
+                .map_or(0u64, |p| (p.max(0) as u64).saturating_add(1));
+            let seqs = fills.seq_lens.len().max(fills.slots.len()).max(1) as u64;
+            (Some(max_sl.max(max_pos_1d).max(max_pos_3d).saturating_mul(seqs)), None)
+        };
+        ensure_paged_backings_pinned_if_overflow(engine, ctx_opt, pid_opt)
     }
 
     /// Stages ONLY multimodal vision encoder inputs (`Fill::MediaPixels`, `Fill::MediaGrid`)
@@ -1754,7 +1927,7 @@ impl StepFillPlan {
             (row_idx / rps).min(seqs - 1)
         };
 
-        let StepFillPlan { targets, scratch, .. } = self;
+        let StepFillPlan { targets, last_max_page_id, scratch, .. } = self;
         for t in targets.iter_mut() {
             match t.fill {
                 Fill::InputTokens => {
@@ -1929,25 +2102,36 @@ impl StepFillPlan {
                                 ));
                             }
                         }
-                        let cache_hit = !t.reset_before_exec
-                            && matches!(
-                                &t.cache,
-                                TargetFillCache::PageTable { stride: cs, rows, .. }
-                                if *cs == stride && rows.len() == row_cnt && (0..row_cnt).all(|s| {
-                                    let pt = fills.page_tables.get(s).copied().unwrap_or(&[]);
-                                    if stride == 1 {
-                                        let v = pt.first().copied().unwrap_or(0);
-                                        rows[s].as_slice() == [v]
-                                    } else {
-                                        rows[s].as_slice() == pt
-                                    }
-                                })
-                            );
-                        if !cache_hit {
+                        let cached_max = if !t.reset_before_exec {
+                            match &t.cache {
+                                TargetFillCache::PageTable { stride: cs, rows, max_page_id, .. }
+                                    if *cs == stride
+                                        && rows.len() == row_cnt
+                                        && (0..row_cnt).all(|s| {
+                                            let pt = fills.page_tables.get(s).copied().unwrap_or(&[]);
+                                            if stride == 1 {
+                                                let v = pt.first().copied().unwrap_or(0);
+                                                rows[s].as_slice() == [v]
+                                            } else {
+                                                rows[s].as_slice() == pt
+                                            }
+                                        }) =>
+                                {
+                                    Some(*max_page_id)
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(m) = cached_max {
+                            *last_max_page_id = m;
+                        } else {
                             let prev_row0_hw = match &t.cache {
                                 TargetFillCache::PageTable { row0_high_water, .. } => *row0_high_water,
                                 _ => 0,
                             };
+                            let mut observed_max: Option<u32> = None;
                             scratch.clear();
                             if row_cnt == 1 && stride > 1 && !t.reset_before_exec {
                                 // Single-sequence fast path: write only `0..max(pt.len(), prev_row0_hw)`
@@ -1958,6 +2142,7 @@ impl StepFillPlan {
                                 if write_elems > 0 {
                                     reserve_dtype_bytes(t.dtype, write_elems, scratch);
                                     for &pid in pt {
+                                        observed_max = Some(observed_max.map_or(pid, |m| m.max(pid)));
                                         push_int_le(t.dtype, i64::from(pid), scratch)?;
                                     }
                                     for _ in pt.len()..write_elems {
@@ -1970,16 +2155,24 @@ impl StepFillPlan {
                                 for s in 0..row_cnt {
                                     let pt = fills.page_tables.get(s).copied().unwrap_or(&[]);
                                     if stride == 1 {
-                                        push_int_le(t.dtype, i64::from(pt.first().copied().unwrap_or(0)), scratch)?;
+                                        let pid = pt.first().copied().unwrap_or(0);
+                                        if !pt.is_empty() {
+                                            observed_max = Some(observed_max.map_or(pid, |m| m.max(pid)));
+                                        }
+                                        push_int_le(t.dtype, i64::from(pid), scratch)?;
                                     } else {
                                         for p_idx in 0..stride {
                                             let pid = pt.get(p_idx).copied().unwrap_or(0);
+                                            if p_idx < pt.len() {
+                                                observed_max = Some(observed_max.map_or(pid, |m| m.max(pid)));
+                                            }
                                             push_int_le(t.dtype, i64::from(pid), scratch)?;
                                         }
                                     }
                                 }
                                 write_buf(&t.name, scratch)?;
                             }
+                            *last_max_page_id = observed_max;
                             if !t.reset_before_exec {
                                 let new_row0_hw = if stride == 1 {
                                     1
@@ -1987,9 +2180,10 @@ impl StepFillPlan {
                                     fills.page_tables.first().map_or(0, |pt| pt.len()).min(stride)
                                 };
                                 match &mut t.cache {
-                                    TargetFillCache::PageTable { stride: cs, rows, row0_high_water } => {
+                                    TargetFillCache::PageTable { stride: cs, rows, row0_high_water, max_page_id } => {
                                         *cs = stride;
                                         *row0_high_water = new_row0_hw;
+                                        *max_page_id = observed_max;
                                         rows.resize_with(row_cnt, Vec::new);
                                         for (s, dst_row) in rows.iter_mut().enumerate() {
                                             dst_row.clear();
@@ -2012,8 +2206,12 @@ impl StepFillPlan {
                                                 }
                                             })
                                             .collect();
-                                        t.cache =
-                                            TargetFillCache::PageTable { stride, rows, row0_high_water: new_row0_hw };
+                                        t.cache = TargetFillCache::PageTable {
+                                            stride,
+                                            rows,
+                                            row0_high_water: new_row0_hw,
+                                            max_page_id: observed_max,
+                                        };
                                     }
                                 }
                             }
@@ -3119,6 +3317,15 @@ impl SpecDecodeStep {
             sampling,
             ragged,
         )?;
+        let (spec_ctx_opt, spec_pid_opt) = if ragged.is_some() {
+            match fill_plan.last_max_page_id {
+                Some(max_pid) => (None, Some(max_pid)),
+                None => (Some(max_ctx_needed.saturating_mul(seqs as u64)), None),
+            }
+        } else {
+            (Some(max_ctx_needed.saturating_mul(seqs as u64)), None)
+        };
+        ensure_paged_backings_pinned_if_overflow(engine, spec_ctx_opt, spec_pid_opt)?;
 
         let t0 = Instant::now();
         if let Some(ref dprog) = self.draft_prog {
@@ -3622,6 +3829,13 @@ pub fn run_engine_spill_cost_check(
         state_name,
         std::process::id()
     )));
+
+    // Materialize/pin any lazy `PinAfterFill` `PagedTokens` host backing BEFORE sampling
+    // `hwm_before` so `hwm_delta_mib` measures only spill/restore double-buffering overhead
+    // rather than the one-time first-touch page fault of the backing pool itself.
+    let _ = engine
+        .ensure_state_backing_pinned(&state_name)
+        .map_err(|e| format!("ensure_state_backing_pinned(`{state_name}`) failed: {e}"))?;
 
     let (_rss_before, hwm_before) = read_proc_rss_hwm_mib();
     let t_w = Instant::now();
@@ -4142,6 +4356,7 @@ impl ElasticCliVmmController {
     pub fn ensure_capacity(&mut self, engine: &mut Engine, required_tokens: u64, seqs: u64) -> Result<bool, String> {
         let (actions, policy_update) = self.plan_for_tokens(required_tokens, seqs)?;
         if actions.is_empty() {
+            ensure_paged_backings_pinned_if_overflow(engine, Some(required_tokens.saturating_mul(seqs.max(1))), None)?;
             return Ok(false);
         }
 
@@ -4186,8 +4401,24 @@ impl ElasticCliVmmController {
                 .sync_offload_policy_buffers()
                 .map_err(|e| format!("elastic VMM sync_offload_policy_buffers failed: {e}"))?;
         }
+        ensure_paged_backings_pinned_if_overflow(engine, Some(required_tokens.saturating_mul(seqs.max(1))), None)?;
         Ok(true)
     }
+}
+
+/// Lazily pins any `PagedTokens` state's `PinStrategy::PinAfterFill` host `backing_arena` once
+/// `max_ctx_tokens` or `max_explicit_page_id` overflows its live VRAM pages (`active_pages`).
+///
+/// Delegates to [`Engine::ensure_paged_backings_pinned_if_overflow`] (zero `RwLock`, zero
+/// `BTreeMap` lookup, and zero heap allocation on the hot path).
+pub fn ensure_paged_backings_pinned_if_overflow(
+    engine: &mut Engine,
+    max_ctx_tokens: Option<u64>,
+    max_explicit_page_id: Option<u32>,
+) -> Result<(), String> {
+    engine
+        .ensure_paged_backings_pinned_if_overflow(max_ctx_tokens, max_explicit_page_id)
+        .map_err(|e| format!("lazy pin of paged state host backing failed: {e}"))
 }
 
 #[cfg(test)]
@@ -5127,6 +5358,7 @@ mod tests {
         // `MAX_PAGES` zero padding) on first write, skips completely on unchanged next rounds,
         // and zeroes any shrunk tail cleanly when a shorter session follows!
         assert_eq!(decode_u32(&written["in_pt"]), vec![5, 2, 7, 9]);
+        assert_eq!(plan.last_max_page_id, Some(9));
         assert_eq!(decode_i32(&written["in_slot"]), vec![3]);
         assert_eq!(decode_i32(&written["in_lt"]), vec![3]);
         assert_eq!(decode_i32(&written["in_toks"]), vec![42, 0, 0, 0]);
@@ -5155,6 +5387,7 @@ mod tests {
             )
             .expect("stage cached ragged spec round");
         assert!(!written.contains_key("in_pt"), "unchanged page_table must be skipped");
+        assert_eq!(plan.last_max_page_id, Some(9), "cached hit must preserve max_page_id");
         assert!(!written.contains_key("in_slot"), "unchanged slot must be skipped");
         assert!(!written.contains_key("in_lt"), "unchanged line_table must be skipped");
         assert!(!written.contains_key("in_cu"), "unchanged cu_seqlens must be skipped");
@@ -5181,6 +5414,7 @@ mod tests {
             )
             .expect("stage shrunk page_table round");
         assert_eq!(decode_u32(&written["in_pt"]), vec![5, 2, 0, 0]);
+        assert_eq!(plan.last_max_page_id, Some(5));
 
         // Round 4 with GROWN page_table `[5, 2, 8]` (len 3 > prev_hw 2): writes ONLY 3 entries!
         written.clear();
@@ -5201,5 +5435,8 @@ mod tests {
             )
             .expect("stage grown page_table round");
         assert_eq!(decode_u32(&written["in_pt"]), vec![5, 2, 8]);
+        assert_eq!(plan.last_max_page_id, Some(8));
+        plan.invalidate_cache();
+        assert_eq!(plan.last_max_page_id, None);
     }
 }

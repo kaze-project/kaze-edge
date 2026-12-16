@@ -4158,6 +4158,10 @@ impl ServeBackend for CliServeBackend {
                 st.engine.copy_state_pages_d2d(sname, cow_copies).map_err(|e| ServeError::Backend(e.to_string()))?;
             }
         }
+        if let Some(max_pid) = binding.page_table.iter().copied().max() {
+            crate::common::ensure_paged_backings_pinned_if_overflow(&mut st.engine, None, Some(max_pid))
+                .map_err(ServeError::Backend)?;
+        }
         st.store.bind_session_physical(session_id, binding, cow_copies);
         Ok(())
     }
