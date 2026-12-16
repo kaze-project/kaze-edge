@@ -4241,4 +4241,123 @@ prefill_cpu_threshold = 256
             act2.actions
         );
     }
+
+    #[test]
+    fn hybrid_vram_idle_adopts_slot_in_place_for_multiturn_and_cost_gates_unrelated_preempt() {
+        // Hybrid GDN (`8 MiB/seq`, `initial = 16 MiB` = 2 slots) + paged KV (`64 KiB/page` @ 16 tok)
+        // with `stop_idle_grace_ms = 10_000`.
+        let vmm_cfg = VmmLedgerConfig {
+            total_vmm_bytes: 48 * MIB,
+            chunk_bytes: 2 * MIB,
+            expert_cache_min_bytes: 8 * MIB,
+            expert_cache_max_bytes: Some(48 * MIB),
+            kv_min_bytes: 4 * MIB,
+            kv_initial_bytes: Some(4 * MIB),
+            kv_max_bytes: Some(16 * MIB),
+            gdn_min_bytes: 16 * MIB,
+            gdn_initial_bytes: Some(16 * MIB),
+            gdn_max_bytes: Some(32 * MIB),
+            kv_state_name: Some("kv_cache".into()),
+            gdn_state_name: Some("gdn_rec".into()),
+            expert_cache_state_name: Some("expert_cache".into()),
+            ..VmmLedgerConfig::default()
+        };
+        let lc_cfg = LifecycleConfig {
+            bytes_per_kv_token: 4096, // 64 KiB/page @ 16 tok/page
+            page_tokens: 16,
+            gdn_bytes_per_seq: 8 * MIB,
+            max_resident_slots: 4,
+            supports_device_state_demote: true,
+            stop_idle_grace_ms: 10_000,
+            dram_budget_bytes: 128 * MIB,
+            has_spill_arena: false,
+            ..LifecycleConfig::default()
+        };
+        let mut pool = SessionPoolManager::new(vmm_cfg, lc_cfg).unwrap();
+        let initial_experts = pool.vmm().expert_mapped_bytes();
+
+        // 1. Multi-turn anonymous `Agent` (`t1 -> t2 -> t3`) with `<think>` strip on `t2` and exact
+        //    continuation on `t3`: MUST adopt `slot 1` in-place with ZERO `gdn_rec` growth,
+        //    ZERO `cow_copies`, ZERO `DropColdSession`, ZERO `DemoteToDram`, and 100% experts!
+        let t1: Vec<u32> = (1..=600).collect(); // 38 pages
+        let act1 = pool.activate_session_for_prefill("t1", &t1, 0, 1_000).unwrap();
+        assert_eq!(act1.binding.slot_id, Some(1));
+        pool.commit_session_tokens("t1", &t1, 1_010).unwrap();
+        let _ = pool.on_finish("t1", FinishReason::Stop, 1_020).unwrap();
+        assert_eq!(pool.vmm().gdn_mapped_bytes(), 16 * MIB);
+
+        let mut t2: Vec<u32> = (1..=580).collect(); // 36 full + 4 partial (simulates `<think>` strip)
+        t2.extend(9_000..9_030);
+        let act2 = pool.activate_session_for_prefill("t2", &t2, 0, 1_050).unwrap();
+        assert_eq!(act2.prefix_match.matched_tokens, 580);
+        assert_eq!(act2.binding.slot_id, Some(1), "anonymous Turn 2 must adopt VramIdle slot 1 in-place");
+        assert!(act2.cow_copies.is_empty(), "exclusive VramIdle handoff must need 0 CoW copies: {:?}", act2.cow_copies);
+        assert!(
+            !act2.actions.iter().any(|a| matches!(
+                a,
+                PoolAction::DropColdSession { .. }
+                    | PoolAction::DemoteToDram { .. }
+                    | PoolAction::PromoteFromDram { .. }
+                    | PoolAction::VmmResize(_)
+            )),
+            "in-place VramIdle handoff must not wipe slot, demote, promote, or resize VMM: {:?}",
+            act2.actions
+        );
+        assert!(pool.session("t1").is_none(), "replaced VramIdle ancestor t1 must be removed cleanly");
+        assert_eq!(pool.vmm().gdn_mapped_bytes(), 16 * MIB);
+        assert_eq!(pool.vmm().expert_mapped_bytes(), initial_experts);
+        pool.commit_session_tokens("t2", &t2, 1_060).unwrap();
+        let _ = pool.on_finish("t2", FinishReason::Stop, 1_070).unwrap();
+
+        let mut t3 = t2.clone();
+        t3.extend(9_100..9_120);
+        let act3 = pool.activate_session_for_prefill("t3", &t3, 0, 1_100).unwrap();
+        assert_eq!(act3.binding.slot_id, Some(1), "Turn 3 must stay pinned on slot 1 across turns");
+        assert_eq!(pool.vmm().gdn_mapped_bytes(), 16 * MIB);
+        assert_eq!(pool.vmm().expert_mapped_bytes(), initial_experts);
+        pool.commit_session_tokens("t3", &t3, 1_110).unwrap();
+        let _ = pool.on_finish("t3", FinishReason::Stop, 1_120).unwrap();
+
+        // 2. Unrelated request after LONG `t3` (`630` tokens -> 40 pages = 2.5 MiB KV >= 2 MiB = 25%
+        //    of 8 MiB GDN): MUST preserve `t3` via `DemoteToDram` AND reuse `slot 1` (0 GDN growth!).
+        let short_a: Vec<u32> = (50_000..50_064).collect(); // 4 pages = 256 KiB KV (< 2 MiB threshold)
+        let act_sa = pool.activate_session_for_prefill("short_a", &short_a, 0, 1_200).unwrap();
+        assert!(
+            act_sa
+                .actions
+                .iter()
+                .any(|a| matches!(a, PoolAction::DemoteToDram { session_id, .. } if session_id == "t3")),
+            "long hybrid VramIdle session t3 must be preserved in DRAM: {:?}",
+            act_sa.actions
+        );
+        assert_eq!(act_sa.binding.slot_id, Some(1), "unrelated request must reuse slot 1 without growing GDN");
+        assert_eq!(pool.vmm().gdn_mapped_bytes(), 16 * MIB);
+        assert_eq!(pool.vmm().expert_mapped_bytes(), initial_experts);
+        assert!(matches!(pool.session("t3").unwrap().state, SessionState::DramCold { .. }));
+        pool.commit_session_tokens("short_a", &short_a, 1_210).unwrap();
+        let _ = pool.on_finish("short_a", FinishReason::Stop, 1_220).unwrap();
+
+        // 3. Unrelated request after SHORT `short_a` (256 KiB KV < 2 MiB = 25% of 8 MiB GDN):
+        //    MUST fast-evict `short_a` via `DropColdSession(VramEvicted)` (ZERO D2H `DemoteToDram`!)
+        //    and reuse `slot 1` with 0 GDN growth and 100% experts!
+        let short_b: Vec<u32> = (60_000..60_064).collect();
+        let act_sb = pool.activate_session_for_prefill("short_b", &short_b, 0, 1_250).unwrap();
+        assert!(
+            !act_sb.actions.iter().any(|a| matches!(a, PoolAction::DemoteToDram { .. })),
+            "short hybrid VramIdle session must NOT pay 72 MiB-class D2H DemoteToDram: {:?}",
+            act_sb.actions
+        );
+        assert!(
+            act_sb.actions.iter().any(|a| matches!(
+                a,
+                PoolAction::DropColdSession { session_id, reason: DropReason::VramEvicted, .. }
+                if session_id == "short_a"
+            )),
+            "short hybrid VramIdle session must fast-evict via DropColdSession(VramEvicted): {:?}",
+            act_sb.actions
+        );
+        assert_eq!(act_sb.binding.slot_id, Some(1));
+        assert_eq!(pool.vmm().gdn_mapped_bytes(), 16 * MIB);
+        assert_eq!(pool.vmm().expert_mapped_bytes(), initial_experts);
+    }
 }

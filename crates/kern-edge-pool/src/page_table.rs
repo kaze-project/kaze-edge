@@ -395,6 +395,20 @@ impl SlotTable {
         Some(slot)
     }
 
+    /// Transfers ownership of `from_session`'s assigned 1-based physical slot directly to
+    /// `to_session` in-place without freeing or changing the slot ID.
+    ///
+    /// Returns the transferred 1-based slot ID, or `None` if `from_session` did not own a slot
+    /// or `to_session` already owns a slot.
+    pub fn transfer_slot(&mut self, from_session: &str, to_session: &str) -> Option<u32> {
+        if from_session == to_session || self.session_slots.contains_key(to_session) {
+            return None;
+        }
+        let slot = self.session_slots.remove(from_session)?;
+        self.session_slots.insert(to_session.to_string(), slot);
+        Some(slot)
+    }
+
     /// Number of physical slots currently assigned to active/resident sessions.
     #[inline]
     pub fn active_count(&self) -> usize {
