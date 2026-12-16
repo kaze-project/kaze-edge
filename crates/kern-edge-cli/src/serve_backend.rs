@@ -47,8 +47,48 @@ use crate::sampler::{
 /// `RamBudgetLedger` cap exists (e.g. if OS RAM probing fails).
 const UNBOUNDED_CHECKPOINT_FALLBACK_CAP: usize = 32;
 
+/// Buffers at or above 4 MiB cross glibc's `mmap` threshold and pay single-threaded 4 KiB minor
+/// page-fault latency on first touch; pre-faulting them in parallel and recycling warm freed slabs
+/// avoids ~45-250 ms stalls during recurrent checkpoint capture and cold DRAM demotion.
+const PREFAULT_THRESHOLD_BYTES: usize = 4 * 1024 * 1024;
+
+/// Hard upper bound on warm recycled host buffers retained by [`SessionStore`] (further capped by
+/// `dram_budget_bytes` and always evicted before any live snapshot or checkpoint).
+const RECYCLED_BUF_POOL_MAX_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Magic header for per-session `.spill` snapshot files on NVMe.
 const SPILL_SNAPSHOT_MAGIC: [u8; 8] = *b"KESPL002";
+
+/// Allocates a zeroed byte vector of `len` bytes, parallelizing writable 4 KiB first-touch page
+/// faults across worker threads when `len >= PREFAULT_THRESHOLD_BYTES`.
+fn alloc_prefaulted_buf(len: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; len];
+    if len < PREFAULT_THRESHOLD_BYTES {
+        return buf;
+    }
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(16).min(len / (1024 * 1024));
+    if threads <= 1 {
+        return buf;
+    }
+    let chunk_len = ((len / threads) & !4095).max(4096);
+    std::thread::scope(|scope| {
+        for chunk in buf.chunks_mut(chunk_len) {
+            scope.spawn(move || {
+                // Use `black_box(0u8)` so LLVM cannot elide the store onto `calloc`-zeroed memory,
+                // forcing writable physical page allocation on every 4 KiB page in parallel
+                // (including any misaligned tail page from glibc's 16-byte `mmap` header offset).
+                let zero = std::hint::black_box(0u8);
+                for off in (0..chunk.len()).step_by(4096) {
+                    chunk[off] = zero;
+                }
+                if let Some(last) = chunk.last_mut() {
+                    *last = zero;
+                }
+            });
+        }
+    });
+    buf
+}
 
 /// Compares `&[i64]` against `&[u32]` without allocating a temporary `Vec<i64>`.
 #[inline]
@@ -136,8 +176,8 @@ impl Drop for SpillFileRegistry {
 #[derive(Clone)]
 struct SnapshotRecurrentCheckpoint {
     token_history: Vec<i64>,
-    per_seq_states: BTreeMap<String, Vec<u8>>,
-    carry_buffers: BTreeMap<String, Vec<u8>>,
+    per_seq_states: BTreeMap<String, Arc<Vec<u8>>>,
+    carry_buffers: BTreeMap<String, Arc<Vec<u8>>>,
     is_anchor: bool,
 }
 
@@ -157,16 +197,16 @@ impl SnapshotRecurrentCheckpoint {
 /// sibling resident sessions or loses pre-reasoning rewind points.
 struct DramSessionSnapshot {
     /// `state_name -> contiguous raw bytes` for this session's `kv_page_count` physical KV pages.
-    kv_pages: BTreeMap<String, Vec<u8>>,
+    kv_pages: BTreeMap<String, Arc<Vec<u8>>>,
     /// Logical page count captured in each entry of `kv_pages`.
     kv_page_count: usize,
     /// Tokens per KV page (`0` when unpaged / carry-only), used to slice only the needed KV pages
     /// when restoring a strict prefix or embedded recurrent checkpoint.
     kv_page_tokens: usize,
     /// `state_name -> single-slot raw bytes (bytes_per_seq)` for this session's `PerSeq` slot.
-    per_seq_slots: BTreeMap<String, Vec<u8>>,
+    per_seq_slots: BTreeMap<String, Arc<Vec<u8>>>,
     /// Non-preserved `Carry` buffers (populated only for carry-only manifests without device states).
-    carry_buffers: BTreeMap<String, Vec<u8>>,
+    carry_buffers: BTreeMap<String, Arc<Vec<u8>>>,
     /// Strict-prefix recurrent checkpoints sorted ascending by `token_history.len()`.
     checkpoints: Vec<SnapshotRecurrentCheckpoint>,
     token_history: Vec<i64>,
@@ -255,7 +295,7 @@ fn serialize_session_snapshot(snap: &DramSessionSnapshot) -> Result<Vec<u8>, Ser
         }
     }
 
-    let write_map = |map: &BTreeMap<String, Vec<u8>>, dst: &mut Vec<u8>| -> Result<(), ServeError> {
+    let write_map = |map: &BTreeMap<String, Arc<Vec<u8>>>, dst: &mut Vec<u8>| -> Result<(), ServeError> {
         let count =
             u32::try_from(map.len()).map_err(|_| ServeError::Backend("snapshot map count exceeds u32".into()))?;
         dst.extend_from_slice(&count.to_le_bytes());
@@ -368,7 +408,7 @@ fn deserialize_session_snapshot(raw: &[u8]) -> Result<DramSessionSnapshot, Serve
         None
     };
 
-    let read_map = |pos: &mut usize| -> Result<BTreeMap<String, Vec<u8>>, ServeError> {
+    let read_map = |pos: &mut usize| -> Result<BTreeMap<String, Arc<Vec<u8>>>, ServeError> {
         let count = read_u32(pos)? as usize;
         let mut map = BTreeMap::new();
         for _ in 0..count {
@@ -380,7 +420,7 @@ fn deserialize_session_snapshot(raw: &[u8]) -> Result<DramSessionSnapshot, Serve
             let dlen =
                 usize::try_from(read_u64(pos)?).map_err(|_| ServeError::Io("spill payload exceeds usize".into()))?;
             let data = read_exact(pos, dlen)?.to_vec();
-            map.insert(name, data);
+            map.insert(name, Arc::new(data));
         }
         Ok(map)
     };
@@ -439,11 +479,17 @@ struct RecurrentCheckpoint {
     kv_generation: u64,
     token_history: Vec<i64>,
     /// `state_name -> slot_bytes` copied via `copy_state_slice_d2h`.
-    per_seq_states: BTreeMap<String, Vec<u8>>,
-    carry_buffers: BTreeMap<String, Vec<u8>>,
+    per_seq_states: BTreeMap<String, Arc<Vec<u8>>>,
+    carry_buffers: BTreeMap<String, Arc<Vec<u8>>>,
     bytes: u64,
     last_used_seq: u64,
     is_anchor: bool,
+    _budget_guard: Option<RamBudgetGuard>,
+}
+
+struct RecycledBuf {
+    buf: Vec<u8>,
+    bytes: u64,
     _budget_guard: Option<RamBudgetGuard>,
 }
 
@@ -479,19 +525,33 @@ struct ActiveSlot {
 }
 
 struct CheckpointRestoreData {
+    source_slot_id: u32,
     token_history: Vec<i64>,
-    per_seq_states: Vec<(String, Vec<u8>)>,
-    carry_buffers: Vec<(String, Vec<u8>)>,
+    per_seq_states: Vec<(String, Arc<Vec<u8>>)>,
+    carry_buffers: Vec<(String, Arc<Vec<u8>>)>,
+}
+
+struct SnapshotCapturePlan {
+    token_history: Vec<i64>,
+    prompt_len: usize,
+    positions_3d: Option<Vec<[i32; 3]>>,
+    mrope_pos_delta: i32,
+    checkpoints: Vec<SnapshotRecurrentCheckpoint>,
+    /// Populated when a hybrid session ended on `device_overshot` (`resident == true`,
+    /// `resident_tokens == 0`): the longest valid checkpoint is promoted as the exact tip so the
+    /// overshot GPU `PerSeq` state is never copied or exposed as an exact snapshot match.
+    promoted_tip: Option<(BTreeMap<String, Arc<Vec<u8>>>, BTreeMap<String, Arc<Vec<u8>>>)>,
 }
 
 struct SnapshotRestoreData {
-    kv_pages: Vec<(String, Vec<u8>)>,
+    /// `(state_name, shared_buf, active_byte_len)` — slicing prefixes copies zero bytes.
+    kv_pages: Vec<(String, Arc<Vec<u8>>, usize)>,
     kv_page_count: usize,
     /// Per-state sliced KV page counts (`state_name -> pages`) so multi-`PagedTokens` manifests
     /// with distinct `page_tokens` slice and upload each state with its own exact page geometry.
     kv_state_page_counts: BTreeMap<String, usize>,
-    per_seq_slots: Vec<(String, Vec<u8>)>,
-    carry_buffers: Vec<(String, Vec<u8>)>,
+    per_seq_slots: Vec<(String, Arc<Vec<u8>>)>,
+    carry_buffers: Vec<(String, Arc<Vec<u8>>)>,
     token_history: Vec<i64>,
     prompt_len: usize,
     positions_3d: Option<Vec<[i32; 3]>>,
@@ -521,6 +581,8 @@ struct SessionStore {
     kv_state_geometry: BTreeMap<String, (usize, usize)>,
     checkpoints: Vec<RecurrentCheckpoint>,
     checkpoint_bytes: u64,
+    recycled_bufs: Vec<RecycledBuf>,
+    recycled_bytes: u64,
     dram_budget_bytes: u64,
     ram_budget: Option<Arc<RamBudgetLedger>>,
     has_device_sequence_states: bool,
@@ -552,6 +614,8 @@ impl SessionStore {
             kv_state_geometry: BTreeMap::new(),
             checkpoints: Vec::new(),
             checkpoint_bytes: 0,
+            recycled_bufs: Vec::new(),
+            recycled_bytes: 0,
             dram_budget_bytes,
             ram_budget,
             has_device_sequence_states,
@@ -642,25 +706,41 @@ impl SessionStore {
         let lru_seq = self.next_lru_seq();
         let target_slot = binding.slot_id.unwrap_or_else(|| self.session_slot_id(session_id)).max(1);
 
-        // If this session previously owned a different slot_id, detach that old slot mapping.
-        if let Some(prev_slot) = self.active_slots.get(session_id).map(|s| s.slot_id) {
-            if prev_slot != target_slot && self.slot_owners.get(&prev_slot).map(String::as_str) == Some(session_id) {
-                self.slot_owners.remove(&prev_slot);
+        // If this session previously owned a different slot_id, detach that old slot mapping and
+        // clear stale residency from that detached slot before binding `target_slot`.
+        if let Some(prev) = self.active_slots.get_mut(session_id) {
+            let prev_slot = prev.slot_id;
+            if prev_slot != target_slot {
+                prev.resident = false;
+                prev.resident_tokens = 0;
+                if self.slot_owners.get(&prev_slot).map(String::as_str) == Some(session_id) {
+                    self.slot_owners.remove(&prev_slot);
+                }
             }
         }
 
         // If another session previously occupied `target_slot`, transfer its live resident prefix
         // across an in-place `VramIdle` slot handoff when shared KV pages survive, or invalidate
-        // the slot generation cleanly if the takeover shares zero pages. If the same session
+        // the slot generation cleanly if the takeover shares zero pages. When the prior owner
+        // ended on a speculative `device_overshot` (`resident == true`, `resident_tokens == 0`,
+        // `slot_valid_tokens(target_slot) > 0`), preserve `slot_kv_generations[target_slot]` and
+        // cap `slot_valid_tokens` without exposing overshot GPU recurrent state as `full_resident`
+        // so valid prompt / pre-`<think>` checkpoints survive the handoff. If the same session
         // rebinds with a trimmed `page_table` (e.g. `<think>` tail release), cap `slot_valid_tokens`
         // to the surviving pages so checkpoints past freed KV pages can never match.
         let mut inherited: Option<(Vec<i64>, usize, bool)> = None;
         let min_page_tokens = self.kv_state_geometry.values().map(|&(p, _)| p).min().unwrap_or(1).max(1);
+        let old_slot_valid = self.slot_valid_tokens(target_slot);
         if let Some(old_owner) = self.slot_owners.get(&target_slot).cloned() {
             if old_owner != session_id {
                 if let Some(old_slot) = self.active_slots.get_mut(&old_owner) {
-                    if old_slot.resident && old_slot.resident_tokens > 0 {
-                        let old_len = old_slot.resident_tokens.min(old_slot.token_history.len());
+                    if old_slot.resident && (old_slot.resident_tokens > 0 || old_slot_valid > 0) {
+                        let has_exact_tip = old_slot.resident_tokens > 0;
+                        let old_len = if has_exact_tip {
+                            old_slot.resident_tokens.min(old_slot.token_history.len())
+                        } else {
+                            old_slot_valid
+                        };
                         let kv_valid_cap = if old_slot.page_table.is_empty() {
                             old_len
                         } else {
@@ -680,8 +760,8 @@ impl SessionStore {
                                 shared_pages.saturating_mul(min_page_tokens).min(old_len)
                             }
                         };
-                        let full_resident =
-                            old_slot.page_table.is_empty() || kv_valid_cap >= old_len || self.is_pure_kv;
+                        let full_resident = has_exact_tip
+                            && (old_slot.page_table.is_empty() || kv_valid_cap >= old_len || self.is_pure_kv);
                         if kv_valid_cap > 0 {
                             let hist = if full_resident {
                                 let mut h = std::mem::take(&mut old_slot.token_history);
@@ -705,10 +785,14 @@ impl SessionStore {
                 }
             } else if !binding.page_table.is_empty() {
                 let same_trunc = self.active_slots.get(&old_owner).and_then(|cur| {
-                    if !cur.resident || cur.resident_tokens == 0 || cur.page_table.is_empty() {
+                    if !cur.resident || (cur.resident_tokens == 0 && old_slot_valid == 0) || cur.page_table.is_empty() {
                         return None;
                     }
-                    let old_len = cur.resident_tokens.min(cur.token_history.len());
+                    let old_len = if cur.resident_tokens > 0 {
+                        cur.resident_tokens.min(cur.token_history.len())
+                    } else {
+                        old_slot_valid
+                    };
                     let shared_pages = binding
                         .page_table
                         .iter()
@@ -812,7 +896,26 @@ impl SessionStore {
             if prev_sid != session_id && !self.active_slots.get(session_id).is_some_and(|s| s.resident) {
                 if let Some(mut old_entry) = self.active_slots.remove(prev_sid) {
                     old_entry.slot_id = new_slot;
-                    self.active_slots.insert(session_id.to_string(), old_entry);
+                    if let Some(existing) = self.active_slots.get_mut(session_id) {
+                        // Preserve any turn-scoped vision / sampler / decoder metadata already
+                        // initialized for `session_id` (e.g. by `encode_vision`) while adopting
+                        // the donor's live physical residency, history, and page table.
+                        existing.slot_id = new_slot;
+                        existing.page_table = old_entry.page_table;
+                        existing.resident = old_entry.resident;
+                        existing.resident_tokens = old_entry.resident_tokens;
+                        existing.token_history = old_entry.token_history;
+                        existing.prompt_len = old_entry.prompt_len;
+                        if existing.positions_3d.is_none() {
+                            existing.positions_3d = old_entry.positions_3d;
+                            existing.mrope_pos_delta = old_entry.mrope_pos_delta;
+                        }
+                        if existing.media_tokens == 0 {
+                            existing.media_tokens = old_entry.media_tokens;
+                        }
+                    } else {
+                        self.active_slots.insert(session_id.to_string(), old_entry);
+                    }
                 }
             }
         }
@@ -820,6 +923,9 @@ impl SessionStore {
         if let Some(slot) = self.active_slots.get_mut(session_id) {
             slot.slot_id = new_slot;
         }
+        // Clear any stale checkpoints that previously belonged to `new_slot` before migrating
+        // `old_slot`'s generation and checkpoints onto `new_slot`.
+        self.clear_checkpoints_for_slot(new_slot);
         let old_gen = self.slot_kv_generations.remove(&old_slot).unwrap_or(0);
         let old_valid = self.slot_kv_valid_tokens.remove(&old_slot).unwrap_or(0);
         self.slot_kv_generations.insert(new_slot, old_gen);
@@ -831,38 +937,192 @@ impl SessionStore {
         }
     }
 
+    fn evict_one_recycled_buf(&mut self) -> bool {
+        if self.recycled_bufs.is_empty() {
+            return false;
+        }
+        let old = self.recycled_bufs.remove(0);
+        self.recycled_bytes = self.recycled_bytes.saturating_sub(old.bytes);
+        drop(old);
+        true
+    }
+
+    fn clear_recycled_bufs(&mut self) {
+        self.recycled_bufs.clear();
+        self.recycled_bytes = 0;
+    }
+
+    fn recycle_vec_buf(&mut self, buf: Vec<u8>) {
+        if buf.len() < PREFAULT_THRESHOLD_BYTES {
+            return;
+        }
+        let cap = buf.capacity() as u64;
+        let max_pool = if self.dram_budget_bytes > 0 {
+            RECYCLED_BUF_POOL_MAX_BYTES.min(self.dram_budget_bytes)
+        } else {
+            RECYCLED_BUF_POOL_MAX_BYTES
+        };
+        if cap == 0 || cap > max_pool {
+            return;
+        }
+        while self.recycled_bytes.saturating_add(cap) > max_pool {
+            if !self.evict_one_recycled_buf() {
+                return;
+            }
+        }
+        if self.dram_budget_bytes > 0 {
+            while self
+                .dram_snapshot_bytes
+                .saturating_add(self.checkpoint_bytes)
+                .saturating_add(self.recycled_bytes)
+                .saturating_add(cap)
+                > self.dram_budget_bytes
+            {
+                if !self.evict_one_recycled_buf() {
+                    return;
+                }
+            }
+        }
+        let budget_guard = if let Some(ledger) = self.ram_budget.clone() {
+            if !ledger.is_unrestricted() {
+                loop {
+                    match ledger.try_reserve(cap) {
+                        Ok(guard) => break Some(guard),
+                        Err(_) => {
+                            if !self.evict_one_recycled_buf() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        self.recycled_bytes = self.recycled_bytes.saturating_add(cap);
+        self.recycled_bufs.push(RecycledBuf { buf, bytes: cap, _budget_guard: budget_guard });
+    }
+
+    fn recycle_arc_buf(&mut self, arc: Arc<Vec<u8>>) {
+        if let Ok(buf) = Arc::try_unwrap(arc) {
+            self.recycle_vec_buf(buf);
+        }
+    }
+
+    fn recycle_checkpoint(&mut self, cp: RecurrentCheckpoint) {
+        let RecurrentCheckpoint { per_seq_states, carry_buffers, _budget_guard, .. } = cp;
+        drop(_budget_guard);
+        for (_, buf) in per_seq_states {
+            self.recycle_arc_buf(buf);
+        }
+        for (_, buf) in carry_buffers {
+            self.recycle_arc_buf(buf);
+        }
+    }
+
+    fn recycle_snapshot(&mut self, snap: DramSessionSnapshot) {
+        let DramSessionSnapshot { kv_pages, per_seq_slots, carry_buffers, checkpoints, _budget_guard, .. } = snap;
+        drop(_budget_guard);
+        for (_, buf) in per_seq_slots {
+            self.recycle_arc_buf(buf);
+        }
+        for (_, buf) in kv_pages {
+            self.recycle_arc_buf(buf);
+        }
+        for (_, buf) in carry_buffers {
+            self.recycle_arc_buf(buf);
+        }
+        for cp in checkpoints {
+            for (_, buf) in cp.per_seq_states {
+                self.recycle_arc_buf(buf);
+            }
+            for (_, buf) in cp.carry_buffers {
+                self.recycle_arc_buf(buf);
+            }
+        }
+    }
+
+    /// Reuses an already-faulted warm host buffer of `len` bytes from the bounded recycler when
+    /// available (bounding capacity slack to `<= 12.5%` so oversized KV slabs are never pinned
+    /// inside smaller checkpoints), falling back to [`alloc_prefaulted_buf`].
+    fn take_or_alloc_buf(&mut self, len: usize) -> Vec<u8> {
+        if len >= PREFAULT_THRESHOLD_BYTES {
+            let max_cap = len.saturating_add(len / 8);
+            let idx = self
+                .recycled_bufs
+                .iter()
+                .rposition(|rb| rb.buf.len() == len && rb.buf.capacity() <= max_cap)
+                .or_else(|| {
+                    self.recycled_bufs.iter().rposition(|rb| rb.buf.len() >= len && rb.buf.capacity() <= max_cap)
+                })
+                .or_else(|| {
+                    self.recycled_bufs.iter().rposition(|rb| rb.buf.capacity() >= len && rb.buf.capacity() <= max_cap)
+                });
+            if let Some(i) = idx {
+                let mut rb = self.recycled_bufs.remove(i);
+                self.recycled_bytes = self.recycled_bytes.saturating_sub(rb.bytes);
+                drop(rb._budget_guard);
+                if rb.buf.len() > len {
+                    rb.buf.truncate(len);
+                } else if rb.buf.len() < len {
+                    rb.buf.resize(len, 0);
+                }
+                return rb.buf;
+            }
+        }
+        alloc_prefaulted_buf(len)
+    }
+
     fn clear_checkpoints(&mut self) {
         self.checkpoints.clear();
         self.checkpoint_bytes = 0;
+        self.clear_recycled_bufs();
     }
 
     fn clear_checkpoints_for_slot(&mut self, slot_id: u32) {
         let mut freed = 0u64;
-        self.checkpoints.retain(|cp| {
-            let keep = cp.slot_id != slot_id;
-            if !keep {
+        let mut dropped = Vec::new();
+        let mut kept = Vec::with_capacity(self.checkpoints.len());
+        for cp in self.checkpoints.drain(..) {
+            if cp.slot_id != slot_id {
+                kept.push(cp);
+            } else {
                 freed = freed.saturating_add(cp.bytes);
+                dropped.push(cp);
             }
-            keep
-        });
+        }
+        self.checkpoints = kept;
         self.checkpoint_bytes = self.checkpoint_bytes.saturating_sub(freed);
+        for cp in dropped {
+            self.recycle_checkpoint(cp);
+        }
     }
 
     fn prune_checkpoints_after(&mut self, slot_id: u32, max_len: usize) {
         let kv_gen = self.slot_generation(slot_id);
         let mut freed = 0u64;
-        self.checkpoints.retain(|cp| {
+        let mut dropped = Vec::new();
+        let mut kept = Vec::with_capacity(self.checkpoints.len());
+        for cp in self.checkpoints.drain(..) {
             let keep = if cp.slot_id == slot_id {
                 cp.kv_generation == kv_gen && cp.token_history.len() <= max_len
             } else {
                 true
             };
-            if !keep {
+            if keep {
+                kept.push(cp);
+            } else {
                 freed = freed.saturating_add(cp.bytes);
+                dropped.push(cp);
             }
-            keep
-        });
+        }
+        self.checkpoints = kept;
         self.checkpoint_bytes = self.checkpoint_bytes.saturating_sub(freed);
+        for cp in dropped {
+            self.recycle_checkpoint(cp);
+        }
     }
 
     fn has_checkpoint_at(&self, slot_id: u32, token_len: usize) -> bool {
@@ -994,7 +1254,9 @@ impl SessionStore {
     /// without disturbing sibling resident sessions.
     fn release_session(&mut self, session_id: &str) {
         self.pending_prefix_hints.remove(session_id);
-        self.remove_snapshot(session_id);
+        if let Some(old) = self.remove_snapshot(session_id) {
+            self.recycle_snapshot(old);
+        }
         if let Some(meta) = self.remove_nvme_spill(session_id) {
             let _ = std::fs::remove_file(&meta.spill_path);
         }
@@ -1032,14 +1294,20 @@ impl SessionStore {
             let victim = self
                 .active_slots
                 .iter()
-                .filter(|(_, c)| !c.resident && !c.in_prefill)
+                .filter(|(k, c)| {
+                    !c.resident
+                        && !c.in_prefill
+                        && self.slot_owners.get(&c.slot_id).map(String::as_str) != Some(k.as_str())
+                })
                 .min_by_key(|(_, c)| c.last_used_seq)
                 .map(|(k, _)| k.clone());
             let Some(vid) = victim else {
                 break;
             };
             self.pending_prefix_hints.remove(&vid);
-            self.remove_snapshot(&vid);
+            if let Some(old) = self.remove_snapshot(&vid) {
+                self.recycle_snapshot(old);
+            }
             if let Some(meta) = self.remove_nvme_spill(&vid) {
                 let _ = std::fs::remove_file(&meta.spill_path);
             }
@@ -1064,9 +1332,13 @@ impl SessionStore {
             }
         }
 
-        // First enforce `dram_budget_bytes` via LRU eviction.
+        // First enforce `dram_budget_bytes` via LRU eviction (draining warm idle recycled slabs first).
         if self.dram_budget_bytes > 0 {
-            while self.dram_snapshot_bytes.saturating_add(self.checkpoint_bytes).saturating_add(bytes)
+            while self
+                .dram_snapshot_bytes
+                .saturating_add(self.checkpoint_bytes)
+                .saturating_add(self.recycled_bytes)
+                .saturating_add(bytes)
                 > self.dram_budget_bytes
             {
                 if !self.evict_one(prefer_evict_snapshots) {
@@ -1094,6 +1366,9 @@ impl SessionStore {
     }
 
     fn evict_one(&mut self, prefer_evict_snapshots: bool) -> bool {
+        if self.evict_one_recycled_buf() {
+            return true;
+        }
         if prefer_evict_snapshots {
             if self.evict_lru_snapshot() {
                 return true;
@@ -1112,8 +1387,8 @@ impl SessionStore {
         &mut self,
         slot_id: u32,
         token_history: Vec<i64>,
-        per_seq_states: BTreeMap<String, Vec<u8>>,
-        carry_buffers: BTreeMap<String, Vec<u8>>,
+        per_seq_states: BTreeMap<String, Arc<Vec<u8>>>,
+        carry_buffers: BTreeMap<String, Arc<Vec<u8>>>,
         bytes: u64,
         is_anchor: bool,
     ) -> bool {
@@ -1129,6 +1404,7 @@ impl SessionStore {
         {
             let old = self.checkpoints.remove(pos);
             self.checkpoint_bytes = self.checkpoint_bytes.saturating_sub(old.bytes);
+            self.recycle_checkpoint(old);
         }
 
         let has_byte_cap = self.dram_budget_bytes > 0 || self.ram_budget.as_ref().is_some_and(|l| !l.is_unrestricted());
@@ -1161,7 +1437,9 @@ impl SessionStore {
 
     /// Inserts a complete per-session [`DramSessionSnapshot`] into budgeted Host DRAM with LRU eviction.
     fn insert_dram_snapshot(&mut self, session_id: &str, mut snap: DramSessionSnapshot) -> bool {
-        self.remove_snapshot(session_id);
+        if let Some(old) = self.remove_snapshot(session_id) {
+            self.recycle_snapshot(old);
+        }
         if let Some(stale_spill) = self.remove_nvme_spill(session_id) {
             self.spill_files.unregister(session_id, &stale_spill.spill_path);
             let _ = std::fs::remove_file(&stale_spill.spill_path);
@@ -1194,7 +1472,7 @@ impl SessionStore {
         read_buffers: F,
     ) -> Result<bool, ServeError>
     where
-        F: FnOnce() -> Result<BTreeMap<String, Vec<u8>>, ServeError>,
+        F: FnOnce() -> Result<BTreeMap<String, Arc<Vec<u8>>>, ServeError>,
     {
         if self.has_device_sequence_states {
             return Ok(false);
@@ -1203,7 +1481,9 @@ impl SessionStore {
         if !is_resident {
             return Ok(false);
         }
-        self.remove_snapshot(session_id);
+        if let Some(old) = self.remove_snapshot(session_id) {
+            self.recycle_snapshot(old);
+        }
 
         let Some(budget_guard) = self.reserve_dram_for_allocation(needed_bytes, true) else {
             return Ok(false);
@@ -1370,9 +1650,10 @@ impl SessionStore {
         let cp = &mut self.checkpoints[idx];
         cp.last_used_seq = lru_seq;
         Some(CheckpointRestoreData {
+            source_slot_id: cp.slot_id,
             token_history: cp.token_history.clone(),
-            per_seq_states: cp.per_seq_states.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-            carry_buffers: cp.carry_buffers.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            per_seq_states: cp.per_seq_states.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect(),
+            carry_buffers: cp.carry_buffers.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect(),
         })
     }
 
@@ -1380,7 +1661,7 @@ impl SessionStore {
     /// when applicable) and bumps ONLY `slot_id`'s `kv_generation`.
     fn evict_slot<F>(&mut self, slot_id: u32, needed_bytes: u64, read_buffers: F) -> Result<Option<String>, ServeError>
     where
-        F: FnOnce() -> Result<BTreeMap<String, Vec<u8>>, ServeError>,
+        F: FnOnce() -> Result<BTreeMap<String, Arc<Vec<u8>>>, ServeError>,
     {
         let Some(outgoing) = self.slot_owners.remove(&slot_id) else {
             self.bump_slot_generation(slot_id);
@@ -1422,13 +1703,18 @@ impl SessionStore {
     }
 
     /// Selectively invalidates ONLY sessions whose physical KV pages exceed `surviving_pages`
-    /// (preserving all sessions cleanly compacted into `0..surviving_pages`).
+    /// (preserving all sessions cleanly compacted into `0..surviving_pages`). Also catches slots
+    /// currently in a checkpoint-only handoff window (`resident == false` while `slot_owners`
+    /// still owns `slot_id` with `slot_valid_tokens(slot_id) > 0`).
     fn invalidate_kv_pages_above(&mut self, surviving_pages: u32) {
         let doomed: Vec<(String, u32)> = self
             .active_slots
             .iter()
-            .filter(|(_, s)| {
-                s.resident && (s.page_table.is_empty() || s.page_table.iter().any(|&pid| pid >= surviving_pages))
+            .filter(|(sid, s)| {
+                let owns_live_slot = s.resident
+                    || (self.slot_owners.get(&s.slot_id).map(String::as_str) == Some(sid.as_str())
+                        && self.slot_valid_tokens(s.slot_id) > 0);
+                owns_live_slot && (s.page_table.is_empty() || s.page_table.iter().any(|&pid| pid >= surviving_pages))
             })
             .map(|(k, s)| (k.clone(), s.slot_id))
             .collect();
@@ -1445,12 +1731,19 @@ impl SessionStore {
     }
 
     /// Selectively invalidates ONLY sessions whose `slot_id >= surviving_slots` (preserving
-    /// all sessions cleanly compacted into `1..surviving_slots`).
+    /// all sessions cleanly compacted into `1..surviving_slots`). Also catches slots currently in
+    /// a checkpoint-only handoff window (`resident == false` while `slot_owners` still owns
+    /// `slot_id` with `slot_valid_tokens(slot_id) > 0`).
     fn invalidate_slots_at_or_above(&mut self, surviving_slots: u64) {
         let doomed: Vec<(String, u32)> = self
             .active_slots
             .iter()
-            .filter(|(_, s)| s.resident && u64::from(s.slot_id) >= surviving_slots)
+            .filter(|(sid, s)| {
+                let owns_live_slot = s.resident
+                    || (self.slot_owners.get(&s.slot_id).map(String::as_str) == Some(sid.as_str())
+                        && self.slot_valid_tokens(s.slot_id) > 0);
+                owns_live_slot && u64::from(s.slot_id) >= surviving_slots
+            })
             .map(|(k, s)| (k.clone(), s.slot_id))
             .collect();
         for (sid, slot_id) in doomed {
@@ -1493,6 +1786,94 @@ impl SessionStore {
                 self.prune_checkpoints_after(slot_id, new_len);
             }
         }
+    }
+
+    /// Plans metadata, zero-copy `Arc` checkpoints, and optional `device_overshot` checkpoint tip
+    /// promotion for capturing a [`DramSessionSnapshot`] from `slot_id`.
+    ///
+    /// Returns `None` when a hybrid (`!is_pure_kv`) session has an overshot GPU recurrent tip
+    /// (`resident == true && resident_tokens == 0`) with zero valid checkpoints within
+    /// `slot_valid_tokens(slot_id)`, preventing corrupted/overshot GDN state from entering DRAM.
+    fn plan_snapshot_capture(&self, session_id: &str, slot_id: u32) -> Option<SnapshotCapturePlan> {
+        let cur = self.active_slots.get(session_id)?;
+        if self.slot_owners.get(&slot_id).is_some_and(|owner| owner != session_id) {
+            return None;
+        }
+        let owns_slot = self.slot_owners.get(&slot_id).map(String::as_str) == Some(session_id);
+        let slot_valid = self.slot_valid_tokens(slot_id);
+        let handoff_checkpoint_only = !self.is_pure_kv && !cur.resident && owns_slot && slot_valid > 0;
+        if !cur.resident && !handoff_checkpoint_only {
+            return None;
+        }
+
+        let len = if cur.resident { cur.resident_tokens.min(cur.token_history.len()) } else { 0 };
+        let tip_overshot = handoff_checkpoint_only
+            || (!self.is_pure_kv && cur.resident && cur.resident_tokens == 0 && !cur.token_history.is_empty());
+        if !tip_overshot && len == 0 {
+            return None;
+        }
+        let mut token_history = if len > 0 {
+            cur.token_history[..len].to_vec()
+        } else if tip_overshot {
+            cur.token_history.clone()
+        } else {
+            return None;
+        };
+        let mut prompt_len = cur.prompt_len.min(if len > 0 { len } else { cur.token_history.len() });
+        let mut positions_3d = cur.positions_3d.clone();
+        let mut mrope_pos_delta = cur.mrope_pos_delta;
+
+        let kv_gen = self.slot_generation(slot_id);
+        let max_cp_len = if handoff_checkpoint_only && token_history.is_empty() {
+            slot_valid
+        } else if tip_overshot {
+            token_history.len().min(slot_valid)
+        } else {
+            token_history.len().saturating_sub(1)
+        };
+        let mut checkpoints: Vec<SnapshotRecurrentCheckpoint> = self
+            .checkpoints
+            .iter()
+            .filter(|cp| {
+                cp.slot_id == slot_id
+                    && cp.kv_generation == kv_gen
+                    && !cp.token_history.is_empty()
+                    && cp.token_history.len() <= max_cp_len
+                    && (token_history.is_empty() || token_history.starts_with(&cp.token_history))
+            })
+            .map(|cp| SnapshotRecurrentCheckpoint {
+                token_history: cp.token_history.clone(),
+                per_seq_states: cp.per_seq_states.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect(),
+                carry_buffers: cp.carry_buffers.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect(),
+                is_anchor: cp.is_anchor,
+            })
+            .collect();
+        checkpoints.sort_by_key(|cp| cp.token_history.len());
+        checkpoints.dedup_by_key(|cp| cp.token_history.len());
+
+        let promoted_tip = if tip_overshot {
+            let tip_cp = checkpoints.pop()?;
+            let orig_prompt_len = prompt_len;
+            token_history = tip_cp.token_history;
+            let tip_len = token_history.len();
+            prompt_len = if orig_prompt_len == 0 { tip_len } else { orig_prompt_len.min(tip_len) };
+            if orig_prompt_len == 0 || tip_len < orig_prompt_len {
+                positions_3d = None;
+                mrope_pos_delta = 0;
+            }
+            Some((tip_cp.per_seq_states, tip_cp.carry_buffers))
+        } else {
+            None
+        };
+
+        Some(SnapshotCapturePlan {
+            token_history,
+            prompt_len,
+            positions_3d,
+            mrope_pos_delta,
+            checkpoints,
+            promoted_tip,
+        })
     }
 
     /// Evaluates how many prefix tokens `snap` can restore against `target_prefix`, returning
@@ -1560,7 +1941,7 @@ impl SessionStore {
         };
 
         let mut kv_state_page_counts = BTreeMap::new();
-        let kv_pages: Vec<(String, Vec<u8>)> = snap
+        let kv_pages: Vec<(String, Arc<Vec<u8>>, usize)> = snap
             .kv_pages
             .iter()
             .map(|(sname, data)| {
@@ -1574,36 +1955,36 @@ impl SessionStore {
                         };
                         let keep_bytes = state_pages.saturating_mul(pb).min(data.len());
                         kv_state_page_counts.insert(sname.clone(), state_pages);
-                        return (sname.clone(), data[..keep_bytes].to_vec());
+                        return (sname.clone(), Arc::clone(data), keep_bytes);
                     }
                 }
                 kv_state_page_counts.insert(sname.clone(), fallback_kv_pages);
-                if fallback_kv_pages < snap.kv_page_count
+                let keep_bytes = if fallback_kv_pages < snap.kv_page_count
                     && snap.kv_page_count > 0
                     && data.len() % snap.kv_page_count == 0
                 {
                     let page_bytes = data.len() / snap.kv_page_count;
-                    let keep_bytes = fallback_kv_pages.saturating_mul(page_bytes).min(data.len());
-                    (sname.clone(), data[..keep_bytes].to_vec())
+                    fallback_kv_pages.saturating_mul(page_bytes).min(data.len())
                 } else {
-                    (sname.clone(), data.clone())
-                }
+                    data.len()
+                };
+                (sname.clone(), Arc::clone(data), keep_bytes)
             })
             .collect();
         let primary_kv_page_count =
-            kv_pages.first().and_then(|(n, _)| kv_state_page_counts.get(n).copied()).unwrap_or(fallback_kv_pages);
+            kv_pages.first().and_then(|(n, _, _)| kv_state_page_counts.get(n).copied()).unwrap_or(fallback_kv_pages);
 
         let (per_seq_slots, carry_buffers, token_history) = if let Some(cp_idx) = chosen_cp_idx {
             let cp = &snap.checkpoints[cp_idx];
             (
-                cp.per_seq_states.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-                cp.carry_buffers.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                cp.per_seq_states.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect(),
+                cp.carry_buffers.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect(),
                 cp.token_history.clone(),
             )
         } else {
             (
-                snap.per_seq_slots.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-                snap.carry_buffers.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                snap.per_seq_slots.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect(),
+                snap.carry_buffers.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect(),
                 snap.token_history[..restore_len.min(snap.token_history.len())].to_vec(),
             )
         };
@@ -1670,7 +2051,11 @@ impl SessionStore {
 
         if should_remove {
             let snap = self.remove_snapshot(&matched_key)?;
-            return Some(Self::build_snapshot_restore_data(&snap, restore_len, chosen_cp_idx, &self.kv_state_geometry));
+            let data = Self::build_snapshot_restore_data(&snap, restore_len, chosen_cp_idx, &self.kv_state_geometry);
+            // Recycle any sole-owner slabs not shared by `data` (e.g. discarded terminal
+            // `per_seq_slots` when rewinding to an embedded `<think>` checkpoint).
+            self.recycle_snapshot(snap);
+            return Some(data);
         }
 
         let lru_seq = self.next_lru_seq();
@@ -2521,7 +2906,7 @@ impl CliServeBackend {
         needed_bytes
     }
 
-    fn read_carry_buffers(&self, engine: &Engine) -> Result<BTreeMap<String, Vec<u8>>, ServeError> {
+    fn read_carry_buffers(&self, engine: &Engine) -> Result<BTreeMap<String, Arc<Vec<u8>>>, ServeError> {
         let mut carry_buffers = BTreeMap::new();
         for bname in &self.sequence_carry_buffers {
             if let Some(addr) = engine.memory().buffer(bname) {
@@ -2530,7 +2915,7 @@ impl CliServeBackend {
                 })?;
                 let mut host_buf = vec![0u8; len];
                 engine.memory().copy_d2h(bname, &mut host_buf).map_err(|e| ServeError::Backend(e.to_string()))?;
-                carry_buffers.insert(bname.clone(), host_buf);
+                carry_buffers.insert(bname.clone(), Arc::new(host_buf));
             }
         }
         Ok(carry_buffers)
@@ -2629,7 +3014,13 @@ impl CliServeBackend {
             return Vec::new();
         };
         let total_pages = (sr.active_bytes / page_bytes).saturating_add(sr.backing_bytes / page_bytes);
-        let resident_toks = st.store.active_slots.get(session_id).map(|s| s.resident_tokens).unwrap_or(0) as u64;
+        let resident_toks = st
+            .store
+            .active_slots
+            .get(session_id)
+            .filter(|s| s.resident || st.store.slot_owners.get(&s.slot_id).map(String::as_str) == Some(session_id))
+            .map(|s| if s.resident_tokens > 0 { s.resident_tokens } else { st.store.slot_valid_tokens(s.slot_id) })
+            .unwrap_or(0) as u64;
         if resident_toks == 0 {
             return Vec::new();
         }
@@ -2640,9 +3031,16 @@ impl CliServeBackend {
 
     /// Serializes ONLY `session_id`'s `PagedTokens` pages + ONLY its `PerSeq` slot into a fresh
     /// [`DramSessionSnapshot`] (never modifying sibling sessions or global backing pools).
+    ///
+    /// When a hybrid (`!is_pure_kv`) session ended on a speculative `device_overshot` (or
+    /// `truncate_session_history`) leaving `resident == true` and `resident_tokens == 0`, the live
+    /// GPU `PerSeq` state is past `token_history` and MUST NOT be captured as an exact match.
+    /// Instead, the longest valid embedded [`RecurrentCheckpoint`] is promoted as the snapshot's
+    /// exact tip (zero-copy via `Arc`, skipping GPU `PerSeq` D2H and slicing KV pages to the
+    /// checkpoint boundary), or `Ok(None)` is returned when no valid checkpoint exists.
     fn capture_session_snapshot_data(
         &self,
-        st: &BackendState,
+        st: &mut BackendState,
         session_id: &str,
         binding: Option<&SessionPhysicalBinding>,
     ) -> Result<Option<DramSessionSnapshot>, ServeError> {
@@ -2652,49 +3050,20 @@ impl CliServeBackend {
             .unwrap_or(1)
             .max(1);
 
-        let (token_history, prompt_len, positions_3d, mrope_pos_delta) = st
-            .store
-            .active_slots
-            .get(session_id)
-            .map(|cur| {
-                let len = cur.resident_tokens.min(cur.token_history.len());
-                let hist = if len > 0 { cur.token_history[..len].to_vec() } else { cur.token_history.clone() };
-                (
-                    hist,
-                    cur.prompt_len.min(len.max(cur.token_history.len())),
-                    cur.positions_3d.clone(),
-                    cur.mrope_pos_delta,
-                )
-            })
-            .unwrap_or_else(|| (Vec::new(), 0, None, 0));
-
-        let kv_gen = st.store.slot_generation(slot_id);
-        let mut checkpoints: Vec<SnapshotRecurrentCheckpoint> = st
-            .store
-            .checkpoints
-            .iter()
-            .filter(|cp| {
-                cp.slot_id == slot_id
-                    && cp.kv_generation == kv_gen
-                    && !cp.token_history.is_empty()
-                    && cp.token_history.len() < token_history.len()
-                    && token_history.starts_with(&cp.token_history)
-            })
-            .map(|cp| SnapshotRecurrentCheckpoint {
-                token_history: cp.token_history.clone(),
-                per_seq_states: cp.per_seq_states.clone(),
-                carry_buffers: cp.carry_buffers.clone(),
-                is_anchor: cp.is_anchor,
-            })
-            .collect();
-        checkpoints.sort_by_key(|cp| cp.token_history.len());
-        checkpoints.dedup_by_key(|cp| cp.token_history.len());
+        let Some(plan) = st.store.plan_snapshot_capture(session_id, slot_id) else {
+            return Ok(None);
+        };
+        let SnapshotCapturePlan { token_history, prompt_len, positions_3d, mrope_pos_delta, checkpoints, promoted_tip } =
+            plan;
 
         if !self.capabilities.supports_device_state_demote {
             if st.store.has_device_sequence_states {
                 return Ok(None);
             }
-            let carry_buffers = self.read_carry_buffers(&st.engine)?;
+            let carry_buffers = match promoted_tip {
+                Some((_, carry)) => carry,
+                None => self.read_carry_buffers(&st.engine)?,
+            };
             let mut snap = DramSessionSnapshot {
                 kv_pages: BTreeMap::new(),
                 kv_page_count: 0,
@@ -2718,6 +3087,7 @@ impl CliServeBackend {
         let mut kv_pages = BTreeMap::new();
         let mut kv_page_count = 0usize;
         let mut kv_page_tokens = 0usize;
+        let tip_len = token_history.len();
         for sname in &self.kv_states {
             let info = self.protocol.state_info(sname);
             let Some(page_bytes) = info.and_then(StateInfo::page_bytes).filter(|&b| b > 0) else {
@@ -2729,7 +3099,12 @@ impl CliServeBackend {
             if (sr.base_dev_ptr == 0 || sr.active_bytes == 0) && sr.backing_bytes == 0 {
                 continue;
             }
-            let pages = self.resolve_session_kv_pages(st, session_id, sname, binding);
+            let mut pages = self.resolve_session_kv_pages(st, session_id, sname, binding);
+            if promoted_tip.is_some() {
+                let page_tokens = info.and_then(|s| s.page_tokens).unwrap_or(1).max(1) as usize;
+                let keep_pages = tip_len.div_ceil(page_tokens).min(pages.len());
+                pages.truncate(keep_pages);
+            }
             if pages.is_empty() {
                 continue;
             }
@@ -2737,42 +3112,48 @@ impl CliServeBackend {
                 .checked_mul(page_bytes)
                 .and_then(|b| usize::try_from(b).ok())
                 .ok_or_else(|| ServeError::Backend(format!("state `{sname}` snapshot size overflow")))?;
-            let mut buf = vec![0u8; total_bytes];
+            let mut buf = st.store.take_or_alloc_buf(total_bytes);
             st.engine.copy_state_pages_d2h(sname, &pages, &mut buf).map_err(|e| ServeError::Backend(e.to_string()))?;
             kv_page_count = pages.len();
             if kv_page_tokens == 0 {
                 kv_page_tokens = info.and_then(|s| s.page_tokens).unwrap_or(0) as usize;
             }
-            kv_pages.insert(sname.clone(), buf);
+            kv_pages.insert(sname.clone(), Arc::new(buf));
         }
 
-        let mut per_seq_slots = BTreeMap::new();
-        for sname in &self.per_seq_states {
-            let info = self.protocol.state_info(sname);
-            let Some(sr) = st.engine.memory().state(sname) else {
-                continue;
-            };
-            if sr.base_dev_ptr == 0 || sr.active_bytes == 0 {
-                continue;
-            }
-            let (off, len_u64) = per_seq_slot_slice(info, sr.active_bytes, slot_id);
-            if len_u64 == 0 {
-                continue;
-            }
-            let len = usize::try_from(len_u64)
-                .map_err(|_| ServeError::Backend(format!("state `{sname}` slot size {len_u64} exceeds usize")))?;
-            let mut buf = vec![0u8; len];
-            st.engine
-                .memory()
-                .copy_state_slice_d2h(sname, off, &mut buf)
-                .map_err(|e| ServeError::Backend(e.to_string()))?;
-            per_seq_slots.insert(sname.clone(), buf);
-        }
-
-        let carry_buffers = if self.capabilities.max_resident_slots <= 1 && !self.sequence_carry_buffers.is_empty() {
-            self.read_carry_buffers(&st.engine)?
+        let (per_seq_slots, carry_buffers) = if let Some((ps, carry)) = promoted_tip {
+            (ps, carry)
         } else {
-            BTreeMap::new()
+            let mut per_seq_slots = BTreeMap::new();
+            for sname in &self.per_seq_states {
+                let info = self.protocol.state_info(sname);
+                let Some(sr) = st.engine.memory().state(sname) else {
+                    continue;
+                };
+                if sr.base_dev_ptr == 0 || sr.active_bytes == 0 {
+                    continue;
+                }
+                let (off, len_u64) = per_seq_slot_slice(info, sr.active_bytes, slot_id);
+                if len_u64 == 0 {
+                    continue;
+                }
+                let len = usize::try_from(len_u64)
+                    .map_err(|_| ServeError::Backend(format!("state `{sname}` slot size {len_u64} exceeds usize")))?;
+                let mut buf = st.store.take_or_alloc_buf(len);
+                st.engine
+                    .memory()
+                    .copy_state_slice_d2h(sname, off, &mut buf)
+                    .map_err(|e| ServeError::Backend(e.to_string()))?;
+                per_seq_slots.insert(sname.clone(), Arc::new(buf));
+            }
+
+            let carry_buffers = if self.capabilities.max_resident_slots <= 1 && !self.sequence_carry_buffers.is_empty()
+            {
+                self.read_carry_buffers(&st.engine)?
+            } else {
+                BTreeMap::new()
+            };
+            (per_seq_slots, carry_buffers)
         };
 
         let mut snap = DramSessionSnapshot {
@@ -2830,17 +3211,28 @@ impl CliServeBackend {
             }
         }
 
+        // If overwriting an identical-length checkpoint on this slot/generation, recycle its warm
+        // buffer BEFORE allocating so D2H reuses the exact pre-faulted slab immediately.
+        let kv_gen = st.store.slot_generation(slot_id);
+        if let Some(pos) = st.store.checkpoints.iter().position(|cp| {
+            cp.slot_id == slot_id && cp.kv_generation == kv_gen && cp.token_history.len() == token_history.len()
+        }) {
+            let old = st.store.checkpoints.remove(pos);
+            st.store.checkpoint_bytes = st.store.checkpoint_bytes.saturating_sub(old.bytes);
+            st.store.recycle_checkpoint(old);
+        }
+
         let mut per_seq_map = BTreeMap::new();
         for (sname, off, len_u64) in slices {
             let len = usize::try_from(len_u64).map_err(|_| {
                 ServeError::Backend(format!("state `{sname}` slot {slot_id} size {len_u64} exceeds usize"))
             })?;
-            let mut host_buf = vec![0u8; len];
+            let mut host_buf = st.store.take_or_alloc_buf(len);
             st.engine
                 .memory()
                 .copy_state_slice_d2h(&sname, off, &mut host_buf)
                 .map_err(|e| ServeError::Backend(e.to_string()))?;
-            per_seq_map.insert(sname, host_buf);
+            per_seq_map.insert(sname, Arc::new(host_buf));
         }
         let carry_buffers = if self.capabilities.max_resident_slots <= 1 {
             self.read_carry_buffers(&st.engine)?
@@ -2871,9 +3263,10 @@ impl CliServeBackend {
             })
             .unwrap_or_default();
 
-        for (sname, data) in &restored.kv_pages {
+        for (sname, data, keep_bytes) in &restored.kv_pages {
             let state_pages = restored.kv_state_page_counts.get(sname).copied().unwrap_or(restored.kv_page_count);
-            if data.is_empty() || state_pages == 0 {
+            let slice = &data[..(*keep_bytes).min(data.len())];
+            if slice.is_empty() || state_pages == 0 {
                 continue;
             }
             let page_ids: Vec<u32> = if !target_page_table.is_empty() {
@@ -2887,7 +3280,7 @@ impl CliServeBackend {
             } else {
                 (0..state_pages as u32).collect()
             };
-            st.engine.copy_state_pages_h2d(sname, &page_ids, data).map_err(|e| ServeError::Backend(e.to_string()))?;
+            st.engine.copy_state_pages_h2d(sname, &page_ids, slice).map_err(|e| ServeError::Backend(e.to_string()))?;
         }
 
         for (sname, data) in &restored.per_seq_slots {
@@ -2936,6 +3329,16 @@ impl CliServeBackend {
                 cp_bytes,
                 cp.is_anchor,
             );
+        }
+        // Recycle any sole-owner snapshot slabs consumed by this promotion instead of unmapping them.
+        for (_, buf) in restored.per_seq_slots {
+            st.store.recycle_arc_buf(buf);
+        }
+        for (_, buf, _) in restored.kv_pages {
+            st.store.recycle_arc_buf(buf);
+        }
+        for (_, buf) in restored.carry_buffers {
+            st.store.recycle_arc_buf(buf);
         }
         Ok(())
     }
@@ -3611,7 +4014,13 @@ impl ServeBackend for CliServeBackend {
 
     fn release_session(&self, session_id: &str) {
         if let Ok(mut st) = self.state.lock() {
-            if let Some(slot_id) = st.store.active_slots.get(session_id).filter(|s| s.resident).map(|s| s.slot_id) {
+            let owned_slot = st
+                .store
+                .active_slots
+                .get(session_id)
+                .map(|s| s.slot_id)
+                .filter(|slot_id| st.store.slot_owners.get(slot_id).map(String::as_str) == Some(session_id));
+            if let Some(slot_id) = owned_slot {
                 let _ = self.reset_per_seq_slot(&mut st.engine, slot_id);
             }
             st.store.release_session(session_id);
@@ -3820,7 +4229,11 @@ impl ServeBackend for CliServeBackend {
         binding: Option<&SessionPhysicalBinding>,
     ) -> Result<(), ServeError> {
         let mut st = self.lock_state()?;
-        if let Some(snap) = self.capture_session_snapshot_data(&st, session_id, binding)? {
+        // Skip obsolete async write-through if a new turn already entered prefill on this session.
+        if st.store.active_slots.get(session_id).is_some_and(|s| s.in_prefill) {
+            return Ok(());
+        }
+        if let Some(snap) = self.capture_session_snapshot_data(&mut st, session_id, binding)? {
             let _ = st.store.insert_dram_snapshot(session_id, snap);
         }
         Ok(())
@@ -3847,13 +4260,15 @@ impl ServeBackend for CliServeBackend {
         let mut st = self.lock_state()?;
         let has_cached = already_written_through && st.store.dram_snapshots.contains_key(session_id);
         if !has_cached {
-            if let Some(snap) = self.capture_session_snapshot_data(&st, session_id, binding)? {
+            if let Some(snap) = self.capture_session_snapshot_data(&mut st, session_id, binding)? {
                 let _ = st.store.insert_dram_snapshot(session_id, snap);
             }
         }
         if self.capabilities.supports_device_state_demote {
-            let released_slot =
-                binding.and_then(|b| b.slot_id).or_else(|| st.store.active_slots.get(session_id).map(|s| s.slot_id));
+            let released_slot = binding
+                .and_then(|b| b.slot_id)
+                .or_else(|| st.store.active_slots.get(session_id).map(|s| s.slot_id))
+                .filter(|slot_id| st.store.slot_owners.get(slot_id).map(String::as_str) == Some(session_id));
             if let Some(slot_id) = released_slot {
                 self.reset_per_seq_slot(&mut st.engine, slot_id)?;
             }
@@ -3914,11 +4329,16 @@ impl ServeBackend for CliServeBackend {
             let mut st = self.lock_state()?;
             let extracted = if let Some(existing) = st.store.remove_snapshot(session_id) {
                 existing
-            } else if let Some(captured) = self.capture_session_snapshot_data(&st, session_id, binding)? {
+            } else if st.store.active_slots.get(session_id).is_some_and(|s| s.in_prefill || s.has_pending) {
+                // Obsolete queued spill whose session has already started an active new turn:
+                // never capture, zero, or detach the live turn's GPU slot.
+                return Ok(0);
+            } else if let Some(captured) = self.capture_session_snapshot_data(&mut st, session_id, binding)? {
                 if self.capabilities.supports_device_state_demote {
                     let released_slot = binding
                         .and_then(|b| b.slot_id)
-                        .or_else(|| st.store.active_slots.get(session_id).map(|s| s.slot_id));
+                        .or_else(|| st.store.active_slots.get(session_id).map(|s| s.slot_id))
+                        .filter(|slot_id| st.store.slot_owners.get(slot_id).map(String::as_str) == Some(session_id));
                     if let Some(slot_id) = released_slot {
                         self.reset_per_seq_slot(&mut st.engine, slot_id)?;
                     }
@@ -3939,6 +4359,7 @@ impl ServeBackend for CliServeBackend {
             Err(e) => {
                 if let Ok(mut st) = self.state.lock() {
                     st.store.rollback_nvme_spill_if_path(session_id, path);
+                    st.store.recycle_snapshot(snap);
                 }
                 return Err(e);
             }
@@ -3948,6 +4369,7 @@ impl ServeBackend for CliServeBackend {
             Err(e) => {
                 if let Ok(mut st) = self.state.lock() {
                     st.store.rollback_nvme_spill_if_path(session_id, path);
+                    st.store.recycle_snapshot(snap);
                 }
                 return Err(ServeError::Io(format!("write spill snapshot `{}`: {e}", path.display())));
             }
@@ -3955,6 +4377,7 @@ impl ServeBackend for CliServeBackend {
 
         if let Ok(mut st) = self.state.lock() {
             st.store.spill_files.register(session_id, path.to_path_buf());
+            st.store.recycle_snapshot(snap);
         }
         Ok(written)
     }
@@ -4190,7 +4613,9 @@ impl ServeBackend for CliServeBackend {
         // without touching sibling resident slots in multi-slot mode.
         if token_offset == 0 {
             self.evict_slot_and_reset(&mut st, slot_id)?;
-            st.store.remove_snapshot(session_id);
+            if let Some(old) = st.store.remove_snapshot(session_id) {
+                st.store.recycle_snapshot(old);
+            }
             st.store.slot_owners.insert(slot_id, session_id.to_string());
             st.store.set_slot_valid_tokens(slot_id, 0);
             if let Some(cur) = st.store.active_slots.get_mut(session_id) {
@@ -4304,6 +4729,9 @@ impl ServeBackend for CliServeBackend {
                             }
                         }
                     }
+                    if slot_id != donor_slot_id {
+                        st.store.bump_slot_generation(slot_id);
+                    }
                     st.store.slot_owners.insert(slot_id, session_id.to_string());
                     st.store.set_slot_valid_tokens(slot_id, token_offset);
                     if let Some(cur) = st.store.active_slots.get_mut(session_id) {
@@ -4361,6 +4789,9 @@ impl ServeBackend for CliServeBackend {
                                 old_cur.has_pending = false;
                             }
                         }
+                    }
+                    if cp.source_slot_id != slot_id {
+                        st.store.bump_slot_generation(slot_id);
                     }
                     st.store.slot_owners.insert(slot_id, session_id.to_string());
                     st.store.set_slot_valid_tokens(slot_id, cp_len);
@@ -4457,7 +4888,7 @@ impl ServeBackend for CliServeBackend {
                     .unwrap_or(0)
             };
             let outputs =
-                self.decode_step_batch(&item.session_id, step_idx, usize::MAX, item.sampling, item.max_burst)?;
+                self.decode_step_batch(&item.session_id, step_idx, item.max_tokens, item.sampling, item.max_burst)?;
             return Ok(vec![BatchDecodeResult { session_id: item.session_id.clone(), outputs }]);
         }
 
@@ -4473,6 +4904,7 @@ impl ServeBackend for CliServeBackend {
             emit_logprob: Option<TokenLogprob>,
             pos: usize,
             emitted_idx: usize,
+            max_tokens: usize,
             active_seed: u64,
             mrope_pos_delta: i32,
             sampling_params: SamplingParams,
@@ -4514,7 +4946,7 @@ impl ServeBackend for CliServeBackend {
             let sampling_params = SamplingParams::try_from_serve_request(item.sampling, active_seed)
                 .map_err(|e| ServeError::Http(e.to_string()))?;
             let tok_u32 = emit_tok.max(0) as u32;
-            let finish_reason = self.check_token_finish(tok_u32, emitted_idx, usize::MAX, sampling_params);
+            let finish_reason = self.check_token_finish(tok_u32, emitted_idx, item.max_tokens, sampling_params);
 
             if finish_reason.is_some() && self.prefill_prog.is_some() {
                 if let Some(cur) = st.store.active_slots.get_mut(&item.session_id) {
@@ -4540,6 +4972,7 @@ impl ServeBackend for CliServeBackend {
                 emit_logprob,
                 pos,
                 emitted_idx,
+                max_tokens: item.max_tokens,
                 active_seed,
                 mrope_pos_delta,
                 sampling_params,
@@ -4732,7 +5165,7 @@ impl ServeBackend for CliServeBackend {
             for entry in active {
                 let tok_u32 = entry.emit_tok.max(0) as u32;
                 let finish_reason =
-                    self.check_token_finish(tok_u32, entry.emitted_idx, usize::MAX, entry.sampling_params);
+                    self.check_token_finish(tok_u32, entry.emitted_idx, entry.max_tokens, entry.sampling_params);
                 let text = self.decode_token_text(st, &entry.session_id, tok_u32, finish_reason)?;
                 results[entry.orig_idx] = Some(BatchDecodeResult {
                     session_id: entry.session_id,
@@ -4758,7 +5191,7 @@ impl ServeBackend for CliServeBackend {
         speculative_draft_tokens: usize,
     ) -> Result<Vec<DecodeStepOutput>, ServeError> {
         let mut st = self.lock_state()?;
-        let (slot_id, page_table, emit_tok, emit_logprob, pos, active_seed, mrope_pos_delta) = {
+        let (slot_id, page_table_len, emit_tok, emit_logprob, pos, active_seed, mrope_pos_delta) = {
             let cur = st.store.active_slots.get_mut(session_id).ok_or_else(|| {
                 ServeError::Backend(format!("decode_step_batch called for unknown session `{session_id}`"))
             })?;
@@ -4769,7 +5202,7 @@ impl ServeBackend for CliServeBackend {
             }
             (
                 cur.slot_id.max(1),
-                cur.page_table.clone(),
+                cur.page_table.len(),
                 cur.pending_token,
                 cur.pending_logprob.take(),
                 cur.token_history.len(),
@@ -4788,7 +5221,7 @@ impl ServeBackend for CliServeBackend {
             .min()
             .unwrap_or(0) as usize;
         let available_kv_tokens =
-            (!page_table.is_empty() && kv_page_tokens > 0).then(|| page_table.len().saturating_mul(kv_page_tokens));
+            (page_table_len > 0 && kv_page_tokens > 0).then(|| page_table_len.saturating_mul(kv_page_tokens));
 
         let remaining_max_tokens = max_tokens.saturating_sub(step_idx);
         let selected_spec = self.select_spec_decode_step(
@@ -4825,23 +5258,27 @@ impl ServeBackend for CliServeBackend {
 
         self.ensure_slot_resident(&mut st, session_id, sampling_params)?;
 
-        // Re-read binding after `ensure_slot_resident` so staged `page_table` / `slot_id` / mRoPE
-        // delta always reflect the live resident slot.
-        let (live_slot_id, live_page_table, live_mrope_delta) = st
+        // Borrow live binding and history directly after `ensure_slot_resident` (zero per-step
+        // `page_table` clone even at 512K+ contexts).
+        let (live_slot_id, live_mrope_delta) = st
             .store
             .active_slots
             .get(session_id)
-            .map(|c| (c.slot_id.max(1), c.page_table.clone(), c.mrope_pos_delta))
-            .unwrap_or((slot_id, page_table, mrope_pos_delta));
-        let use_ragged = self.requires_ragged_staging(live_slot_id, &live_page_table, live_mrope_delta != 0, false);
+            .map(|c| (c.slot_id.max(1), c.mrope_pos_delta))
+            .unwrap_or((slot_id, mrope_pos_delta));
 
         let step_fill_sampling =
             SamplingParams { seed: active_seed.wrapping_add((step_idx + 1) as u64), ..sampling_params };
         let spec_res = {
             let st_ref: &mut BackendState = &mut st;
             st_ref.engine.reset_cancel();
-            let hist_slice: &[i64] =
-                st_ref.store.active_slots.get(session_id).map(|c| c.token_history.as_slice()).unwrap_or(&[]);
+            let (hist_slice, live_page_table): (&[i64], &[u32]) = st_ref
+                .store
+                .active_slots
+                .get(session_id)
+                .map(|c| (c.token_history.as_slice(), c.page_table.as_slice()))
+                .unwrap_or((&[], &[]));
+            let use_ragged = self.requires_ragged_staging(live_slot_id, live_page_table, live_mrope_delta != 0, false);
             let res = if use_ragged {
                 spec_step.execute_round_ragged(
                     &mut st_ref.engine,
@@ -4854,7 +5291,7 @@ impl ServeBackend for CliServeBackend {
                     step_fill_sampling,
                     SpecRoundRagged {
                         slot_id: live_slot_id,
-                        page_table: &live_page_table,
+                        page_table: live_page_table,
                         mrope_pos_delta: live_mrope_delta,
                     },
                 )
@@ -4939,7 +5376,7 @@ impl ServeBackend for CliServeBackend {
         let mut st_guard = self.lock_state()?;
         let st: &mut BackendState = &mut st_guard;
 
-        let (slot_id, page_table, emit_tok, emit_logprob, pos, active_seed, mrope_pos_delta) = {
+        let (slot_id, emit_tok, emit_logprob, pos, active_seed, mrope_pos_delta) = {
             let cur =
                 st.store.active_slots.get_mut(session_id).ok_or_else(|| {
                     ServeError::Backend(format!("decode_step called for unknown session `{session_id}`"))
@@ -4951,7 +5388,6 @@ impl ServeBackend for CliServeBackend {
             }
             (
                 cur.slot_id.max(1),
-                cur.page_table.clone(),
                 cur.pending_token,
                 cur.pending_logprob.take(),
                 cur.token_history.len(),
@@ -4983,9 +5419,15 @@ impl ServeBackend for CliServeBackend {
 
             self.ensure_slot_resident(st, session_id, sampling_params)?;
 
+            let (live_slot_id, live_mrope_delta) = st
+                .store
+                .active_slots
+                .get(session_id)
+                .map(|c| (c.slot_id.max(1), c.mrope_pos_delta))
+                .unwrap_or((slot_id, mrope_pos_delta));
             let seq_len = (pos + 1) as i32;
             let logical_pos = pos as i32;
-            let eff_pos = logical_pos.saturating_add(mrope_pos_delta);
+            let eff_pos = logical_pos.saturating_add(live_mrope_delta);
             let vars = build_step_vars_for_program(
                 &self.manifest,
                 Some(&self.protocol),
@@ -4998,15 +5440,19 @@ impl ServeBackend for CliServeBackend {
             let logical_pos_arr = [logical_pos];
             let eff_pos_arr = [eff_pos];
             {
-                let hist_slice: &[i64] =
-                    st.store.active_slots.get(session_id).map(|c| c.token_history.as_slice()).unwrap_or(&[]);
+                let (hist_slice, live_page_table): (&[i64], &[u32]) = st
+                    .store
+                    .active_slots
+                    .get(session_id)
+                    .map(|c| (c.token_history.as_slice(), c.page_table.as_slice()))
+                    .unwrap_or((&[], &[]));
                 let hist_tail = HistoryTail::tail_with_extra(hist_slice, &tok_arr, st.fill_plan.ngram_width());
-                if self.requires_ragged_staging(slot_id, &page_table, mrope_pos_delta != 0, false) {
-                    let pos3d = (mrope_pos_delta != 0).then_some([[eff_pos, eff_pos, eff_pos]]);
-                    let slots = [slot_id as i32];
+                if self.requires_ragged_staging(live_slot_id, live_page_table, live_mrope_delta != 0, false) {
+                    let pos3d = (live_mrope_delta != 0).then_some([[eff_pos, eff_pos, eff_pos]]);
+                    let slots = [live_slot_id as i32];
                     let seq_lens = [seq_len];
                     let cu_seqlens = [0i32, 1];
-                    let pt_slices: [&[u32]; 1] = [&page_table];
+                    let pt_slices: [&[u32]; 1] = [live_page_table];
                     let histories = [hist_tail];
                     let samplings = [step_fill_sampling];
                     let ragged = RaggedBatchFills {
@@ -5046,7 +5492,7 @@ impl ServeBackend for CliServeBackend {
             if let Some(ref decode_prog) = self.decode_prog {
                 st.engine.reset_cancel();
                 if let Err(e) = st.engine.run_program(decode_prog, &vars) {
-                    st.store.invalidate_slot(slot_id);
+                    st.store.invalidate_slot(live_slot_id);
                     return Err(ServeError::Backend(e.to_string()));
                 }
             }
@@ -5056,7 +5502,7 @@ impl ServeBackend for CliServeBackend {
                 cur.resident = true;
                 cur.resident_tokens = pos + 1;
             }
-            st.store.set_slot_valid_tokens(slot_id, pos + 1);
+            st.store.set_slot_valid_tokens(live_slot_id, pos + 1);
 
             let (next_tok, next_lp) = if let Some(ref obuf) = dev_out {
                 let tok = read_int_buffer(&self.manifest, st.engine.memory(), obuf)
@@ -5394,13 +5840,19 @@ mod tests {
         store.active_slots.insert("sess_10".into(), make_slot(1, vec![], &[1, 2, 3], 3, 1));
         store.slot_owners.insert(1, "sess_10".into());
         assert!(store
-            .store_carry_only_snapshot("sess_10", 100, || Ok(BTreeMap::from([("carry0".into(), vec![1u8; 100])])))
+            .store_carry_only_snapshot("sess_10", 100, || Ok(BTreeMap::from([(
+                "carry0".into(),
+                Arc::new(vec![1u8; 100])
+            )])))
             .expect("store sess_10"));
 
         store.active_slots.insert("sess_2".into(), make_slot(1, vec![], &[4, 5], 2, 2));
         store.slot_owners.insert(1, "sess_2".into());
         assert!(store
-            .store_carry_only_snapshot("sess_2", 100, || Ok(BTreeMap::from([("carry0".into(), vec![2u8; 100])])))
+            .store_carry_only_snapshot("sess_2", 100, || Ok(BTreeMap::from([(
+                "carry0".into(),
+                Arc::new(vec![2u8; 100])
+            )])))
             .expect("store sess_2"));
         assert_eq!(store.dram_snapshot_bytes, 200);
 
@@ -5410,7 +5862,10 @@ mod tests {
         store.active_slots.insert("sess_3".into(), make_slot(1, vec![], &[9], 1, 3));
         store.slot_owners.insert(1, "sess_3".into());
         assert!(store
-            .store_carry_only_snapshot("sess_3", 100, || Ok(BTreeMap::from([("carry0".into(), vec![3u8; 100])])))
+            .store_carry_only_snapshot("sess_3", 100, || Ok(BTreeMap::from([(
+                "carry0".into(),
+                Arc::new(vec![3u8; 100])
+            )])))
             .expect("store sess_3"));
         assert_eq!(store.dram_snapshot_bytes, 200);
         assert!(store.dram_snapshots.contains_key("sess_10"), "recently used sess_10 must survive LRU eviction");
@@ -5453,7 +5908,7 @@ mod tests {
             assert!(store.store_checkpoint(
                 1,
                 hist,
-                BTreeMap::from([("gdn".into(), vec![len as u8; 15])]),
+                BTreeMap::from([("gdn".into(), Arc::new(vec![len as u8; 15]))]),
                 BTreeMap::new(),
                 15,
                 false,
@@ -5467,7 +5922,7 @@ mod tests {
         assert!(store.store_checkpoint(
             1,
             vec![1, 2, 3, 4, 5, 6, 7],
-            BTreeMap::from([("gdn".into(), vec![7u8; 15])]),
+            BTreeMap::from([("gdn".into(), Arc::new(vec![7u8; 15]))]),
             BTreeMap::new(),
             15,
             false,
@@ -5529,10 +5984,10 @@ mod tests {
         let mut store = SessionStore::new(1024, Some(Arc::clone(&ledger)), true, false);
 
         let snap_a = DramSessionSnapshot {
-            kv_pages: BTreeMap::from([("kv_cache".into(), vec![0x11u8; 256])]),
+            kv_pages: BTreeMap::from([("kv_cache".into(), Arc::new(vec![0x11u8; 256]))]),
             kv_page_count: 2,
             kv_page_tokens: 2,
-            per_seq_slots: BTreeMap::from([("gdn_rec".into(), vec![0x22u8; 128])]),
+            per_seq_slots: BTreeMap::from([("gdn_rec".into(), Arc::new(vec![0x22u8; 128]))]),
             carry_buffers: BTreeMap::new(),
             checkpoints: Vec::new(),
             token_history: vec![1, 2, 3, 4],
@@ -5556,8 +6011,8 @@ mod tests {
 
         let decoded = deserialize_session_snapshot(&disk_bytes).expect("deserialize");
         assert_eq!(decoded.kv_page_count, 2);
-        assert_eq!(decoded.kv_pages["kv_cache"], vec![0x11u8; 256]);
-        assert_eq!(decoded.per_seq_slots["gdn_rec"], vec![0x22u8; 128]);
+        assert_eq!(decoded.kv_pages["kv_cache"].as_slice(), &vec![0x11u8; 256]);
+        assert_eq!(decoded.per_seq_slots["gdn_rec"].as_slice(), &vec![0x22u8; 128]);
         assert_eq!(decoded.token_history, vec![1, 2, 3, 4]);
         assert_eq!(decoded.prompt_len, 3);
         assert_eq!(decoded.positions_3d, snap_a.positions_3d);
@@ -5579,7 +6034,7 @@ mod tests {
         assert_eq!(store.reusable_prefix_len("Z", &[9, 9, 9, 9]), 0);
 
         let make_snap = |fill: u8, sz: usize| DramSessionSnapshot {
-            kv_pages: BTreeMap::from([("kv_cache".into(), vec![fill; sz])]),
+            kv_pages: BTreeMap::from([("kv_cache".into(), Arc::new(vec![fill; sz]))]),
             kv_page_count: 1,
             kv_page_tokens: 2,
             per_seq_slots: BTreeMap::new(),
@@ -5654,7 +6109,7 @@ mod tests {
         assert!(rec_store.store_checkpoint(
             1,
             (0..998).collect(),
-            BTreeMap::from([("gdn".into(), vec![0xCC; 64])]),
+            BTreeMap::from([("gdn".into(), Arc::new(vec![0xCC; 64]))]),
             BTreeMap::new(),
             64,
             false,
@@ -5662,7 +6117,7 @@ mod tests {
         assert!(rec_store.store_checkpoint(
             1,
             (0..1003).collect(),
-            BTreeMap::from([("gdn".into(), vec![0xDD; 64])]),
+            BTreeMap::from([("gdn".into(), Arc::new(vec![0xDD; 64]))]),
             BTreeMap::new(),
             64,
             false,
@@ -5911,11 +6366,11 @@ mod tests {
         let dir = std::env::temp_dir();
         let pid = std::process::id();
         let make_snap = |toks: &[i64], kv_len: usize, gdn_len: usize| DramSessionSnapshot {
-            kv_pages: BTreeMap::from([("kv_cache".into(), vec![0x5Au8; kv_len])]),
+            kv_pages: BTreeMap::from([("kv_cache".into(), Arc::new(vec![0x5Au8; kv_len]))]),
             kv_page_count: 1,
             kv_page_tokens: toks.len().max(1),
             per_seq_slots: if gdn_len > 0 {
-                BTreeMap::from([("gdn_rec".into(), vec![0xA5u8; gdn_len])])
+                BTreeMap::from([("gdn_rec".into(), Arc::new(vec![0xA5u8; gdn_len]))])
             } else {
                 BTreeMap::new()
             },
@@ -6025,15 +6480,15 @@ mod tests {
 
         let pre_think_cp = SnapshotRecurrentCheckpoint {
             token_history: vec![1, 2, 3, 4, 5, 6],
-            per_seq_states: BTreeMap::from([("gdn_rec".into(), vec![0x55u8; 64])]),
+            per_seq_states: BTreeMap::from([("gdn_rec".into(), Arc::new(vec![0x55u8; 64]))]),
             carry_buffers: BTreeMap::new(),
             is_anchor: true,
         };
         let mut snap = DramSessionSnapshot {
-            kv_pages: BTreeMap::from([("kv_cache".into(), kv_bytes.clone())]),
+            kv_pages: BTreeMap::from([("kv_cache".into(), Arc::new(kv_bytes.clone()))]),
             kv_page_count: 3,
             kv_page_tokens: 4,
-            per_seq_slots: BTreeMap::from([("gdn_rec".into(), vec![0xFFu8; 64])]),
+            per_seq_slots: BTreeMap::from([("gdn_rec".into(), Arc::new(vec![0xFFu8; 64]))]),
             carry_buffers: BTreeMap::new(),
             checkpoints: vec![pre_think_cp],
             token_history: (1..=12).collect(),
@@ -6058,7 +6513,7 @@ mod tests {
         assert_eq!(decoded.checkpoints.len(), 1);
         assert!(decoded.checkpoints[0].is_anchor);
         assert_eq!(decoded.checkpoints[0].token_history, vec![1, 2, 3, 4, 5, 6]);
-        assert_eq!(decoded.checkpoints[0].per_seq_states["gdn_rec"], vec![0x55u8; 64]);
+        assert_eq!(decoded.checkpoints[0].per_seq_states["gdn_rec"].as_slice(), &vec![0x55u8; 64]);
 
         // 2. DRAM-cold anonymous `<think>`-stripped Turn 2 (`sess_2`) adopts `sess_1`'s embedded
         //    checkpoint, slices ONLY the first 2 KV pages (`ceil(6/4) = 2`), restores `0x55` GDN
@@ -6078,8 +6533,12 @@ mod tests {
         let mut expected_2pages = Vec::with_capacity(64);
         expected_2pages.extend_from_slice(&[0xA0u8; 32]);
         expected_2pages.extend_from_slice(&[0xA1u8; 32]);
-        assert_eq!(restored_dram.kv_pages[0].1, expected_2pages);
-        assert_eq!(restored_dram.per_seq_slots[0].1, vec![0x55u8; 64], "must restore pre-think checkpoint GDN state");
+        assert_eq!(&restored_dram.kv_pages[0].1[..restored_dram.kv_pages[0].2], expected_2pages.as_slice());
+        assert_eq!(
+            restored_dram.per_seq_slots[0].1.as_slice(),
+            &vec![0x55u8; 64],
+            "must restore pre-think checkpoint GDN state"
+        );
         assert_eq!(restored_dram.surviving_checkpoints.len(), 1);
         assert!(store.dram_snapshots.contains_key("sess_1"), "donor sess_1 must stay intact after anonymous read");
 
@@ -6106,8 +6565,8 @@ mod tests {
         let restored_nvme =
             store.prepare_restore_snapshot_u32("sess_3", None, true).expect("restore staged NVMe snapshot");
         assert_eq!(restored_nvme.kv_page_count, 2);
-        assert_eq!(restored_nvme.kv_pages[0].1, expected_2pages);
-        assert_eq!(restored_nvme.per_seq_slots[0].1, vec![0x55u8; 64]);
+        assert_eq!(&restored_nvme.kv_pages[0].1[..restored_nvme.kv_pages[0].2], expected_2pages.as_slice());
+        assert_eq!(restored_nvme.per_seq_slots[0].1.as_slice(), &vec![0x55u8; 64]);
         assert!(!store.dram_snapshots.contains_key("sess_3"), "temporary staging copy for sess_3 must be consumed");
 
         // Donor release cleans up the NVMe spill file cleanly.
@@ -6117,7 +6576,7 @@ mod tests {
         // 4. Pure-KV anonymous partial LCP slices only the needed leading page(s).
         let mut pure_kv = SessionStore::new(4096, None, true, true);
         let pure_snap = DramSessionSnapshot {
-            kv_pages: BTreeMap::from([("kv_cache".into(), kv_bytes)]),
+            kv_pages: BTreeMap::from([("kv_cache".into(), Arc::new(kv_bytes))]),
             kv_page_count: 3,
             kv_page_tokens: 4,
             per_seq_slots: BTreeMap::new(),
@@ -6137,7 +6596,7 @@ mod tests {
         let restored_kv = pure_kv.prepare_restore_snapshot_u32("kv_anon", None, true).expect("pure-KV anonymous LCP");
         assert_eq!(restored_kv.token_history, vec![1, 2, 3, 4]);
         assert_eq!(restored_kv.kv_page_count, 1);
-        assert_eq!(restored_kv.kv_pages[0].1, vec![0xA0u8; 32]);
+        assert_eq!(&restored_kv.kv_pages[0].1[..restored_kv.kv_pages[0].2], &vec![0xA0u8; 32]);
         assert!(pure_kv.dram_snapshots.contains_key("kv_donor"));
     }
 
@@ -6171,15 +6630,18 @@ mod tests {
 
         let cp6 = SnapshotRecurrentCheckpoint {
             token_history: vec![1, 2, 3, 4, 5, 6],
-            per_seq_states: BTreeMap::from([("gdn_rec".into(), vec![0x77u8; 32])]),
+            per_seq_states: BTreeMap::from([("gdn_rec".into(), Arc::new(vec![0x77u8; 32]))]),
             carry_buffers: BTreeMap::new(),
             is_anchor: true,
         };
         let snap_b = DramSessionSnapshot {
-            kv_pages: BTreeMap::from([("kv_main".into(), kv_main), ("kv_sparse".into(), kv_sparse)]),
+            kv_pages: BTreeMap::from([
+                ("kv_main".into(), Arc::new(kv_main)),
+                ("kv_sparse".into(), Arc::new(kv_sparse)),
+            ]),
             kv_page_count: 3,
             kv_page_tokens: 4,
-            per_seq_slots: BTreeMap::from([("gdn_rec".into(), vec![0xEEu8; 32])]),
+            per_seq_slots: BTreeMap::from([("gdn_rec".into(), Arc::new(vec![0xEEu8; 32]))]),
             carry_buffers: BTreeMap::new(),
             checkpoints: vec![cp6],
             token_history: (1..=12).collect(),
@@ -6205,13 +6667,14 @@ mod tests {
 
         // 2. Multi-`PagedTokens` checkpoint restore slices each KV state independently by its own
         //    `(page_tokens, page_bytes)` geometry (`restore_len = 6`: `kv_main` -> 2 pages = 64 B,
-        //    `kv_sparse` -> 1 page = 16 B, NOT 2 pages!).
+        //    `kv_sparse` -> 1 page = 16 B, NOT 2 pages!), with zero byte copies via `Arc`.
         assert!(store.insert_dram_snapshot("sess_b", snap_b));
         store.set_pending_prefix_hint("sess_c", &[1, 2, 3, 4, 5, 6]);
         let restored = store.prepare_restore_snapshot_u32("sess_c", None, true).expect("restore multi-paged");
         assert_eq!(restored.kv_state_page_counts.get("kv_main").copied(), Some(2));
         assert_eq!(restored.kv_state_page_counts.get("kv_sparse").copied(), Some(1));
-        let restored_map: BTreeMap<String, Vec<u8>> = restored.kv_pages.into_iter().collect();
+        let restored_map: BTreeMap<String, Vec<u8>> =
+            restored.kv_pages.into_iter().map(|(k, b, n)| (k, b[..n].to_vec())).collect();
         let mut expected_main = Vec::with_capacity(64);
         expected_main.extend_from_slice(&[0x10u8; 32]);
         expected_main.extend_from_slice(&[0x11u8; 32]);
@@ -6239,7 +6702,7 @@ mod tests {
         assert!(store.store_checkpoint(
             1,
             (1..=24).collect(),
-            BTreeMap::from([("gdn_rec".into(), vec![0xABu8; 64])]),
+            BTreeMap::from([("gdn_rec".into(), Arc::new(vec![0xABu8; 64]))]),
             BTreeMap::new(),
             64,
             true,
@@ -6294,7 +6757,7 @@ mod tests {
         assert!(store.store_checkpoint(
             2,
             (101..=124).collect(),
-            BTreeMap::from([("gdn_rec".into(), vec![0x11u8; 64])]),
+            BTreeMap::from([("gdn_rec".into(), Arc::new(vec![0x11u8; 64]))]),
             BTreeMap::new(),
             64,
             true,
@@ -6302,7 +6765,7 @@ mod tests {
         assert!(store.store_checkpoint(
             2,
             (101..=140).collect(),
-            BTreeMap::from([("gdn_rec".into(), vec![0x22u8; 64])]),
+            BTreeMap::from([("gdn_rec".into(), Arc::new(vec![0x22u8; 64]))]),
             BTreeMap::new(),
             64,
             false,
@@ -6321,5 +6784,470 @@ mod tests {
         assert!(store.slot_resident_tokens(1).is_none());
         let p40: Vec<u32> = (101..=145).collect();
         assert_eq!(store.live_reusable_prefix_len("b", &p40), 24);
+    }
+
+    #[test]
+    fn bind_session_physical_preserves_checkpoints_across_spec_decode_device_overshot_handoff() {
+        // Reproduces speculative decode `device_overshot` on a hybrid GDN+KV model (`is_pure_kv = false`):
+        // Turn 1 hits EOS/max_tokens mid-burst, setting `resident = true`, `resident_tokens = 0`,
+        // `slot_valid_tokens(1) = 48`, while preserving prompt/pre-`<think>` checkpoints at 24 & 40 tokens.
+        let mut store = SessionStore::new(64 * 1024 * 1024, None, true, false);
+        store.kv_state_geometry.insert("kv_cache".into(), (16, 1024));
+
+        store.bind_session_physical(
+            "spec_t1",
+            &SessionPhysicalBinding { slot_id: Some(1), page_table: vec![0, 1, 2] },
+            &[],
+        );
+        if let Some(s) = store.active_slots.get_mut("spec_t1") {
+            s.resident = true;
+            s.resident_tokens = 0; // speculative `device_overshot` invalidates GPU tip GDN only!
+            s.token_history = (1..=48).collect();
+        }
+        store.set_slot_valid_tokens(1, 48);
+        let gen0 = store.slot_generation(1);
+        assert!(store.store_checkpoint(
+            1,
+            (1..=24).collect(),
+            BTreeMap::from([("gdn_rec".into(), Arc::new(vec![0xAAu8; 64]))]),
+            BTreeMap::new(),
+            64,
+            true,
+        ));
+        assert!(store.store_checkpoint(
+            1,
+            (1..=40).collect(),
+            BTreeMap::from([("gdn_rec".into(), Arc::new(vec![0xBBu8; 64]))]),
+            BTreeMap::new(),
+            64,
+            false,
+        ));
+
+        // 1. Anonymous follow-up `spec_t2` adopts slot 1 in-place sharing all 3 pages `[0, 1, 2, 3]`:
+        //    MUST keep `slot_generation(1) == gen0` and `slot_valid_tokens(1) == 48` so the 40-token
+        //    prompt checkpoint survives (224K / 512K / Agent sub-second follow-up!), while NEVER
+        //    falsely exposing the overshot GPU GDN tip via `slot_resident_tokens(1)`!
+        store.bind_session_physical(
+            "spec_t2",
+            &SessionPhysicalBinding { slot_id: Some(1), page_table: vec![0, 1, 2, 3] },
+            &[],
+        );
+        assert_eq!(store.slot_generation(1), gen0, "device_overshot handoff must not wipe slot checkpoints");
+        assert_eq!(store.slot_valid_tokens(1), 48);
+        assert!(store.slot_resident_tokens(1).is_none(), "must never adopt overshot GPU GDN as exact tip");
+        let p45: Vec<u32> = (1..=45).collect();
+        assert_eq!(store.live_reusable_prefix_len("spec_t2", &p45), 40);
+        let rewound = store.find_checkpoint_for_rewind_u32(1, &p45[..40]).expect("40-tok checkpoint must survive");
+        assert_eq!(rewound.per_seq_states[0].1.as_slice(), &vec![0xBBu8; 64]);
+
+        // 2. Same-session trim on `spec_t2` (after another `device_overshot` with `resident = true,
+        //    resident_tokens = 0`) releasing page 2 (`[0, 1]` -> 32 tokens): MUST cap
+        //    `slot_valid_tokens(1)` to 32, preserving checkpoint at 24 and blocking checkpoint at 40!
+        if let Some(s) = store.active_slots.get_mut("spec_t2") {
+            s.resident = true;
+            s.resident_tokens = 0;
+            s.token_history = (1..=48).collect();
+        }
+        store.bind_session_physical(
+            "spec_t2",
+            &SessionPhysicalBinding { slot_id: Some(1), page_table: vec![0, 1] },
+            &[],
+        );
+        assert_eq!(store.slot_generation(1), gen0);
+        assert_eq!(store.slot_valid_tokens(1), 32);
+        assert_eq!(store.live_reusable_prefix_len("spec_t2", &p45), 24);
+
+        // 3. Cross-session CoW handoff `[0, 9]` with `cow_copies = &[(1, 9)]` after `device_overshot`
+        //    and unrelated takeover `[7, 8]` (zero shared pages -> MUST bump generation!).
+        if let Some(s) = store.active_slots.get_mut("spec_t2") {
+            s.resident = true;
+            s.resident_tokens = 0;
+        }
+        store.bind_session_physical(
+            "spec_t3",
+            &SessionPhysicalBinding { slot_id: Some(1), page_table: vec![0, 9] },
+            &[(1, 9)],
+        );
+        assert_eq!(store.slot_generation(1), gen0);
+        assert_eq!(store.slot_valid_tokens(1), 32);
+        assert_eq!(store.live_reusable_prefix_len("spec_t3", &p45), 24);
+
+        if let Some(s) = store.active_slots.get_mut("spec_t3") {
+            s.resident = true;
+            s.resident_tokens = 0;
+        }
+        store.bind_session_physical(
+            "unrelated",
+            &SessionPhysicalBinding { slot_id: Some(1), page_table: vec![7, 8] },
+            &[],
+        );
+        assert_ne!(store.slot_generation(1), gen0, "disjoint takeover after device_overshot must bump generation");
+        assert_eq!(store.live_reusable_prefix_len("unrelated", &p45), 0);
+
+        // 4. Demoting a `device_overshot` hybrid session (`resident = true, resident_tokens = 0`)
+        //    via `plan_snapshot_capture` MUST promote the longest valid checkpoint (`<= slot_valid`)
+        //    zero-copy as the snapshot tip instead of capturing overshot GPU GDN, and return `None`
+        //    when no valid checkpoint exists!
+        store.bind_session_physical(
+            "ov_demote",
+            &SessionPhysicalBinding { slot_id: Some(2), page_table: vec![0, 1] },
+            &[],
+        );
+        if let Some(s) = store.active_slots.get_mut("ov_demote") {
+            s.resident = true;
+            s.resident_tokens = 0;
+            s.token_history = (1..=36).collect();
+            s.prompt_len = 24;
+        }
+        store.set_slot_valid_tokens(2, 32);
+        // No checkpoints yet -> must refuse to snapshot overshot GPU GDN!
+        assert!(store.plan_snapshot_capture("ov_demote", 2).is_none());
+
+        let cp16_buf = Arc::new(vec![0x16u8; 64]);
+        let cp24_buf = Arc::new(vec![0x24u8; 64]);
+        let cp24_ptr = cp24_buf.as_ptr();
+        assert!(store.store_checkpoint(
+            2,
+            (1..=16).collect(),
+            BTreeMap::from([("gdn_rec".into(), cp16_buf)]),
+            BTreeMap::new(),
+            64,
+            true,
+        ));
+        assert!(store.store_checkpoint(
+            2,
+            (1..=24).collect(),
+            BTreeMap::from([("gdn_rec".into(), cp24_buf)]),
+            BTreeMap::new(),
+            64,
+            false,
+        ));
+        // Checkpoint past `slot_valid_tokens(2) = 32` must be ignored!
+        assert!(store.store_checkpoint(
+            2,
+            (1..=34).collect(),
+            BTreeMap::from([("gdn_rec".into(), Arc::new(vec![0x34u8; 64]))]),
+            BTreeMap::new(),
+            64,
+            false,
+        ));
+        let plan = store.plan_snapshot_capture("ov_demote", 2).expect("must promote valid checkpoint tip");
+        assert_eq!(plan.token_history, (1..=24).collect::<Vec<i64>>());
+        let (tip_ps, _) = plan.promoted_tip.expect("overshot hybrid session must promote checkpoint tip");
+        assert_eq!(tip_ps["gdn_rec"].as_ptr(), cp24_ptr, "promoted tip must share Arc zero-copy");
+        assert_eq!(plan.checkpoints.len(), 1);
+        assert_eq!(plan.checkpoints[0].token_history, (1..=16).collect::<Vec<i64>>());
+
+        // 5. `invalidate_kv_pages_above` & `invalidate_slots_at_or_above` MUST still invalidate a
+        //    checkpoint-only handoff slot (`resident == false`, `slot_valid_tokens > 0`, active
+        //    `slot_owners`) when VMM tail shrink unmaps its pages or slot!
+        store.bind_session_physical(
+            "ov_handoff_kv",
+            &SessionPhysicalBinding { slot_id: Some(2), page_table: vec![0, 1] },
+            &[],
+        );
+        let gen_s2 = store.slot_generation(2);
+        assert!(!store.active_slots["ov_handoff_kv"].resident);
+        assert_eq!(store.slot_valid_tokens(2), 32);
+        assert_eq!(store.live_reusable_prefix_len("ov_handoff_kv", &p45), 24);
+        // Shrink KV to 1 surviving page (`0..1`): unmaps page 1 -> MUST bump slot 2 generation!
+        store.invalidate_kv_pages_above(1);
+        assert_ne!(store.slot_generation(2), gen_s2, "KV shrink must invalidate checkpoint-only handoff slot");
+        assert_eq!(store.live_reusable_prefix_len("ov_handoff_kv", &p45), 0);
+
+        // Same check for `invalidate_slots_at_or_above` on a checkpoint-only handoff slot!
+        store.bind_session_physical(
+            "ov_slot_src",
+            &SessionPhysicalBinding { slot_id: Some(3), page_table: vec![0] },
+            &[],
+        );
+        if let Some(s) = store.active_slots.get_mut("ov_slot_src") {
+            s.resident = true;
+            s.resident_tokens = 0;
+            s.token_history = (1..=16).collect();
+        }
+        store.set_slot_valid_tokens(3, 16);
+        assert!(store.store_checkpoint(
+            3,
+            (1..=12).collect(),
+            BTreeMap::from([("gdn_rec".into(), Arc::new(vec![0x12u8; 64]))]),
+            BTreeMap::new(),
+            64,
+            true,
+        ));
+        let gen_s3 = store.slot_generation(3);
+        store.bind_session_physical(
+            "ov_handoff_slot",
+            &SessionPhysicalBinding { slot_id: Some(3), page_table: vec![0] },
+            &[],
+        );
+        assert!(!store.active_slots["ov_handoff_slot"].resident);
+        assert_eq!(store.live_reusable_prefix_len("ov_handoff_slot", &p45), 12);
+        store.invalidate_slots_at_or_above(3);
+        assert_ne!(store.slot_generation(3), gen_s3, "PerSeq shrink must invalidate checkpoint-only handoff slot");
+        assert_eq!(store.live_reusable_prefix_len("ov_handoff_slot", &p45), 0);
+    }
+
+    #[test]
+    fn warm_buffer_recycler_reuses_prefaulted_slabs_and_respects_ram_budget() {
+        let buf_len = PREFAULT_THRESHOLD_BYTES; // 4 MiB
+        let ledger = RamBudgetLedger::new((buf_len * 2) as u64);
+        let mut store = SessionStore::new((buf_len * 2) as u64, Some(Arc::clone(&ledger)), true, false);
+
+        // 1. Store a 4 MiB checkpoint and verify `find_checkpoint_for_rewind_u32` shares the
+        //    exact underlying `Arc<Vec<u8>>` allocation (zero bytes copied!).
+        let slab = store.take_or_alloc_buf(buf_len);
+        let orig_ptr = slab.as_ptr();
+        assert!(slab.iter().step_by(4096).all(|&b| b == 0));
+        assert!(store.store_checkpoint(
+            1,
+            vec![1, 2, 3, 4],
+            BTreeMap::from([("gdn_rec".into(), Arc::new(slab))]),
+            BTreeMap::new(),
+            buf_len as u64,
+            true,
+        ));
+        store.set_slot_valid_tokens(1, 4);
+        assert_eq!(ledger.used_bytes(), buf_len as u64);
+        let rewound = store.find_checkpoint_for_rewind_u32(1, &[1, 2, 3, 4]).expect("rewind hit");
+        assert_eq!(rewound.per_seq_states[0].1.as_ptr(), orig_ptr, "checkpoint rewind must share Arc without copying");
+        drop(rewound);
+
+        // 2. Clearing slot 1 recycles the sole-owner 4 MiB slab instead of unmapping it, and
+        //    the next `take_or_alloc_buf(buf_len)` returns the EXACT SAME warm allocation!
+        store.clear_checkpoints_for_slot(1);
+        assert_eq!(store.recycled_bufs.len(), 1);
+        assert_eq!(store.recycled_bytes, buf_len as u64);
+        assert_eq!(ledger.used_bytes(), buf_len as u64, "recycled slab must remain accounted in RamBudgetLedger");
+
+        let reused = store.take_or_alloc_buf(buf_len);
+        assert_eq!(reused.as_ptr(), orig_ptr, "recycler must return the exact warm pre-faulted Vec allocation");
+        assert_eq!(store.recycled_bufs.len(), 0);
+        assert_eq!(ledger.used_bytes(), 0);
+
+        // 3. Re-store & recycle two 4 MiB slabs, then verify `reserve_dram_for_allocation` evicts
+        //    recycled slabs FIRST before ever touching a live checkpoint, and `clear_checkpoints`
+        //    drains all budget back to 0!
+        assert!(store.store_checkpoint(
+            1,
+            vec![10, 20],
+            BTreeMap::from([("gdn_rec".into(), Arc::new(reused))]),
+            BTreeMap::new(),
+            buf_len as u64,
+            false,
+        ));
+        store.clear_checkpoints_for_slot(1);
+        assert_eq!(store.recycled_bufs.len(), 1);
+
+        let live1 = store.take_or_alloc_buf(buf_len);
+        assert!(store.store_checkpoint(
+            1,
+            vec![30, 40],
+            BTreeMap::from([("gdn_rec".into(), Arc::new(live1))]),
+            BTreeMap::new(),
+            buf_len as u64,
+            true,
+        ));
+        let live2 = alloc_prefaulted_buf(buf_len);
+        assert!(store.store_checkpoint(
+            2,
+            vec![50, 60],
+            BTreeMap::from([("gdn_rec".into(), Arc::new(live2))]),
+            BTreeMap::new(),
+            buf_len as u64,
+            true,
+        ));
+        // Recycle slot 2 -> 1 live (4 MiB) + 1 recycled (4 MiB) = 8 MiB (at cap).
+        store.clear_checkpoints_for_slot(2);
+        assert_eq!(store.checkpoints.len(), 1);
+        assert_eq!(store.recycled_bufs.len(), 1);
+        assert_eq!(ledger.used_bytes(), (buf_len * 2) as u64);
+
+        // Storing a new 4 MiB checkpoint MUST evict the recycled slab FIRST and KEEP live slot 1!
+        let live3 = alloc_prefaulted_buf(buf_len);
+        assert!(store.store_checkpoint(
+            2,
+            vec![70, 80],
+            BTreeMap::from([("gdn_rec".into(), Arc::new(live3))]),
+            BTreeMap::new(),
+            buf_len as u64,
+            true,
+        ));
+        assert_eq!(store.recycled_bufs.len(), 0, "recycled slab must be evicted before live checkpoints");
+        assert_eq!(store.checkpoints.len(), 2, "live slot 1 checkpoint must survive when recycled slab frees budget");
+        assert_eq!(ledger.used_bytes(), (buf_len * 2) as u64);
+
+        store.clear_checkpoints();
+        assert_eq!(ledger.used_bytes(), 0);
+        assert_eq!(store.recycled_bytes, 0);
+
+        // 4. Oversized recycled slab (+50%) MUST NOT be pinned into a smaller request (tight 12.5%
+        //    slack cap), and misaligned tail allocations fault cleanly without panicking.
+        let big_len = buf_len + buf_len / 2; // 6 MiB
+        let mut unbounded = SessionStore::new(0, None, true, false);
+        let big_slab = alloc_prefaulted_buf(big_len);
+        let big_ptr = big_slab.as_ptr();
+        unbounded.recycle_vec_buf(big_slab);
+        assert_eq!(unbounded.recycled_bufs.len(), 1);
+        let small = unbounded.take_or_alloc_buf(buf_len);
+        assert_ne!(small.as_ptr(), big_ptr, "4 MiB request must not pin a 6 MiB recycled slab");
+        assert_eq!(unbounded.recycled_bufs.len(), 1, "6 MiB slab stays available for a matching ~6 MiB request");
+        let misaligned = alloc_prefaulted_buf(buf_len + 17);
+        assert_eq!(misaligned.len(), buf_len + 17);
+        assert_eq!(*misaligned.last().unwrap(), 0);
+    }
+
+    #[test]
+    fn snapshot_capture_session_cap_remap_and_cross_slot_rewind_invariants() {
+        // 1. `plan_snapshot_capture` MUST fail closed on invalidated, detached, foreign-owned, and
+        //    zero-resident pure-KV slots so corrupted GPU state can NEVER enter `dram_snapshots`.
+        let mut store = SessionStore::new(1024 * 1024, None, true, false);
+        store.kv_state_geometry.insert("kv_cache".into(), (16, 64));
+        store.active_slots.insert("err_sess".into(), make_slot(1, vec![0], &[1, 2, 3, 4], 4, 1));
+        store.slot_owners.insert(1, "err_sess".into());
+        store.set_slot_valid_tokens(1, 4);
+
+        // Simulate `run_program` failure -> `invalidate_slot(1)`: `token_history` stays non-empty,
+        // `resident` becomes false, and `slot_owners[1]` is removed.
+        store.invalidate_slot(1);
+        assert!(
+            store.plan_snapshot_capture("err_sess", 1).is_none(),
+            "invalidated slot MUST NOT produce a DRAM snapshot capture plan"
+        );
+
+        // Foreign owner on slot 1 must also fail closed.
+        store.active_slots.insert("victim".into(), make_slot(1, vec![0], &[5, 6], 2, 2));
+        store.slot_owners.insert(1, "real_owner".into());
+        assert!(store.plan_snapshot_capture("victim", 1).is_none(), "foreign slot owner MUST block snapshot capture");
+
+        // Pure-KV slot with `resident_tokens == 0` must fail closed even if `token_history` is non-empty.
+        let mut pure_store = SessionStore::new(1024 * 1024, None, true, true);
+        let mut zero_slot = make_slot(1, vec![0], &[1, 2, 3], 0, 1);
+        zero_slot.resident = true;
+        pure_store.active_slots.insert("zero_kv".into(), zero_slot);
+        pure_store.slot_owners.insert(1, "zero_kv".into());
+        assert!(
+            pure_store.plan_snapshot_capture("zero_kv", 1).is_none(),
+            "pure-KV slot with 0 resident tokens MUST NOT snapshot stale token_history"
+        );
+
+        // 2. Hybrid checkpoint-only handoff slot (`resident == false`, `slot_owners[2] == "handoff"`,
+        //    `slot_valid_tokens(2) == 3`) MUST be protected from `enforce_session_cap` AND if
+        //    demoted before `prefill_chunk` MUST promote its valid checkpoint without GPU PerSeq D2H.
+        let mut hstore = SessionStore::new(1024 * 1024, None, true, false);
+        hstore.max_sessions = 1;
+        hstore.kv_state_geometry.insert("kv_cache".into(), (16, 64));
+        let mut donor = make_slot(2, vec![0], &[10, 20, 30, 40], 0, 1);
+        donor.resident = true; // device_overshot
+        hstore.active_slots.insert("donor".into(), donor);
+        hstore.slot_owners.insert(2, "donor".into());
+        hstore.set_slot_valid_tokens(2, 3);
+        assert!(hstore.store_checkpoint(
+            2,
+            vec![10, 20, 30],
+            BTreeMap::from([("gdn_rec".into(), Arc::new(vec![0xABu8; 32]))]),
+            BTreeMap::new(),
+            32,
+            false,
+        ));
+        hstore.bind_session_physical("handoff", &SessionPhysicalBinding { slot_id: Some(2), page_table: vec![0] }, &[]);
+        assert!(!hstore.active_slots["handoff"].resident);
+        assert_eq!(hstore.slot_owners.get(&2).map(String::as_str), Some("handoff"));
+
+        // `enforce_session_cap()` (max_sessions = 1) must evict stale `donor` and KEEP `handoff`!
+        hstore.enforce_session_cap();
+        assert!(hstore.active_slots.contains_key("handoff"), "checkpoint-only handoff owner must survive session cap");
+        assert!(!hstore.active_slots.contains_key("donor"));
+
+        // `plan_snapshot_capture` on checkpoint-only handoff promotes the valid checkpoint cleanly.
+        let hplan = hstore.plan_snapshot_capture("handoff", 2).expect("handoff checkpoint promotes cleanly");
+        assert_eq!(hplan.token_history, vec![10, 20, 30]);
+        assert!(hplan.promoted_tip.is_some());
+
+        // 3. `remap_slot` MUST clear stale checkpoints on `new_slot` and preserve existing vision
+        //    metadata (`positions_3d`, `media_tokens`) on `session_id` during cross-session migration.
+        let mut rstore = SessionStore::new(1024 * 1024, None, true, false);
+        rstore.active_slots.insert("old_s".into(), make_slot(2, vec![5], &[1, 2, 3], 3, 1));
+        rstore.slot_owners.insert(2, "old_s".into());
+        rstore.set_slot_valid_tokens(2, 3);
+        assert!(rstore.store_checkpoint(
+            2,
+            vec![1, 2],
+            BTreeMap::from([("gdn_rec".into(), Arc::new(vec![0x22u8; 16]))]),
+            BTreeMap::new(),
+            16,
+            false,
+        ));
+        // Plant a stale checkpoint on target `new_slot = 1` with matching kv_gen = 0!
+        assert!(rstore.store_checkpoint(
+            1,
+            vec![9, 9],
+            BTreeMap::from([("gdn_rec".into(), Arc::new(vec![0x99u8; 16]))]),
+            BTreeMap::new(),
+            16,
+            false,
+        ));
+        // Pre-populate vision metadata on incoming `new_s` (as `encode_vision` does before bind).
+        let mut vis_slot = make_slot(1, vec![], &[], 0, 2);
+        vis_slot.positions_3d = Some(vec![[0, 1, 2]]);
+        vis_slot.media_tokens = 7;
+        rstore.active_slots.insert("new_s".into(), vis_slot);
+
+        rstore.remap_slot("new_s", 2, 1);
+        assert_eq!(rstore.active_slots["new_s"].slot_id, 1);
+        assert_eq!(rstore.active_slots["new_s"].token_history, vec![1, 2, 3]);
+        assert_eq!(rstore.active_slots["new_s"].positions_3d, Some(vec![[0, 1, 2]]));
+        assert_eq!(rstore.active_slots["new_s"].media_tokens, 7);
+        assert!(
+            rstore.find_checkpoint_for_rewind_u32(1, &[9, 9]).is_none(),
+            "stale checkpoint previously on new_slot=1 must be cleared by remap_slot"
+        );
+        let migrated_cp =
+            rstore.find_checkpoint_for_rewind_u32(1, &[1, 2]).expect("migrated checkpoint on new_slot=1 must match");
+        assert_eq!(migrated_cp.source_slot_id, 1);
+
+        // 4. Cross-slot checkpoint lookup reports the exact donor `source_slot_id` so callers know
+        //    to bump the destination slot's generation before adopting the checkpoint.
+        let cross_cp = rstore
+            .find_checkpoint_for_rewind_u32(3, &[1, 2])
+            .expect("cross-slot lookup finds live checkpoint on slot 1");
+        assert_eq!(cross_cp.source_slot_id, 1);
+
+        // 5. Removing own DRAM snapshot while rewinding to an embedded `<think>` checkpoint MUST
+        //    recycle the discarded terminal `per_seq_slots` slab immediately without unmapping it.
+        let slab_len = PREFAULT_THRESHOLD_BYTES;
+        let term_buf = alloc_prefaulted_buf(slab_len);
+        let term_ptr = term_buf.as_ptr();
+        let cp_buf = alloc_prefaulted_buf(slab_len);
+        let snap = DramSessionSnapshot {
+            kv_pages: BTreeMap::from([("kv_cache".into(), Arc::new(vec![1u8; 64]))]),
+            kv_page_count: 1,
+            kv_page_tokens: 16,
+            per_seq_slots: BTreeMap::from([("gdn_rec".into(), Arc::new(term_buf))]),
+            carry_buffers: BTreeMap::new(),
+            checkpoints: vec![SnapshotRecurrentCheckpoint {
+                token_history: vec![1, 2],
+                per_seq_states: BTreeMap::from([("gdn_rec".into(), Arc::new(cp_buf))]),
+                carry_buffers: BTreeMap::new(),
+                is_anchor: false,
+            }],
+            token_history: vec![1, 2, 3, 4],
+            prompt_len: 2,
+            positions_3d: None,
+            mrope_pos_delta: 0,
+            covers_full_sequence_state: true,
+            bytes: (slab_len * 2 + 64) as u64,
+            last_used_seq: 0,
+            _budget_guard: None,
+        };
+        let mut pstore = SessionStore::new(0, None, true, false);
+        assert!(pstore.insert_dram_snapshot("own_s", snap));
+        pstore.set_pending_prefix_hint("own_s", &[1, 2, 99]);
+        let restored =
+            pstore.prepare_restore_snapshot_u32("own_s", None, true).expect("embedded checkpoint restore succeeds");
+        assert_eq!(restored.token_history, vec![1, 2]);
+        assert_eq!(pstore.recycled_bufs.len(), 1, "discarded terminal per_seq_slots slab must be recycled");
+        let reused_term = pstore.take_or_alloc_buf(slab_len);
+        assert_eq!(reused_term.as_ptr(), term_ptr, "recycler must hand back the exact warm terminal slab");
     }
 }
