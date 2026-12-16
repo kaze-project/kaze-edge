@@ -18,7 +18,9 @@ use kern_edge_exec::cuda_driver::{
 };
 use kern_edge_exec::{sha256_hex, Engine, EngineOptions};
 use kern_edge_manifest::{verify, verify_artifacts, Manifest};
-use kern_edge_mem::{LoadOptions, MemConfig, MemoryManager, PinMode};
+use kern_edge_mem::{
+    plan_staged_derive_deferred_weights, LoadOptions, MemConfig, MemoryManager, PinMode, WeightLoadFilter,
+};
 
 const CUDA_SRC: &str = r#"
 #include <stdint.h>
@@ -753,4 +755,337 @@ fn derive_releases_source_buffers_and_reset_zeros_full_host_backing() {
     assert!(head_zero, "backing head [0..4096) must be zeroed on reset");
     assert!(mid_zero, "backing region at active_bytes must be zeroed on reset");
     assert!(tail_zero, "backing tail beyond active_bytes must be zeroed on reset");
+}
+
+#[test]
+fn lazy_paged_backing_cuda_graph_transition_and_staged_derive_post_loader() {
+    let gpu = test_gpu_index();
+    let pid = std::process::id();
+    let work_dir = std::env::temp_dir().join(format!("kern_edge_lazy_staged_it_{pid}"));
+    let st_dir = work_dir.join("weights");
+    let _ = std::fs::remove_dir_all(&work_dir);
+    std::fs::create_dir_all(&st_dir).expect("mkdir st_dir");
+
+    // Part 1: Real `.cubin` kernel verifying lazy `PagedTokens` `backing_arena`:
+    // - Captures CUDA Graph while `kv_host == nullptr` (0 B host backing RSS, `page < live_vram_pages`),
+    // - Lazily pins on overflow via `ensure_state_backing_pinned`, invalidates graph, and recaptures
+    //   with live `kv_host != nullptr` so overflow `page >= live_vram_pages` writes DRAM backing cleanly!
+    let cu_src = r#"
+#include <stdint.h>
+
+extern "C" __global__ void paged_kv_probe(
+    const int32_t* __restrict__ in_tok,
+    const int32_t* __restrict__ page_tbl,
+    const uint64_t* __restrict__ kv_cap,
+    uint32_t* __restrict__ kv_vram,
+    uint32_t* __restrict__ kv_host,
+    float* __restrict__ logits_out,
+    uint32_t max_ctx)
+{
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        const uint64_t page_bytes = 2097152ULL; // 2 MiB per page
+        const uint64_t live_vram_pages = kv_cap[0] / page_bytes;
+        const uint64_t page = (uint64_t)page_tbl[0];
+        uint32_t* tier = (page < live_vram_pages)
+            ? (kv_vram + page * (page_bytes / sizeof(uint32_t)))
+            : (kv_host + (page - live_vram_pages) * (page_bytes / sizeof(uint32_t)));
+        tier[0] = (page < live_vram_pages) ? 0x11223344u : 0x55667788u;
+        logits_out[0] = (page < live_vram_pages) ? (1.0f + (float)in_tok[0]) : (float)max_ctx;
+    }
+}
+"#;
+    let cu_path = work_dir.join("lazy_kv.cu");
+    let cubin_path = work_dir.join("lazy_kv.cubin");
+    std::fs::write(&cu_path, cu_src).expect("write lazy_kv.cu");
+    let cuda_arch = detect_cuda_arch(gpu);
+    let nvcc_bin = find_nvcc_bin();
+    let nvcc_status = Command::new(&nvcc_bin)
+        .args([
+            format!("-arch={cuda_arch}").as_str(),
+            "-cubin",
+            "-O3",
+            cu_path.to_str().unwrap(),
+            "-o",
+            cubin_path.to_str().unwrap(),
+        ])
+        .status()
+        .expect("invoke nvcc");
+    assert!(nvcc_status.success(), "nvcc lazy_kv failed");
+    let cubin_sha = sha256_hex(&std::fs::read(&cubin_path).expect("read lazy_kv.cubin"));
+
+    let lazy_manifest_str = format!(
+        r#"{{
+        "schema_version": "edge-1",
+        "model": "lazy-paged-backing-it",
+        "constants": {{ "VOCAB": 4 }},
+        "vars": {{
+            "T": {{ "max": 1, "role": "total_tokens", "graph_mode": "bucket", "buckets": [1] }},
+            "max_ctx": {{ "max": 64, "role": "max_context", "graph_mode": "update_node" }}
+        }},
+        "arenas": {{
+            "vram":     {{ "tier": "vram_static" }},
+            "elastic":  {{ "tier": "vram_vmm", "chunk_mib": 2 }},
+            "ram_pool": {{ "tier": "host_pinned", "numa": "gpu_local", "pin_strategy": "pin_after_fill" }}
+        }},
+        "states": {{
+            "kv_cache": {{
+                "arena": "elastic",
+                "kind": "paged_tokens",
+                "page_tokens": 16,
+                "bytes_per_token": 131072,
+                "initial_pages": 1,
+                "max_pages": 1,
+                "backing_arena": "ram_pool",
+                "backing_pages": 2
+            }}
+        }},
+        "buffers": {{
+            "in.tok":    {{ "arena": "vram", "dtype": "i32", "shape": ["T"], "kind": "input", "fill": "input_tokens" }},
+            "in.pt":     {{ "arena": "vram", "dtype": "i32", "shape": [4],   "kind": "input", "fill": "page_table" }},
+            "in.kv_cap": {{ "arena": "vram", "dtype": "u64", "shape": [1],   "kind": "input", "fill": "state_capacity", "domain": {{ "capacity_of": "kv_cache" }} }},
+            "out.logits": {{ "arena": "vram", "dtype": "f32", "shape": ["T", "VOCAB"], "kind": "output", "fill": "logits" }}
+        }},
+        "modules": {{
+            "m": {{ "target": "cubin", "source": "lazy_kv.cubin", "sha256": "{cubin_sha}" }}
+        }},
+        "ops": {{
+            "probe": {{
+                "params": ["in buffer<i32>@vram", "in buffer<i32>@vram", "in buffer<u64>@vram", "inout state@vram_vmm", "inout state@ram_pool", "out buffer<f32>@vram", "u32"],
+                "impl": {{
+                    "launches": [{{
+                        "module": "m",
+                        "entry": "paged_kv_probe",
+                        "grid": [1, 1, 1],
+                        "block": [32, 1, 1]
+                    }}]
+                }}
+            }}
+        }},
+        "programs": {{
+            "decode": {{
+                "graph": true,
+                "step": {{ "max_seqs": 1, "tokens_per_seq": 1 }},
+                "calls": [{{
+                    "op": "probe",
+                    "update_on": ["max_ctx"],
+                    "args": [
+                        {{ "buf": "in.tok" }},
+                        {{ "buf": "in.pt" }},
+                        {{ "buf": "in.kv_cap" }},
+                        {{ "state": "kv_cache" }},
+                        {{ "state": "kv_cache" }},
+                        {{ "buf": "out.logits" }},
+                        {{ "var": "max_ctx" }}
+                    ]
+                }}]
+            }}
+        }}
+    }}"#
+    );
+    let lm = Manifest::from_json_str(&lazy_manifest_str).expect("parse lazy manifest");
+    let lv = verify(&lm, None).expect("verify lazy manifest");
+    verify_artifacts(&lv, Some(&work_dir), None).expect("verify lazy cubin");
+
+    let lmgr = MemoryManager::allocate_with_pin_mode(
+        gpu,
+        &lv,
+        MemConfig::default(),
+        &BTreeMap::new(),
+        None,
+        PinMode::PinAfterFill,
+    )
+    .expect("allocate lazy MemoryManager");
+    assert_eq!(lmgr.state("kv_cache").unwrap().backing_dev_ptr, 0, "kv_cache backing must start lazily unpinned");
+    assert_eq!(lmgr.tier_bytes_breakdown().host_pinned, 0, "0 pinned host bytes before overflow");
+
+    let mut leng = Engine::init(lv, None, gpu as u32, &work_dir, Box::new(lmgr)).expect("init lazy Engine");
+    let vars_in_vram = BTreeMap::from([("T".to_string(), 1u64), ("max_ctx".to_string(), 16u64)]);
+
+    // Step 1 (page 0 < live_vram_pages=1, max_ctx=16 <= 16): captures CUDA Graph while `backing_dev_ptr == 0`!
+    leng.memory_mut().copy_h2d("in.pt", &0i32.to_le_bytes()).expect("set page=0");
+    leng.run_program("decode", &vars_in_vram).expect("capture graph with lazy null kv_host");
+    assert_eq!(leng.stats().graph_captures, 1);
+    assert_eq!(leng.memory().state("kv_cache").unwrap().backing_dev_ptr, 0, "must remain unpinned on VRAM-only step");
+
+    // Step 2 (overflow page 1 >= live_vram_pages=1, max_ctx=17 > 16): `Engine::run_program` itself
+    // auto-pins `kv_cache` backing via `MaxContext` overflow detection, clears graph, and recaptures!
+    let vars_overflow = BTreeMap::from([("T".to_string(), 1u64), ("max_ctx".to_string(), 17u64)]);
+    leng.memory_mut().copy_h2d("in.pt", &1i32.to_le_bytes()).expect("set page=1 overflow");
+    leng.run_program("decode", &vars_overflow).expect("auto-pin and recapture graph with live pinned kv_host");
+    assert_ne!(
+        leng.memory().state("kv_cache").unwrap().backing_dev_ptr,
+        0,
+        "MaxContext overflow must auto-pin backing"
+    );
+    assert!(!leng.ensure_state_backing_pinned("kv_cache").expect("already auto-pinned -> idempotent false"));
+    assert_eq!(leng.stats().graph_captures, 2, "must recapture graph after lazy backing pin");
+
+    let mut page1_out = vec![0u8; 2 * 1024 * 1024];
+    leng.copy_state_pages_d2h("kv_cache", &[1], &mut page1_out).expect("read overflow page 1");
+    let got_word = u32::from_le_bytes(page1_out[0..4].try_into().unwrap());
+    assert_eq!(got_word, 0x55667788u32, "overflow GPU kernel must write live DRAM backing page");
+
+    // Step 3 (max_ctx=18, already pinned): updates graph node in-place without recapturing!
+    let vars_overflow_next = BTreeMap::from([("T".to_string(), 1u64), ("max_ctx".to_string(), 18u64)]);
+    leng.run_program("decode", &vars_overflow_next).expect("replay recaptured graph with update_node");
+    assert_eq!(leng.stats().graph_captures, 2, "must reuse recaptured graph via update_node");
+    let mut logits_bytes = [0u8; 16];
+    leng.memory().copy_d2h("out.logits", &mut logits_bytes).expect("read out.logits");
+    let logit0 = f32::from_le_bytes(logits_bytes[0..4].try_into().unwrap());
+    assert_eq!(logit0, 18.0f32, "update_node must pass updated max_ctx=18");
+
+    // Part 2: Two-phase `Engine::init_with_post_derive_loader`:
+    // Verifies `Source` is freed BEFORE deferred host weight loads, `run_derive_programs` is
+    // idempotent after staged init, AND resident DMA worker receives final pinned pointer!
+    let src_pat: Vec<u8> = (0..4096usize).map(|i| ((i * 31 + 17) & 0xFF) as u8).collect();
+    let def_pat: Vec<u8> = (0..4096usize).map(|i| ((i * 19 + 5) & 0xFF) as u8).collect();
+    // Write single `.safetensors` file with both tensors.
+    let header_json = r#"{"src_t":{"dtype":"U8","shape":[4096],"data_offsets":[0,4096]},"def_t":{"dtype":"U8","shape":[4096],"data_offsets":[4096,8192]}}"#;
+    let mut st_bytes = Vec::new();
+    st_bytes.extend_from_slice(&(header_json.len() as u64).to_le_bytes());
+    st_bytes.extend_from_slice(header_json.as_bytes());
+    st_bytes.extend_from_slice(&src_pat);
+    st_bytes.extend_from_slice(&def_pat);
+    std::fs::write(st_dir.join("model.safetensors"), &st_bytes).expect("write staged safetensors");
+
+    let staged_manifest_str = r#"{
+        "schema_version": "edge-1",
+        "model": "staged-derive-post-loader-it",
+        "arenas": {
+            "vram":     { "tier": "vram_static" },
+            "ram_pin":  { "tier": "host_pinned", "numa": "gpu_local", "pin_strategy": "pin_after_fill" },
+            "mailbox":  { "tier": "host_mapped", "numa": "gpu_local", "coherent": true }
+        },
+        "buffers": {
+            "src.in":       { "arena": "ram_pin", "dtype": "u8",  "shape": [4096], "kind": "source", "bind": ["src_t"] },
+            "wt.derived":   { "arena": "vram",    "dtype": "u8",  "shape": [4096], "kind": "weight" },
+            "ram.deferred": { "arena": "ram_pin", "dtype": "u8",  "shape": [4096], "kind": "weight", "bind": ["def_t"] },
+            "vram.dst":     { "arena": "vram",    "dtype": "u8",  "shape": [4096], "kind": "output" },
+            "mb.plan":      { "arena": "mailbox", "dtype": "u64", "shape": [8],    "align": 64, "kind": "input" },
+            "mb.req":       { "arena": "mailbox", "dtype": "u32", "shape": [1],    "align": 64, "reset_before_exec": 0, "kind": "workspace" },
+            "mb.done":      { "arena": "mailbox", "dtype": "u32", "shape": [1],    "align": 64, "reset_before_exec": 0, "kind": "workspace" }
+        },
+        "modules": {},
+        "ops": {
+            "cp": {
+                "params": ["in buffer<u8>@ram_pin", "out buffer<u8>@vram"],
+                "impl": { "launches": [{ "entry": "extern:dma_gather_2d" }] }
+            },
+            "ring": {
+                "params": ["out buffer<u32>@mailbox"],
+                "impl": { "launches": [{ "entry": "memop:write_u32", "args": [{ "param": 0 }, { "u32": 1 }] }] }
+            },
+            "wait": {
+                "params": ["in buffer<u32>@mailbox"],
+                "impl": { "launches": [{ "entry": "memop:wait_u32_ge", "args": [{ "param": 0 }, { "u32": 1 }] }] }
+            }
+        },
+        "workers": {
+            "dma_w": {
+                "device": "dma",
+                "watch":  { "buf": "mb.req", "mode": "monotonic_u32" },
+                "reads":  ["ram.deferred", "mb.plan"],
+                "writes": ["vram.dst"],
+                "op":     "extern:dma_gather_batch",
+                "args":   [{ "buf": "ram.deferred" }, { "buf": "vram.dst" }, { "buf": "mb.plan" }],
+                "signal": { "buf": "mb.done", "mode": "stream_write_u32", "value": "watch_seq" }
+            }
+        },
+        "programs": {
+            "derive_weights": {
+                "derive": true,
+                "calls": [{ "op": "cp", "args": [{ "buf": "src.in" }, { "buf": "wt.derived" }] }]
+            },
+            "fetch_deferred": {
+                "graph": true,
+                "active_workers": ["dma_w"],
+                "calls": [
+                    { "op": "ring", "triggers_worker": "dma_w", "bypass_signals": ["mb.done"], "args": [{ "buf": "mb.req" }] },
+                    { "op": "wait", "args": [{ "buf": "mb.done" }] }
+                ]
+            }
+        }
+    }"#;
+    let sm = Manifest::from_json_str(staged_manifest_str).expect("parse staged manifest");
+    let sv = verify(&sm, None).expect("verify staged manifest");
+    let deferred = plan_staged_derive_deferred_weights(&sm);
+    assert!(deferred.contains("ram.deferred"));
+
+    let mut smgr = MemoryManager::allocate_with_pin_mode(
+        gpu,
+        &sv,
+        MemConfig::default(),
+        &BTreeMap::new(),
+        None,
+        PinMode::PinAfterFill,
+    )
+    .expect("alloc staged MemoryManager");
+    let load_opts = LoadOptions {
+        pin_mode: PinMode::PinAfterFill,
+        pre_evict_page_cache: false,
+        num_threads: Some(2),
+        manifest_sha256: None,
+    };
+    smgr.load_weights_hybrid_filtered(
+        &sv,
+        &st_dir,
+        &[],
+        None,
+        load_opts.clone(),
+        None,
+        WeightLoadFilter::Exclude(&deferred),
+    )
+    .expect("phase 1 load");
+    smgr.pin_host_pinned_excluding(&deferred).expect("phase 1 pin");
+    assert_eq!(smgr.buffer("ram.deferred").unwrap().dev_ptr, 0, "deferred weight must remain unpinned before derive");
+
+    let sv_clone = sv.clone();
+    let (mut seng, ()) = Engine::init_with_post_derive_loader(
+        sv,
+        None,
+        gpu as u32,
+        &work_dir,
+        smgr,
+        EngineOptions::default(),
+        |mgr_mut| {
+            // Proves `Source` was ALREADY freed by `derive_weights` BEFORE Phase 2 loads `ram.deferred`!
+            assert!(mgr_mut.buffer("src.in").is_none(), "Source must be released before Phase 2 host weight load");
+            assert_eq!(mgr_mut.buffer("ram.deferred").unwrap().dev_ptr, 0);
+            mgr_mut
+                .load_weights_hybrid_filtered(
+                    &sv_clone,
+                    &st_dir,
+                    &[],
+                    None,
+                    load_opts,
+                    None,
+                    WeightLoadFilter::Only(&deferred),
+                )
+                .map_err(|e| kern_edge_exec::ExecError::InvalidArg(e.to_string()))?;
+            mgr_mut.pin_all_host_pinned().map_err(|e| kern_edge_exec::ExecError::InvalidArg(e.to_string()))?;
+            Ok(())
+        },
+    )
+    .expect("staged init_with_post_derive_loader");
+
+    // Calling `run_derive_programs` again MUST be an idempotent no-op!
+    assert_eq!(seng.run_derive_programs(false).expect("idempotent derive"), 0);
+
+    // Verify `wt.derived` matches `src_pat` AND resident `dma_w` fetches `ram.deferred` (`def_pat`)!
+    let mut got_derived = vec![0u8; 4096];
+    seng.memory().copy_d2h("wt.derived", &mut got_derived).expect("read wt.derived");
+    assert_eq!(got_derived, src_pat);
+
+    let plan: [u64; 4] = [1, 0, 0, 4096];
+    let mut plan_bytes = [0u8; 32];
+    for (i, v) in plan.iter().enumerate() {
+        plan_bytes[i * 8..(i + 1) * 8].copy_from_slice(&v.to_le_bytes());
+    }
+    seng.memory_mut().copy_h2d("mb.plan", &plan_bytes).expect("write dma plan");
+    seng.run_program("fetch_deferred", &BTreeMap::new()).expect("run dma worker on Phase-2 pinned buffer");
+    let mut got_def = vec![0u8; 4096];
+    seng.memory().copy_d2h("vram.dst", &mut got_def).expect("read vram.dst");
+    assert_eq!(got_def, def_pat, "resident DMA worker must read final Phase-2 pinned deferred weight");
+
+    let _ = std::fs::remove_dir_all(&work_dir);
 }

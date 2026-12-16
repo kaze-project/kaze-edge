@@ -177,7 +177,7 @@ pub trait ExecMemory: Send + Sync {
     }
 
     /// Resets persistent state `state_name`'s optional host `backing_arena` to zeros without
-    /// faulting unpinned (`pin_strategy: "none"`) pages into physical RSS.
+    /// faulting unpinned (`pin_strategy: "none"` or lazy `PinAfterFill`) pages into physical RSS.
     fn zero_state_backing(&mut self, state_name: &str) -> Result<(), ExecError> {
         if let Some(st) = self.state(state_name) {
             if let Some(hptr) = st.backing_host_ptr {
@@ -197,6 +197,14 @@ pub trait ExecMemory: Send + Sync {
             }
         }
         Ok(())
+    }
+
+    /// Lazily touches and CUDA-pins persistent state `state_name`'s `PinStrategy::PinAfterFill`
+    /// host `backing_arena` on first overflow. Returns `Ok(true)` if `backing_dev_ptr` transitioned
+    /// from `0` to a live CUDA device pointer.
+    fn ensure_state_backing_pinned(&mut self, state_name: &str) -> Result<bool, ExecError> {
+        let _ = state_name;
+        Ok(false)
     }
 
     /// Total physically mapped bytes across elastic `vram_vmm` states (for telemetry).
@@ -241,6 +249,12 @@ pub trait ExecMemory: Send + Sync {
     /// Grows auto-sized `vram_vmm` `BytePool` states into GPU VRAM freed after `release_source_buffers`.
     fn reclaim_free_vram_for_byte_pools(&mut self) -> Result<u64, MemError> {
         Ok(0)
+    }
+
+    /// Downcasts to `&mut MemoryManager` when backed by `kern_edge_mem::MemoryManager`
+    /// (used internally by two-phase staged derive weight loading).
+    fn as_memory_manager_mut(&mut self) -> Option<&mut MemoryManager> {
+        None
     }
 
     /// Executes `extern:nvme_gather_fixed` (`O_DIRECT` + `io_uring`/AIO when backed on NVMe,
@@ -405,6 +419,10 @@ impl<T: ExecMemory + ?Sized> ExecMemory for Box<T> {
         (**self).zero_state_backing(state_name)
     }
 
+    fn ensure_state_backing_pinned(&mut self, state_name: &str) -> Result<bool, ExecError> {
+        (**self).ensure_state_backing_pinned(state_name)
+    }
+
     fn buffer_names(&self) -> Vec<String> {
         (**self).buffer_names()
     }
@@ -439,6 +457,10 @@ impl<T: ExecMemory + ?Sized> ExecMemory for Box<T> {
 
     fn reclaim_free_vram_for_byte_pools(&mut self) -> Result<u64, MemError> {
         (**self).reclaim_free_vram_for_byte_pools()
+    }
+
+    fn as_memory_manager_mut(&mut self) -> Option<&mut MemoryManager> {
+        (**self).as_memory_manager_mut()
     }
 
     unsafe fn nvme_gather_fixed(
@@ -504,6 +526,21 @@ pub type SharedMemoryManager = SharedExec<MemoryManager>;
 
 /// Shared wrapper around `Box<dyn ExecMemory>` (used internally by `Engine` and DMA/NVMe workers).
 pub type SharedExecMemory = SharedExec<Box<dyn ExecMemory>>;
+
+impl SharedExecMemory {
+    /// Runs `f` with exclusive access to the underlying [`MemoryManager`] (used during
+    /// two-phase staged derive loading before resident workers are spawned).
+    pub(crate) fn with_memory_manager_mut<R, F>(&self, f: F) -> Result<R, ExecError>
+    where
+        F: FnOnce(&mut MemoryManager) -> Result<R, ExecError>,
+    {
+        let mut guard = self.0.write().expect("SharedExec lock poisoned");
+        let mgr = guard.as_memory_manager_mut().ok_or_else(|| {
+            ExecError::Unsupported("staged post-derive loader requires kern-edge-mem::MemoryManager".into())
+        })?;
+        f(mgr)
+    }
+}
 
 impl<T: ExecMemory + ?Sized> ExecMemory for SharedExec<T> {
     fn buffer(&self, name: &str) -> Option<BufferAddr> {
@@ -615,6 +652,10 @@ impl<T: ExecMemory + ?Sized> ExecMemory for SharedExec<T> {
 
     fn zero_state_backing(&mut self, state_name: &str) -> Result<(), ExecError> {
         self.0.write().expect("SharedExec lock poisoned").zero_state_backing(state_name)
+    }
+
+    fn ensure_state_backing_pinned(&mut self, state_name: &str) -> Result<bool, ExecError> {
+        self.0.write().expect("SharedExec lock poisoned").ensure_state_backing_pinned(state_name)
     }
 
     fn buffer_names(&self) -> Vec<String> {
@@ -845,6 +886,10 @@ impl ExecMemory for MemoryManager {
         Ok(MemoryManager::zero_state_backing(self, state_name)?)
     }
 
+    fn ensure_state_backing_pinned(&mut self, state_name: &str) -> Result<bool, ExecError> {
+        Ok(MemoryManager::ensure_state_backing_pinned(self, state_name)?)
+    }
+
     fn buffer_names(&self) -> Vec<String> {
         MemoryManager::buffers(self).keys().cloned().collect()
     }
@@ -879,6 +924,10 @@ impl ExecMemory for MemoryManager {
 
     fn reclaim_free_vram_for_byte_pools(&mut self) -> Result<u64, MemError> {
         MemoryManager::reclaim_free_vram_for_byte_pools(self)
+    }
+
+    fn as_memory_manager_mut(&mut self) -> Option<&mut MemoryManager> {
+        Some(self)
     }
 
     unsafe fn nvme_gather_fixed(

@@ -12,8 +12,8 @@ use kern_edge_manifest::{
     arena_matches_constraint, normalize_vars, parse_memop, resolve_scratch_bytes, resolve_shape_bytes,
     validate_graph_bucket_vars, Arena, BufferKind, BuiltinLaunch, CalibRole, Call, CallArg, ConstValue, DType, EvalEnv,
     Fill, GraphMode, Launch, LaunchArg, MachineConfig, Manifest, MemOpInfo, ModuleLaunch, ModuleTarget, NumaPolicy,
-    OpSpec, Pack, PackFieldSrc, PackPlan, ParamType, ProgramSpec, Protocol, ScalarType, StateSpec, VarRole, Verified,
-    WorkerArg, WorkerDevice, WorkerSpec,
+    OpSpec, Pack, PackFieldSrc, PackPlan, ParamType, PinStrategy, ProgramSpec, Protocol, ScalarType, StateSpec,
+    VarRole, Verified, WorkerArg, WorkerDevice, WorkerSpec,
 };
 use kern_edge_mem::cuda_driver::{
     CUdeviceptr, CUevent, CUfunction, CUgraph, CUgraphExec, CUgraphNode, CUstream, CudaContext, CudaContextGuard,
@@ -116,7 +116,7 @@ pub struct ExecStats {
 /// Resolved runtime value for a single argument slot.
 #[derive(Debug, Clone, Copy)]
 enum RVal {
-    Ptr { dev_ptr: u64, host_ptr: Option<*mut u8>, bytes: u64 },
+    Ptr { dev_ptr: u64, host_ptr: Option<*mut u8>, bytes: u64, allow_null_dev_ptr: bool },
     U64(u64),
     I64(i64),
     U32(u32),
@@ -158,13 +158,13 @@ impl RVal {
             return Err(ExecError::InvalidArg(format!("pack buffer too small: need {width}, got {}", dst.len())));
         }
         match (self, width) {
-            (RVal::Ptr { dev_ptr, host_ptr, .. }, 8) => {
+            (RVal::Ptr { dev_ptr, host_ptr, allow_null_dev_ptr, .. }, 8) => {
                 let p = if use_host_ptr {
                     host_ptr.ok_or_else(|| {
                         ExecError::InvalidArg("CPU pack references VRAM buffer without host_ptr".into())
                     })? as u64
                 } else {
-                    if dev_ptr == 0 {
+                    if dev_ptr == 0 && !allow_null_dev_ptr {
                         return Err(ExecError::InvalidArg(
                             "GPU pack references unpinned/unmapped host buffer (dev_ptr == 0)".into(),
                         ));
@@ -822,6 +822,20 @@ pub struct EngineOptions {
     pub cpu_scratch_bytes: Option<usize>,
 }
 
+/// Precomputed metadata for a lazily pinnable `PinStrategy::PinAfterFill` `PagedTokens` host
+/// `backing_arena` so hot-path overflow checks incur zero `RwLock`, zero `BTreeMap` lookup, and
+/// zero per-step `prog.calls` scanning.
+struct LazyPagedBackingInfo {
+    state_name: String,
+    page_tokens: u64,
+    page_bytes: u64,
+    active_bytes_atom: Arc<AtomicU64>,
+    pinned: bool,
+    /// Indexed by dense `prog_id` (`0..Engine::programs.len()`): true iff that program passes
+    /// `state@backing` to a builtin/extern op (`dma_gather_2d`, `peer_copy`, `cublaslt_*`).
+    builtin_in_program: Vec<bool>,
+}
+
 /// Pure-Rust heterogeneous execution engine (CUDA Graph + MemOp v2 + NUMA CPU/DMA/NVMe workers).
 ///
 /// Field declaration order defines Rust's exact `Drop` order (after `Drop::drop` sets `cancel_flag`,
@@ -853,6 +867,7 @@ pub struct Engine {
     offload_policy_dirty: bool,
     state_capacity_dirty: bool,
     memory_mut_touched: bool,
+    derive_executed: bool,
     cached_vram_vmm_bytes: u64,
     cached_rss_hwm_bytes: u64,
     direct_cpu_busy_ns: u64,
@@ -863,10 +878,13 @@ pub struct Engine {
     ops: BTreeMap<String, Arc<OpSpec>>,
     bucket_var_names: Vec<String>,
     update_var_names: Vec<String>,
+    exact_max_ctx_var: Option<String>,
     state_capacity_targets: Vec<(String, String)>,
     offload_policy_targets: Vec<(String, DType)>,
     state_active_bytes: BTreeMap<String, Arc<AtomicU64>>,
     last_synced_state_bytes: BTreeMap<String, u64>,
+    lazy_paged_backings: Vec<LazyPagedBackingInfo>,
+    has_unpinned_lazy_backing: bool,
     prewarmed_configs: BTreeSet<(usize, Vec<(String, u64)>)>,
     worker_pre_snap: Vec<WorkerPreSnap>,
 
@@ -928,6 +946,47 @@ impl Engine {
         kernels_dir: &std::path::Path,
         memory: Box<dyn ExecMemory>,
         options: EngineOptions,
+    ) -> Result<Self, ExecError> {
+        Self::init_internal(verified, machine, gpu_index, kernels_dir, memory, options, true)
+    }
+
+    /// Initializes the execution engine using two-phase staged `Source -> derive -> release` loading:
+    /// 1. Loads modules, lanes, and op scratches WITHOUT spawning resident workers yet.
+    /// 2. Executes all `derive: true` programs and immediately releases `BufferKind::Source`
+    ///    buffers (reclaiming freed VRAM into auto-sized `BytePool` states).
+    /// 3. Invokes `post_derive_load(&mut MemoryManager)` so deferred `host_pinned` weights load
+    ///    into reclaimed RAM without overlapping `Source` buffers in peak RSS (`VmHWM`).
+    /// 4. Refreshes state snapshots and spawns all resident CPU/DMA/NVMe workers with final
+    ///    pinned pointers, returning a fully initialized `Engine` (`run_derive_programs` becomes
+    ///    an idempotent no-op).
+    pub fn init_with_post_derive_loader<R, F>(
+        verified: Verified,
+        machine: Option<MachineConfig>,
+        gpu_index: u32,
+        kernels_dir: &std::path::Path,
+        memory: kern_edge_mem::MemoryManager,
+        options: EngineOptions,
+        post_derive_load: F,
+    ) -> Result<(Self, R), ExecError>
+    where
+        F: FnOnce(&mut kern_edge_mem::MemoryManager) -> Result<R, ExecError>,
+    {
+        let mut engine =
+            Self::init_internal(verified, machine, gpu_index, kernels_dir, Box::new(memory), options, false)?;
+        let _ = engine.run_derive_programs(false)?;
+        let load_res = engine.memory.with_memory_manager_mut(post_derive_load)?;
+        engine.finish_deferred_worker_init()?;
+        Ok((engine, load_res))
+    }
+
+    fn init_internal(
+        verified: Verified,
+        machine: Option<MachineConfig>,
+        gpu_index: u32,
+        kernels_dir: &std::path::Path,
+        memory: Box<dyn ExecMemory>,
+        options: EngineOptions,
+        spawn_workers_now: bool,
     ) -> Result<Self, ExecError> {
         let manifest = verified.manifest();
         let declares_step_programs = manifest.programs.values().any(|p| p.step.is_some());
@@ -1008,11 +1067,18 @@ impl Engine {
         }
         let mut bucket_var_names = Vec::new();
         let mut update_var_names = Vec::new();
+        let mut exact_max_ctx_var = None;
         for (vname, vspec) in &manifest.vars {
             match vspec.graph_mode {
                 GraphMode::Bucket => bucket_var_names.push(vname.clone()),
                 GraphMode::UpdateNode => update_var_names.push(vname.clone()),
                 GraphMode::Dynamic => {}
+            }
+            if exact_max_ctx_var.is_none()
+                && vspec.role == Some(VarRole::MaxContext)
+                && vspec.graph_mode != GraphMode::Bucket
+            {
+                exact_max_ctx_var = Some(vname.clone());
             }
         }
         let mut state_capacity_targets = Vec::new();
@@ -1093,7 +1159,8 @@ impl Engine {
         let op_scratches =
             allocate_op_scratches(drv, manifest, &resolved_calib, gpu_numa_node, primary_device, &secondary_devices)?;
 
-        // Build lock-free per-state `AtomicU64` active-byte snapshots shared with DMA workers.
+        // Build lock-free per-state `AtomicU64` active-byte snapshots shared with DMA workers,
+        // plus precomputed metadata for any lazily pinnable `PagedTokens` host `backing_arena`.
         let mut state_active_bytes = BTreeMap::new();
         let mut last_synced_state_bytes = BTreeMap::new();
         for sname in manifest.states.keys() {
@@ -1101,25 +1168,66 @@ impl Engine {
             state_active_bytes.insert(sname.clone(), Arc::new(AtomicU64::new(active)));
             last_synced_state_bytes.insert(sname.clone(), active);
         }
+        let mut lazy_paged_backings = Vec::new();
+        for (sname, sspec) in &manifest.states {
+            if !is_lazy_pinnable_paged_backing(manifest, sname) {
+                continue;
+            }
+            let StateSpec::PagedTokens { bytes_per_token, page_tokens, .. } = sspec else {
+                continue;
+            };
+            let pt = (*page_tokens).max(1);
+            let pb = bytes_per_token.saturating_mul(pt);
+            if pb == 0 {
+                continue;
+            }
+            let Some(sr) = shared_mem.state(sname) else {
+                continue;
+            };
+            if sr.backing_bytes == 0 {
+                continue;
+            }
+            let mut builtin_in_program = vec![false; programs.len()];
+            for &(prog_id, ref prog) in programs.values() {
+                if let Some(slot) = builtin_in_program.get_mut(prog_id) {
+                    *slot = program_uses_state_backing_in_builtin(manifest, prog, sname, sspec);
+                }
+            }
+            let atom = Arc::clone(&state_active_bytes[sname]);
+            lazy_paged_backings.push(LazyPagedBackingInfo {
+                state_name: sname.clone(),
+                page_tokens: pt,
+                page_bytes: pb,
+                active_bytes_atom: atom,
+                pinned: sr.backing_dev_ptr != 0,
+                builtin_in_program,
+            });
+        }
+        let has_unpinned_lazy_backing = lazy_paged_backings.iter().any(|b| !b.pinned);
         let cached_vram_vmm_bytes = shared_mem.vram_vmm_active_bytes();
         let cached_rss_hwm_bytes = kern_edge_mem::read_proc_mem_status().peak_rss_bytes;
 
-        // Spawn resident CPU / DMA / NVMe workers (parked until armed!).
-        let workers = spawn_workers(
-            manifest,
-            protocol.as_ref(),
-            &resolved_calib,
-            gpu_numa_node,
-            clamped_cpu_threads_override,
-            cpu_scratch_bytes,
-            &cancel_flag,
-            &state_active_bytes,
-            &ctx,
-            primary_device,
-            &secondary_devices,
-            &shared_mem,
-            &mut modules,
-        )?;
+        // Spawn resident CPU / DMA / NVMe workers (parked until armed!) unless deferred
+        // until after `post_derive_load` populates final pinned host weight pointers.
+        let workers = if spawn_workers_now {
+            spawn_workers(
+                manifest,
+                protocol.as_ref(),
+                &resolved_calib,
+                gpu_numa_node,
+                clamped_cpu_threads_override,
+                cpu_scratch_bytes,
+                &cancel_flag,
+                &state_active_bytes,
+                &ctx,
+                primary_device,
+                &secondary_devices,
+                &shared_mem,
+                &mut modules,
+            )?
+        } else {
+            BTreeMap::new()
+        };
         let worker_list: Vec<Arc<WorkerReactor>> = workers.values().cloned().collect();
         let worker_pre_snap = vec![WorkerPreSnap::default(); worker_list.len()];
 
@@ -1141,6 +1249,7 @@ impl Engine {
             offload_policy_dirty: true,
             state_capacity_dirty: true,
             memory_mut_touched: false,
+            derive_executed: false,
             cached_vram_vmm_bytes,
             cached_rss_hwm_bytes,
             direct_cpu_busy_ns: 0,
@@ -1149,10 +1258,13 @@ impl Engine {
             ops,
             bucket_var_names,
             update_var_names,
+            exact_max_ctx_var,
             state_capacity_targets,
             offload_policy_targets,
             state_active_bytes,
             last_synced_state_bytes,
+            lazy_paged_backings,
+            has_unpinned_lazy_backing,
             prewarmed_configs: BTreeSet::new(),
             worker_pre_snap,
             workers,
@@ -1171,6 +1283,33 @@ impl Engine {
             step_counter: 0,
             stats: ExecStats::default(),
         })
+    }
+
+    fn finish_deferred_worker_init(&mut self) -> Result<(), ExecError> {
+        self.refresh_state_active_bytes_from_memory();
+        self.graphs.clear();
+        self.prewarmed_configs.clear();
+        self.cached_vram_vmm_bytes = self.memory.vram_vmm_active_bytes();
+        self.cached_rss_hwm_bytes = kern_edge_mem::read_proc_mem_status().peak_rss_bytes;
+        let workers = spawn_workers(
+            self.verified.manifest(),
+            self.protocol.as_ref(),
+            &self.resolved_calib,
+            self.gpu_numa_node,
+            self.cpu_threads_override,
+            self.cpu_scratch_bytes,
+            &self.cancel_flag,
+            &self.state_active_bytes,
+            &self.ctx,
+            self.primary_device,
+            &self.secondary_devices,
+            &self.memory,
+            &mut self.modules,
+        )?;
+        self.worker_list = workers.values().cloned().collect();
+        self.worker_pre_snap = vec![WorkerPreSnap::default(); self.worker_list.len()];
+        self.workers = workers;
+        Ok(())
     }
 
     /// Read-only view of the immutable, statically verified [`Manifest`].
@@ -1335,7 +1474,13 @@ impl Engine {
     /// Updates a state's live active capacity (e.g. `expert_cache` cap), refreshes the lock-free
     /// DMA atomic snapshot, and marks `fill: "state_capacity"` buffers dirty.
     pub fn set_state_active_bytes(&mut self, state_name: &str, bytes: u64) -> Result<u64, ExecError> {
+        let prev_backing_dp = self.memory.state(state_name).map_or(0, |s| s.backing_dev_ptr);
         let actual = self.memory.set_state_active_bytes(state_name, bytes)?;
+        let new_backing_dp = self.memory.state(state_name).map_or(0, |s| s.backing_dev_ptr);
+        if prev_backing_dp == 0 && new_backing_dp != 0 {
+            self.mark_lazy_backing_pinned(state_name);
+            self.sync_all_lanes_and_invalidate_graphs()?;
+        }
         if let Some(atom) = self.state_active_bytes.get(state_name) {
             atom.store(actual, Ordering::Release);
         }
@@ -1345,6 +1490,164 @@ impl Engine {
         self.cached_vram_vmm_bytes = self.memory.vram_vmm_active_bytes();
         self.cached_rss_hwm_bytes = kern_edge_mem::read_proc_mem_status().peak_rss_bytes;
         Ok(actual)
+    }
+
+    fn sync_all_lanes(&self) -> Result<(), ExecError> {
+        self.ctx.bind()?;
+        let drv = self.ctx.driver();
+        for (idx, lane) in self.lanes.iter().enumerate() {
+            // SAFETY: `lane.stream` is a live CUDA stream on the bound primary context.
+            let rc = unsafe { (drv.cuStreamSynchronize)(lane.stream) };
+            drv.check(rc, &format!("cuStreamSynchronize(lane {idx} before graph invalidation)"))?;
+        }
+        for (&dev_id, sec) in &self.secondary_devices {
+            let _g = sec.ctx.make_current_guard()?;
+            for (idx, lane) in sec.lanes.iter().enumerate() {
+                // SAFETY: `lane.stream` is a live CUDA stream on `sec.ctx`.
+                let rc = unsafe { (drv.cuStreamSynchronize)(lane.stream) };
+                drv.check(rc, &format!("cuStreamSynchronize(dev {dev_id} lane {idx} before graph invalidation)"))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn sync_all_lanes_and_invalidate_graphs(&mut self) -> Result<(), ExecError> {
+        self.sync_all_lanes()?;
+        self.graphs.clear();
+        self.prewarmed_configs.clear();
+        self.cached_rss_hwm_bytes = kern_edge_mem::read_proc_mem_status().peak_rss_bytes;
+        Ok(())
+    }
+
+    fn mark_lazy_backing_pinned(&mut self, state_name: &str) {
+        let mut any_unpinned = false;
+        for b in &mut self.lazy_paged_backings {
+            if b.state_name == state_name {
+                b.pinned = true;
+            }
+            if !b.pinned {
+                any_unpinned = true;
+            }
+        }
+        self.has_unpinned_lazy_backing = any_unpinned;
+    }
+
+    /// Lazily touches and CUDA-pins a `PagedTokens` state's `PinStrategy::PinAfterFill` host
+    /// `backing_arena` before the first overflow page (`pid >= active_pages`) is accessed by GPU.
+    ///
+    /// Fast-paths in O(1) when already pinned or unpinnable. On the one-time `0 -> non-zero`
+    /// `backing_dev_ptr` transition, drains active GPU streams and clears captured CUDA Graphs so
+    /// subsequent launches capture the live non-zero `backing_dev_ptr`.
+    pub fn ensure_state_backing_pinned(&mut self, state_name: &str) -> Result<bool, ExecError> {
+        if !self.has_unpinned_lazy_backing {
+            return Ok(false);
+        }
+        if !self.lazy_paged_backings.iter().any(|b| !b.pinned && b.state_name == state_name) {
+            return Ok(false);
+        }
+        let Some(sr) = self.memory.state(state_name) else {
+            self.mark_lazy_backing_pinned(state_name);
+            return Ok(false);
+        };
+        if sr.backing_bytes == 0 || sr.backing_dev_ptr != 0 {
+            self.mark_lazy_backing_pinned(state_name);
+            return Ok(false);
+        }
+        if self.fill_staging.as_ref().is_some_and(|s| s.cursor > 0) {
+            self.flush_staged_fills()?;
+        }
+        self.sync_all_lanes()?;
+        let changed = self.memory.ensure_state_backing_pinned(state_name)?;
+        self.mark_lazy_backing_pinned(state_name);
+        if changed {
+            self.graphs.clear();
+            self.prewarmed_configs.clear();
+            self.cached_rss_hwm_bytes = kern_edge_mem::read_proc_mem_status().peak_rss_bytes;
+        }
+        Ok(changed)
+    }
+
+    /// Ensures every lazily pinnable `PinStrategy::PinAfterFill` `PagedTokens` host `backing_arena`
+    /// is materialized and CUDA-pinned before a step that overflows live VRAM pages (either via
+    /// explicit `max_explicit_page_id >= active_pages` or contiguous `max_ctx_tokens` exceeding
+    /// `active_pages * page_tokens`).
+    ///
+    /// Zero `RwLock`, zero `BTreeMap` lookup, and zero heap allocation on the hot path.
+    pub fn ensure_paged_backings_pinned_if_overflow(
+        &mut self,
+        max_ctx_tokens: Option<u64>,
+        max_explicit_page_id: Option<u32>,
+    ) -> Result<(), ExecError> {
+        if !self.has_unpinned_lazy_backing || (max_ctx_tokens.is_none() && max_explicit_page_id.is_none()) {
+            return Ok(());
+        }
+        if self.memory_mut_touched {
+            self.refresh_state_active_bytes_from_memory();
+            self.memory_mut_touched = false;
+            if !self.has_unpinned_lazy_backing {
+                return Ok(());
+            }
+        }
+        for idx in 0..self.lazy_paged_backings.len() {
+            let b = &self.lazy_paged_backings[idx];
+            if b.pinned {
+                continue;
+            }
+            let active_pages = b.active_bytes_atom.load(Ordering::Relaxed) / b.page_bytes;
+            let overflow_by_pid = max_explicit_page_id.is_some_and(|pid| u64::from(pid) >= active_pages);
+            let overflow_by_ctx = max_ctx_tokens.is_some_and(|toks| toks.div_ceil(b.page_tokens) > active_pages);
+            if overflow_by_pid || overflow_by_ctx {
+                let sname = b.state_name.clone();
+                let _ = self.ensure_state_backing_pinned(&sname)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Ensures any lazy `PagedTokens` host `backing_arena` that MUST be pinned for `prog_id` is
+    /// materialized before capture/execution (zero `RwLock`, zero `prog.calls` scan on hot path):
+    /// - Always pins when `self.protocol.is_none()` (raw standalone manifest without protocol
+    ///   page-table overflow tracking),
+    /// - Always pins when `active_bytes == 0` (0 VRAM pages -> page 0 lives in host backing),
+    /// - Always pins when `prog_id` passes `state@backing` to a builtin/extern op (`dma_gather_2d`,
+    ///   `peer_copy`, `cublaslt_*`),
+    /// - Always pins when a non-bucketed `VarRole::MaxContext` var in `vars` exceeds the state's
+    ///   live VRAM page capacity (`active_pages * page_tokens`).
+    fn auto_pin_required_state_backings(
+        &mut self,
+        prog_id: usize,
+        vars: &BTreeMap<String, u64>,
+    ) -> Result<(), ExecError> {
+        if !self.has_unpinned_lazy_backing {
+            return Ok(());
+        }
+        if self.memory_mut_touched {
+            self.refresh_state_active_bytes_from_memory();
+            self.memory_mut_touched = false;
+            if !self.has_unpinned_lazy_backing {
+                return Ok(());
+            }
+        }
+        let exact_max_ctx = self.exact_max_ctx_var.as_deref().and_then(|v| vars.get(v).copied());
+        let no_protocol = self.protocol.is_none();
+        for idx in 0..self.lazy_paged_backings.len() {
+            let b = &self.lazy_paged_backings[idx];
+            if b.pinned {
+                continue;
+            }
+            let active_bytes = b.active_bytes_atom.load(Ordering::Relaxed);
+            let overflow_by_max_ctx =
+                exact_max_ctx.is_some_and(|mc| mc.div_ceil(b.page_tokens) > active_bytes / b.page_bytes);
+            let must_pin = no_protocol
+                || active_bytes == 0
+                || overflow_by_max_ctx
+                || b.builtin_in_program.get(prog_id).copied().unwrap_or(false);
+            if must_pin {
+                let sname = b.state_name.clone();
+                let _ = self.ensure_state_backing_pinned(&sname)?;
+            }
+        }
+        Ok(())
     }
 
     /// Zeroes a single sequence slot inside a `PerSeq` persistent state (and its host backing if present).
@@ -1365,7 +1668,14 @@ impl Engine {
         if self.fill_staging.as_ref().is_some_and(|s| s.cursor > 0) {
             self.flush_staged_fills()?;
         }
-        self.memory.copy_state_pages_h2d(state_name, page_ids, data)
+        let prev_backing_dp = self.memory.state(state_name).map_or(0, |s| s.backing_dev_ptr);
+        self.memory.copy_state_pages_h2d(state_name, page_ids, data)?;
+        let new_backing_dp = self.memory.state(state_name).map_or(0, |s| s.backing_dev_ptr);
+        if prev_backing_dp == 0 && new_backing_dp != 0 {
+            self.mark_lazy_backing_pinned(state_name);
+            self.sync_all_lanes_and_invalidate_graphs()?;
+        }
+        Ok(())
     }
 
     /// Copies `(src_offset, dst_offset, len_bytes)` byte slices inside persistent state
@@ -1384,7 +1694,14 @@ impl Engine {
         if self.fill_staging.as_ref().is_some_and(|s| s.cursor > 0) {
             self.flush_staged_fills()?;
         }
-        self.memory.copy_state_pages_d2d(state_name, page_moves)
+        let prev_backing_dp = self.memory.state(state_name).map_or(0, |s| s.backing_dev_ptr);
+        self.memory.copy_state_pages_d2d(state_name, page_moves)?;
+        let new_backing_dp = self.memory.state(state_name).map_or(0, |s| s.backing_dev_ptr);
+        if prev_backing_dp == 0 && new_backing_dp != 0 {
+            self.mark_lazy_backing_pinned(state_name);
+            self.sync_all_lanes_and_invalidate_graphs()?;
+        }
+        Ok(())
     }
 
     /// Returns the resolved minimum physical byte floor for persistent state `state_name`.
@@ -1428,6 +1745,29 @@ impl Engine {
                 if self.last_synced_state_bytes.get(sname).copied() != Some(st.active_bytes) {
                     self.state_capacity_dirty = true;
                 }
+            }
+        }
+        if self.has_unpinned_lazy_backing {
+            let mut newly_pinned = false;
+            let mut any_unpinned = false;
+            for b in &mut self.lazy_paged_backings {
+                if !b.pinned {
+                    let now_pinned = self
+                        .memory
+                        .state(&b.state_name)
+                        .is_none_or(|sr| sr.backing_bytes == 0 || sr.backing_dev_ptr != 0);
+                    if now_pinned {
+                        b.pinned = true;
+                        newly_pinned = true;
+                    } else {
+                        any_unpinned = true;
+                    }
+                }
+            }
+            self.has_unpinned_lazy_backing = any_unpinned;
+            if newly_pinned {
+                self.graphs.clear();
+                self.prewarmed_configs.clear();
             }
         }
         self.cached_vram_vmm_bytes = self.memory.vram_vmm_active_bytes();
@@ -1511,6 +1851,9 @@ impl Engine {
     /// frees all `BufferKind::Source` allocations, and reclaims any freed VRAM into auto-sized
     /// `vram_vmm` `BytePool` states.
     pub fn run_derive_programs(&mut self, skip_if_completed: bool) -> Result<usize, ExecError> {
+        if self.derive_executed {
+            return Ok(0);
+        }
         if skip_if_completed {
             let _ = self.memory.release_source_buffers()?;
             let reclaimed = self.memory.reclaim_free_vram_for_byte_pools()?;
@@ -1518,6 +1861,7 @@ impl Engine {
                 self.refresh_state_active_bytes_from_memory();
                 self.state_capacity_dirty = true;
             }
+            self.derive_executed = true;
             return Ok(0);
         }
         let init_vars = default_init_vars(self.verified.manifest(), self.protocol.as_ref());
@@ -1541,6 +1885,7 @@ impl Engine {
             self.refresh_state_active_bytes_from_memory();
             self.state_capacity_dirty = true;
         }
+        self.derive_executed = true;
         self.cached_rss_hwm_bytes = kern_edge_mem::read_proc_mem_status().peak_rss_bytes;
         Ok(names.len())
     }
@@ -1850,6 +2195,8 @@ impl Engine {
             // Fail closed on unsnapped `GraphMode::Bucket` vars to prevent unbounded graph explosion.
             validate_graph_bucket_vars(self.verified.manifest(), vars).map_err(ExecError::InvalidArg)?;
         }
+
+        self.auto_pin_required_state_backings(prog_id, vars)?;
 
         if prog.transient_vmm_states.is_empty() {
             return self.run_program_with_hook_inner(t0, program_name, prog_id, &prog, vars, eager_hook, use_graph);
@@ -3438,13 +3785,13 @@ impl Engine {
     fn issue_extern_dma_gather_2d(&self, args: &[RVal], stream: CUstream, capturing: bool) -> Result<(), ExecError> {
         let drv = self.ctx.driver();
         let (s_dev, s_host, s_bytes) = match args.first().copied() {
-            Some(RVal::Ptr { dev_ptr, host_ptr, bytes }) => (dev_ptr, host_ptr, bytes),
+            Some(RVal::Ptr { dev_ptr, host_ptr, bytes, .. }) => (dev_ptr, host_ptr, bytes),
             other => {
                 return Err(ExecError::InvalidArg(format!("extern:dma_gather_2d arg0 must be ptr, got {other:?}")));
             }
         };
         let (d_dev, d_host, d_bytes) = match args.get(1).copied() {
-            Some(RVal::Ptr { dev_ptr, host_ptr, bytes }) => (dev_ptr, host_ptr, bytes),
+            Some(RVal::Ptr { dev_ptr, host_ptr, bytes, .. }) => (dev_ptr, host_ptr, bytes),
             other => {
                 return Err(ExecError::InvalidArg(format!("extern:dma_gather_2d arg1 must be ptr, got {other:?}")));
             }
@@ -3890,7 +4237,7 @@ fn resolve_scalar_or_ptr_launch_arg_with(
             let sc = op_scratches
                 .get(&(op_name.to_string(), scratch.clone()))
                 .ok_or_else(|| ExecError::InvalidArg(format!("op `{op_name}`: unknown scratch `{scratch}`")))?;
-            Ok(RVal::Ptr { dev_ptr: sc.dev_ptr, host_ptr: sc.host_ptr, bytes: sc.bytes })
+            Ok(RVal::Ptr { dev_ptr: sc.dev_ptr, host_ptr: sc.host_ptr, bytes: sc.bytes, allow_null_dev_ptr: false })
         }
         LaunchArg::Var { var } => {
             let v = env.vars.get(var).copied().ok_or_else(|| ExecError::InvalidArg(format!("unknown var `{var}`")))?;
@@ -4342,7 +4689,7 @@ fn materialize_pack_into(
                 let sc = op_scratches.get(&(op_name.to_string(), sname.clone())).ok_or_else(|| {
                     ExecError::InvalidArg(format!("op `{op_name}`: unknown scratch `{sname}` in pack"))
                 })?;
-                RVal::Ptr { dev_ptr: sc.dev_ptr, host_ptr: sc.host_ptr, bytes: sc.bytes }
+                RVal::Ptr { dev_ptr: sc.dev_ptr, host_ptr: sc.host_ptr, bytes: sc.bytes, allow_null_dev_ptr: false }
             }
             PackFieldSrc::Var(v) => {
                 let val = env
@@ -4576,6 +4923,52 @@ fn resolve_const_rval(cv: ConstValue) -> Result<RVal, ExecError> {
     }
 }
 
+fn is_lazy_pinnable_paged_backing(manifest: &Manifest, state_name: &str) -> bool {
+    let Some(sspec) = manifest.states.get(state_name) else {
+        return false;
+    };
+    if !matches!(sspec, StateSpec::PagedTokens { .. }) {
+        return false;
+    }
+    sspec.backing_arena().is_some_and(|ba| {
+        matches!(manifest.arenas.get(ba), Some(Arena::HostPinned { pin_strategy: PinStrategy::PinAfterFill, .. }))
+    })
+}
+
+fn program_uses_state_backing_in_builtin(
+    manifest: &Manifest,
+    prog: &ProgramSpec,
+    state_name: &str,
+    sspec: &StateSpec,
+) -> bool {
+    let Some(ba) = sspec.backing_arena() else {
+        return false;
+    };
+    for call in &prog.calls {
+        let Some(op) = manifest.ops.get(&call.op) else {
+            continue;
+        };
+        let has_builtin = op.implementation.launches.iter().any(|l| matches!(l, Launch::Builtin(_)));
+        if !has_builtin {
+            continue;
+        }
+        for (i, arg) in call.args.iter().enumerate() {
+            if let CallArg::State { state, .. } = arg {
+                if state == state_name {
+                    if let Some(ParamType::State { arena: Some(req), .. }) = op.params.get(i) {
+                        if !arena_matches_constraint(manifest, sspec.arena(), req)
+                            && arena_matches_constraint(manifest, ba, req)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 fn resolve_one_call_arg(
     manifest: &Manifest,
     mem: &dyn ExecMemory,
@@ -4603,7 +4996,7 @@ fn resolve_one_call_arg(
             } else {
                 0
             };
-            Ok(RVal::Ptr { dev_ptr, host_ptr, bytes: addr.bytes - *offset })
+            Ok(RVal::Ptr { dev_ptr, host_ptr, bytes: addr.bytes - *offset, allow_null_dev_ptr: false })
         }
         CallArg::State { state, offset } => {
             let st = mem.state(state).ok_or_else(|| ExecError::InvalidArg(format!("unknown state `{state}`")))?;
@@ -4641,7 +5034,9 @@ fn resolve_one_call_arg(
                 } else {
                     0
                 };
-                Ok(RVal::Ptr { dev_ptr, host_ptr, bytes: st.backing_bytes - *offset })
+                let allow_null_dev_ptr =
+                    dev_ptr == 0 && st.active_bytes > 0 && is_lazy_pinnable_paged_backing(manifest, state);
+                Ok(RVal::Ptr { dev_ptr, host_ptr, bytes: st.backing_bytes - *offset, allow_null_dev_ptr })
             } else {
                 if *offset > st.reserved_bytes {
                     return Err(ExecError::InvalidArg(format!(
@@ -4653,7 +5048,12 @@ fn resolve_one_call_arg(
                     ExecError::InvalidArg(format!("state `{state}` base_dev_ptr + {offset} overflows u64"))
                 })?;
                 // Primary state storage resides in GPU VRAM: never leak `backing_host_ptr` here!
-                Ok(RVal::Ptr { dev_ptr, host_ptr: None, bytes: st.active_bytes.saturating_sub(*offset) })
+                Ok(RVal::Ptr {
+                    dev_ptr,
+                    host_ptr: None,
+                    bytes: st.active_bytes.saturating_sub(*offset),
+                    allow_null_dev_ptr: false,
+                })
             }
         }
         CallArg::Var { var } => {
@@ -5630,7 +6030,8 @@ mod reset_tests {
         // Pointer rules: width strictly 8, respects use_host_ptr, rejects missing host_ptr.
         let mut dummy = 0u64;
         let hp = (&mut dummy as *mut u64).cast::<u8>();
-        let ptr_both = RVal::Ptr { dev_ptr: 0xDEAD_BEEF_1234_5678, host_ptr: Some(hp), bytes: 64 };
+        let ptr_both =
+            RVal::Ptr { dev_ptr: 0xDEAD_BEEF_1234_5678, host_ptr: Some(hp), bytes: 64, allow_null_dev_ptr: false };
         ptr_both.write_bytes(8, false, &mut buf).unwrap();
         assert_eq!(u64::from_ne_bytes(buf), 0xDEAD_BEEF_1234_5678);
         ptr_both.write_bytes(8, true, &mut buf).unwrap();
@@ -5639,7 +6040,7 @@ mod reset_tests {
         assert!(ptr_both.write_bytes(4, true, &mut buf[..4]).is_err());
         assert!(ptr_both.write_bytes(1, false, &mut buf[..1]).is_err());
 
-        let ptr_dev_only = RVal::Ptr { dev_ptr: 0x1000, host_ptr: None, bytes: 64 };
+        let ptr_dev_only = RVal::Ptr { dev_ptr: 0x1000, host_ptr: None, bytes: 64, allow_null_dev_ptr: false };
         assert!(ptr_dev_only.write_bytes(8, true, &mut buf).is_err());
     }
 
@@ -5711,7 +6112,8 @@ mod reset_tests {
         let mut calib = BTreeMap::new();
         calib.insert("BIG_CALIB".to_string(), ConstValue::Uint(6_500_000_000u64));
         let env = EvalEnv { constants: &m.constants, vars: &vars, calib: &calib };
-        let rvals = [RVal::Ptr { dev_ptr: 0x0000_7FFF_1122_3344, host_ptr: None, bytes: 64 }];
+        let rvals =
+            [RVal::Ptr { dev_ptr: 0x0000_7FFF_1122_3344, host_ptr: None, bytes: 64, allow_null_dev_ptr: false }];
 
         let img = materialize_pack_with(&m, &BTreeMap::new(), "pack_op", op, pack, &rvals, &env, false)
             .expect("materialize 64-bit pack");
@@ -5958,7 +6360,7 @@ mod reset_tests {
         ] {
             let rv = resolve_one_call_arg(&m, &mem, &arg, ptype.as_ref(), &env).expect("resolve primary state");
             match rv {
-                RVal::Ptr { dev_ptr, host_ptr, bytes } => {
+                RVal::Ptr { dev_ptr, host_ptr, bytes, .. } => {
                     assert_eq!(dev_ptr, 0x1000_0000 + 256);
                     assert!(host_ptr.is_none(), "primary VRAM state must NEVER leak backing_host_ptr for {ptype:?}");
                     assert_eq!(bytes, 4096 - 256);
@@ -5972,7 +6374,7 @@ mod reset_tests {
             let ptype = ParamType::State { dir: kern_edge_manifest::Dir::InOut, arena: Some(req.to_string()) };
             let rv = resolve_one_call_arg(&m, &mem, &arg, Some(&ptype), &env).expect("resolve backing state");
             match rv {
-                RVal::Ptr { dev_ptr, host_ptr, bytes } => {
+                RVal::Ptr { dev_ptr, host_ptr, bytes, .. } => {
                     assert_eq!(dev_ptr, 0x3000_0000 + 256);
                     assert_eq!(host_ptr, Some(backing_ptr.wrapping_add(256)));
                     assert_eq!(bytes, 2048 - 256);
@@ -6388,8 +6790,8 @@ mod reset_tests {
         assert_eq!(infer_buffer_row_bytes(&m, "w_i4", &env), 16);
         assert_eq!(infer_buffer_row_bytes(&m, "w_u4", &env), 16);
 
-        let src = RVal::Ptr { dev_ptr: 0x1000, host_ptr: None, bytes: 256 };
-        let dst = RVal::Ptr { dev_ptr: 0x2000, host_ptr: None, bytes: 256 };
+        let src = RVal::Ptr { dev_ptr: 0x1000, host_ptr: None, bytes: 256, allow_null_dev_ptr: false };
+        let dst = RVal::Ptr { dev_ptr: 0x2000, host_ptr: None, bytes: 256, allow_null_dev_ptr: false };
         let plan = validate_peer_copy_args(&[src, dst, RVal::U64(128)], 0, 1).expect("valid peer_copy");
         assert_eq!(plan, PeerCopyPlan { src_dev: 0, src_ptr: 0x1000, dst_dev: 1, dst_ptr: 0x2000, bytes: 128 });
 
@@ -6401,7 +6803,7 @@ mod reset_tests {
         assert!(validate_peer_copy_args(&[src, dst], 0, 1).is_err());
         assert!(validate_peer_copy_args(&[src, dst, RVal::U64(64)], 0, 0).is_err());
         assert!(validate_peer_copy_args(
-            &[RVal::Ptr { dev_ptr: 0, host_ptr: None, bytes: 256 }, dst, RVal::U64(64)],
+            &[RVal::Ptr { dev_ptr: 0, host_ptr: None, bytes: 256, allow_null_dev_ptr: false }, dst, RVal::U64(64)],
             0,
             1
         )
