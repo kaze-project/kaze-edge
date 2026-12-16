@@ -23,8 +23,8 @@ use kern_edge_manifest::{
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
 
 static SPILL_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -401,19 +401,27 @@ fn check_uma_budget(uma_unified_budget: Option<u64>, used: u64, requested: u64) 
     Ok(())
 }
 
+/// Maximum concurrent CUDA host registration workers used by [`PinThreadGuard`].
+const MAX_PIN_WORKERS: usize = 4;
+
+/// Threshold separating large `host_pinned` buffers (read individually across all I/O threads so
+/// background pinning begins immediately) from small buffers (batched across one parallel scope).
+const SMALL_HOST_BUFFER_BATCH_THRESHOLD: u64 = 16 * 1024 * 1024;
+
 type PinThreadOutput = (Vec<(String, u64, u64)>, Option<MemError>);
 
-/// RAII join guard for the background `Pin-After-Fill` CUDA registration thread.
+/// RAII join guard for the background `Pin-After-Fill` CUDA registration worker pool.
 ///
-/// Guarantees that even on panic unwind inside `.safetensors` or `.kew` host/VRAM loading,
-/// `pin_tx` is dropped, `pin_thread` is joined, and every region already registered via
+/// Guarantees that even on panic unwind inside `.safetensors`, `.kew`, or eager host/VRAM loading,
+/// `pin_tx` is dropped, every worker thread is joined, and every region already registered via
 /// `cuMemHostRegister_v2` is marked via `mark_externally_pinned` BEFORE `MemoryManager`
 /// (and `host_pinned_buffers`) can ever drop and `munmap`.
 struct PinThreadGuard<'a> {
     host_pinned_buffers: &'a mut BTreeMap<String, HostPinnedRegion>,
     buffers: &'a mut BTreeMap<String, BufferAddr>,
     pin_tx: Option<mpsc::Sender<(String, usize, usize)>>,
-    pin_thread: Option<std::thread::JoinHandle<PinThreadOutput>>,
+    abort_flag: Arc<AtomicBool>,
+    pin_threads: Vec<std::thread::JoinHandle<PinThreadOutput>>,
 }
 
 impl<'a> PinThreadGuard<'a> {
@@ -421,33 +429,62 @@ impl<'a> PinThreadGuard<'a> {
         host_pinned_buffers: &'a mut BTreeMap<String, HostPinnedRegion>,
         buffers: &'a mut BTreeMap<String, BufferAddr>,
         ctx: &Arc<CudaContext>,
-        enable_thread: bool,
+        num_workers: usize,
     ) -> Self {
-        if !enable_thread {
-            return Self { host_pinned_buffers, buffers, pin_tx: None, pin_thread: None };
+        let abort_flag = Arc::new(AtomicBool::new(false));
+        let workers = num_workers.min(MAX_PIN_WORKERS);
+        if workers == 0 {
+            return Self { host_pinned_buffers, buffers, pin_tx: None, abort_flag, pin_threads: Vec::new() };
         }
         let (pin_tx, pin_rx) = mpsc::channel::<(String, usize, usize)>();
-        let pin_ctx = Arc::clone(ctx);
+        let shared_rx = Arc::new(Mutex::new(pin_rx));
+        let mut pin_threads = Vec::with_capacity(workers);
         // Always return all buffers registered so far alongside any error so callers mark every
         // successful `cuMemHostRegister_v2` before `MemoryManager::drop` unmaps regions.
-        let pin_thread = std::thread::spawn(move || -> PinThreadOutput {
-            let mut results = Vec::new();
-            while let Ok((name, ptr_addr, mapped_len)) = pin_rx.recv() {
-                let tp = Instant::now();
-                match HostPinnedRegion::register_raw_range(&pin_ctx, ptr_addr as *mut u8, mapped_len) {
-                    Ok(dev_ptr) => {
-                        let elapsed = tp.elapsed().as_millis() as u64;
-                        results.push((name, dev_ptr, elapsed));
+        for _ in 0..workers {
+            let pin_ctx = Arc::clone(ctx);
+            let rx_clone = Arc::clone(&shared_rx);
+            let abort_clone = Arc::clone(&abort_flag);
+            pin_threads.push(std::thread::spawn(move || -> PinThreadOutput {
+                let mut results = Vec::new();
+                loop {
+                    if abort_clone.load(Ordering::Relaxed) {
+                        break;
                     }
-                    Err(e) => return (results, Some(e)),
+                    let next_item = {
+                        let Ok(guard) = rx_clone.lock() else {
+                            break;
+                        };
+                        guard.recv().ok()
+                    };
+                    let Some((name, ptr_addr, mapped_len)) = next_item else {
+                        break;
+                    };
+                    if abort_clone.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let tp = Instant::now();
+                    match HostPinnedRegion::register_raw_range(&pin_ctx, ptr_addr as *mut u8, mapped_len) {
+                        Ok(dev_ptr) => {
+                            let elapsed = tp.elapsed().as_millis() as u64;
+                            results.push((name, dev_ptr, elapsed));
+                        }
+                        Err(e) => {
+                            abort_clone.store(true, Ordering::Relaxed);
+                            return (results, Some(e));
+                        }
+                    }
                 }
-            }
-            (results, None)
-        });
-        Self { host_pinned_buffers, buffers, pin_tx: Some(pin_tx), pin_thread: Some(pin_thread) }
+                (results, None)
+            }));
+        }
+        Self { host_pinned_buffers, buffers, pin_tx: Some(pin_tx), abort_flag, pin_threads }
     }
 
     fn send(&self, item: (String, usize, usize)) -> bool {
+        if self.abort_flag.load(Ordering::Relaxed) {
+            return false;
+        }
         self.pin_tx.as_ref().is_some_and(|tx| tx.send(item).is_ok())
     }
 
@@ -457,24 +494,33 @@ impl<'a> PinThreadGuard<'a> {
 
     fn finish_inner(&mut self) -> (u64, Option<MemError>) {
         drop(self.pin_tx.take());
-        let Some(handle) = self.pin_thread.take() else {
+        let handles = std::mem::take(&mut self.pin_threads);
+        if handles.is_empty() {
             return (0, None);
-        };
-        let (pin_results, pin_err) = match handle.join() {
-            Ok(pair) => pair,
-            Err(_) => (Vec::new(), Some(MemError::Weights("background CUDA pin thread panicked".into()))),
-        };
+        }
         let mut pin_ms = 0u64;
-        for (name, dev_ptr, ms) in pin_results {
-            pin_ms = pin_ms.saturating_add(ms);
-            if let Some(hreg) = self.host_pinned_buffers.get_mut(&name) {
-                hreg.mark_externally_pinned(dev_ptr);
+        let mut first_err: Option<MemError> = None;
+        for handle in handles {
+            let (pin_results, worker_err) = match handle.join() {
+                Ok(pair) => pair,
+                Err(_) => (Vec::new(), Some(MemError::Weights("background CUDA pin thread panicked".into()))),
+            };
+            let mut worker_ms = 0u64;
+            for (name, dev_ptr, ms) in pin_results {
+                worker_ms = worker_ms.saturating_add(ms);
+                if let Some(hreg) = self.host_pinned_buffers.get_mut(&name) {
+                    hreg.mark_externally_pinned(dev_ptr);
+                }
+                if let Some(addr) = self.buffers.get_mut(&name) {
+                    addr.dev_ptr = dev_ptr;
+                }
             }
-            if let Some(addr) = self.buffers.get_mut(&name) {
-                addr.dev_ptr = dev_ptr;
+            pin_ms = pin_ms.max(worker_ms);
+            if first_err.is_none() && worker_err.is_some() {
+                first_err = worker_err;
             }
         }
-        (pin_ms, pin_err)
+        (pin_ms, first_err)
     }
 
     fn finish(mut self) -> (u64, Option<MemError>) {
@@ -959,6 +1005,7 @@ impl MemoryManager {
         pin_mode: PinMode,
         allocated: &mut AllocatedBuffers,
     ) -> Result<(), MemError> {
+        let mut pending_eager_pins: Vec<(String, usize, usize)> = Vec::new();
         for &(bname, bl) in slice {
             let bspec = &manifest.buffers[bname];
             if bspec.kind == BufferKind::Source {
@@ -1089,18 +1136,14 @@ impl MemoryManager {
                         let defer_pin = *pin_strategy == PinStrategy::PinAfterFill
                             && matches!(bspec.kind, BufferKind::Weight | BufferKind::Source)
                             && !bspec.bind.is_empty();
-                        let dp = if defer_pin || !allow_pin {
-                            // Leave `PinStrategy::None` anonymous mappings lazy zero-on-first-touch
-                            // so large cold tables are neither zero-faulted into RSS before
-                            // `FileMmapReadOnly` replaces them nor eagerly materialized when untouched.
-                            0
-                        } else {
+                        if !defer_pin && allow_pin {
                             reg.touch_pages_zero();
-                            let (dp, ms) = reg.pin_timed()?;
-                            allocated.alloc_pin_ms = allocated.alloc_pin_ms.saturating_add(ms);
-                            dp
-                        };
-                        (reg, dp)
+                            pending_eager_pins.push((bname.clone(), reg.host_ptr() as usize, reg.mapped_len()));
+                        }
+                        // Leave `PinStrategy::None` anonymous mappings lazy zero-on-first-touch
+                        // so large cold tables are neither zero-faulted into RSS before
+                        // `FileMmapReadOnly` replaces them nor eagerly materialized when untouched.
+                        (reg, 0)
                     };
 
                     if defer_budget_for_mmap {
@@ -1162,6 +1205,41 @@ impl MemoryManager {
                         },
                     );
                 }
+            }
+        }
+        if pending_eager_pins.len() == 1 {
+            let (bname, _, _) = pending_eager_pins.pop().expect("len == 1");
+            if let Some(hreg) = allocated.host_pinned_buffers.get_mut(&bname) {
+                let (dp, ms) = hreg.pin_timed()?;
+                allocated.alloc_pin_ms = allocated.alloc_pin_ms.saturating_add(ms);
+                if let Some(addr) = allocated.buffers.get_mut(&bname) {
+                    addr.dev_ptr = dp;
+                }
+            }
+        } else if !pending_eager_pins.is_empty() {
+            // Sort largest-first and register eager `host_pinned` buffers concurrently across workers.
+            pending_eager_pins.sort_by_key(|item| Reverse(item.2));
+            let t_epin = Instant::now();
+            let pin_guard = PinThreadGuard::spawn(
+                &mut allocated.host_pinned_buffers,
+                &mut allocated.buffers,
+                ctx,
+                pending_eager_pins.len(),
+            );
+            let mut send_failed = false;
+            for item in pending_eager_pins {
+                if !pin_guard.send(item) {
+                    send_failed = true;
+                    break;
+                }
+            }
+            let (_, pin_err) = pin_guard.finish();
+            allocated.alloc_pin_ms = allocated.alloc_pin_ms.saturating_add(t_epin.elapsed().as_millis() as u64);
+            if let Some(err) = pin_err {
+                return Err(err);
+            }
+            if send_failed {
+                return Err(MemError::Weights("eager CUDA pin worker terminated early".into()));
             }
         }
         Ok(())
@@ -2742,15 +2820,14 @@ impl MemoryManager {
                 eager_kew_host.push((bname, expected_bytes, dtype));
             }
 
-            let needs_kew_pin_thread = eager_kew_host.iter().any(|(bname, _, _)| {
-                self.host_pinned_buffers.get(bname).is_some_and(|r| r.allows_pin() && !r.is_pinned())
-            });
-            let mut pin_guard = PinThreadGuard::spawn(
-                &mut self.host_pinned_buffers,
-                &mut self.buffers,
-                &self.ctx,
-                needs_kew_pin_thread,
-            );
+            let pending_kew_pins = eager_kew_host
+                .iter()
+                .filter(|(bname, _, _)| {
+                    self.host_pinned_buffers.get(bname).is_some_and(|r| r.allows_pin() && !r.is_pinned())
+                })
+                .count();
+            let mut pin_guard =
+                PinThreadGuard::spawn(&mut self.host_pinned_buffers, &mut self.buffers, &self.ctx, pending_kew_pins);
 
             let mut kew_host_read_ns: u128 = 0;
             let mut main_err: Option<MemError> = None;
@@ -3090,16 +3167,28 @@ impl MemoryManager {
         }
 
         let host_work = eager_host_work;
-        let needs_pin_thread = host_work
+        let pending_st_pins = host_work
             .iter()
-            .any(|(bname, _, _)| self.host_pinned_buffers.get(bname).is_some_and(|r| r.allows_pin() && !r.is_pinned()));
+            .filter(|(bname, _, _)| {
+                self.host_pinned_buffers.get(bname).is_some_and(|r| r.allows_pin() && !r.is_pinned())
+            })
+            .count();
         let mut pin_guard =
-            PinThreadGuard::spawn(&mut self.host_pinned_buffers, &mut self.buffers, &self.ctx, needs_pin_thread);
+            PinThreadGuard::spawn(&mut self.host_pinned_buffers, &mut self.buffers, &self.ctx, pending_st_pins);
 
         let mut main_err: Option<MemError> = None;
         let mut pin_send_failed = false;
         let mut host_read_ns: u128 = 0;
-        for (bname, buf_bytes, copies) in host_work {
+
+        // Partition largest-first `host_work` into large buffers (`>= 16 MiB`, read with all
+        // I/O threads and immediately queued for parallel CUDA pinning) and smaller buffers
+        // (`< 16 MiB`, read concurrently across a single thread scope without per-buffer spawn).
+        let split_at = host_work.partition_point(|(_, b, _)| *b >= SMALL_HOST_BUFFER_BATCH_THRESHOLD);
+        let mut host_work_iter = host_work.into_iter();
+        let large_host: Vec<_> = host_work_iter.by_ref().take(split_at).collect();
+        let small_host: Vec<_> = host_work_iter.collect();
+
+        for (bname, buf_bytes, copies) in large_host {
             let pin_req = {
                 let hreg = pin_guard.host_pinned_buffers.get_mut(&bname).expect("host_pinned buffer present");
                 let tr = Instant::now();
@@ -3128,7 +3217,119 @@ impl MemoryManager {
             host_pinned_bytes_loaded += buf_bytes;
             buffers_loaded += 1;
         }
-        // ALWAYS close the pin channel before VRAM upload so `pin_thread` finishes draining concurrently.
+
+        if main_err.is_none() && !pin_send_failed && !small_host.is_empty() {
+            if small_host.len() == 1 || threads <= 1 {
+                for (bname, buf_bytes, copies) in small_host {
+                    let pin_req = {
+                        let hreg = pin_guard.host_pinned_buffers.get_mut(&bname).expect("host_pinned buffer present");
+                        let tr = Instant::now();
+                        let dst = match hreg.try_as_mut_slice() {
+                            Ok(s) => s,
+                            Err(e) => {
+                                main_err = Some(e);
+                                break;
+                            }
+                        };
+                        if let Err(e) = st.load_into_slice(&copies, dst, threads) {
+                            main_err = Some(e);
+                            break;
+                        }
+                        host_read_ns += tr.elapsed().as_nanos();
+                        (hreg.allows_pin() && !hreg.is_pinned())
+                            .then(|| (bname.clone(), hreg.host_ptr() as usize, hreg.mapped_len()))
+                    };
+                    if let Some(req) = pin_req {
+                        if !pin_guard.send(req) {
+                            pin_send_failed = true;
+                            break;
+                        }
+                    }
+                    host_pinned_bytes_loaded += buf_bytes;
+                    buffers_loaded += 1;
+                }
+            } else {
+                // Validate writability upfront and prepare disjoint raw destinations for one parallel scope.
+                let mut tasks: Vec<(String, u64, usize, usize, usize, bool, Vec<CopyOp>)> =
+                    Vec::with_capacity(small_host.len());
+                for (bname, buf_bytes, copies) in small_host {
+                    let hreg = pin_guard.host_pinned_buffers.get_mut(&bname).expect("host_pinned buffer present");
+                    if let Err(e) = hreg.try_as_mut_slice() {
+                        main_err = Some(e);
+                        break;
+                    }
+                    let need_pin = hreg.allows_pin() && !hreg.is_pinned();
+                    tasks.push((
+                        bname,
+                        buf_bytes,
+                        hreg.host_ptr() as usize,
+                        hreg.logical_bytes(),
+                        hreg.mapped_len(),
+                        need_pin,
+                        copies,
+                    ));
+                }
+                if main_err.is_none() {
+                    let tr_batch = Instant::now();
+                    let next_task = AtomicUsize::new(0);
+                    let batch_abort = AtomicBool::new(false);
+                    let batch_send_fail = AtomicBool::new(false);
+                    let batch_err: Mutex<Option<MemError>> = Mutex::new(None);
+                    let pin_tx_ref = pin_guard.pin_tx.as_ref();
+                    let pin_abort_ref = &pin_guard.abort_flag;
+                    let scope_workers = threads.min(tasks.len());
+                    let tasks_ref = &tasks;
+
+                    std::thread::scope(|scope| {
+                        for _ in 0..scope_workers {
+                            scope.spawn(|| {
+                                while !batch_abort.load(Ordering::Relaxed) && !pin_abort_ref.load(Ordering::Relaxed) {
+                                    let idx = next_task.fetch_add(1, Ordering::Relaxed);
+                                    if idx >= tasks_ref.len() {
+                                        break;
+                                    }
+                                    let (bname, _, ptr_addr, logical_len, mapped_len, need_pin, copies) =
+                                        &tasks_ref[idx];
+                                    // SAFETY: Each `tasks_ref[idx]` targets a distinct `HostPinnedRegion`
+                                    // entry validated writable above, exclusively owned for the scope.
+                                    let dst =
+                                        unsafe { std::slice::from_raw_parts_mut(*ptr_addr as *mut u8, *logical_len) };
+                                    if let Err(e) = st.load_into_slice(copies, dst, 1) {
+                                        batch_abort.store(true, Ordering::Relaxed);
+                                        let mut g = batch_err.lock().unwrap_or_else(|e| e.into_inner());
+                                        if g.is_none() {
+                                            *g = Some(e);
+                                        }
+                                        break;
+                                    }
+                                    if *need_pin {
+                                        let sent = !pin_abort_ref.load(Ordering::Relaxed)
+                                            && pin_tx_ref.is_some_and(|tx| {
+                                                tx.send((bname.clone(), *ptr_addr, *mapped_len)).is_ok()
+                                            });
+                                        if !sent {
+                                            batch_send_fail.store(true, Ordering::Relaxed);
+                                            batch_abort.store(true, Ordering::Relaxed);
+                                            break;
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    host_read_ns += tr_batch.elapsed().as_nanos();
+                    main_err = batch_err.into_inner().unwrap_or_else(|e| e.into_inner());
+                    pin_send_failed = batch_send_fail.load(Ordering::Relaxed) || pin_abort_ref.load(Ordering::Relaxed);
+                    if main_err.is_none() && !pin_send_failed {
+                        for (_, buf_bytes, _, _, _, _, _) in &tasks {
+                            host_pinned_bytes_loaded += *buf_bytes;
+                            buffers_loaded += 1;
+                        }
+                    }
+                }
+            }
+        }
+        // ALWAYS close the pin channel before VRAM upload so pin workers finish draining concurrently.
         pin_guard.close_channel();
 
         // Bound `host_mapped` buffers (if any).
@@ -3549,8 +3750,8 @@ impl MemoryManager {
     }
 
     /// Copies a session's discontiguous physical pages `page_ids` from a `PagedTokens` state's
-    /// mapped device region into contiguous host slice `out` (validating every `page_id` against
-    /// `active_bytes` and `out.len() == page_ids.len() * page_bytes`).
+    /// mapped VRAM region (`0..active_pages`) and optional DRAM `host_backing` overflow region
+    /// (`active_pages..active_pages + backing_pages`) into contiguous host slice `out`.
     pub fn copy_state_pages_d2h(&self, state_name: &str, page_ids: &[u32], out: &mut [u8]) -> Result<(), MemError> {
         let owned = self
             .states
@@ -3578,74 +3779,123 @@ impl MemoryManager {
             return Ok(());
         }
         let st = &owned.region;
-        if st.base_dev_ptr == 0 {
+        let active_pages = if st.base_dev_ptr != 0 { st.active_bytes / page_bytes } else { 0 };
+        let backing_slice = owned.host_backing.as_ref().map(HostPinnedRegion::as_slice);
+        let backing_bytes = backing_slice.map_or(0u64, |s| s.len() as u64);
+        let backing_pages = backing_bytes / page_bytes;
+        let total_pages = active_pages.saturating_add(backing_pages);
+        if total_pages == 0 {
             return Err(MemError::InvalidArgument(format!("state `{state_name}` has no mapped device allocation")));
         }
-        let active_pages = st.active_bytes / page_bytes;
+
+        let mut needs_vram = false;
         for (idx, &pid) in page_ids.iter().enumerate() {
             let pid_u64 = pid as u64;
-            let off = pid_u64.checked_mul(page_bytes).ok_or_else(|| {
-                MemError::InvalidArgument(format!("state `{state_name}` page_ids[{idx}]={pid} offset overflow"))
-            })?;
-            let end = off.checked_add(page_bytes).ok_or_else(|| {
-                MemError::InvalidArgument(format!("state `{state_name}` page_ids[{idx}]={pid} end overflow"))
-            })?;
-            if end > st.active_bytes {
-                return Err(MemError::InvalidArgument(format!(
-                    "state `{state_name}` page_ids[{idx}]={pid} out of bounds (active_pages={active_pages}, active_bytes={} B, page_bytes={page_bytes} B)",
-                    st.active_bytes
-                )));
+            if pid_u64 < active_pages {
+                let off = pid_u64.checked_mul(page_bytes).ok_or_else(|| {
+                    MemError::InvalidArgument(format!("state `{state_name}` page_ids[{idx}]={pid} offset overflow"))
+                })?;
+                let end = off.checked_add(page_bytes).ok_or_else(|| {
+                    MemError::InvalidArgument(format!("state `{state_name}` page_ids[{idx}]={pid} end overflow"))
+                })?;
+                if end > st.active_bytes {
+                    return Err(MemError::InvalidArgument(format!(
+                        "state `{state_name}` page_ids[{idx}]={pid} out of bounds (active_pages={active_pages}, active_bytes={} B, page_bytes={page_bytes} B)",
+                        st.active_bytes
+                    )));
+                }
+                st.base_dev_ptr.checked_add(off).ok_or_else(|| {
+                    MemError::InvalidArgument(format!(
+                        "state `{state_name}` page_ids[{idx}]={pid} device pointer overflow"
+                    ))
+                })?;
+                needs_vram = true;
+            } else {
+                let host_idx = pid_u64 - active_pages;
+                let host_end = host_idx.checked_add(1).and_then(|n| n.checked_mul(page_bytes)).ok_or_else(|| {
+                    MemError::InvalidArgument(format!(
+                        "state `{state_name}` page_ids[{idx}]={pid} backing offset overflow"
+                    ))
+                })?;
+                if backing_slice.is_none() || host_end > backing_bytes {
+                    return Err(MemError::InvalidArgument(format!(
+                        "state `{state_name}` page_ids[{idx}]={pid} out of bounds (active_pages={active_pages}, backing_pages={backing_pages}, page_bytes={page_bytes} B)"
+                    )));
+                }
             }
-            st.base_dev_ptr.checked_add(off).ok_or_else(|| {
-                MemError::InvalidArgument(format!("state `{state_name}` page_ids[{idx}]={pid} device pointer overflow"))
-            })?;
         }
 
         let page_bytes_usize = usize::try_from(page_bytes)
             .map_err(|_| MemError::InvalidArgument(format!("state `{state_name}` page_bytes exceeds usize")))?;
-        let dev_ctx = self.device_context_or_err(owned.device)?;
-        let _guard = dev_ctx.make_current_guard()?;
-        let drv = dev_ctx.driver();
+        let vram_ctx = if needs_vram {
+            let dev_ctx = self.device_context_or_err(owned.device)?;
+            let guard = dev_ctx.make_current_guard()?;
+            Some((dev_ctx, guard))
+        } else {
+            None
+        };
 
         let mut i = 0usize;
         while i < page_ids.len() {
             let start_pid = page_ids[i] as u64;
+            let in_vram = start_pid < active_pages;
             let mut run = 1usize;
-            while i + run < page_ids.len() && page_ids[i + run] as u64 == start_pid + run as u64 {
-                run += 1;
+            while i + run < page_ids.len() {
+                let next_pid = page_ids[i + run] as u64;
+                if next_pid == start_pid + run as u64 && (next_pid < active_pages) == in_vram {
+                    run += 1;
+                } else {
+                    break;
+                }
             }
-            let dev_addr = st.base_dev_ptr + start_pid * page_bytes;
             let dst_off = i * page_bytes_usize;
             let run_bytes = run * page_bytes_usize;
-            drv.check(
-                // SAFETY: Context is bound, every page in `start_pid..start_pid + run` was validated
-                // inside `[0, st.active_bytes)`, and `out[dst_off..dst_off + run_bytes]` is in bounds.
-                unsafe {
-                    (drv.cuMemcpyDtoH_v2)(out[dst_off..dst_off + run_bytes].as_mut_ptr().cast(), dev_addr, run_bytes)
-                },
-                "cuMemcpyDtoH_v2(state_pages)",
-            )?;
+            if in_vram {
+                let (dev_ctx, _) = vram_ctx.as_ref().expect("VRAM context bound");
+                let drv = dev_ctx.driver();
+                let dev_addr = st.base_dev_ptr + start_pid * page_bytes;
+                drv.check(
+                    // SAFETY: Context is bound, every page in `start_pid..start_pid + run` was validated
+                    // inside `[0, st.active_bytes)`, and `out[dst_off..dst_off + run_bytes]` is in bounds.
+                    unsafe {
+                        (drv.cuMemcpyDtoH_v2)(
+                            out[dst_off..dst_off + run_bytes].as_mut_ptr().cast(),
+                            dev_addr,
+                            run_bytes,
+                        )
+                    },
+                    "cuMemcpyDtoH_v2(state_pages)",
+                )?;
+            } else {
+                let hslice = backing_slice.expect("validated host_backing present");
+                let src_off = ((start_pid - active_pages) as usize) * page_bytes_usize;
+                out[dst_off..dst_off + run_bytes].copy_from_slice(&hslice[src_off..src_off + run_bytes]);
+            }
             i += run;
         }
         Ok(())
     }
 
     /// Copies contiguous host slice `data` into a session's discontiguous physical pages
-    /// `page_ids` inside a `PagedTokens` state's mapped device region (validating every `page_id`
-    /// against `active_bytes` and `data.len() == page_ids.len() * page_bytes`).
+    /// `page_ids` across a `PagedTokens` state's mapped VRAM region (`0..active_pages`) and
+    /// optional DRAM `host_backing` overflow region (`active_pages..active_pages + backing_pages`).
     pub fn copy_state_pages_h2d(&mut self, state_name: &str, page_ids: &[u32], data: &[u8]) -> Result<(), MemError> {
-        let owned = self
-            .states
-            .get(state_name)
-            .ok_or_else(|| MemError::InvalidArgument(format!("unknown state `{state_name}`")))?;
-        let StateGeometry::PagedTokens { page_bytes } = owned.geometry else {
-            return Err(MemError::InvalidArgument(format!(
-                "copy_state_pages_h2d requires a `paged_tokens` state, got `{state_name}`"
-            )));
+        let (state_device, st, page_bytes, backing_bytes) = {
+            let owned = self
+                .states
+                .get(state_name)
+                .ok_or_else(|| MemError::InvalidArgument(format!("unknown state `{state_name}`")))?;
+            let StateGeometry::PagedTokens { page_bytes } = owned.geometry else {
+                return Err(MemError::InvalidArgument(format!(
+                    "copy_state_pages_h2d requires a `paged_tokens` state, got `{state_name}`"
+                )));
+            };
+            if page_bytes == 0 {
+                return Err(MemError::InvalidArgument(format!("state `{state_name}` has zero page_bytes")));
+            }
+            let backing_bytes = owned.host_backing.as_ref().map_or(0u64, |h| h.logical_bytes() as u64);
+            (owned.device, owned.region, page_bytes, backing_bytes)
         };
-        if page_bytes == 0 {
-            return Err(MemError::InvalidArgument(format!("state `{state_name}` has zero page_bytes")));
-        }
         let expected_len = (page_ids.len() as u64)
             .checked_mul(page_bytes)
             .ok_or_else(|| MemError::InvalidArgument(format!("state `{state_name}` page transfer length overflow")))?;
@@ -3659,65 +3909,122 @@ impl MemoryManager {
         if page_ids.is_empty() {
             return Ok(());
         }
-        let st = owned.region;
-        let state_device = owned.device;
-        if st.base_dev_ptr == 0 {
+        let active_pages = if st.base_dev_ptr != 0 { st.active_bytes / page_bytes } else { 0 };
+        let backing_pages = backing_bytes / page_bytes;
+        let total_pages = active_pages.saturating_add(backing_pages);
+        if total_pages == 0 {
             return Err(MemError::InvalidArgument(format!("state `{state_name}` has no mapped device allocation")));
         }
-        let active_pages = st.active_bytes / page_bytes;
+
+        let mut needs_vram = false;
+        let mut needs_host = false;
         for (idx, &pid) in page_ids.iter().enumerate() {
             let pid_u64 = pid as u64;
-            let off = pid_u64.checked_mul(page_bytes).ok_or_else(|| {
-                MemError::InvalidArgument(format!("state `{state_name}` page_ids[{idx}]={pid} offset overflow"))
-            })?;
-            let end = off.checked_add(page_bytes).ok_or_else(|| {
-                MemError::InvalidArgument(format!("state `{state_name}` page_ids[{idx}]={pid} end overflow"))
-            })?;
-            if end > st.active_bytes {
-                return Err(MemError::InvalidArgument(format!(
-                    "state `{state_name}` page_ids[{idx}]={pid} out of bounds (active_pages={active_pages}, active_bytes={} B, page_bytes={page_bytes} B)",
-                    st.active_bytes
-                )));
+            if pid_u64 < active_pages {
+                let off = pid_u64.checked_mul(page_bytes).ok_or_else(|| {
+                    MemError::InvalidArgument(format!("state `{state_name}` page_ids[{idx}]={pid} offset overflow"))
+                })?;
+                let end = off.checked_add(page_bytes).ok_or_else(|| {
+                    MemError::InvalidArgument(format!("state `{state_name}` page_ids[{idx}]={pid} end overflow"))
+                })?;
+                if end > st.active_bytes {
+                    return Err(MemError::InvalidArgument(format!(
+                        "state `{state_name}` page_ids[{idx}]={pid} out of bounds (active_pages={active_pages}, active_bytes={} B, page_bytes={page_bytes} B)",
+                        st.active_bytes
+                    )));
+                }
+                st.base_dev_ptr.checked_add(off).ok_or_else(|| {
+                    MemError::InvalidArgument(format!(
+                        "state `{state_name}` page_ids[{idx}]={pid} device pointer overflow"
+                    ))
+                })?;
+                needs_vram = true;
+            } else {
+                let host_idx = pid_u64 - active_pages;
+                let host_end = host_idx.checked_add(1).and_then(|n| n.checked_mul(page_bytes)).ok_or_else(|| {
+                    MemError::InvalidArgument(format!(
+                        "state `{state_name}` page_ids[{idx}]={pid} backing offset overflow"
+                    ))
+                })?;
+                if backing_pages == 0 || host_end > backing_bytes {
+                    return Err(MemError::InvalidArgument(format!(
+                        "state `{state_name}` page_ids[{idx}]={pid} out of bounds (active_pages={active_pages}, backing_pages={backing_pages}, page_bytes={page_bytes} B)"
+                    )));
+                }
+                needs_host = true;
             }
-            st.base_dev_ptr.checked_add(off).ok_or_else(|| {
-                MemError::InvalidArgument(format!("state `{state_name}` page_ids[{idx}]={pid} device pointer overflow"))
-            })?;
         }
 
         let page_bytes_usize = usize::try_from(page_bytes)
             .map_err(|_| MemError::InvalidArgument(format!("state `{state_name}` page_bytes exceeds usize")))?;
-        let dev_ctx = self.device_context_or_err(state_device)?;
-        let _guard = dev_ctx.make_current_guard()?;
-        let drv = dev_ctx.driver();
 
-        let mut i = 0usize;
-        while i < page_ids.len() {
-            let start_pid = page_ids[i] as u64;
-            let mut run = 1usize;
-            while i + run < page_ids.len() && page_ids[i + run] as u64 == start_pid + run as u64 {
-                run += 1;
+        if needs_host {
+            let owned = self.states.get_mut(state_name).expect("state validated above");
+            let hreg = owned.host_backing.as_mut().expect("backing validated above");
+            let hslice = hreg.try_as_mut_slice()?;
+            let mut i = 0usize;
+            while i < page_ids.len() {
+                let start_pid = page_ids[i] as u64;
+                if start_pid < active_pages {
+                    i += 1;
+                    continue;
+                }
+                let mut run = 1usize;
+                while i + run < page_ids.len() && page_ids[i + run] as u64 == start_pid + run as u64 {
+                    run += 1;
+                }
+                let src_off = i * page_bytes_usize;
+                let dst_off = ((start_pid - active_pages) as usize) * page_bytes_usize;
+                let run_bytes = run * page_bytes_usize;
+                hslice[dst_off..dst_off + run_bytes].copy_from_slice(&data[src_off..src_off + run_bytes]);
+                i += run;
             }
-            let dev_addr = st.base_dev_ptr + start_pid * page_bytes;
-            let src_off = i * page_bytes_usize;
-            let run_bytes = run * page_bytes_usize;
-            drv.check(
-                // SAFETY: Context is bound, `&mut self` grants exclusive device write access, every
-                // page in `start_pid..start_pid + run` was validated inside `[0, st.active_bytes)`,
-                // and `data[src_off..src_off + run_bytes]` is in bounds.
-                unsafe {
-                    (drv.cuMemcpyHtoD_v2)(dev_addr, data[src_off..src_off + run_bytes].as_ptr().cast(), run_bytes)
-                },
-                "cuMemcpyHtoD_v2(state_pages)",
-            )?;
-            i += run;
         }
-        // Synchronize legacy stream 0 once after all page transfers so non-blocking compute streams
-        // observe every completed page write.
-        drv.check(
-            // SAFETY: Context is bound and `null_mut()` denotes the legacy default stream.
-            unsafe { (drv.cuStreamSynchronize)(std::ptr::null_mut()) },
-            "cuStreamSynchronize(state_pages_h2d)",
-        )
+
+        if needs_vram {
+            let dev_ctx = self.device_context_or_err(state_device)?;
+            let _guard = dev_ctx.make_current_guard()?;
+            let drv = dev_ctx.driver();
+
+            let mut i = 0usize;
+            while i < page_ids.len() {
+                let start_pid = page_ids[i] as u64;
+                if start_pid >= active_pages {
+                    i += 1;
+                    continue;
+                }
+                let mut run = 1usize;
+                while i + run < page_ids.len() {
+                    let next_pid = page_ids[i + run] as u64;
+                    if next_pid == start_pid + run as u64 && next_pid < active_pages {
+                        run += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let dev_addr = st.base_dev_ptr + start_pid * page_bytes;
+                let src_off = i * page_bytes_usize;
+                let run_bytes = run * page_bytes_usize;
+                drv.check(
+                    // SAFETY: Context is bound, `&mut self` grants exclusive device write access, every
+                    // page in `start_pid..start_pid + run` was validated inside `[0, st.active_bytes)`,
+                    // and `data[src_off..src_off + run_bytes]` is in bounds.
+                    unsafe {
+                        (drv.cuMemcpyHtoD_v2)(dev_addr, data[src_off..src_off + run_bytes].as_ptr().cast(), run_bytes)
+                    },
+                    "cuMemcpyHtoD_v2(state_pages)",
+                )?;
+                i += run;
+            }
+            // Synchronize legacy stream 0 once after all page transfers so non-blocking compute streams
+            // observe every completed page write.
+            drv.check(
+                // SAFETY: Context is bound and `null_mut()` denotes the legacy default stream.
+                unsafe { (drv.cuStreamSynchronize)(std::ptr::null_mut()) },
+                "cuStreamSynchronize(state_pages_h2d)",
+            )?;
+        }
+        Ok(())
     }
 
     /// Copies one or more `(src_offset, dst_offset, len_bytes)` byte slices inside persistent state
@@ -3728,8 +4035,10 @@ impl MemoryManager {
     /// Entries with `len_bytes == 0 || src_offset == dst_offset` are skipped. Every active entry is
     /// validated upfront against `active_bytes` with checked arithmetic and intra-copy overlap
     /// (`src < dst + len && dst < src + len`) fails closed before any GPU or host copy runs.
-    /// When the state also has a writable `host_backing` covering both ranges, mirrors the copy in
-    /// host backing so it remains coherent.
+    /// When a non-`PagedTokens` state (e.g. `PerSeq`) also has a writable `host_backing` covering
+    /// both ranges, mirrors the copy in host backing so it remains coherent. For `PagedTokens`,
+    /// `host_backing` stores overflow pages `active_pages..active_pages + backing_pages` (not a
+    /// mirror of VRAM `0..active_pages`), so VRAM slice copies NEVER mutate `host_backing`.
     pub fn copy_state_slices_d2d(&mut self, state_name: &str, copies: &[(u64, u64, u64)]) -> Result<(), MemError> {
         let (state_device, sr) = {
             let owned = self
@@ -3816,21 +4125,25 @@ impl MemoryManager {
         }
 
         if let Some(owned) = self.states.get_mut(state_name) {
-            if let Some(ref mut hreg) = owned.host_backing {
-                let cap = hreg.logical_bytes() as u64;
-                let has_covered = copies.iter().any(|&(src_off, dst_off, len)| {
-                    len > 0 && src_off != dst_off && src_off + len <= cap && dst_off + len <= cap
-                });
-                if has_covered {
-                    let slice = hreg.try_as_mut_slice()?;
-                    for &(src_off, dst_off, len) in copies {
-                        if len == 0 || src_off == dst_off {
-                            continue;
-                        }
-                        let src_end = src_off + len;
-                        let dst_end = dst_off + len;
-                        if src_end <= cap && dst_end <= cap {
-                            slice.copy_within(src_off as usize..src_end as usize, dst_off as usize);
+            // `PagedTokens` `host_backing` stores overflow pages (`active_pages..`), NOT a mirror
+            // of VRAM `[0..active_bytes)` — mirroring VRAM copies there would corrupt live overflow pages.
+            if !matches!(owned.geometry, StateGeometry::PagedTokens { .. }) {
+                if let Some(ref mut hreg) = owned.host_backing {
+                    let cap = hreg.logical_bytes() as u64;
+                    let has_covered = copies.iter().any(|&(src_off, dst_off, len)| {
+                        len > 0 && src_off != dst_off && src_off + len <= cap && dst_off + len <= cap
+                    });
+                    if has_covered {
+                        let slice = hreg.try_as_mut_slice()?;
+                        for &(src_off, dst_off, len) in copies {
+                            if len == 0 || src_off == dst_off {
+                                continue;
+                            }
+                            let src_end = src_off + len;
+                            let dst_end = dst_off + len;
+                            if src_end <= cap && dst_end <= cap {
+                                slice.copy_within(src_off as usize..src_end as usize, dst_off as usize);
+                            }
                         }
                     }
                 }
@@ -3839,11 +4152,12 @@ impl MemoryManager {
         Ok(())
     }
 
-    /// Copies one or more `(src_page, dst_page)` physical pages inside a `PagedTokens` state
-    /// directly on GPU via [`Self::copy_state_slices_d2d`] (zero host bounce allocations and zero
-    /// PCIe transfers), failing closed on non-`PagedTokens` states, zero `page_bytes`, or OOB page IDs.
+    /// Copies one or more `(src_page, dst_page)` physical pages inside a `PagedTokens` state across
+    /// VRAM (`0..active_pages`) and optional DRAM `host_backing` (`active_pages..active_pages + backing_pages`),
+    /// using direct GPU D2D when all pages are in VRAM and handling VRAM<->Host / Host<->Host
+    /// transparently whenever overflow pages are involved.
     pub fn copy_state_pages_d2d(&mut self, state_name: &str, page_moves: &[(u32, u32)]) -> Result<(), MemError> {
-        let page_bytes = {
+        let (state_device, sr, page_bytes, backing_bytes) = {
             let owned = self
                 .states
                 .get(state_name)
@@ -3856,29 +4170,155 @@ impl MemoryManager {
             if page_bytes == 0 {
                 return Err(MemError::InvalidArgument(format!("state `{state_name}` has zero page_bytes")));
             }
-            page_bytes
+            let backing_bytes = owned.host_backing.as_ref().map_or(0u64, |h| h.logical_bytes() as u64);
+            (owned.device, owned.region, page_bytes, backing_bytes)
         };
         if page_moves.is_empty() {
             return Ok(());
         }
-        let mut copies = Vec::with_capacity(page_moves.len());
+        let active_pages = if sr.base_dev_ptr != 0 { sr.active_bytes / page_bytes } else { 0 };
+        let backing_pages = backing_bytes / page_bytes;
+        let total_pages = active_pages.saturating_add(backing_pages);
+
+        let mut uses_overflow = false;
+        let mut active_moves = 0usize;
         for (idx, &(src_page, dst_page)) in page_moves.iter().enumerate() {
             if src_page == dst_page {
                 continue;
             }
-            let src_off = u64::from(src_page).checked_mul(page_bytes).ok_or_else(|| {
-                MemError::InvalidArgument(format!(
-                    "state `{state_name}` page_moves[{idx}] src_page={src_page} offset overflow"
-                ))
-            })?;
-            let dst_off = u64::from(dst_page).checked_mul(page_bytes).ok_or_else(|| {
-                MemError::InvalidArgument(format!(
-                    "state `{state_name}` page_moves[{idx}] dst_page={dst_page} offset overflow"
-                ))
-            })?;
-            copies.push((src_off, dst_off, page_bytes));
+            if u64::from(src_page) >= total_pages || u64::from(dst_page) >= total_pages {
+                return Err(MemError::InvalidArgument(format!(
+                    "state `{state_name}` page_moves[{idx}] ({src_page} -> {dst_page}) out of bounds (active_pages={active_pages}, backing_pages={backing_pages})"
+                )));
+            }
+            if u64::from(src_page) >= active_pages || u64::from(dst_page) >= active_pages {
+                uses_overflow = true;
+            }
+            active_moves += 1;
         }
-        self.copy_state_slices_d2d(state_name, &copies)
+        if active_moves == 0 {
+            return Ok(());
+        }
+
+        if !uses_overflow {
+            let mut copies = Vec::with_capacity(active_moves);
+            for (idx, &(src_page, dst_page)) in page_moves.iter().enumerate() {
+                if src_page == dst_page {
+                    continue;
+                }
+                let src_off = u64::from(src_page).checked_mul(page_bytes).ok_or_else(|| {
+                    MemError::InvalidArgument(format!(
+                        "state `{state_name}` page_moves[{idx}] src_page={src_page} offset overflow"
+                    ))
+                })?;
+                let dst_off = u64::from(dst_page).checked_mul(page_bytes).ok_or_else(|| {
+                    MemError::InvalidArgument(format!(
+                        "state `{state_name}` page_moves[{idx}] dst_page={dst_page} offset overflow"
+                    ))
+                })?;
+                copies.push((src_off, dst_off, page_bytes));
+            }
+            return self.copy_state_slices_d2d(state_name, &copies);
+        }
+
+        let page_bytes_usize = usize::try_from(page_bytes)
+            .map_err(|_| MemError::InvalidArgument(format!("state `{state_name}` page_bytes exceeds usize")))?;
+        let needs_gpu =
+            page_moves.iter().any(|&(s, d)| s != d && (u64::from(s) < active_pages || u64::from(d) < active_pages));
+
+        // Extract context clone before taking `&mut self.states` for host backing slice access.
+        let dev_ctx_opt = if needs_gpu { Some(Arc::clone(self.device_context_or_err(state_device)?)) } else { None };
+        let _ctx_guard = match dev_ctx_opt.as_ref() {
+            Some(ctx) => Some(ctx.make_current_guard()?),
+            None => None,
+        };
+        let owned = self.states.get_mut(state_name).expect("state validated above");
+        let hslice = owned.host_backing.as_mut().expect("overflow backing validated above").try_as_mut_slice()?;
+
+        let mut gpu_pending = false;
+        for &(src_page, dst_page) in page_moves {
+            if src_page == dst_page {
+                continue;
+            }
+            let src_u64 = u64::from(src_page);
+            let dst_u64 = u64::from(dst_page);
+            match (src_u64 < active_pages, dst_u64 < active_pages) {
+                (true, true) => {
+                    let drv = dev_ctx_opt.as_ref().expect("gpu ctx").driver();
+                    let src_ptr = sr.base_dev_ptr + src_u64 * page_bytes;
+                    let dst_ptr = sr.base_dev_ptr + dst_u64 * page_bytes;
+                    drv.check(
+                        // SAFETY: Context is bound, both pages are disjoint and validated in `[0, sr.active_bytes)`.
+                        unsafe { (drv.cuMemcpyDtoDAsync_v2)(dst_ptr, src_ptr, page_bytes_usize, std::ptr::null_mut()) },
+                        "cuMemcpyDtoDAsync_v2(state_pages_mixed)",
+                    )?;
+                    gpu_pending = true;
+                }
+                (false, false) => {
+                    // Drain any prior pinned-host `cuMemcpyHtoD_v2` DMA read on stream 0 before
+                    // CPU `copy_within` mutates `host_backing` in place.
+                    if gpu_pending {
+                        let drv = dev_ctx_opt.as_ref().expect("gpu ctx").driver();
+                        drv.check(
+                            // SAFETY: Context is bound and `null_mut()` denotes the legacy default stream.
+                            unsafe { (drv.cuStreamSynchronize)(std::ptr::null_mut()) },
+                            "cuStreamSynchronize(state_pages_mixed_pre_host)",
+                        )?;
+                        gpu_pending = false;
+                    }
+                    let src_off = ((src_u64 - active_pages) as usize) * page_bytes_usize;
+                    let dst_off = ((dst_u64 - active_pages) as usize) * page_bytes_usize;
+                    hslice.copy_within(src_off..src_off + page_bytes_usize, dst_off);
+                }
+                (true, false) => {
+                    let drv = dev_ctx_opt.as_ref().expect("gpu ctx").driver();
+                    let src_ptr = sr.base_dev_ptr + src_u64 * page_bytes;
+                    let dst_off = ((dst_u64 - active_pages) as usize) * page_bytes_usize;
+                    drv.check(
+                        // SAFETY: Context is bound, `src_ptr` is validated in `[0, sr.active_bytes)`,
+                        // and `hslice[dst_off..+page_bytes_usize]` is exclusively borrowed & in bounds.
+                        unsafe {
+                            (drv.cuMemcpyDtoH_v2)(
+                                hslice[dst_off..dst_off + page_bytes_usize].as_mut_ptr().cast(),
+                                src_ptr,
+                                page_bytes_usize,
+                            )
+                        },
+                        "cuMemcpyDtoH_v2(state_pages_mixed)",
+                    )?;
+                    gpu_pending = false;
+                }
+                (false, true) => {
+                    let drv = dev_ctx_opt.as_ref().expect("gpu ctx").driver();
+                    let src_off = ((src_u64 - active_pages) as usize) * page_bytes_usize;
+                    let dst_ptr = sr.base_dev_ptr + dst_u64 * page_bytes;
+                    drv.check(
+                        // SAFETY: Context is bound, `dst_ptr` is validated in `[0, sr.active_bytes)`,
+                        // and `hslice[src_off..+page_bytes_usize]` is in bounds.
+                        unsafe {
+                            (drv.cuMemcpyHtoD_v2)(
+                                dst_ptr,
+                                hslice[src_off..src_off + page_bytes_usize].as_ptr().cast(),
+                                page_bytes_usize,
+                            )
+                        },
+                        "cuMemcpyHtoD_v2(state_pages_mixed)",
+                    )?;
+                    gpu_pending = true;
+                }
+            }
+        }
+        if gpu_pending {
+            if let Some(ref ctx) = dev_ctx_opt {
+                let drv = ctx.driver();
+                drv.check(
+                    // SAFETY: Context is bound and `null_mut()` denotes the legacy default stream.
+                    unsafe { (drv.cuStreamSynchronize)(std::ptr::null_mut()) },
+                    "cuStreamSynchronize(state_pages_mixed)",
+                )?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -3914,7 +4354,7 @@ mod tests {
         );
 
         let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let guard = PinThreadGuard::spawn(&mut host_pinned_buffers, &mut buffers, &ctx, true);
+            let guard = PinThreadGuard::spawn(&mut host_pinned_buffers, &mut buffers, &ctx, 1);
             assert!(guard.send(("w".to_string(), ptr_addr, mapped_len)));
             panic!("simulated load panic during Pin-After-Fill");
         }));

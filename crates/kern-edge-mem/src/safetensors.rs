@@ -14,7 +14,7 @@ use kern_edge_manifest::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -786,13 +786,14 @@ impl SafetensorsIndex {
         let threads = num_threads.clamp(1, 32).min(work.len());
         let dst_addr = dst.as_mut_ptr() as usize;
         let next_idx = AtomicUsize::new(0);
+        let has_err = AtomicBool::new(false);
         let first_err: Mutex<Option<MemError>> = Mutex::new(None);
         let shard_files = &self.shard_files;
 
         std::thread::scope(|scope| {
             for _ in 0..threads {
                 scope.spawn(|| {
-                    while first_err.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+                    while !has_err.load(Ordering::Relaxed) {
                         let idx = next_idx.fetch_add(1, Ordering::Relaxed);
                         if idx >= work.len() {
                             break;
@@ -800,6 +801,7 @@ impl SafetensorsIndex {
                         let w = &work[idx];
                         let file = &shard_files[w.shard_idx];
                         if let Err(e) = exec_copy_to_raw(file, w, dst_addr) {
+                            has_err.store(true, Ordering::Relaxed);
                             let mut err_guard = first_err.lock().unwrap_or_else(|e| e.into_inner());
                             if err_guard.is_none() {
                                 *err_guard = Some(e);

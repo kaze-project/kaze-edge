@@ -4568,10 +4568,15 @@ mod tests {
         assert_eq!(slice_at(&kv_after, 6, page_bytes), slice_at(&kv_seed, 6, page_bytes), "source page 6");
         assert_eq!(slice_at(&kv_after, 7, page_bytes), slice_at(&kv_seed, 1, page_bytes), "page 1 -> 7");
 
-        // Host backing must have mirrored every page copy coherently.
+        // For `PagedTokens`, `host_backing` holds overflow pages `active_pages..active_pages + backing_pages`,
+        // NOT a mirror of VRAM pages `0..active_pages` — VRAM-only D2D page copies MUST NOT corrupt it!
         // SAFETY: `kv_hptr` remains valid for `kv_seed.len()` readable bytes.
         let kv_backing_after = unsafe { std::slice::from_raw_parts(kv_hptr, kv_seed.len()) };
-        assert_eq!(kv_backing_after, kv_after.as_slice(), "kv host backing must mirror D2D page copies");
+        assert_eq!(
+            kv_backing_after,
+            kv_seed.as_slice(),
+            "VRAM-only PagedTokens D2D page copies MUST NOT overwrite DRAM overflow host_backing"
+        );
 
         // 2. Seed `rec` slots 0..5 (4096 B/slot; `PerSeq` allocates `max_seqs + 1` = 5 slots)
         //    and test `copy_state_slices_d2d` slot compaction + touching adjacent slices.
@@ -4637,8 +4642,55 @@ mod tests {
         assert!(matches!(mgr.copy_state_slices_d2d("rec", &[(128, 0, 256)]), Err(MemError::InvalidArgument(_))));
 
         let kv_active_pages = (kv_region.active_bytes / page_bytes as u64) as u32;
-        assert!(matches!(mgr.copy_state_pages_d2d("kv", &[(kv_active_pages, 0)]), Err(MemError::InvalidArgument(_))));
-        assert!(matches!(mgr.copy_state_pages_d2d("kv", &[(0, kv_active_pages)]), Err(MemError::InvalidArgument(_))));
+        let kv_backing_pages = (kv_region.backing_bytes / page_bytes as u64) as u32;
+        let kv_total_pages = kv_active_pages + kv_backing_pages;
+        assert!(kv_backing_pages >= 8, "expected >= 8 DRAM backing pages, got {kv_backing_pages}");
+
+        // 4. DRAM-backed overflow pages (`active_pages .. active_pages + backing_pages`):
+        //    verify mixed VRAM + DRAM H2D, D2H, and D2D (VRAM->Host, Host->VRAM, Host->Host).
+        let mixed_pids = [0u32, 3, kv_active_pages, kv_active_pages + 1, kv_active_pages + 5];
+        let mut mixed_in = vec![0u8; mixed_pids.len() * page_bytes];
+        for (idx, &pid) in mixed_pids.iter().enumerate() {
+            mixed_in[idx * page_bytes..(idx + 1) * page_bytes].fill((0x50 + idx as u8) ^ 0x0F);
+            mixed_in[idx * page_bytes] = (pid & 0xFF) as u8;
+        }
+        mgr.copy_state_pages_h2d("kv", &mixed_pids, &mixed_in).unwrap();
+        let mut mixed_out = vec![0u8; mixed_in.len()];
+        mgr.copy_state_pages_d2h("kv", &mixed_pids, &mut mixed_out).unwrap();
+        assert_eq!(mixed_out, mixed_in, "mixed VRAM + DRAM backing H2D/D2H round-trip must match");
+
+        // Mixed D2D + chained Host->VRAM followed by Host->Host overwriting the source host page
+        // (verifies stream-0 sync drains pinned HtoD DMA before in-place host copy_within!).
+        mgr.copy_state_pages_d2d(
+            "kv",
+            &[
+                (0, kv_active_pages + 2),
+                (kv_active_pages + 1, 4),
+                (kv_active_pages + 5, kv_active_pages + 1),
+                (kv_active_pages + 1, kv_active_pages + 3),
+            ],
+        )
+        .unwrap();
+        let check_pids = [kv_active_pages + 2, 4, kv_active_pages + 1, kv_active_pages + 3];
+        let mut check_out = vec![0u8; check_pids.len() * page_bytes];
+        mgr.copy_state_pages_d2h("kv", &check_pids, &mut check_out).unwrap();
+        assert_eq!(slice_at(&check_out, 0, page_bytes), slice_at(&mixed_in, 0, page_bytes), "VRAM->Host copy");
+        assert_eq!(slice_at(&check_out, 1, page_bytes), slice_at(&mixed_in, 3, page_bytes), "Host->VRAM copy");
+        assert_eq!(slice_at(&check_out, 2, page_bytes), slice_at(&mixed_in, 4, page_bytes), "Host->Host overwrite");
+        assert_eq!(slice_at(&check_out, 3, page_bytes), slice_at(&mixed_in, 4, page_bytes), "chained Host->Host copy");
+
+        // OOB past `active_pages + backing_pages` MUST fail closed!
+        assert!(matches!(mgr.copy_state_pages_d2d("kv", &[(kv_total_pages, 0)]), Err(MemError::InvalidArgument(_))));
+        assert!(matches!(mgr.copy_state_pages_d2d("kv", &[(0, kv_total_pages)]), Err(MemError::InvalidArgument(_))));
+        let mut oob_buf = vec![0u8; page_bytes];
+        assert!(matches!(
+            mgr.copy_state_pages_d2h("kv", &[kv_total_pages], &mut oob_buf),
+            Err(MemError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            mgr.copy_state_pages_h2d("kv", &[kv_total_pages], &oob_buf),
+            Err(MemError::InvalidArgument(_))
+        ));
 
         // Upfront validation: valid first copy + overlapping second copy must fail with ZERO mutation!
         let mut slot0_before = vec![0u8; 256];
@@ -4650,5 +4702,111 @@ mod tests {
         let mut slot0_after = vec![0u8; 256];
         mgr.copy_state_slice_d2h("rec", 0, &mut slot0_after).unwrap();
         assert_eq!(slot0_after, slot0_before, "failed batch must not partially mutate GPU state");
+    }
+
+    #[test]
+    fn gpu_parallel_touch_pages_zero_and_multiworker_pin_pool_preserve_integrity() {
+        let ctx = Arc::new(CudaContext::new(test_gpu_index()).expect("cuda ctx"));
+        // 1. Parallel `touch_pages_zero` (>= 16 MiB threshold) zeroes and pins cleanly.
+        let mut big = HostPinnedRegion::alloc_pinned_zeroed(
+            Arc::clone(&ctx),
+            20 * 1024 * 1024,
+            NumaPolicy::GpuLocal,
+            ctx.numa_node(),
+            None,
+        )
+        .expect("alloc 20 MiB pinned zeroed");
+        assert!(big.is_pinned());
+        assert!(big.dev_ptr().is_some_and(|p| p != 0));
+        let slice = big.as_slice();
+        assert_eq!(slice[0], 0);
+        assert_eq!(slice[slice.len() / 2], 0);
+        assert_eq!(slice[slice.len() - 1], 0);
+        // Verify writable after parallel touch + pin.
+        big.as_mut_slice()[12345] = 0x5A;
+        assert_eq!(big.as_slice()[12345], 0x5A);
+
+        // 2. Multi-buffer eager + Pin-After-Fill safetensors loading through multi-worker PinThreadGuard.
+        let dir = spill_test_dir("multiworker_pin");
+        let shard = dir.join("model.safetensors");
+        let mut expected: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let mut tensors_storage: Vec<(String, Vec<u8>)> = Vec::new();
+        for idx in 0..6u8 {
+            let tname = format!("w_{idx}");
+            let mut data = vec![0u8; 64 * 1024];
+            for (j, b) in data.iter_mut().enumerate() {
+                *b = idx.wrapping_mul(37).wrapping_add((j & 0xFF) as u8);
+            }
+            expected.insert(tname.clone(), data.clone());
+            tensors_storage.push((tname, data));
+        }
+        let shape = [64 * 1024u64];
+        let tensor_refs: Vec<(&str, &str, &[u64], &[u8])> =
+            tensors_storage.iter().map(|(n, d)| (n.as_str(), "U8", &shape[..], d.as_slice())).collect();
+        write_safetensors_file(&shard, &tensor_refs);
+
+        let sha = "1".repeat(64);
+        let manifest_json = format!(
+            r#"{{
+              "schema_version": "edge-1",
+              "model": "multiworker-pin-test",
+              "arenas": {{
+                "vram": {{ "tier": "vram_static" }},
+                "hp_paf": {{ "tier": "host_pinned", "numa": "gpu_local", "pin_strategy": "pin_after_fill" }},
+                "hp_eager": {{ "tier": "host_pinned", "numa": "gpu_local", "pin_strategy": "eager" }}
+              }},
+              "buffers": {{
+                "w_0": {{ "arena": "hp_paf", "dtype": "u8", "shape": [65536], "kind": "weight", "bind": ["w_0"] }},
+                "w_1": {{ "arena": "hp_paf", "dtype": "u8", "shape": [65536], "kind": "weight", "bind": ["w_1"] }},
+                "w_2": {{ "arena": "hp_paf", "dtype": "u8", "shape": [65536], "kind": "weight", "bind": ["w_2"] }},
+                "w_3": {{ "arena": "hp_paf", "dtype": "u8", "shape": [65536], "kind": "weight", "bind": ["w_3"] }},
+                "w_4": {{ "arena": "hp_paf", "dtype": "u8", "shape": [65536], "kind": "weight", "bind": ["w_4"] }},
+                "w_5": {{ "arena": "hp_paf", "dtype": "u8", "shape": [65536], "kind": "weight", "bind": ["w_5"] }},
+                "ws_0": {{ "arena": "hp_eager", "dtype": "u8", "shape": [65536], "kind": "workspace" }},
+                "ws_1": {{ "arena": "hp_eager", "dtype": "u8", "shape": [65536], "kind": "workspace" }},
+                "ws_2": {{ "arena": "hp_eager", "dtype": "u8", "shape": [65536], "kind": "workspace" }},
+                "out": {{ "arena": "vram", "dtype": "u32", "shape": [1], "kind": "output" }}
+              }},
+              "modules": {{ "m": {{ "target": "cubin", "source": "m.cubin", "sha256": "{sha}" }} }},
+              "ops": {{
+                "k": {{
+                  "params": [
+                    "in buffer<u8>@hp_paf", "in buffer<u8>@hp_paf", "in buffer<u8>@hp_paf",
+                    "in buffer<u8>@hp_paf", "in buffer<u8>@hp_paf", "in buffer<u8>@hp_paf",
+                    "inout buffer<u8>@hp_eager", "inout buffer<u8>@hp_eager", "inout buffer<u8>@hp_eager",
+                    "out buffer<u32>@vram"
+                  ],
+                  "impl": {{ "launches": [{{ "module": "m", "entry": "k", "grid": [1,1,1], "block": [32,1,1] }}] }}
+                }}
+              }},
+              "programs": {{
+                "p": {{ "init": true, "calls": [{{ "op": "k", "args": [
+                  {{ "buf": "w_0" }}, {{ "buf": "w_1" }}, {{ "buf": "w_2" }},
+                  {{ "buf": "w_3" }}, {{ "buf": "w_4" }}, {{ "buf": "w_5" }},
+                  {{ "buf": "ws_0" }}, {{ "buf": "ws_1" }}, {{ "buf": "ws_2" }},
+                  {{ "buf": "out" }}
+                ] }}] }}
+              }}
+            }}"#
+        );
+        let m = Manifest::from_json_str(&manifest_json).unwrap();
+        let verified = verify(&m, None).unwrap();
+        let mut mgr =
+            MemoryManager::allocate_on_gpu(test_gpu_index(), &verified, MemConfig::default(), &BTreeMap::new(), None)
+                .expect("allocate multiworker pin test");
+        for ws in ["ws_0", "ws_1", "ws_2"] {
+            let addr = mgr.buffer(ws).expect("eager ws");
+            assert_ne!(addr.dev_ptr, 0, "eager buffer `{ws}` must be pinned by worker pool");
+        }
+        let stats = mgr.load_weights(&verified, &dir).expect("load weights");
+        assert_eq!(stats.buffers_loaded, 6);
+        for (name, exp) in &expected {
+            let addr = mgr.buffer(name).expect("weight addr");
+            assert_ne!(addr.dev_ptr, 0, "weight `{name}` must be pinned by worker pool");
+            let mut got = vec![0u8; exp.len()];
+            mgr.copy_from_buffer(name, &mut got).unwrap();
+            assert_eq!(&got, exp, "weight `{name}` bytes mismatch");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }
