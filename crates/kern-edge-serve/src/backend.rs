@@ -116,6 +116,8 @@ pub struct BatchDecodeItem {
     pub session_id: String,
     pub slot_id: Option<u32>,
     pub page_table: Vec<u32>,
+    pub step_idx: usize,
+    pub max_tokens: usize,
     pub sampling: SamplingRequest,
     pub max_burst: usize,
 }
@@ -306,7 +308,13 @@ pub trait ServeBackend: Send + Sync {
     fn decode_batch(&self, items: &[BatchDecodeItem]) -> Result<Vec<BatchDecodeResult>, ServeError> {
         let mut results = Vec::with_capacity(items.len());
         for item in items {
-            let outputs = self.decode_step_batch(&item.session_id, 0, usize::MAX, item.sampling, item.max_burst)?;
+            let outputs = self.decode_step_batch(
+                &item.session_id,
+                item.step_idx,
+                item.max_tokens,
+                item.sampling,
+                item.max_burst,
+            )?;
             results.push(BatchDecodeResult { session_id: item.session_id.clone(), outputs });
         }
         Ok(results)
@@ -914,9 +922,14 @@ impl ServeBackend for SimBackend {
         self.trace.lock().expect("trace mutex").batch_decodes.push(items.to_vec());
         let mut results = Vec::with_capacity(items.len());
         for item in items {
-            let step_idx =
-                self.session_step_counts.lock().expect("step counts mutex").get(&item.session_id).copied().unwrap_or(0);
-            let out = self.decode_step(&item.session_id, step_idx, usize::MAX, item.sampling)?;
+            let step_idx = self
+                .session_step_counts
+                .lock()
+                .expect("step counts mutex")
+                .get(&item.session_id)
+                .copied()
+                .unwrap_or(item.step_idx);
+            let out = self.decode_step(&item.session_id, step_idx, item.max_tokens, item.sampling)?;
             results.push(BatchDecodeResult { session_id: item.session_id.clone(), outputs: vec![out] });
         }
         Ok(results)

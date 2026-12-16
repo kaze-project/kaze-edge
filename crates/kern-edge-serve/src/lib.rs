@@ -6305,4 +6305,238 @@ mod tests {
         );
         server.shutdown();
     }
+
+    #[test]
+    fn batched_decode_propagates_step_idx_and_max_tokens_and_binds_before_promote() {
+        struct OrderingInspectBackend {
+            inner: SimBackend,
+            events: Mutex<Vec<String>>,
+            seen_batch_items: Mutex<Vec<Vec<BatchDecodeItem>>>,
+        }
+
+        impl ServeBackend for OrderingInspectBackend {
+            fn model_name(&self) -> &str {
+                self.inner.model_name()
+            }
+            fn total_routed_expert_bytes(&self) -> Option<u64> {
+                self.inner.total_routed_expert_bytes()
+            }
+            fn capabilities(&self) -> BackendCapabilities {
+                BackendCapabilities {
+                    max_resident_slots: 4,
+                    supports_batched_decode: true,
+                    supports_device_state_demote: true,
+                    supports_vision: false,
+                }
+            }
+            fn tokenize(&self, text: &str) -> Result<Vec<u32>, ServeError> {
+                self.inner.tokenize(text)
+            }
+            fn detokenize(&self, token_id: u32) -> String {
+                self.inner.detokenize(token_id)
+            }
+            fn resize_vmm_state(
+                &self,
+                state_name: &str,
+                target_bytes: u64,
+                shrink_tail_first: bool,
+            ) -> Result<u64, ServeError> {
+                self.inner.resize_vmm_state(state_name, target_bytes, shrink_tail_first)
+            }
+            fn sync_state_capacity_scalar(&self, state_name: &str, active_bytes: u64) -> Result<(), ServeError> {
+                self.inner.sync_state_capacity_scalar(state_name, active_bytes)
+            }
+            fn schedule_dram_write_through(
+                &self,
+                session_id: &str,
+                kv_bytes: u64,
+                gdn_bytes: u64,
+            ) -> Result<(), ServeError> {
+                self.inner.schedule_dram_write_through(session_id, kv_bytes, gdn_bytes)
+            }
+            fn demote_session_to_dram(
+                &self,
+                session_id: &str,
+                kv_bytes: u64,
+                gdn_bytes: u64,
+                already_written_through: bool,
+            ) -> Result<(), ServeError> {
+                self.events.lock().unwrap().push(format!("demote:{session_id}"));
+                self.inner.demote_session_to_dram(session_id, kv_bytes, gdn_bytes, already_written_through)
+            }
+            fn promote_session_to_vram(
+                &self,
+                session_id: &str,
+                kv_bytes: u64,
+                gdn_bytes: u64,
+            ) -> Result<(), ServeError> {
+                self.events.lock().unwrap().push(format!("promote:{session_id}"));
+                self.inner.promote_session_to_vram(session_id, kv_bytes, gdn_bytes)
+            }
+            fn spill_session_to_nvme(
+                &self,
+                session_id: &str,
+                path: &std::path::Path,
+                total_bytes: u64,
+            ) -> Result<u64, ServeError> {
+                self.inner.spill_session_to_nvme(session_id, path, total_bytes)
+            }
+            fn restore_session_from_nvme(
+                &self,
+                session_id: &str,
+                path: &std::path::Path,
+                total_bytes: u64,
+            ) -> Result<u64, ServeError> {
+                self.inner.restore_session_from_nvme(session_id, path, total_bytes)
+            }
+            fn bind_session_physical(
+                &self,
+                session_id: &str,
+                binding: &kern_edge_pool::SessionPhysicalBinding,
+                cow_copies: &[(u32, u32)],
+            ) -> Result<(), ServeError> {
+                self.events.lock().unwrap().push(format!("bind:{session_id}:cow={}", cow_copies.len()));
+                self.inner.bind_session_physical(session_id, binding, cow_copies)
+            }
+            fn prefill_chunk(
+                &self,
+                session_id: &str,
+                expected_prefix: &[u32],
+                tokens: &[u32],
+                token_offset: usize,
+                is_final_chunk: bool,
+                sampling: SamplingRequest,
+                cancel: &std::sync::atomic::AtomicBool,
+            ) -> Result<(), ServeError> {
+                self.inner.prefill_chunk(
+                    session_id,
+                    expected_prefix,
+                    tokens,
+                    token_offset,
+                    is_final_chunk,
+                    sampling,
+                    cancel,
+                )
+            }
+            fn decode_step(
+                &self,
+                session_id: &str,
+                step_idx: usize,
+                max_tokens: usize,
+                sampling: SamplingRequest,
+            ) -> Result<DecodeStepOutput, ServeError> {
+                self.inner.decode_step(session_id, step_idx, max_tokens, sampling)
+            }
+            fn decode_batch(&self, items: &[BatchDecodeItem]) -> Result<Vec<BatchDecodeResult>, ServeError> {
+                self.seen_batch_items.lock().unwrap().push(items.to_vec());
+                self.inner.decode_batch(items)
+            }
+        }
+
+        let mut cfg = test_cfg();
+        cfg.max_concurrent_offload = 4;
+        cfg.gate_config.hard_max_batch = 4;
+        cfg.lifecycle_config.max_resident_slots = 4;
+        cfg.lifecycle_config.stop_idle_grace_ms = 0;
+
+        let backend = Arc::new(OrderingInspectBackend {
+            inner: SimBackend::new("batch-meta")
+                .with_total_experts_bytes(4 * GIB)
+                .with_default_reply_tokens(8)
+                .with_delays(Duration::ZERO, Duration::from_millis(15)),
+            events: Mutex::new(Vec::new()),
+            seen_batch_items: Mutex::new(Vec::new()),
+        });
+        let server =
+            ServeHandle::start(cfg, Arc::clone(&backend) as Arc<dyn ServeBackend>).expect("start batch-meta server");
+        let addr = server.local_addr();
+
+        // 1. Run `s_cold` -> FinishReason::Stop demotes to DramCold -> re-activate `s_cold` and
+        //    confirm `bind:s_cold` executes strictly BEFORE `promote:s_cold` (and never after!).
+        let (st1, _) = http_json(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[("X-Session-Id", "s_cold")],
+            Some(serde_json::json!({
+                "model": "batch-meta",
+                "messages": [{"role": "user", "content": "shared cold prefix for ordering test"}],
+                "max_tokens": 1,
+                "stream": false
+            })),
+        );
+        assert_eq!(st1, 200);
+        backend.events.lock().unwrap().clear();
+        let (st2, _) = http_json(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[("X-Session-Id", "s_cold")],
+            Some(serde_json::json!({
+                "model": "batch-meta",
+                "messages": [{"role": "user", "content": "shared cold prefix for ordering test follow up"}],
+                "max_tokens": 1,
+                "stream": false
+            })),
+        );
+        assert_eq!(st2, 200);
+        let evs = backend.events.lock().unwrap().clone();
+        let prom_idx = evs.iter().position(|e| e == "promote:s_cold").expect("expected promote:s_cold");
+        let first_bind = evs.iter().position(|e| e.starts_with("bind:s_cold:")).expect("expected bind:s_cold");
+        assert!(first_bind < prom_idx, "bind:s_cold must strictly precede promote:s_cold: {evs:?}");
+        assert!(
+            !evs[prom_idx + 1..].iter().any(|e| e.starts_with("bind:s_cold:")),
+            "no redundant bind:s_cold may run after promote:s_cold: {evs:?}"
+        );
+
+        // 2. Concurrent B=2 decode with distinct `max_tokens` (2 vs 5): verify `BatchDecodeItem`
+        //    carries exact `max_tokens` and monotonic `step_idx` for each sequence!
+        let h1 = thread::spawn(move || {
+            http_json(
+                addr,
+                "POST",
+                "/v1/chat/completions",
+                &[("X-Session-Id", "b_short")],
+                Some(serde_json::json!({
+                    "model": "batch-meta",
+                    "messages": [{"role": "user", "content": "alpha concurrent batch item"}],
+                    "max_tokens": 2,
+                    "stream": false
+                })),
+            )
+        });
+        let h2 = thread::spawn(move || {
+            http_json(
+                addr,
+                "POST",
+                "/v1/chat/completions",
+                &[("X-Session-Id", "b_long")],
+                Some(serde_json::json!({
+                    "model": "batch-meta",
+                    "messages": [{"role": "user", "content": "beta concurrent batch item"}],
+                    "max_tokens": 5,
+                    "stream": false
+                })),
+            )
+        });
+        let (sb1, rb1) = h1.join().unwrap();
+        let (sb2, rb2) = h2.join().unwrap();
+        assert_eq!(sb1, 200, "b_short failed: {rb1}");
+        assert_eq!(sb2, 200, "b_long failed: {rb2}");
+        assert_eq!(rb1["choices"][0]["finish_reason"], "length");
+        assert_eq!(rb2["choices"][0]["finish_reason"], "length");
+        let batches = backend.seen_batch_items.lock().unwrap().clone();
+        for batch in &batches {
+            for item in batch {
+                if item.session_id == "b_short" {
+                    assert_eq!(item.max_tokens, 2, "BatchDecodeItem must carry exact max_tokens for b_short");
+                    assert!(item.step_idx < 2, "b_short step_idx must stay < max_tokens");
+                } else if item.session_id == "b_long" {
+                    assert_eq!(item.max_tokens, 5, "BatchDecodeItem must carry exact max_tokens for b_long");
+                    assert!(item.step_idx < 5, "b_long step_idx must stay < max_tokens");
+                }
+            }
+        }
+        server.shutdown();
+    }
 }

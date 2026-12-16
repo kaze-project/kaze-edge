@@ -1864,11 +1864,17 @@ impl SchedulerActor {
                 None => continue,
             };
 
-            let prev_binding = self.pool.session_binding(&sid);
+            let prev_slot = self.pool.session_slot(&sid);
+            let prev_pt_meta = self.pool.session_page_table(&sid).map(|pt| (pt.len(), pt.last().copied()));
             match self.pool.ensure_session_kv_capacity(&sid, needed_tokens, now) {
                 Ok(grow_acts) => {
-                    let kv_compact_remap: BTreeMap<u32, u32> =
-                        self.pool.pending_kv_compaction_moves().iter().copied().collect();
+                    let kv_compact_remap: BTreeMap<u32, u32> = if !self.pool.pending_kv_compaction_moves().is_empty() {
+                        self.pool.pending_kv_compaction_moves().iter().copied().collect()
+                    } else {
+                        BTreeMap::new()
+                    };
+                    let had_compaction =
+                        !kv_compact_remap.is_empty() || !self.pool.pending_slot_compaction_moves().is_empty();
                     if !grow_acts.is_empty() {
                         if let Err(e) = self.execute_pool_actions_with_resync(&grow_acts) {
                             self.abort_decode_with_error(&sid, e.to_string(), now);
@@ -1879,21 +1885,20 @@ impl SchedulerActor {
                         self.abort_decode_with_error(&sid, e.to_string(), now);
                         continue;
                     }
-                    let new_binding = self.pool.session_binding(&sid);
-                    if new_binding != prev_binding {
-                        if let Some(ref nb) = new_binding {
+                    let cur_slot = self.pool.session_slot(&sid);
+                    let cur_pt_meta = self.pool.session_page_table(&sid).map(|pt| (pt.len(), pt.last().copied()));
+                    if cur_slot != prev_slot || cur_pt_meta != prev_pt_meta || had_compaction {
+                        if let Some(nb) = self.pool.session_binding(&sid) {
                             let mut cow_copies = Vec::new();
-                            if let Some(ref pb) = prev_binding {
-                                if let (Some(&old_last), Some(&new_last)) =
-                                    (pb.page_table.last(), nb.page_table.get(pb.page_table.len().saturating_sub(1)))
-                                {
+                            if let Some((prev_len, Some(old_last))) = prev_pt_meta {
+                                if let Some(&new_last) = nb.page_table.get(prev_len.saturating_sub(1)) {
                                     let remapped_old = kv_compact_remap.get(&old_last).copied().unwrap_or(old_last);
                                     if remapped_old != new_last {
                                         cow_copies.push((remapped_old, new_last));
                                     }
                                 }
                             }
-                            if let Err(e) = self.backend.bind_session_physical(&sid, nb, &cow_copies) {
+                            if let Err(e) = self.backend.bind_session_physical(&sid, &nb, &cow_copies) {
                                 self.abort_decode_with_error(&sid, e.to_string(), now);
                                 continue;
                             }
@@ -1927,6 +1932,8 @@ impl SchedulerActor {
                     session_id: sid.clone(),
                     slot_id,
                     page_table,
+                    step_idx: r.decode_steps_done,
+                    max_tokens: r.max_tokens,
                     sampling: r.sampling,
                     max_burst: r.speculative_draft_tokens.max(1),
                 });
@@ -2290,6 +2297,15 @@ impl SchedulerActor {
                 }
                 PoolAction::PromoteFromNvme { session_id, path, total_bytes } => {
                     self.stats.nvme_restores += 1;
+                    // Establish physical slot/page binding BEFORE dispatching async NVMe promote
+                    // so the scheduler thread never races `bind_session_physical` with the I/O worker.
+                    if let Some((psid, pbind, pcow, bound_flag)) = pending_bind.as_mut() {
+                        if !**bound_flag && *psid == session_id.as_str() {
+                            let cur_bind = self.pool.session_binding(psid).unwrap_or_else(|| (*pbind).clone());
+                            self.backend.bind_session_physical(psid, &cur_bind, pcow)?;
+                            **bound_flag = true;
+                        }
+                    }
                     let binding = self.pool.session_binding(session_id);
                     if offload_async_io {
                         let then_promote_dram = match actions.get(i + 1) {
@@ -2325,8 +2341,19 @@ impl SchedulerActor {
                 PoolAction::PromoteFromDram { session_id, kv_bytes, gdn_bytes } => {
                     self.stats.dram_promotions += 1;
                     let binding = self.pool.session_binding(session_id);
-                    if let Some(ref b) = binding {
-                        self.backend.bind_session_physical(session_id, b, &[])?;
+                    let mut already_bound = false;
+                    if let Some((psid, pbind, pcow, bound_flag)) = pending_bind.as_mut() {
+                        if !**bound_flag && *psid == session_id.as_str() {
+                            let cur_bind = binding.clone().unwrap_or_else(|| (*pbind).clone());
+                            self.backend.bind_session_physical(psid, &cur_bind, pcow)?;
+                            **bound_flag = true;
+                            already_bound = true;
+                        }
+                    }
+                    if !already_bound {
+                        if let Some(ref b) = binding {
+                            self.backend.bind_session_physical(session_id, b, &[])?;
+                        }
                     }
                     self.backend.promote_session_to_vram_with_binding(
                         session_id,
