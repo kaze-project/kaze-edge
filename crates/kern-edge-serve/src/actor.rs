@@ -731,7 +731,7 @@ impl SchedulerActor {
                             } else {
                                 let _ = self.pool.downgrade_session_prefix(&session_id, &[], now);
                                 if let Ok(acts) = self.pool.abort_prefill_session(&session_id, now) {
-                                    self.run_pool_actions_checked(&acts);
+                                    self.finish_and_run_pool_actions(&session_id, &acts);
                                 }
                                 self.backend.release_session(&session_id);
                             }
@@ -1030,7 +1030,7 @@ impl SchedulerActor {
                 let _ = self.pool.downgrade_session_prefix(sid, &[], now);
             }
             if let Ok(acts) = self.pool.abort_prefill_session(sid, now) {
-                self.run_pool_actions_checked(&acts);
+                self.finish_and_run_pool_actions(sid, &acts);
             }
             let _ = req.stream_tx.try_send(StreamEvent::Done {
                 finish_reason: FinishReason::Cancelled,
@@ -1057,7 +1057,7 @@ impl SchedulerActor {
             );
             self.handoff_draining_if_needed(req);
             if let Ok(acts) = self.pool.abort_prefill_session(sid, now) {
-                self.run_pool_actions_checked(&acts);
+                self.finish_and_run_pool_actions(sid, &acts);
             }
         }
     }
@@ -1073,7 +1073,7 @@ impl SchedulerActor {
             req.backpressure_timed_out.store(true, Ordering::Release);
             let _ = req.stream_tx.try_send(StreamEvent::Error("stream backpressure timeout".into()));
             if let Ok(acts) = self.pool.abort_prefill_session(sid, now) {
-                self.run_pool_actions_checked(&acts);
+                self.finish_and_run_pool_actions(sid, &acts);
             }
         }
     }
@@ -1086,7 +1086,7 @@ impl SchedulerActor {
             let prompt_tokens = req.tokens.len().saturating_sub(req.decode_steps_done);
             let _ = self.pool.commit_session_keys(sid, &req.prefix_keys, now);
             if let Ok(acts) = self.pool.on_finish(sid, FinishReason::Cancelled, now) {
-                self.run_pool_actions_checked(&acts);
+                self.finish_and_run_pool_actions(sid, &acts);
             }
             let _ = req.stream_tx.try_send(StreamEvent::Done {
                 finish_reason: FinishReason::Cancelled,
@@ -1110,7 +1110,7 @@ impl SchedulerActor {
             );
             self.handoff_draining_if_needed(req);
             if let Ok(acts) = self.pool.on_finish(sid, FinishReason::Cancelled, now) {
-                self.run_pool_actions_checked(&acts);
+                self.finish_and_run_pool_actions(sid, &acts);
             }
         }
     }
@@ -1124,9 +1124,22 @@ impl SchedulerActor {
             let _ = req.stream_tx.try_send(StreamEvent::Error("stream backpressure timeout".into()));
             let _ = self.pool.commit_session_keys(sid, &req.prefix_keys, now);
             if let Ok(acts) = self.pool.on_finish(sid, FinishReason::Cancelled, now) {
-                self.run_pool_actions_checked(&acts);
+                self.finish_and_run_pool_actions(sid, &acts);
             }
         }
+    }
+
+    /// Synchronizes any retained VRAM binding (after `on_finish` / `abort_prefill_session` trims
+    /// trailing decode headroom pages for `VramIdle` / `ToolCallsPinned` sessions) into `backend`
+    /// BEFORE executing `acts`, so `VmmResize(ShrinkState)` never falsely invalidates a warm
+    /// session due to stale headroom pages.
+    fn finish_and_run_pool_actions(&mut self, sid: &str, acts: &[PoolAction]) {
+        if let Some(binding) = self.pool.session_binding(sid) {
+            if binding.slot_id.is_some() || !binding.page_table.is_empty() {
+                let _ = self.backend.bind_session_physical(sid, &binding, &[]);
+            }
+        }
+        self.run_pool_actions_checked(acts);
     }
 
     fn handoff_draining_if_needed(&mut self, req: InFlightRequest) {
@@ -1265,7 +1278,9 @@ impl SchedulerActor {
         clamped_max_tokens: usize,
         eff_spec_draft: usize,
     ) -> usize {
-        let desired = clamped_max_tokens.saturating_add(1);
+        let base_desired = clamped_max_tokens.saturating_add(1);
+        let desired =
+            if eff_spec_draft > 1 && clamped_max_tokens >= 2 { base_desired.max(eff_spec_draft) } else { base_desired };
         let chunk_bytes = self.pool.vmm().config().chunk_bytes;
         let bytes_per_tok = self.pool.config().bytes_per_kv_token;
         let page_tokens = self.pool.config().page_tokens.max(1);
@@ -1780,7 +1795,7 @@ impl SchedulerActor {
                     self.backend.abort_prefill(&chunk.session_id);
                     self.stats.requests_cancelled += 1;
                     if let Ok(acts) = self.pool.abort_prefill_session(&chunk.session_id, now) {
-                        self.run_pool_actions_checked(&acts);
+                        self.finish_and_run_pool_actions(&chunk.session_id, &acts);
                     }
                     let _ = finished_pf.stream_tx.try_send(StreamEvent::Done {
                         finish_reason: FinishReason::Cancelled,
@@ -1812,7 +1827,14 @@ impl SchedulerActor {
             let needed_tokens = match self.decode_reqs.get(&sid) {
                 Some(r) => {
                     let remaining_gen = r.max_tokens.saturating_sub(r.decode_steps_done).max(1);
-                    let step_lookahead = r.speculative_draft_tokens.max(1).min(remaining_gen);
+                    // Speculative verification runs a full `block_k` verify step whenever
+                    // `remaining_gen >= 2`, so reserve KV pages for all `block_k` positions
+                    // (clamped to `max_context`) rather than truncating to `remaining_gen`.
+                    let step_lookahead = if r.speculative_draft_tokens > 1 && remaining_gen >= 2 {
+                        r.speculative_draft_tokens
+                    } else {
+                        1
+                    };
                     let mut needed = r.tokens.len().saturating_add(step_lookahead);
                     // Never request KV capacity past `max_context`.
                     if let Some(max_ctx) = self.backend.max_context_tokens() {
@@ -2080,7 +2102,7 @@ impl SchedulerActor {
             let prompt_tokens = done_req.tokens.len().saturating_sub(done_req.decode_steps_done);
             let _ = self.pool.commit_session_keys(sid, &done_req.prefix_keys, finish_now);
             if let Ok(acts) = self.pool.on_finish(sid, reason, finish_now) {
-                self.run_pool_actions_checked(&acts);
+                self.finish_and_run_pool_actions(sid, &acts);
             }
             if reason == FinishReason::Cancelled {
                 self.stats.requests_cancelled += 1;
