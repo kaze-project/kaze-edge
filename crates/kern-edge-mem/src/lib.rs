@@ -4809,4 +4809,94 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn pipelined_pinned_bounce_state_slice_and_pages_roundtrip_and_batched_vmm_grow() {
+        // Exercises BOTH:
+        // 1. Batched `VramVmmPool::grow_to` across multiple 2 MiB chunks (`2 MiB -> 10 MiB`), and
+        // 2. Double-buffered `PinnedTransferBounce` D2H/H2D across non-aligned multi-chunk spans
+        //    (`> 2 × 2 MiB` chunk size) for `copy_state_slice_{h2d,d2h}` and `copy_state_pages_{h2d,d2h}`.
+        let manifest_json = r#"{
+          "schema_version": "edge-1",
+          "model": "test-pipelined-bounce",
+          "arenas": {
+            "vram":    { "tier": "vram_static" },
+            "elastic": { "tier": "vram_vmm", "chunk_mib": 2, "min_mib": 2 }
+          },
+          "states": {
+            "kv_cache": {
+              "arena": "elastic",
+              "kind": "paged_tokens",
+              "bytes_per_token": 131072,
+              "page_tokens": 16,
+              "min_pages": 1,
+              "initial_pages": 1,
+              "max_pages": 8
+            },
+            "rec_state": {
+              "arena": "elastic",
+              "kind": "per_seq",
+              "bytes_per_seq": 6291456,
+              "initial_seqs": 1,
+              "max_seqs": 2
+            }
+          },
+          "buffers": {
+            "out": { "arena": "vram", "kind": "output", "dtype": "u32", "shape": [1] }
+          },
+          "modules": {
+            "m": {
+              "target": "cubin",
+              "source": "m.cubin",
+              "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+            }
+          },
+          "ops": {
+            "k": {
+              "params": ["out buffer<u32>@vram", "inout state@elastic", "inout state@elastic"],
+              "impl": { "launches": [{ "module": "m", "entry": "k", "grid": [1,1,1], "block": [32,1,1] }] }
+            }
+          },
+          "programs": {
+            "p": {
+              "init": true,
+              "calls": [{ "op": "k", "args": [{ "buf": "out" }, { "state": "kv_cache" }, { "state": "rec_state" }] }]
+            }
+          }
+        }"#;
+        let m = Manifest::from_json_str(manifest_json).unwrap();
+        let verified = verify(&m, None).unwrap();
+        let mut mgr =
+            MemoryManager::allocate_on_gpu(test_gpu_index(), &verified, MemConfig::default(), &BTreeMap::new(), None)
+                .expect("allocate pipelined bounce test");
+
+        // Grow `kv_cache` across 4 × 2 MiB chunks (`2 MiB -> 10 MiB` = 5 pages) and verify newly
+        // mapped chunks are deterministically zeroed!
+        let grown = mgr.set_state_active_bytes("kv_cache", 10 * 1024 * 1024).expect("grow kv_cache 2 -> 10 MiB");
+        assert_eq!(grown, 10 * 1024 * 1024);
+        let mut zero_check = vec![0xFFu8; 6 * 1024 * 1024];
+        mgr.copy_state_pages_d2h("kv_cache", &[2, 3, 4], &mut zero_check).expect("d2h freshly grown pages");
+        assert!(zero_check.iter().all(|&b| b == 0), "batched VMM grow_to must zero all newly mapped chunks");
+
+        // Roundtrip non-chunk-aligned `5 MiB + 137 B` slice on `rec_state` (exercises 3 double-buffered
+        // 2 MiB chunks + trailing remainder on BOTH H2D and D2H!).
+        let slice_len = 5 * 1024 * 1024 + 137;
+        let src_slice: Vec<u8> =
+            (0usize..slice_len).map(|i| ((i.wrapping_mul(131) ^ (i >> 7) ^ 0x5A) & 0xFF) as u8).collect();
+        mgr.copy_state_slice_h2d("rec_state", 6 * 1024 * 1024 + 64, &src_slice).expect("pipelined slice h2d");
+        let mut dst_slice = vec![0u8; slice_len];
+        mgr.copy_state_slice_d2h("rec_state", 6 * 1024 * 1024 + 64, &mut dst_slice).expect("pipelined slice d2h");
+        assert_eq!(dst_slice, src_slice, "pipelined state slice H2D/D2H roundtrip mismatch");
+
+        // Roundtrip mixed discontiguous + contiguous multi-chunk KV pages (`[0, 1, 2]` = 6 MiB run,
+        // then `[4]` = 2 MiB run) through `copy_state_pages_{h2d,d2h}`.
+        let pages = [0u32, 1, 2, 4];
+        let total_page_bytes = pages.len() * 2 * 1024 * 1024;
+        let src_pages: Vec<u8> =
+            (0usize..total_page_bytes).map(|i| ((i.wrapping_mul(37) ^ (i >> 11) ^ 0xC3) & 0xFF) as u8).collect();
+        mgr.copy_state_pages_h2d("kv_cache", &pages, &src_pages).expect("pipelined pages h2d");
+        let mut dst_pages = vec![0u8; total_page_bytes];
+        mgr.copy_state_pages_d2h("kv_cache", &pages, &mut dst_pages).expect("pipelined pages d2h");
+        assert_eq!(dst_pages, src_pages, "pipelined state pages H2D/D2H roundtrip mismatch");
+    }
 }

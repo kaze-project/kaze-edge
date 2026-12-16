@@ -6,7 +6,9 @@
 use crate::arena::{
     HostMappedArena, HostPinnedRegion, MappedRegion, PinMode, RamBudgetLedger, VramBuffer, VramVmmPool,
 };
-use crate::cuda_driver::{CUdeviceptr, CUstream, CudaContext, CudaDriver};
+use crate::cuda_driver::{
+    CUdeviceptr, CUevent, CUstream, CudaContext, CudaDriver, CU_EVENT_DISABLE_TIMING, CU_MEMHOSTALLOC_PORTABLE,
+};
 use crate::kew::{KewReader, KewVramLoadItem};
 use crate::numa::{page_size, probe_mem_available_bytes, read_proc_mem_status};
 use crate::nvme::{
@@ -43,6 +45,261 @@ fn default_nvme_spill_dir() -> PathBuf {
 
 const AUTO_VRAM_HEADROOM_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB headroom for cuBLASLt + CUDA Graph + driver
 const MIN_VRAM_SAFETY_BYTES: u64 = 256 * 1024 * 1024;
+const PINNED_TRANSFER_BOUNCE_THRESHOLD: usize = 64 * 1024;
+const PINNED_TRANSFER_BOUNCE_CHUNK: usize = 2 * 1024 * 1024;
+
+/// Reusable double-buffered pinned host staging pair (`2 × 2 MiB`) accelerating large state
+/// D2H/H2D transfers (`DemoteToDram`, `PromoteFromDram`, recurrent checkpoints) without per-call
+/// driver pageable-memory pinning or single-threaded kernel page-fault stalls inside `nvidia.ko`.
+struct PinnedTransferBounce {
+    ctx: Arc<CudaContext>,
+    bufs: [*mut u8; 2],
+    events: [CUevent; 2],
+}
+
+// SAFETY: `PinnedTransferBounce` exclusively owns its pinned host buffers and CUDA events and is
+// only accessed behind `MemoryManager::transfer_bounces`'s `Mutex` with the owning `CudaContext`
+// bound on the calling thread.
+unsafe impl Send for PinnedTransferBounce {}
+
+impl PinnedTransferBounce {
+    fn new(ctx: Arc<CudaContext>) -> Result<Self, MemError> {
+        let _guard = ctx.make_current_guard()?;
+        let drv = ctx.driver();
+        let mut bufs: [*mut u8; 2] = [std::ptr::null_mut(); 2];
+        for slot in 0..2 {
+            let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
+            let rc =
+                // SAFETY: Context is bound above and `raw` receives a portable pinned allocation.
+                unsafe { (drv.cuMemHostAlloc)(&mut raw, PINNED_TRANSFER_BOUNCE_CHUNK, CU_MEMHOSTALLOC_PORTABLE) };
+            if let Err(e) = drv.check(rc, "cuMemHostAlloc(state_transfer_bounce)") {
+                for &prev in bufs.iter().take(slot) {
+                    if !prev.is_null() {
+                        // SAFETY: Releases pinned buffer allocated earlier in this loop.
+                        unsafe {
+                            let _ = (drv.cuMemFreeHost)(prev.cast());
+                        }
+                    }
+                }
+                return Err(e);
+            }
+            bufs[slot] = raw.cast::<u8>();
+        }
+
+        let mut events: [CUevent; 2] = [std::ptr::null_mut(); 2];
+        for slot in 0..2 {
+            let mut ev: CUevent = std::ptr::null_mut();
+            let rc =
+                // SAFETY: Context is bound above and `ev` receives a fresh CUDA event handle.
+                unsafe { (drv.cuEventCreate)(&mut ev, CU_EVENT_DISABLE_TIMING) };
+            if let Err(e) = drv.check(rc, "cuEventCreate(state_transfer_bounce)") {
+                for &prev_ev in events.iter().take(slot) {
+                    if !prev_ev.is_null() {
+                        // SAFETY: Destroys event created earlier in this loop.
+                        unsafe {
+                            let _ = (drv.cuEventDestroy_v2)(prev_ev);
+                        }
+                    }
+                }
+                for &p in &bufs {
+                    if !p.is_null() {
+                        // SAFETY: Releases pinned host buffers allocated above on failure.
+                        unsafe {
+                            let _ = (drv.cuMemFreeHost)(p.cast());
+                        }
+                    }
+                }
+                return Err(e);
+            }
+            events[slot] = ev;
+        }
+
+        Ok(Self { ctx, bufs, events })
+    }
+
+    /// Pipelined double-buffered D2H transfer from `[dev_addr, +dst.len())` into `dst`.
+    /// Caller MUST have bound `self.ctx` on the current thread and validated `[dev_addr, +dst.len())`.
+    fn copy_d2h(&mut self, dev_addr: CUdeviceptr, dst: &mut [u8]) -> Result<(), MemError> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let drv = self.ctx.driver();
+        let chunk = PINNED_TRANSFER_BOUNCE_CHUNK;
+        let num_chunks = dst.len().div_ceil(chunk);
+
+        let len0 = dst.len().min(chunk);
+        drv.check(
+            // SAFETY: Context is bound, `[dev_addr, +len0)` is validated readable device memory, and
+            // `self.bufs[0]` is a valid pinned host buffer of `PINNED_TRANSFER_BOUNCE_CHUNK` bytes.
+            unsafe { (drv.cuMemcpyDtoHAsync_v2)(self.bufs[0].cast(), dev_addr, len0, std::ptr::null_mut()) },
+            "cuMemcpyDtoHAsync_v2(state_bounce)",
+        )?;
+        if let Err(e) = drv.check(
+            // SAFETY: Context is bound and `self.events[0]` is a live CUDA event on this context.
+            unsafe { (drv.cuEventRecord)(self.events[0], std::ptr::null_mut()) },
+            "cuEventRecord(state_bounce_d2h)",
+        ) {
+            // SAFETY: Drain in-flight async D2H before releasing `&mut self`.
+            unsafe {
+                let _ = (drv.cuStreamSynchronize)(std::ptr::null_mut());
+            }
+            return Err(e);
+        }
+
+        for i in 0..num_chunks {
+            let cur = i & 1;
+            let cur_off = i * chunk;
+            let cur_len = (dst.len() - cur_off).min(chunk);
+
+            if i + 1 < num_chunks {
+                let next = (i + 1) & 1;
+                let next_off = (i + 1) * chunk;
+                let next_len = (dst.len() - next_off).min(chunk);
+                let launch_res = drv
+                    .check(
+                        // SAFETY: Context is bound, `[dev_addr + next_off, +next_len)` is in bounds,
+                        // and `self.bufs[next]` is idle because previous `next` chunk finished before this step.
+                        unsafe {
+                            (drv.cuMemcpyDtoHAsync_v2)(
+                                self.bufs[next].cast(),
+                                dev_addr + next_off as u64,
+                                next_len,
+                                std::ptr::null_mut(),
+                            )
+                        },
+                        "cuMemcpyDtoHAsync_v2(state_bounce)",
+                    )
+                    .and_then(|()| {
+                        drv.check(
+                            // SAFETY: Context is bound and `self.events[next]` is a live CUDA event.
+                            unsafe { (drv.cuEventRecord)(self.events[next], std::ptr::null_mut()) },
+                            "cuEventRecord(state_bounce_d2h)",
+                        )
+                    });
+                if let Err(e) = launch_res {
+                    // SAFETY: Drain any in-flight async D2H on legacy stream 0 before returning.
+                    unsafe {
+                        let _ = (drv.cuStreamSynchronize)(std::ptr::null_mut());
+                    }
+                    return Err(e);
+                }
+            }
+
+            if let Err(e) = drv.check(
+                // SAFETY: Context is bound and `self.events[cur]` was recorded after `cur`'s D2H.
+                unsafe { (drv.cuEventSynchronize)(self.events[cur]) },
+                "cuEventSynchronize(state_bounce_d2h)",
+            ) {
+                // SAFETY: Drain legacy stream 0 so the next chunk's async D2H completes before returning.
+                unsafe {
+                    let _ = (drv.cuStreamSynchronize)(std::ptr::null_mut());
+                }
+                return Err(e);
+            }
+            // SAFETY: `self.events[cur]` synchronized above, so `self.bufs[cur][..cur_len]` holds
+            // completed D2H bytes and is exclusively owned by `&mut self`.
+            let src_chunk = unsafe { std::slice::from_raw_parts(self.bufs[cur], cur_len) };
+            dst[cur_off..cur_off + cur_len].copy_from_slice(src_chunk);
+        }
+        Ok(())
+    }
+
+    /// Pipelined double-buffered H2D transfer from `src` into `[dev_addr, +src.len())`, finishing
+    /// with a legacy stream-0 sync so all writes are visible to non-blocking compute streams.
+    /// Caller MUST have bound `self.ctx` on the current thread and validated `[dev_addr, +src.len())`.
+    fn copy_h2d(&mut self, dev_addr: CUdeviceptr, src: &[u8]) -> Result<(), MemError> {
+        if src.is_empty() {
+            return Ok(());
+        }
+        let drv = self.ctx.driver();
+        let chunk = PINNED_TRANSFER_BOUNCE_CHUNK;
+        let num_chunks = src.len().div_ceil(chunk);
+
+        for i in 0..num_chunks {
+            let cur = i & 1;
+            if i >= 2 {
+                if let Err(e) = drv.check(
+                    // SAFETY: Context is bound and `self.events[cur]` was recorded after the previous
+                    // H2D reading `self.bufs[cur]`.
+                    unsafe { (drv.cuEventSynchronize)(self.events[cur]) },
+                    "cuEventSynchronize(state_bounce_h2d)",
+                ) {
+                    // SAFETY: Drain legacy stream 0 before returning so `self.bufs` remain idle.
+                    unsafe {
+                        let _ = (drv.cuStreamSynchronize)(std::ptr::null_mut());
+                    }
+                    return Err(e);
+                }
+            }
+            let cur_off = i * chunk;
+            let cur_len = (src.len() - cur_off).min(chunk);
+            // SAFETY: `self.bufs[cur]` is idle (`i < 2` or `events[cur]` synced above) and has
+            // capacity `PINNED_TRANSFER_BOUNCE_CHUNK >= cur_len`.
+            let dst_chunk = unsafe { std::slice::from_raw_parts_mut(self.bufs[cur], cur_len) };
+            dst_chunk.copy_from_slice(&src[cur_off..cur_off + cur_len]);
+
+            let launch_res = drv
+                .check(
+                    // SAFETY: Context is bound, `[dev_addr + cur_off, +cur_len)` is validated
+                    // writable device memory, and `self.bufs[cur][..cur_len]` is valid pinned memory.
+                    unsafe {
+                        (drv.cuMemcpyHtoDAsync_v2)(
+                            dev_addr + cur_off as u64,
+                            self.bufs[cur].cast(),
+                            cur_len,
+                            std::ptr::null_mut(),
+                        )
+                    },
+                    "cuMemcpyHtoDAsync_v2(state_bounce)",
+                )
+                .and_then(|()| {
+                    drv.check(
+                        // SAFETY: Context is bound and `self.events[cur]` is a live CUDA event.
+                        unsafe { (drv.cuEventRecord)(self.events[cur], std::ptr::null_mut()) },
+                        "cuEventRecord(state_bounce_h2d)",
+                    )
+                });
+            if let Err(e) = launch_res {
+                // SAFETY: Drain legacy stream 0 before returning so `self.bufs` remain idle.
+                unsafe {
+                    let _ = (drv.cuStreamSynchronize)(std::ptr::null_mut());
+                }
+                return Err(e);
+            }
+        }
+
+        // Synchronize legacy stream 0 so all H2D copies finish before `self.bufs` are reused or
+        // non-blocking compute streams read the destination device memory.
+        drv.check(
+            // SAFETY: Context is bound and `null_mut()` denotes the legacy default stream.
+            unsafe { (drv.cuStreamSynchronize)(std::ptr::null_mut()) },
+            "cuStreamSynchronize(state_bounce_h2d)",
+        )
+    }
+}
+
+impl Drop for PinnedTransferBounce {
+    fn drop(&mut self) {
+        let _guard = self.ctx.make_current_guard();
+        let drv = self.ctx.driver();
+        for &ev in &self.events {
+            if !ev.is_null() {
+                // SAFETY: `ev` was created by `cuEventCreate` on `self.ctx` and is destroyed once.
+                unsafe {
+                    let _ = (drv.cuEventDestroy_v2)(ev);
+                }
+            }
+        }
+        for &p in &self.bufs {
+            if !p.is_null() {
+                // SAFETY: `p` was allocated by `cuMemHostAlloc` and is freed once on drop.
+                unsafe {
+                    let _ = (drv.cuMemFreeHost)(p.cast());
+                }
+            }
+        }
+    }
+}
 
 fn required_mmap_align(bspec: &BufferSpec) -> u64 {
     let elem = bspec.dtype.byte_width_if_whole().unwrap_or(1).max(1);
@@ -571,6 +828,7 @@ pub struct MemoryManager {
     deferred_budget_buffers: BTreeSet<String>,
     deferred_overflow_arenas: BTreeMap<String, String>,
 
+    transfer_bounces: Mutex<BTreeMap<u32, Option<PinnedTransferBounce>>>,
     device_contexts: BTreeMap<u32, Arc<CudaContext>>,
     ctx: Arc<CudaContext>,
 }
@@ -866,6 +1124,7 @@ impl MemoryManager {
             overflowed_buffers: allocated.overflowed_buffers,
             deferred_budget_buffers: allocated.deferred_budget_buffers,
             deferred_overflow_arenas: allocated.deferred_overflow_arenas,
+            transfer_bounces: Mutex::new(BTreeMap::new()),
             device_contexts,
             ctx,
         })
@@ -3593,6 +3852,66 @@ impl MemoryManager {
         self.copy_state_slice_d2h(name, 0, dst)
     }
 
+    /// Copies `[dev_addr, +dst.len())` to host `dst`, routing discrete-GPU transfers
+    /// `>= PINNED_TRANSFER_BOUNCE_THRESHOLD` through a lazy per-device double-buffered pinned
+    /// bounce slab (falling back cleanly to direct `cuMemcpyDtoH_v2` on UMA or allocation failure).
+    /// Caller MUST have bound `dev_ctx` on the current thread and validated `[dev_addr, +dst.len())`.
+    fn copy_dev_to_host_fast(
+        &self,
+        device: u32,
+        dev_ctx: &Arc<CudaContext>,
+        dev_addr: CUdeviceptr,
+        dst: &mut [u8],
+        label: &'static str,
+    ) -> Result<(), MemError> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        if !self.uma_active && !dev_ctx.is_integrated() && dst.len() >= PINNED_TRANSFER_BOUNCE_THRESHOLD {
+            if let Ok(mut guard) = self.transfer_bounces.lock() {
+                let slot = guard.entry(device).or_insert_with(|| PinnedTransferBounce::new(Arc::clone(dev_ctx)).ok());
+                if let Some(bounce) = slot.as_mut() {
+                    return bounce.copy_d2h(dev_addr, dst);
+                }
+            }
+        }
+        let drv = dev_ctx.driver();
+        // SAFETY: Context is bound, `[dev_addr, +dst.len())` was validated inside mapped device
+        // memory by the caller, and `dst` is valid writable host memory.
+        drv.check(unsafe { (drv.cuMemcpyDtoH_v2)(dst.as_mut_ptr().cast(), dev_addr, dst.len()) }, label)
+    }
+
+    /// Copies `src` to `[dev_addr, +src.len())`, routing discrete-GPU transfers
+    /// `>= PINNED_TRANSFER_BOUNCE_THRESHOLD` through a lazy per-device double-buffered pinned
+    /// bounce slab. Returns `Ok(true)` if legacy stream 0 was already synchronized, or `Ok(false)`
+    /// if a direct `cuMemcpyHtoD_v2` ran and the caller should synchronize legacy stream 0.
+    fn copy_host_to_dev_fast(
+        &self,
+        device: u32,
+        dev_ctx: &Arc<CudaContext>,
+        dev_addr: CUdeviceptr,
+        src: &[u8],
+        label: &'static str,
+    ) -> Result<bool, MemError> {
+        if src.is_empty() {
+            return Ok(true);
+        }
+        if !self.uma_active && !dev_ctx.is_integrated() && src.len() >= PINNED_TRANSFER_BOUNCE_THRESHOLD {
+            if let Ok(mut guard) = self.transfer_bounces.lock() {
+                let slot = guard.entry(device).or_insert_with(|| PinnedTransferBounce::new(Arc::clone(dev_ctx)).ok());
+                if let Some(bounce) = slot.as_mut() {
+                    bounce.copy_h2d(dev_addr, src)?;
+                    return Ok(true);
+                }
+            }
+        }
+        let drv = dev_ctx.driver();
+        // SAFETY: Context is bound, `[dev_addr, +src.len())` was validated inside mapped device
+        // memory by the caller, and `src` is valid readable host memory.
+        drv.check(unsafe { (drv.cuMemcpyHtoD_v2)(dev_addr, src.as_ptr().cast(), src.len()) }, label)?;
+        Ok(false)
+    }
+
     /// Bounds-checked slice D2H copy of `[byte_offset, byte_offset + dst.len())` from persistent
     /// state `name`'s mapped device region (for single-slot `PerSeq` checkpoints).
     pub fn copy_state_slice_d2h(&self, name: &str, byte_offset: u64, dst: &mut [u8]) -> Result<(), MemError> {
@@ -3618,13 +3937,7 @@ impl MemoryManager {
             .ok_or_else(|| MemError::InvalidArgument(format!("state `{name}` device pointer offset overflow")))?;
         let dev_ctx = self.device_context_or_err(owned.device)?;
         let _guard = dev_ctx.make_current_guard()?;
-        let drv = dev_ctx.driver();
-        // SAFETY: Context is bound, `[st.base_dev_ptr + byte_offset, +dst.len())` lies inside
-        // mapped `[0, st.active_bytes)`, and `dst` is valid writable host memory.
-        drv.check(
-            unsafe { (drv.cuMemcpyDtoH_v2)(dst.as_mut_ptr().cast(), dev_addr, dst.len()) },
-            "cuMemcpyDtoH_v2(state_slice)",
-        )
+        self.copy_dev_to_host_fast(owned.device, dev_ctx, dev_addr, dst, "cuMemcpyDtoH_v2(state_slice)")
     }
 
     /// Copies `src` into the start of persistent state `name`'s mapped device region
@@ -3659,20 +3972,18 @@ impl MemoryManager {
             .ok_or_else(|| MemError::InvalidArgument(format!("state `{name}` device pointer offset overflow")))?;
         let dev_ctx = self.device_context_or_err(state_device)?;
         let _guard = dev_ctx.make_current_guard()?;
-        let drv = dev_ctx.driver();
-        drv.check(
-            // SAFETY: Context is bound, `&mut self` grants exclusive device write access,
-            // `[st.base_dev_ptr + byte_offset, +src.len())` lies inside mapped `[0, st.active_bytes)`,
-            // and `src` is valid readable host memory.
-            unsafe { (drv.cuMemcpyHtoD_v2)(dev_addr, src.as_ptr().cast(), src.len()) },
-            "cuMemcpyHtoD_v2(state_slice)",
-        )?;
-        // Synchronize legacy stream 0 so non-blocking compute streams observe completed H2D writes.
-        drv.check(
-            // SAFETY: Context is bound and `null_mut()` denotes the legacy default stream.
-            unsafe { (drv.cuStreamSynchronize)(std::ptr::null_mut()) },
-            "cuStreamSynchronize(state_slice_h2d)",
-        )
+        let synced =
+            self.copy_host_to_dev_fast(state_device, dev_ctx, dev_addr, src, "cuMemcpyHtoD_v2(state_slice)")?;
+        if !synced {
+            let drv = dev_ctx.driver();
+            // Synchronize legacy stream 0 so non-blocking compute streams observe completed H2D writes.
+            drv.check(
+                // SAFETY: Context is bound and `null_mut()` denotes the legacy default stream.
+                unsafe { (drv.cuStreamSynchronize)(std::ptr::null_mut()) },
+                "cuStreamSynchronize(state_slice_h2d)",
+            )?;
+        }
+        Ok(())
     }
 
     /// Zeroes ONLY slot `slot` (`[slot * bytes_per_seq .. (slot + 1) * bytes_per_seq)`) of a
@@ -3852,18 +4163,12 @@ impl MemoryManager {
             let run_bytes = run * page_bytes_usize;
             if in_vram {
                 let (dev_ctx, _) = vram_ctx.as_ref().expect("VRAM context bound");
-                let drv = dev_ctx.driver();
                 let dev_addr = st.base_dev_ptr + start_pid * page_bytes;
-                drv.check(
-                    // SAFETY: Context is bound, every page in `start_pid..start_pid + run` was validated
-                    // inside `[0, st.active_bytes)`, and `out[dst_off..dst_off + run_bytes]` is in bounds.
-                    unsafe {
-                        (drv.cuMemcpyDtoH_v2)(
-                            out[dst_off..dst_off + run_bytes].as_mut_ptr().cast(),
-                            dev_addr,
-                            run_bytes,
-                        )
-                    },
+                self.copy_dev_to_host_fast(
+                    owned.device,
+                    dev_ctx,
+                    dev_addr,
+                    &mut out[dst_off..dst_off + run_bytes],
                     "cuMemcpyDtoH_v2(state_pages)",
                 )?;
             } else {
@@ -3984,7 +4289,7 @@ impl MemoryManager {
         if needs_vram {
             let dev_ctx = self.device_context_or_err(state_device)?;
             let _guard = dev_ctx.make_current_guard()?;
-            let drv = dev_ctx.driver();
+            let mut needs_stream_sync = false;
 
             let mut i = 0usize;
             while i < page_ids.len() {
@@ -4005,24 +4310,26 @@ impl MemoryManager {
                 let dev_addr = st.base_dev_ptr + start_pid * page_bytes;
                 let src_off = i * page_bytes_usize;
                 let run_bytes = run * page_bytes_usize;
-                drv.check(
-                    // SAFETY: Context is bound, `&mut self` grants exclusive device write access, every
-                    // page in `start_pid..start_pid + run` was validated inside `[0, st.active_bytes)`,
-                    // and `data[src_off..src_off + run_bytes]` is in bounds.
-                    unsafe {
-                        (drv.cuMemcpyHtoD_v2)(dev_addr, data[src_off..src_off + run_bytes].as_ptr().cast(), run_bytes)
-                    },
+                let synced = self.copy_host_to_dev_fast(
+                    state_device,
+                    dev_ctx,
+                    dev_addr,
+                    &data[src_off..src_off + run_bytes],
                     "cuMemcpyHtoD_v2(state_pages)",
                 )?;
+                needs_stream_sync = !synced;
                 i += run;
             }
-            // Synchronize legacy stream 0 once after all page transfers so non-blocking compute streams
-            // observe every completed page write.
-            drv.check(
-                // SAFETY: Context is bound and `null_mut()` denotes the legacy default stream.
-                unsafe { (drv.cuStreamSynchronize)(std::ptr::null_mut()) },
-                "cuStreamSynchronize(state_pages_h2d)",
-            )?;
+            if needs_stream_sync {
+                let drv = dev_ctx.driver();
+                // Synchronize legacy stream 0 once after all direct page transfers so non-blocking
+                // compute streams observe every completed page write.
+                drv.check(
+                    // SAFETY: Context is bound and `null_mut()` denotes the legacy default stream.
+                    unsafe { (drv.cuStreamSynchronize)(std::ptr::null_mut()) },
+                    "cuStreamSynchronize(state_pages_h2d)",
+                )?;
+            }
         }
         Ok(())
     }

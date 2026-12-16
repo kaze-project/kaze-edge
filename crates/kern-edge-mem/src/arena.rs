@@ -636,49 +636,51 @@ impl VramVmmPool {
                 return Err(e);
             }
 
+            self.chunks.push(VmmChunk { offset, size: step, handle });
+            self.active_bytes += step;
+        }
+
+        if self.active_bytes > orig_active {
+            let grown_bytes = usize::try_from(self.active_bytes - orig_active).map_err(|_| {
+                let _ = self.shrink_tail_to(orig_active);
+                MemError::InvalidArgument("VMM grow span exceeds usize".into())
+            })?;
+            // Batch read/write access grant and deterministic zero-fill once across the entire
+            // contiguous newly mapped span `[orig_active, self.active_bytes)` instead of repeating
+            // per 2 MiB chunk.
             if let Err(e) = drv.check(
-                // SAFETY: `[self.base_ptr + offset, +step)` was just mapped above; `&access` has len 1.
-                unsafe { (drv.cuMemSetAccess)(self.base_ptr + offset, step as usize, &access, 1) },
+                // SAFETY: `[self.base_ptr + orig_active, +grown_bytes)` was just mapped contiguously
+                // above; `&access` has length 1.
+                unsafe { (drv.cuMemSetAccess)(self.base_ptr + orig_active, grown_bytes, &access, 1) },
                 "cuMemSetAccess",
             ) {
-                // SAFETY: Rolls back the map and physical handle on access-permission failure.
-                unsafe {
-                    let _ = (drv.cuMemUnmap)(self.base_ptr + offset, step as usize);
-                    let _ = (drv.cuMemRelease)(handle);
-                }
                 let _ = self.shrink_tail_to(orig_active);
                 return Err(e);
             }
 
-            // Zero newly mapped chunk cleanly so fresh state starts deterministic.
             if let Err(e) = drv.check(
                 // SAFETY: Range is mapped with read/write access on the current device.
-                unsafe { (drv.cuMemsetD8_v2)(self.base_ptr + offset, 0, step as usize) },
+                unsafe { (drv.cuMemsetD8_v2)(self.base_ptr + orig_active, 0, grown_bytes) },
                 "cuMemsetD8_v2(vmm_grow)",
             ) {
                 // SAFETY: Drain any pending legacy-stream-0 work before unmapping and rolling back.
                 unsafe {
                     let _ = (drv.cuStreamSynchronize)(std::ptr::null_mut());
-                    let _ = (drv.cuMemUnmap)(self.base_ptr + offset, step as usize);
-                    let _ = (drv.cuMemRelease)(handle);
                 }
                 let _ = self.shrink_tail_to(orig_active);
                 return Err(e);
             }
 
-            self.chunks.push(VmmChunk { offset, size: step, handle });
-            self.active_bytes += step;
-        }
-
-        // Synchronize legacy stream 0 so all `cuMemsetD8_v2` zero-fills complete before any
-        // `CU_STREAM_NON_BLOCKING` compute/DMA stream touches the newly mapped chunks.
-        if let Err(e) = drv.check(
-            // SAFETY: Context is bound above and `null_mut()` denotes the legacy default stream.
-            unsafe { (drv.cuStreamSynchronize)(std::ptr::null_mut()) },
-            "cuStreamSynchronize(vmm_grow)",
-        ) {
-            let _ = self.shrink_tail_to(orig_active);
-            return Err(e);
+            // Synchronize legacy stream 0 so the batched `cuMemsetD8_v2` zero-fill completes before
+            // any `CU_STREAM_NON_BLOCKING` compute/DMA stream touches the newly mapped chunks.
+            if let Err(e) = drv.check(
+                // SAFETY: Context is bound above and `null_mut()` denotes the legacy default stream.
+                unsafe { (drv.cuStreamSynchronize)(std::ptr::null_mut()) },
+                "cuStreamSynchronize(vmm_grow)",
+            ) {
+                let _ = self.shrink_tail_to(orig_active);
+                return Err(e);
+            }
         }
 
         Ok(self.active_bytes)
