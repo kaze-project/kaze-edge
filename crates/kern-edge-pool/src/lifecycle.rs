@@ -1982,23 +1982,87 @@ impl SessionPoolManager {
     ) -> Result<Vec<PoolAction>, PoolError> {
         let bytes_per_page = self.radix.bytes_per_page();
         let page_tokens = self.radix.page_tokens();
-        let (needs_vmm_grow, needed_pages, cur_pages, needs_tail_cow) = {
+        let (needs_vmm_grow, needed_pages, cur_pages, needs_tail_cow, base_tokens, current_covered) = {
             let entry =
                 self.sessions.get(session_id).ok_or_else(|| PoolError::UnknownSession(session_id.to_string()))?;
-            let current_covered = entry
-                .token_count
-                .saturating_add(entry.pending_prefill_tokens)
-                .saturating_add(entry.decode_headroom_tokens);
+            let base = entry.token_count.saturating_add(entry.pending_prefill_tokens);
+            let current_covered = base.saturating_add(entry.decode_headroom_tokens);
             let needed_pages = if bytes_per_page > 0 { total_tokens.div_ceil(page_tokens) } else { 0 };
             let cur_pages = entry.page_table.len();
             let needs_tail_cow = bytes_per_page > 0
                 && entry.token_count % page_tokens != 0
                 && total_tokens > entry.token_count
                 && entry.page_table.last().is_some_and(|&pid| self.page_allocator.refcount(pid) > 1);
-            (total_tokens > current_covered, needed_pages, cur_pages, needs_tail_cow)
+            (total_tokens > current_covered, needed_pages, cur_pages, needs_tail_cow, base, current_covered)
         };
         if !needs_vmm_grow && cur_pages >= needed_pages && !needs_tail_cow {
             return Ok(Vec::new());
+        }
+        // Fast path A (15/16 decode tokens): when `total_tokens` stays inside already-allocated
+        // pages and already-billed KV pages (`needed_pages <= current_covered.div_ceil(page_tokens)`),
+        // `live_vram_usage()` cannot increase by even a single byte — extend headroom in place with
+        // zero `SessionPoolManager::clone()` (`RadixPrefixTree` + `PhysicalPageAllocator`).
+        if bytes_per_page > 0
+            && cur_pages >= needed_pages
+            && !needs_tail_cow
+            && needed_pages <= current_covered.div_ceil(page_tokens)
+        {
+            if let Some(entry) = self.sessions.get_mut(session_id) {
+                entry.decode_headroom_tokens = total_tokens.saturating_sub(base_tokens);
+            }
+            return Ok(Vec::new());
+        }
+        // Fast path B (page-boundary decode step when already covered by mapped VMM or pinned
+        // overflow backing): verify with a stack-only `ElasticVmmLedger` trial that zero VMM
+        // resizes or evictions are needed, then allocate pages directly with zero `self.clone()`
+        // (avoids multi-MiB `RadixPrefixTree` cloning even at 512K+ contexts).
+        if bytes_per_page > 0 && !needs_tail_cow {
+            let extra_pages = needed_pages.saturating_sub(cur_pages);
+            let projected_alloc = self.page_allocator.allocated_pages().saturating_add(extra_pages);
+            if extra_pages <= self.page_allocator.free_pages()
+                && self.can_grow_kv_vram_for_pages(projected_alloc).is_none()
+            {
+                let (cur_kv, cur_gdn) = self.effective_vmm_demand();
+                let delta_kv =
+                    self.session_kv_bytes(total_tokens).saturating_sub(self.session_kv_bytes(current_covered));
+                let projected_phys_kv = (projected_alloc as u64).saturating_mul(bytes_per_page);
+                let projected_kv = cur_kv.saturating_add(delta_kv).max(projected_phys_kv);
+                let has_overflow = self.has_live_kv_overflow();
+                let eff_kv = if has_overflow { self.vmm.kv_mapped_bytes() } else { projected_kv };
+                let max_state = self.vmm.max_kv_plus_gdn_bytes();
+                let min_live_kv = self.min_non_shrinkable_live_kv_bytes();
+                let req_kv = projected_kv.max(min_live_kv);
+                let fits_without_evict = match self.vmm.plan_kv_gdn_targets(req_kv, cur_gdn) {
+                    Ok((raw_k, g)) => {
+                        let eff_k = self.vmm.clamp_hybrid_kv_target(raw_k, g, max_state);
+                        eff_k >= min_live_kv && eff_k.saturating_add(g) <= max_state
+                    }
+                    Err(_) => false,
+                };
+                if fits_without_evict {
+                    let mut vmm_trial = self.vmm.clone();
+                    if let Ok(resizes) = vmm_trial.reconcile(eff_kv, cur_gdn) {
+                        if resizes.is_empty() && vmm_trial.kv_mapped_bytes() == self.vmm.kv_mapped_bytes() {
+                            self.vmm = vmm_trial;
+                            if extra_pages > 0 {
+                                let new_pages = self
+                                    .page_allocator
+                                    .alloc_pages(extra_pages)
+                                    .expect("checked extra_pages <= free_pages");
+                                if let Some(entry) = self.sessions.get_mut(session_id) {
+                                    entry.page_table.extend(new_pages);
+                                }
+                            }
+                            if needs_vmm_grow {
+                                if let Some(entry) = self.sessions.get_mut(session_id) {
+                                    entry.decode_headroom_tokens = total_tokens.saturating_sub(base_tokens);
+                                }
+                            }
+                            return Ok(Vec::new());
+                        }
+                    }
+                }
+            }
         }
         let rollback = self.clone();
         if needs_vmm_grow {

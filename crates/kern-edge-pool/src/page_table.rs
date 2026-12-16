@@ -23,10 +23,15 @@ pub struct SessionPhysicalBinding {
 
 /// Deterministic refcounted physical KV page pool supporting Copy-on-Write (CoW) prefix
 /// sharing across `B > 1` concurrent sequences and tail-shrink compaction planning.
+///
+/// Tracks free pages in a compact flat bitset (`free_bits`) so `alloc_page` / `release_page` /
+/// `grow_capacity` / transactional `Clone` stay O(N/64) contiguous memory operations with zero
+/// per-page heap nodes even with tens of thousands of DRAM backing pages.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhysicalPageAllocator {
     refcounts: Vec<u32>,
-    free: BTreeSet<u32>,
+    free_bits: Vec<u64>,
+    free_count: usize,
     page_tokens: u64,
     bytes_per_page: u64,
 }
@@ -41,8 +46,54 @@ impl PhysicalPageAllocator {
     /// (`page_tokens`, `bytes_per_page`) used for byte-accurate capacity diagnostics.
     pub fn with_geometry(total_pages: usize, page_tokens: u64, bytes_per_page: u64) -> Self {
         let capped = total_pages.min(u32::MAX as usize);
-        let free: BTreeSet<u32> = (0..capped as u32).collect();
-        Self { refcounts: vec![0u32; capped], free, page_tokens, bytes_per_page }
+        let words = capped.div_ceil(64);
+        let mut free_bits = vec![u64::MAX; words];
+        let rem = capped & 63;
+        if rem != 0 {
+            if let Some(last) = free_bits.last_mut() {
+                *last = (1u64 << rem) - 1;
+            }
+        }
+        Self { refcounts: vec![0u32; capped], free_bits, free_count: capped, page_tokens, bytes_per_page }
+    }
+
+    #[inline]
+    fn set_free_bit(&mut self, page_id: u32) {
+        let idx = page_id as usize;
+        let word = &mut self.free_bits[idx >> 6];
+        let mask = 1u64 << (idx & 63);
+        if (*word & mask) == 0 {
+            *word |= mask;
+            self.free_count += 1;
+        }
+    }
+
+    #[inline]
+    fn clear_free_bit(&mut self, page_id: u32) {
+        let idx = page_id as usize;
+        let word = &mut self.free_bits[idx >> 6];
+        let mask = 1u64 << (idx & 63);
+        if (*word & mask) != 0 {
+            *word &= !mask;
+            self.free_count -= 1;
+        }
+    }
+
+    #[inline]
+    fn pop_lowest_free_from(&mut self, start_word: usize) -> Option<(u32, usize)> {
+        if self.free_count == 0 {
+            return None;
+        }
+        for (offset, word) in self.free_bits[start_word..].iter_mut().enumerate() {
+            if *word != 0 {
+                let w_idx = start_word + offset;
+                let bit = word.trailing_zeros();
+                *word &= !(1u64 << bit);
+                self.free_count -= 1;
+                return Some((((w_idx << 6) as u32) + bit, w_idx));
+            }
+        }
+        None
     }
 
     #[inline]
@@ -72,13 +123,13 @@ impl PhysicalPageAllocator {
     /// Number of currently unallocated physical pages (`refcount == 0`).
     #[inline]
     pub fn free_pages(&self) -> usize {
-        self.free.len()
+        self.free_count
     }
 
     /// Number of currently allocated physical pages (`refcount > 0`).
     #[inline]
     pub fn allocated_pages(&self) -> usize {
-        self.refcounts.len().saturating_sub(self.free.len())
+        self.refcounts.len().saturating_sub(self.free_count)
     }
 
     /// Returns the live reference count of `page_id` (`0` if free or out of range).
@@ -89,7 +140,7 @@ impl PhysicalPageAllocator {
 
     /// Allocates the lowest free physical page ID with `refcount = 1`.
     pub fn alloc_page(&mut self) -> Option<u32> {
-        let id = self.free.pop_first()?;
+        let (id, _) = self.pop_lowest_free_from(0)?;
         self.refcounts[id as usize] = 1;
         Some(id)
     }
@@ -102,15 +153,17 @@ impl PhysicalPageAllocator {
         if count == 0 {
             return Ok(Vec::new());
         }
-        if count > self.free.len() {
+        if count > self.free_count {
             return Err(PoolError::OutOfCapacity {
                 requested_bytes: self.pages_to_bytes(count),
-                available_bytes: self.pages_to_bytes(self.free.len()),
+                available_bytes: self.pages_to_bytes(self.free_count),
             });
         }
         let mut pages = Vec::with_capacity(count);
+        let mut scan_word = 0usize;
         for _ in 0..count {
-            let id = self.free.pop_first().expect("checked free.len() >= count");
+            let (id, w_idx) = self.pop_lowest_free_from(scan_word).expect("checked free_count >= count");
+            scan_word = w_idx;
             self.refcounts[id as usize] = 1;
             pages.push(id);
         }
@@ -204,7 +257,7 @@ impl PhysicalPageAllocator {
             if *rc > 0 {
                 *rc -= 1;
                 if *rc == 0 {
-                    self.free.insert(page_id);
+                    self.set_free_bit(page_id);
                 }
             }
         }
@@ -226,9 +279,27 @@ impl PhysicalPageAllocator {
         }
         let old_len = self.refcounts.len();
         self.refcounts.resize(capped, 0);
-        for id in old_len..capped {
-            self.free.insert(id as u32);
+        let new_words = capped.div_ceil(64);
+        if self.free_bits.len() < new_words {
+            self.free_bits.resize(new_words, 0);
         }
+        let start_w = old_len >> 6;
+        let start_b = old_len & 63;
+        let end_w = (capped - 1) >> 6;
+        let end_b = (capped - 1) & 63;
+        if start_w == end_w {
+            let width = end_b - start_b + 1;
+            let mask = if width == 64 { u64::MAX } else { ((1u64 << width) - 1) << start_b };
+            self.free_bits[start_w] |= mask;
+        } else {
+            self.free_bits[start_w] |= u64::MAX << start_b;
+            for w in &mut self.free_bits[(start_w + 1)..end_w] {
+                *w = u64::MAX;
+            }
+            let tail_mask = if end_b == 63 { u64::MAX } else { (1u64 << (end_b + 1)) - 1 };
+            self.free_bits[end_w] |= tail_mask;
+        }
+        self.free_count += capped - old_len;
     }
 
     /// Shrinks the physical page pool capacity to `new_total_pages` if every tail page
@@ -249,8 +320,17 @@ impl PhysicalPageAllocator {
                 available_bytes: self.pages_to_bytes(new_total_pages),
             });
         }
+        let removed_free = self.refcounts.len() - new_total_pages;
         self.refcounts.truncate(new_total_pages);
-        let _ = self.free.split_off(&(new_total_pages as u32));
+        let new_words = new_total_pages.div_ceil(64);
+        self.free_bits.truncate(new_words);
+        let rem = new_total_pages & 63;
+        if rem != 0 {
+            if let Some(last) = self.free_bits.last_mut() {
+                *last &= (1u64 << rem) - 1;
+            }
+        }
+        self.free_count -= removed_free;
         Ok(())
     }
 
@@ -279,7 +359,26 @@ impl PhysicalPageAllocator {
             return Some(Vec::new());
         }
         let target_u32 = target_pages.min(u32::MAX as usize) as u32;
-        let low_free: Vec<u32> = self.free.range(..target_u32).copied().take(high_pages.len()).collect();
+        let mut low_free = Vec::with_capacity(high_pages.len());
+        let max_words = target_pages.div_ceil(64).min(self.free_bits.len());
+        for (w_idx, &word_raw) in self.free_bits[..max_words].iter().enumerate() {
+            let mut word = word_raw;
+            if w_idx + 1 == max_words && (target_pages & 63) != 0 {
+                word &= (1u64 << (target_pages & 63)) - 1;
+            }
+            while word != 0 && low_free.len() < high_pages.len() {
+                let bit = word.trailing_zeros();
+                let pid = ((w_idx << 6) as u32) + bit;
+                if pid >= target_u32 {
+                    break;
+                }
+                low_free.push(pid);
+                word &= word - 1;
+            }
+            if low_free.len() >= high_pages.len() {
+                break;
+            }
+        }
         if low_free.len() < high_pages.len() {
             return None;
         }
@@ -334,8 +433,8 @@ impl PhysicalPageAllocator {
             let rc = self.refcounts[old_id as usize];
             self.refcounts[old_id as usize] = 0;
             self.refcounts[new_id as usize] = rc;
-            self.free.remove(&new_id);
-            self.free.insert(old_id);
+            self.clear_free_bit(new_id);
+            self.set_free_bit(old_id);
         }
         Ok(())
     }

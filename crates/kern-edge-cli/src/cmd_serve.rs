@@ -60,7 +60,12 @@ pub fn run(opts: ServeOpts) -> Result<(), String> {
             .map_err(|e| format!("create nvme_dir `{}`: {e}", opts.nvme_dir.display()))?;
     }
 
-    let (tokenizer, chat_renderer) = load_tokenizer_and_chat(opts.tokenizer.as_deref(), opts.weights.as_deref())?;
+    let (mut tokenizer, chat_renderer) = load_tokenizer_and_chat(opts.tokenizer.as_deref(), opts.weights.as_deref())?;
+    if let (Some(tok_arc), Some(wdir)) = (tokenizer.as_mut(), opts.weights.as_deref()) {
+        if let Some(tok) = Arc::get_mut(tok_arc) {
+            tok.apply_dir_metadata(wdir);
+        }
+    }
 
     let (mut engine, mut load_tel) = build_engine(&EngineLoadOpts {
         manifest_path: &opts.manifest,

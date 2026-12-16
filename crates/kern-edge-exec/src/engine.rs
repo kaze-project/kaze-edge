@@ -2,7 +2,7 @@
 //! `memop:*` v2 nodes, `update_node` partial parameter updates, `extern:cublaslt_*`,
 //! and the 5-step execution lifecycle (`Reset -> Arm -> Inputs/Update -> Launch -> Sync/Quiesce`).
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -10,7 +10,8 @@ use std::time::Instant;
 
 use kern_edge_manifest::{
     arena_matches_constraint, normalize_vars, parse_memop, resolve_scratch_bytes, resolve_shape_bytes,
-    validate_graph_bucket_vars, Arena, BufferKind, BuiltinLaunch, CalibRole, Call, CallArg, ConstValue, DType, EvalEnv,
+    validate_graph_bucket_vars, Arena, BufferKind, BuiltinLaunch, CalibRole, Call, CallArg, ConstValue, DType, Dir,
+    EvalEnv,
     Fill, GraphMode, Launch, LaunchArg, MachineConfig, Manifest, MemOpInfo, ModuleLaunch, ModuleTarget, NumaPolicy,
     OpSpec, Pack, PackFieldSrc, PackPlan, ParamType, PinStrategy, ProgramSpec, Protocol, ScalarType, StateSpec,
     VarRole, Verified, WorkerArg, WorkerDevice, WorkerSpec,
@@ -859,6 +860,7 @@ pub struct Engine {
     pub gpu_numa_node: i32,
     pub force_eager: bool,
     profile_gpu_waits: bool,
+    record_step_timing: bool,
     sample_proc_memory_per_step: bool,
     cpu_threads_override: Option<usize>,
     cpu_scratch_bytes: usize,
@@ -897,6 +899,8 @@ pub struct Engine {
     lanes: Vec<LaneCtx>,
     secondary_devices: BTreeMap<u32, DeviceExecState>,
     fill_staging: Option<PinnedStagingSlab>,
+    readonly_input_buffers: HashSet<String>,
+    last_staged_inputs: HashMap<String, Vec<u8>>,
     op_scratches: BTreeMap<(String, String), OwnedScratch>,
     modules: ModuleRegistry,
     memory: SharedExecMemory,
@@ -1231,6 +1235,51 @@ impl Engine {
         let worker_list: Vec<Arc<WorkerReactor>> = workers.values().cloned().collect();
         let worker_pre_snap = vec![WorkerPreSnap::default(); worker_list.len()];
 
+        // Compute strictly read-only `BufferKind::Input` buffers (never written by any op or
+        // worker or control sync) so `stage_fill_async` can safely skip redundant H2D copies
+        // when identical small scalar/metadata payloads repeat across decode steps.
+        let mut readonly_input_buffers: HashSet<String> = verified
+            .manifest()
+            .buffers
+            .iter()
+            .filter(|(_, b)| b.kind == BufferKind::Input)
+            .map(|(name, _)| name.clone())
+            .collect();
+        for (bname, _) in &state_capacity_targets {
+            readonly_input_buffers.remove(bname);
+        }
+        for (bname, _) in &offload_policy_targets {
+            readonly_input_buffers.remove(bname);
+        }
+        for prog in verified.manifest().programs.values() {
+            for call in &prog.calls {
+                if let Some(op) = verified.manifest().ops.get(&call.op) {
+                    for (arg, ptype) in call.args.iter().zip(op.params.iter()) {
+                        if let (CallArg::Buf { buf, .. }, ParamType::Buf { dir, .. }) = (arg, ptype) {
+                            if *dir != Dir::In {
+                                readonly_input_buffers.remove(buf);
+                            }
+                        }
+                    }
+                } else {
+                    for arg in &call.args {
+                        if let CallArg::Buf { buf, .. } = arg {
+                            readonly_input_buffers.remove(buf);
+                        }
+                    }
+                }
+            }
+        }
+        for wspec in verified.manifest().workers.values() {
+            for arg in &wspec.args {
+                if let WorkerArg::Call(CallArg::Buf { buf, .. }) = arg {
+                    readonly_input_buffers.remove(buf);
+                }
+            }
+            readonly_input_buffers.remove(&wspec.watch.buf);
+            readonly_input_buffers.remove(&wspec.signal.buf);
+        }
+
         Ok(Self {
             verified,
             protocol,
@@ -1241,6 +1290,7 @@ impl Engine {
             gpu_numa_node,
             force_eager: false,
             profile_gpu_waits: false,
+            record_step_timing: true,
             sample_proc_memory_per_step: false,
             cpu_threads_override: clamped_cpu_threads_override,
             cpu_scratch_bytes,
@@ -1276,6 +1326,8 @@ impl Engine {
             lanes,
             secondary_devices,
             fill_staging: None,
+            readonly_input_buffers,
+            last_staged_inputs: HashMap::new(),
             op_scratches,
             modules,
             memory: shared_mem,
@@ -1337,6 +1389,7 @@ impl Engine {
         if self.fill_staging.as_ref().is_some_and(|s| s.cursor > 0) {
             let _ = self.flush_staged_fills();
         }
+        self.last_staged_inputs.clear();
         self.memory_mut_touched = true;
         &mut self.memory
     }
@@ -1360,6 +1413,13 @@ impl Engine {
     /// When enabled on programs containing `memop:wait_*`, executes via instrumented eager launches.
     pub fn set_profile_gpu_waits(&mut self, enable: bool) {
         self.profile_gpu_waits = enable;
+    }
+
+    /// Enables or disables per-step CUDA timing events (`step_timer.start`/`end` and
+    /// `cuEventElapsedTime_v2`). Defaults to `true` for benchmarks/diagnostics; serving hot loops
+    /// can disable it to eliminate per-token `cuEventRecord` overhead.
+    pub fn set_record_step_timing(&mut self, enable: bool) {
+        self.record_step_timing = enable;
     }
 
     /// Opt-in per-step `/proc/self/status` and VMM memory sampling (defaults to `false` to avoid
@@ -1388,6 +1448,15 @@ impl Engine {
     /// [`Self::run_program_with_hook`] launch. Call [`Self::flush_staged_fills`] only if inspecting
     /// staged device memory directly via `memory().copy_d2h()` without launching a program.
     pub fn stage_fill_async(&mut self, buf_name: &str, data: &[u8]) -> Result<(), ExecError> {
+        const MAX_DEDUP_BYTES: usize = 4096;
+        let can_dedup = data.len() <= MAX_DEDUP_BYTES && self.readonly_input_buffers.contains(buf_name);
+        if can_dedup {
+            if let Some(prev) = self.last_staged_inputs.get(buf_name) {
+                if prev.as_slice() == data {
+                    return Ok(());
+                }
+            }
+        }
         let addr = self
             .memory
             .buffer(buf_name)
@@ -1404,20 +1473,29 @@ impl Engine {
         }
         if addr.host_ptr.is_some() || self.memory.buffer_device(buf_name).is_some_and(|dev| dev != self.primary_device)
         {
-            return self.memory.copy_h2d(buf_name, data);
+            self.memory.copy_h2d(buf_name, data)?;
+        } else {
+            self.ctx.bind()?;
+            let drv = self.ctx.driver();
+            let stream0 = self.lanes[0].stream;
+            let gpu_numa = (self.gpu_numa_node >= 0).then_some(self.gpu_numa_node as u32);
+            if self.fill_staging.is_none() {
+                self.fill_staging = Some(PinnedStagingSlab::new(drv, PinnedStagingSlab::INITIAL_CAP, gpu_numa)?);
+            }
+            let slab = self.fill_staging.as_mut().expect("fill_staging initialized");
+            let staged = slab.stage_copy(stream0, data)?;
+            // SAFETY: `stream0` is valid on the bound context, and `staged` lives inside `self.fill_staging`
+            // whose cursor only wraps or frees after `cuStreamSynchronize(stream0)`.
+            unsafe { self.memory.copy_h2d_async(buf_name, staged, stream0)? };
         }
-        self.ctx.bind()?;
-        let drv = self.ctx.driver();
-        let stream0 = self.lanes[0].stream;
-        let gpu_numa = (self.gpu_numa_node >= 0).then_some(self.gpu_numa_node as u32);
-        if self.fill_staging.is_none() {
-            self.fill_staging = Some(PinnedStagingSlab::new(drv, PinnedStagingSlab::INITIAL_CAP, gpu_numa)?);
+        if can_dedup {
+            let entry = self.last_staged_inputs.entry(buf_name.to_owned()).or_default();
+            entry.clear();
+            entry.extend_from_slice(data);
+        } else {
+            self.last_staged_inputs.remove(buf_name);
         }
-        let slab = self.fill_staging.as_mut().expect("fill_staging initialized");
-        let staged = slab.stage_copy(stream0, data)?;
-        // SAFETY: `stream0` is valid on the bound context, and `staged` lives inside `self.fill_staging`
-        // whose cursor only wraps or frees after `cuStreamSynchronize(stream0)`.
-        unsafe { self.memory.copy_h2d_async(buf_name, staged, stream0) }
+        Ok(())
     }
 
     /// Batched convenience wrapper over [`Self::stage_fill_async`].
@@ -1913,6 +1991,7 @@ impl Engine {
     /// `preserve_on_reset: true`, and `init: true` calls declared with `preserve_on_reset: true`
     /// remain intact across prompts. When `false`, everything is reset.
     pub fn reset_sequence_state(&mut self, preserve_expert_cache: bool) -> Result<(), ExecError> {
+        self.last_staged_inputs.clear();
         self.ctx.bind()?;
         let drv = self.ctx.driver();
         let stream0 = self.lanes[0].stream;
@@ -2353,10 +2432,14 @@ impl Engine {
                 }
             }
 
-            // STEP 4: Single `cuGraphLaunch` OR eager multi-lane execution, bracketed by CUDA timing events.
-            // SAFETY: `step_timer.start` and `stream0` are valid handles on the bound CUDA context.
-            let rc_start = unsafe { (drv.cuEventRecord)(self.step_timer.start, stream0) };
-            drv.check(rc_start, "cuEventRecord(step_start)")?;
+            let do_step_timer = self.record_step_timing || self.profile_gpu_waits;
+
+            // STEP 4: Single `cuGraphLaunch` OR eager multi-lane execution, optionally bracketed by CUDA timing events.
+            if do_step_timer {
+                // SAFETY: `step_timer.start` and `stream0` are valid handles on the bound CUDA context.
+                let rc_start = unsafe { (drv.cuEventRecord)(self.step_timer.start, stream0) };
+                drv.check(rc_start, "cuEventRecord(step_start)")?;
+            }
 
             let mut eager_guard: Option<EagerEventsGuard> = None;
             if let Some(exec) = graph_exec {
@@ -2375,9 +2458,13 @@ impl Engine {
 
             // Record `step_timer.end` BEFORE `cuStreamSynchronize` so eager sync/event-drop never
             // pollutes `gpu_stream_wall_ms`.
-            // SAFETY: `step_timer.end` and `stream0` are valid handles on the bound CUDA context.
-            let rc_end = unsafe { (drv.cuEventRecord)(self.step_timer.end, stream0) };
-            let end_err = drv.check(rc_end, "cuEventRecord(step_end)").err();
+            let end_err = if do_step_timer {
+                // SAFETY: `step_timer.end` and `stream0` are valid handles on the bound CUDA context.
+                let rc_end = unsafe { (drv.cuEventRecord)(self.step_timer.end, stream0) };
+                drv.check(rc_end, "cuEventRecord(step_end)").err()
+            } else {
+                None
+            };
 
             // STEP 5 (part A): Single `cuStreamSynchronize(stream0)` before disarming workers or destroying events.
             // SAFETY: `stream0` is a valid stream on the bound CUDA context.
@@ -2453,7 +2540,7 @@ impl Engine {
         self.stats.nvme_bytes_read = total_nvme_bytes;
 
         let mut gpu_ms_f32 = 0.0f32;
-        if exec_res.is_ok() {
+        if exec_res.is_ok() && (self.record_step_timing || self.profile_gpu_waits) {
             // SAFETY: Both `step_timer.start` and `step_timer.end` have completed on `stream0`.
             let rc =
                 unsafe { (drv.cuEventElapsedTime_v2)(&mut gpu_ms_f32, self.step_timer.start, self.step_timer.end) };

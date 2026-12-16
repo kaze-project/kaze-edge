@@ -6,13 +6,13 @@ use crate::ServeError;
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::sync::Arc;
-use tokenizers::Tokenizer;
+use std::sync::{Arc, OnceLock};
+use tokenizers::{DecoderWrapper, Tokenizer};
 
 /// Maximum sliding window of tokens retained in [`StreamDecoder`] after a clean UTF-8 boundary.
-const STREAM_WINDOW_MAX_TOKENS: usize = 64;
+const STREAM_WINDOW_MAX_TOKENS: usize = 10;
 /// Context tokens kept across window trims to preserve tokenizer-dependent leading-space context.
-const STREAM_WINDOW_KEEP_TOKENS: usize = 8;
+const STREAM_WINDOW_KEEP_TOKENS: usize = 2;
 /// Maximum consecutive tokens held back for trailing `U+FFFD` replacement characters (a valid
 /// UTF-8 scalar spans at most 4 bytes, so >= 4 unresolved byte tokens cannot complete validly).
 const STREAM_FFFD_MAX_HOLDBACK_TOKENS: usize = 4;
@@ -36,7 +36,11 @@ pub struct EdgeTokenizer {
     bos_token_id: Option<u32>,
     bos_token: Option<String>,
     eos_token: Option<String>,
+    default_top_k: Option<i32>,
+    default_top_p: Option<f32>,
     boundary_special_token_ids: BTreeSet<u32>,
+    fast_byte_level_cache: Option<Box<[OnceLock<Option<Box<str>>>]>>,
+    fast_excluded_ids: BTreeSet<u32>,
 }
 
 impl EdgeTokenizer {
@@ -79,20 +83,52 @@ impl EdgeTokenizer {
 
     /// Wraps an already-constructed [`tokenizers::Tokenizer`].
     pub fn from_inner(inner: Tokenizer) -> Self {
-        let boundary_special_token_ids: BTreeSet<u32> = inner
-            .get_added_tokens_decoder()
-            .into_iter()
-            .filter(|(_, added)| added.special && !added.lstrip && !added.rstrip && !added.single_word)
-            .map(|(id, _)| id)
+        let added = inner.get_added_tokens_decoder();
+        let boundary_special_token_ids: BTreeSet<u32> = added
+            .iter()
+            .filter(|(_, a)| a.special && !a.lstrip && !a.rstrip && !a.single_word)
+            .map(|(&id, _)| id)
             .collect();
+        let fast_excluded_ids: BTreeSet<u32> =
+            added.iter().filter(|(_, a)| a.lstrip || a.rstrip).map(|(&id, _)| id).collect();
+        let fast_byte_level_cache = if matches!(inner.get_decoder(), Some(DecoderWrapper::ByteLevel(_))) {
+            let n = inner.get_vocab_size(true);
+            Some((0..n).map(|_| OnceLock::new()).collect::<Vec<_>>().into_boxed_slice())
+        } else {
+            None
+        };
         Self {
             inner,
             eos_token_ids: Vec::new(),
             bos_token_id: None,
             bos_token: None,
             eos_token: None,
+            default_top_k: None,
+            default_top_p: None,
             boundary_special_token_ids,
+            fast_byte_level_cache,
+            fast_excluded_ids,
         }
+    }
+
+    pub(crate) fn has_fast_byte_level(&self) -> bool {
+        self.fast_byte_level_cache.is_some()
+    }
+
+    /// Lock-free lazy single-token UTF-8 lookup for context-independent ByteLevel decoders.
+    /// Returns `None` for non-ByteLevel decoders, added tokens with `lstrip`/`rstrip`, or tokens
+    /// whose standalone decode contains `U+FFFD` (incomplete multi-byte UTF-8 sequence).
+    pub(crate) fn fast_byte_level_piece(&self, id: u32) -> Option<&str> {
+        let cache = self.fast_byte_level_cache.as_deref()?;
+        if self.fast_excluded_ids.contains(&id) {
+            return None;
+        }
+        let slot = cache.get(id as usize)?;
+        slot.get_or_init(|| {
+            let s = self.inner.decode(&[id], false).ok()?;
+            (!s.contains('\u{FFFD}')).then(|| s.into_boxed_str())
+        })
+        .as_deref()
     }
 
     /// Attaches explicit EOS token IDs (deduplicated, preserving order).
@@ -150,6 +186,21 @@ impl EdgeTokenizer {
             if self.bos_token_id.is_none() {
                 if let Some(id) = val.get("bos_token_id").and_then(parse_single_token_id) {
                     self.bos_token_id = Some(id);
+                }
+            }
+            if self.default_top_k.is_none() {
+                if let Some(k) = val.get("top_k").and_then(Value::as_i64).and_then(|v| i32::try_from(v).ok()) {
+                    if k > 0 {
+                        self.default_top_k = Some(k);
+                    }
+                }
+            }
+            if self.default_top_p.is_none() {
+                if let Some(p) = val.get("top_p").and_then(Value::as_f64) {
+                    let pf = p as f32;
+                    if pf.is_finite() && (0.0..=1.0).contains(&pf) && pf > 0.0 {
+                        self.default_top_p = Some(pf);
+                    }
                 }
             }
         }
@@ -337,6 +388,18 @@ impl EdgeTokenizer {
         self.eos_token.as_deref()
     }
 
+    /// Optional default `top_k` from `generation_config.json` (used when `temperature > 0`
+    /// and the client omits `top_k`).
+    pub fn default_top_k(&self) -> Option<i32> {
+        self.default_top_k
+    }
+
+    /// Optional default `top_p` from `generation_config.json` (used when `temperature > 0`
+    /// and the client omits `top_p`).
+    pub fn default_top_p(&self) -> Option<f32> {
+        self.default_top_p
+    }
+
     /// Total vocabulary size including added tokens.
     pub fn vocab_size(&self) -> usize {
         self.inner.get_vocab_size(true)
@@ -372,6 +435,11 @@ impl StreamDecoder {
     /// Incomplete multi-byte UTF-8 sequences at the tail are buffered until subsequent tokens
     /// complete them (or until [`Self::finish`] flushes the remainder).
     pub fn push(&mut self, token_id: u32) -> Result<String, ServeError> {
+        if !self.skip_special_tokens && self.held_tokens == 0 && self.window_tokens.is_empty() {
+            if let Some(piece) = self.tokenizer.fast_byte_level_piece(token_id) {
+                return Ok(piece.to_string());
+            }
+        }
         self.window_tokens.push(token_id);
         let decoded = self.tokenizer.decode(&self.window_tokens, self.skip_special_tokens)?;
 
@@ -411,7 +479,14 @@ impl StreamDecoder {
         };
 
         // Keep per-token decode cost O(1) by trimming the window once all bytes are emitted.
-        if self.window_tokens.len() > STREAM_WINDOW_MAX_TOKENS && self.emitted_bytes == decoded.len() {
+        if !self.skip_special_tokens
+            && self.tokenizer.has_fast_byte_level()
+            && self.emitted_bytes == decoded.len()
+            && self.held_tokens == 0
+        {
+            self.window_tokens.clear();
+            self.emitted_bytes = 0;
+        } else if self.window_tokens.len() > STREAM_WINDOW_MAX_TOKENS && self.emitted_bytes == decoded.len() {
             let drain_count = self.window_tokens.len().saturating_sub(STREAM_WINDOW_KEEP_TOKENS);
             self.window_tokens.drain(..drain_count);
             let kept = self.tokenizer.decode(&self.window_tokens, self.skip_special_tokens)?;
@@ -636,7 +711,7 @@ mod tests {
 
         std::fs::write(
             dir.join("generation_config.json"),
-            format!("{{\"eos_token_id\": [{eos_id}], \"bos_token_id\": {bos_id}}}"),
+            format!("{{\"eos_token_id\": [{eos_id}], \"bos_token_id\": {bos_id}, \"top_k\": 20, \"top_p\": 0.95}}"),
         )
         .expect("write generation_config.json");
         std::fs::write(dir.join("tokenizer_config.json"), r#"{"eos_token": "<|im_end|>", "bos_token": "<think>"}"#)
@@ -653,6 +728,8 @@ mod tests {
         assert_eq!(discovered.bos_token_id(), Some(bos_id));
         assert_eq!(discovered.eos_token(), Some("<|im_end|>"));
         assert_eq!(discovered.bos_token(), Some("<think>"));
+        assert_eq!(discovered.default_top_k(), Some(20));
+        assert_eq!(discovered.default_top_p(), Some(0.95));
 
         let via_helper =
             EdgeTokenizer::from_file_with_metadata_dir(&root_tok_path, Some(&dir)).expect("from_file_with_metadata");
