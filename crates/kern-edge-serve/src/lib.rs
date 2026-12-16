@@ -6064,4 +6064,245 @@ mod tests {
         assert!(trimmed_bind_idx < shrink_idx, "events={events:?}");
         server.shutdown();
     }
+
+    #[test]
+    fn activate_kv_shrink_syncs_adopted_page_table_before_shrink_preserving_slot() {
+        // Hybrid GDN+KV with `stop_idle_grace_ms = 10_000`:
+        // Turn 1 (`turn1`, 520 tokens -> 33 pages -> grows KV 2 MiB -> 4 MiB) finishes into `VramIdle`.
+        // Anonymous Turn 2 (`turn2`, 400 shared prefix tokens + 10 new = 410 -> 26 pages) strips a
+        // long `<think>` tail, adopts `turn1`'s slot 1 in-place, AND shrinks `kv_cache` back 4 -> 2 MiB!
+        // `SchedulerActor` MUST bind `turn2`'s trimmed page_table (< 32 pages) BEFORE calling
+        // `resize_vmm_state(ShrinkState)`, otherwise `invalidate_kv_pages_above(32)` would see
+        // `turn1`'s stale page 32 and wipe slot 1's `<think>` checkpoint!
+        use std::collections::BTreeMap;
+        use std::sync::Mutex;
+
+        struct AdoptShrinkBackend {
+            inner: SimBackend,
+            events: Mutex<Vec<String>>,
+            slot_pages: Mutex<BTreeMap<u32, Vec<u32>>>,
+            slot_prefix_tokens: Mutex<BTreeMap<u32, Vec<u32>>>,
+            stale_page_seen_on_shrink: std::sync::atomic::AtomicBool,
+        }
+
+        impl ServeBackend for AdoptShrinkBackend {
+            fn model_name(&self) -> &str {
+                self.inner.model_name()
+            }
+            fn total_routed_expert_bytes(&self) -> Option<u64> {
+                self.inner.total_routed_expert_bytes()
+            }
+            fn capabilities(&self) -> BackendCapabilities {
+                self.inner.capabilities()
+            }
+            fn tokenize(&self, text: &str) -> Result<Vec<u32>, ServeError> {
+                // Deterministic token IDs `1..=N` for `[seq:N]` and `1..=P` + `9000..9000+S` for `[seq:P+S]`.
+                if let Some(rest) = text.split("[seq:").nth(1).and_then(|s| s.split(']').next()) {
+                    if let Some((p, s)) = rest.split_once('+') {
+                        let plen: u32 = p.parse().unwrap_or(0);
+                        let slen: u32 = s.parse().unwrap_or(0);
+                        let mut out: Vec<u32> = (1..=plen).collect();
+                        out.extend(9_000..(9_000 + slen));
+                        return Ok(out);
+                    }
+                    let n: u32 = rest.parse().unwrap_or(0);
+                    return Ok((1..=n).collect());
+                }
+                self.inner.tokenize(text)
+            }
+            fn detokenize(&self, token_id: u32) -> String {
+                self.inner.detokenize(token_id)
+            }
+            fn reusable_prefix_len(&self, _session_id: &str, prefix_tokens: &[u32]) -> usize {
+                self.live_reusable_prefix_len(_session_id, prefix_tokens)
+            }
+            fn live_reusable_prefix_len(&self, _session_id: &str, prefix_tokens: &[u32]) -> usize {
+                let guard = self.slot_prefix_tokens.lock().unwrap();
+                guard
+                    .values()
+                    .map(|stored| stored.iter().zip(prefix_tokens.iter()).take_while(|(a, b)| a == b).count())
+                    .max()
+                    .unwrap_or(0)
+            }
+            fn bind_session_physical(
+                &self,
+                session_id: &str,
+                binding: &kern_edge_pool::SessionPhysicalBinding,
+                cow_copies: &[(u32, u32)],
+            ) -> Result<(), ServeError> {
+                let slot_id = binding.slot_id.unwrap_or(1);
+                self.slot_pages.lock().unwrap().insert(slot_id, binding.page_table.clone());
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("bind:{session_id}:slot={slot_id}:len={}", binding.page_table.len()));
+                self.inner.bind_session_physical(session_id, binding, cow_copies)
+            }
+            fn resize_vmm_state(
+                &self,
+                state_name: &str,
+                target_bytes: u64,
+                shrink_tail_first: bool,
+            ) -> Result<u64, ServeError> {
+                if state_name == "kv_cache" && shrink_tail_first {
+                    let surviving_pages = (target_bytes / (16 * 4096)) as u32;
+                    let mut pages_map = self.slot_pages.lock().unwrap();
+                    let mut prefixes = self.slot_prefix_tokens.lock().unwrap();
+                    for (&slot_id, pages) in pages_map.iter_mut() {
+                        if pages.iter().any(|&p| p >= surviving_pages) {
+                            self.stale_page_seen_on_shrink.store(true, std::sync::atomic::Ordering::SeqCst);
+                            prefixes.remove(&slot_id);
+                        }
+                    }
+                    self.events.lock().unwrap().push(format!("shrink:{state_name}:pages={surviving_pages}"));
+                }
+                self.inner.resize_vmm_state(state_name, target_bytes, shrink_tail_first)
+            }
+            fn sync_state_capacity_scalar(&self, state_name: &str, active_bytes: u64) -> Result<(), ServeError> {
+                self.inner.sync_state_capacity_scalar(state_name, active_bytes)
+            }
+            fn set_offload_policy(&self, frac_q16: u32, promote_min_k: u32) -> Result<(), ServeError> {
+                self.inner.set_offload_policy(frac_q16, promote_min_k)
+            }
+            fn schedule_dram_write_through(&self, sid: &str, k: u64, g: u64) -> Result<(), ServeError> {
+                self.inner.schedule_dram_write_through(sid, k, g)
+            }
+            fn demote_session_to_dram(&self, sid: &str, k: u64, g: u64, awt: bool) -> Result<(), ServeError> {
+                self.inner.demote_session_to_dram(sid, k, g, awt)
+            }
+            fn promote_session_to_vram(&self, sid: &str, k: u64, g: u64) -> Result<(), ServeError> {
+                self.inner.promote_session_to_vram(sid, k, g)
+            }
+            fn spill_session_to_nvme(&self, sid: &str, p: &std::path::Path, b: u64) -> Result<u64, ServeError> {
+                self.inner.spill_session_to_nvme(sid, p, b)
+            }
+            fn restore_session_from_nvme(&self, sid: &str, p: &std::path::Path, b: u64) -> Result<u64, ServeError> {
+                self.inner.restore_session_from_nvme(sid, p, b)
+            }
+            fn prefill_chunk(
+                &self,
+                sid: &str,
+                exp: &[u32],
+                toks: &[u32],
+                off: usize,
+                fin: bool,
+                s: SamplingRequest,
+                c: &std::sync::atomic::AtomicBool,
+            ) -> Result<(), ServeError> {
+                let mut full = exp.to_vec();
+                full.extend_from_slice(toks);
+                self.slot_prefix_tokens.lock().unwrap().insert(1, full);
+                self.events.lock().unwrap().push(format!("prefill:{sid}:off={off}"));
+                self.inner.prefill_chunk(sid, exp, toks, off, fin, s, c)
+            }
+            fn decode_step(
+                &self,
+                _sid: &str,
+                _step: usize,
+                _max_t: usize,
+                _s: SamplingRequest,
+            ) -> Result<DecodeStepOutput, ServeError> {
+                Ok(DecodeStepOutput {
+                    token_id: 7777,
+                    text: " ok".into(),
+                    finish_reason: Some(kern_edge_pool::FinishReason::Stop),
+                    logprob: None,
+                })
+            }
+        }
+
+        let mut cfg = test_cfg();
+        cfg.vmm_config = kern_edge_pool::VmmLedgerConfig {
+            total_vmm_bytes: 48 * MIB,
+            chunk_bytes: 2 * MIB,
+            expert_cache_min_bytes: 8 * MIB,
+            expert_cache_max_bytes: Some(48 * MIB),
+            kv_min_bytes: 2 * MIB,
+            kv_initial_bytes: Some(2 * MIB),
+            kv_max_bytes: Some(8 * MIB),
+            gdn_min_bytes: 16 * MIB,
+            gdn_initial_bytes: Some(16 * MIB),
+            gdn_max_bytes: Some(32 * MIB),
+            kv_state_name: Some("kv_cache".into()),
+            gdn_state_name: Some("gdn_rec".into()),
+            expert_cache_state_name: Some("expert_cache".into()),
+            ..kern_edge_pool::VmmLedgerConfig::default()
+        };
+        cfg.lifecycle_config.bytes_per_kv_token = 4096; // 64 KiB/page @ 16 tok (32 pages = 512 tok = 2 MiB)
+        cfg.lifecycle_config.page_tokens = 16;
+        cfg.lifecycle_config.gdn_bytes_per_seq = 8 * MIB;
+        cfg.lifecycle_config.max_resident_slots = 4;
+        cfg.lifecycle_config.supports_device_state_demote = true;
+        cfg.lifecycle_config.stop_idle_grace_ms = 10_000;
+
+        let backend = Arc::new(AdoptShrinkBackend {
+            inner: SimBackend::new("adopt-shrink").with_capabilities(BackendCapabilities {
+                max_resident_slots: 4,
+                supports_batched_decode: false,
+                supports_device_state_demote: true,
+                supports_vision: false,
+            }),
+            events: Mutex::new(Vec::new()),
+            slot_pages: Mutex::new(BTreeMap::new()),
+            slot_prefix_tokens: Mutex::new(BTreeMap::new()),
+            stale_page_seen_on_shrink: std::sync::atomic::AtomicBool::new(false),
+        });
+        let server =
+            ServeHandle::start(cfg, Arc::clone(&backend) as Arc<dyn ServeBackend>).expect("start adopt-shrink server");
+        let addr = server.local_addr();
+
+        // Turn 1 (`turn1`): 520 tokens -> 33 pages -> grows KV to 4 MiB, parks in `VramIdle` on slot 1.
+        let (st1, resp1) = http_json(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[("X-Session-Id", "turn1")],
+            Some(serde_json::json!({
+                "model": "adopt-shrink",
+                "messages": [{"role": "user", "content": "[seq:520]"}],
+                "max_tokens": 1,
+                "stream": false
+            })),
+        );
+        assert_eq!(st1, 200, "turn1 failed: {resp1}");
+
+        // Turn 2 (`turn2`, different anonymous session_id!): 400 shared prefix + 10 new tokens
+        // (26 pages <= 32 pages -> shrinks KV 4 MiB -> 2 MiB while adopting slot 1 in-place!).
+        let (st2, resp2) = http_json(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[("X-Session-Id", "turn2")],
+            Some(serde_json::json!({
+                "model": "adopt-shrink",
+                "messages": [{"role": "user", "content": "[seq:400+10]"}],
+                "max_tokens": 1,
+                "stream": false
+            })),
+        );
+        assert_eq!(st2, 200, "turn2 failed: {resp2}");
+        assert!(
+            !backend.stale_page_seen_on_shrink.load(std::sync::atomic::Ordering::SeqCst),
+            "adopted turn2 MUST bind trimmed page_table strictly BEFORE ShrinkState(kv_cache)! events={:?}",
+            *backend.events.lock().unwrap()
+        );
+        let cached = resp2["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0);
+        assert_eq!(cached, 400, "shrink must NOT wipe adopted slot prefix: resp2={resp2}");
+        let events = backend.events.lock().unwrap().clone();
+        let shrink_idx = events
+            .iter()
+            .position(|e| e == "shrink:kv_cache:pages=32")
+            .expect("expected kv_cache shrink back to 32 pages on stripped turn2 activation");
+        let bind_turn2_idx = events[..shrink_idx]
+            .iter()
+            .rposition(|e| e.starts_with("bind:turn2:slot=1:"))
+            .expect("expected bind:turn2:slot=1 strictly BEFORE shrink:kv_cache:pages=32");
+        let prefill_turn2_idx =
+            events.iter().position(|e| e.starts_with("prefill:turn2:")).expect("expected prefill:turn2 event");
+        assert!(
+            bind_turn2_idx < shrink_idx && shrink_idx < prefill_turn2_idx,
+            "KV shrink must run DURING turn2 activation AFTER bind:turn2 and BEFORE prefill:turn2! events={events:?}"
+        );
+        server.shutdown();
+    }
 }

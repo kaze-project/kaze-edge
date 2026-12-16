@@ -648,7 +648,17 @@ impl SchedulerActor {
 
     /// Executes `actions` and resynchronizes VMM + `state_capacity` + `offload_policy` on error.
     fn execute_pool_actions_with_resync(&mut self, actions: &[PoolAction]) -> Result<(), ServeError> {
-        match self.execute_pool_actions(actions) {
+        self.execute_pool_actions_with_resync_and_bind(actions, None)
+    }
+
+    /// Executes `actions` (optionally syncing a newly activated/adopted session's trimmed
+    /// `page_table` right before any `ShrinkState` on `kv_cache`), resynchronizing VMM on error.
+    fn execute_pool_actions_with_resync_and_bind(
+        &mut self,
+        actions: &[PoolAction],
+        pending_bind: Option<(&str, &SessionPhysicalBinding, &[(u32, u32)], &mut bool)>,
+    ) -> Result<(), ServeError> {
+        match self.execute_pool_actions_inner(actions, pending_bind) {
             Ok(()) => Ok(()),
             Err(e) => {
                 self.stats.pool_action_errors += 1;
@@ -1526,7 +1536,11 @@ impl SchedulerActor {
         if hint_len > 0 {
             self.backend.set_pending_prefix_hint(&req.session_id, &req.tokens[..hint_len]);
         }
-        if let Err(e) = self.execute_pool_actions_with_resync(&act.actions) {
+        let mut activation_bound = false;
+        if let Err(e) = self.execute_pool_actions_with_resync_and_bind(
+            &act.actions,
+            Some((&req.session_id, &act.binding, &act.cow_copies, &mut activation_bound)),
+        ) {
             self.backend.clear_pending_prefix_hint(&req.session_id);
             self.sessions_awaiting_promote.remove(&req.session_id);
             if let Ok(rollback_acts) = self.pool.abort_prefill_session(&req.session_id, now) {
@@ -1545,26 +1559,31 @@ impl SchedulerActor {
         // When async `PromoteFromNvme` is in flight, defer this check until `IoCompletion::Promote`
         // finishes so `cached_tokens` is never prematurely downgraded to 0.
         let mut cached_tokens = act.prefix_match.matched_tokens.min(max_prefix_cap);
+        let mut downgraded_prefix = false;
         if cached_tokens > 0 && !awaiting_promote {
             let post_physical =
                 self.backend.live_reusable_prefix_len(&req.session_id, &req.tokens[..cached_tokens]).min(cached_tokens);
             if post_physical < cached_tokens {
                 let _ = self.pool.downgrade_session_prefix(&req.session_id, &req.prefix_keys[..post_physical], now);
                 cached_tokens = post_physical;
+                downgraded_prefix = true;
             }
         }
 
-        let final_binding = self.pool.session_binding(&req.session_id).unwrap_or(act.binding);
-        if let Err(e) = self.backend.bind_session_physical(&req.session_id, &final_binding, &act.cow_copies) {
-            self.backend.clear_pending_prefix_hint(&req.session_id);
-            self.sessions_awaiting_promote.remove(&req.session_id);
-            if awaiting_promote {
-                let _ = self.pool.downgrade_session_prefix(&req.session_id, &[], now);
+        if !activation_bound || downgraded_prefix {
+            let final_binding = self.pool.session_binding(&req.session_id).unwrap_or(act.binding);
+            let cow_slice: &[(u32, u32)] = if activation_bound { &[] } else { &act.cow_copies };
+            if let Err(e) = self.backend.bind_session_physical(&req.session_id, &final_binding, cow_slice) {
+                self.backend.clear_pending_prefix_hint(&req.session_id);
+                self.sessions_awaiting_promote.remove(&req.session_id);
+                if awaiting_promote {
+                    let _ = self.pool.downgrade_session_prefix(&req.session_id, &[], now);
+                }
+                if let Ok(rollback_acts) = self.pool.abort_prefill_session(&req.session_id, now) {
+                    self.run_pool_actions_checked(&rollback_acts);
+                }
+                return Err(e);
             }
-            if let Ok(rollback_acts) = self.pool.abort_prefill_session(&req.session_id, now) {
-                self.run_pool_actions_checked(&rollback_acts);
-            }
-            return Err(e);
         }
 
         let mut pending_events = VecDeque::new();
@@ -2136,6 +2155,14 @@ impl SchedulerActor {
     }
 
     fn execute_pool_actions(&mut self, actions: &[PoolAction]) -> Result<(), ServeError> {
+        self.execute_pool_actions_inner(actions, None)
+    }
+
+    fn execute_pool_actions_inner(
+        &mut self,
+        actions: &[PoolAction],
+        mut pending_bind: Option<(&str, &SessionPhysicalBinding, &[(u32, u32)], &mut bool)>,
+    ) -> Result<(), ServeError> {
         let kv_state_name = self.pool.vmm().config().kv_state_name.clone();
         let gdn_state_name = self.pool.vmm().config().gdn_state_name.clone();
         let expert_state_name = self.pool.vmm().config().expert_cache_state_name.clone();
@@ -2154,6 +2181,17 @@ impl SchedulerActor {
                                 let kv_moves = self.pool.take_kv_compaction_moves();
                                 if !kv_moves.is_empty() {
                                     self.backend.apply_kv_compaction(&kv_moves)?;
+                                }
+                                // Sync a newly activated/adopted session's trimmed `page_table`
+                                // BEFORE `ShrinkState` calls `invalidate_kv_pages_above`, so freed
+                                // `<think>` / donor tail pages never wipe live slot checkpoints!
+                                if let Some((psid, pbind, pcow, bound_flag)) = pending_bind.as_mut() {
+                                    if !**bound_flag {
+                                        let cur_bind =
+                                            self.pool.session_binding(psid).unwrap_or_else(|| (*pbind).clone());
+                                        self.backend.bind_session_physical(psid, &cur_bind, pcow)?;
+                                        **bound_flag = true;
+                                    }
                                 }
                             }
                             if gdn_state_name.as_deref() == Some(state_name.as_str()) {
