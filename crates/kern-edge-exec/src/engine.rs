@@ -377,11 +377,16 @@ struct PinnedStagingSlab {
 }
 
 impl PinnedStagingSlab {
-    const INITIAL_CAP: usize = 256 * 1024;
+    const INITIAL_CAP: usize = 1024 * 1024;
+    const MAX_AUTO_GROW_CAP: usize = 16 * 1024 * 1024;
 
     fn new(drv: &'static CudaDriver, initial_cap: usize, gpu_numa: Option<u32>) -> Result<Self, ExecError> {
         let cap = kern_edge_mem::os::page_align_up(initial_cap.max(Self::INITIAL_CAP))
             .ok_or_else(|| ExecError::InvalidArg("fill staging slab size overflow".into()))?;
+        Self::new_exact_aligned(drv, cap, gpu_numa)
+    }
+
+    fn new_exact_aligned(drv: &'static CudaDriver, cap: usize, gpu_numa: Option<u32>) -> Result<Self, ExecError> {
         let ptr = alloc_numa_anon_pages(cap, gpu_numa)?;
         let flags = CU_MEMHOSTREGISTER_DEVICEMAP | CU_MEMHOSTREGISTER_PORTABLE;
         // SAFETY: `(ptr, cap)` is a fresh page-aligned anonymous mapping.
@@ -403,10 +408,19 @@ impl PinnedStagingSlab {
             // SAFETY: `stream` is a live CUDA stream on the bound context.
             let rc = unsafe { (self.drv.cuStreamSynchronize)(stream) };
             self.drv.check(rc, "cuStreamSynchronize(fill staging wrap/grow)")?;
+            let cumulative_needed = self.cursor.saturating_add(needed);
             self.cursor = 0;
-            if needed > self.cap {
-                let new_cap = needed.next_power_of_two().max(self.cap.saturating_mul(2));
-                let replacement = Self::new(self.drv, new_cap, self.gpu_numa)?;
+            // Grow both when a single payload exceeds `cap` AND when cumulative multi-fill steps
+            // wrap the slab (up to `MAX_AUTO_GROW_CAP`), eliminating repeated per-step sync stalls.
+            if needed > self.cap || (cumulative_needed > self.cap && self.cap < Self::MAX_AUTO_GROW_CAP) {
+                let target_cap = if needed > self.cap {
+                    needed.next_power_of_two().max(self.cap.saturating_mul(2))
+                } else {
+                    cumulative_needed.next_power_of_two().max(self.cap.saturating_mul(2)).min(Self::MAX_AUTO_GROW_CAP)
+                };
+                let aligned_cap = kern_edge_mem::os::page_align_up(target_cap)
+                    .ok_or_else(|| ExecError::InvalidArg("fill staging slab size overflow".into()))?;
+                let replacement = Self::new_exact_aligned(self.drv, aligned_cap, self.gpu_numa)?;
                 *self = replacement;
             }
         }
@@ -6599,5 +6613,42 @@ extern "C" __global__ void dev1_mul(const uint32_t* h, uint32_t* y) {
 
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pinned_staging_slab_auto_grows_on_cumulative_wrap() {
+        let gpu: u32 = std::env::var("KERN_EDGE_TEST_GPU").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let Ok(ctx) = CudaContext::retain(gpu) else {
+            return;
+        };
+        let _guard = ctx.make_current_guard().expect("bind ctx");
+        let drv = ctx.driver();
+
+        // Construct a small 64 KiB slab and stage two 48 KiB fills within the same step:
+        // cumulative size (`96 KiB > 64 KiB`) MUST trigger one-time auto-growth (`64 KiB -> 128 KiB`)
+        // so subsequent `48 KiB + 48 KiB` steps fit without wrapping or calling `cuStreamSynchronize`!
+        let mut slab = PinnedStagingSlab::new_exact_aligned(drv, 64 * 1024, None).expect("alloc 64 KiB slab");
+        assert_eq!(slab.cap, 64 * 1024);
+
+        let payload_a = vec![0x5Au8; 48 * 1024];
+        let payload_b = vec![0xA5u8; 48 * 1024];
+        {
+            let staged_a = slab.stage_copy(std::ptr::null_mut(), &payload_a).expect("stage a");
+            assert_eq!(staged_a, payload_a.as_slice());
+        }
+        assert_eq!(slab.cap, 64 * 1024);
+        {
+            let staged_b = slab.stage_copy(std::ptr::null_mut(), &payload_b).expect("stage b triggers grow");
+            assert_eq!(staged_b, payload_b.as_slice());
+        }
+        assert!(slab.cap >= 128 * 1024, "cumulative wrap must auto-grow slab above 64 KiB (got {} B)", slab.cap);
+        let cap_after_grow = slab.cap;
+
+        // After reset_after_sync, a full `48 KiB + 48 KiB` step fits with ZERO wrap/regrowth!
+        slab.reset_after_sync();
+        let _ = slab.stage_copy(std::ptr::null_mut(), &payload_a).expect("steady stage a");
+        let _ = slab.stage_copy(std::ptr::null_mut(), &payload_b).expect("steady stage b");
+        assert_eq!(slab.cap, cap_after_grow);
+        assert_eq!(slab.cursor, 96 * 1024);
     }
 }
