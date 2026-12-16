@@ -4317,7 +4317,7 @@ impl MemoryManager {
                     &data[src_off..src_off + run_bytes],
                     "cuMemcpyHtoD_v2(state_pages)",
                 )?;
-                needs_stream_sync = !synced;
+                needs_stream_sync |= !synced;
                 i += run;
             }
             if needs_stream_sync {
