@@ -1290,6 +1290,23 @@ enum PositionLayout {
     TokenMajor { axes: usize },
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+enum TargetFillCache {
+    #[default]
+    Empty,
+    ValidOnes(usize),
+    MediaMaskZeros(usize),
+    I32Vec(Vec<i32>),
+    U32Vec(Vec<u32>),
+    UsizeVec(Vec<usize>),
+    U64Vec(Vec<u64>),
+    PageTable {
+        stride: usize,
+        rows: Vec<Vec<u32>>,
+        row0_high_water: usize,
+    },
+}
+
 #[derive(Debug, Clone)]
 struct FillTarget {
     name: String,
@@ -1299,19 +1316,8 @@ struct FillTarget {
     cap_elems: usize,
     width: usize,
     pos_layout: PositionLayout,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct CachedScalarFills {
-    valid_n: Option<usize>,
-    slot_seqs: Option<usize>,
-    cu_seqlens_key: Option<(usize, usize)>,
-    eff_temp_key: Option<(u32, usize)>,
-    top_k_key: Option<(usize, usize)>,
-    top_p_key: Option<(u32, usize)>,
-    min_p_key: Option<(u32, usize)>,
-    seed_key: Option<(u64, usize)>,
-    media_mask_zero_n: Option<usize>,
+    reset_before_exec: bool,
+    cache: TargetFillCache,
 }
 
 /// Borrowed per-sequence and per-token inputs for ragged multi-slot (`B >= 1`), 3D mRoPE,
@@ -1387,7 +1393,6 @@ fn infer_position_layout(
 pub struct StepFillPlan {
     targets: Vec<FillTarget>,
     ngram_width: usize,
-    cached: CachedScalarFills,
     scratch: Vec<u8>,
 }
 
@@ -1456,6 +1461,7 @@ impl StepFillPlan {
                     _ => 1,
                 };
                 seen_names.insert(fb.name.clone());
+                let reset_before_exec = manifest.buffers.get(&fb.name).is_some_and(|b| b.reset_before_exec.is_some());
                 targets.push(FillTarget {
                     name: fb.name.clone(),
                     fill,
@@ -1464,6 +1470,8 @@ impl StepFillPlan {
                     cap_elems,
                     width,
                     pos_layout,
+                    reset_before_exec,
+                    cache: TargetFillCache::Empty,
                 });
             }
             // Also target `domain.index_into` page/line tables that omit an explicit `fill` role.
@@ -1476,6 +1484,8 @@ impl StepFillPlan {
                     } else {
                         1
                     };
+                    let reset_before_exec =
+                        manifest.buffers.get(&tbl.name).is_some_and(|b| b.reset_before_exec.is_some());
                     targets.push(FillTarget {
                         name: tbl.name.clone(),
                         fill: Fill::PageTable,
@@ -1484,6 +1494,8 @@ impl StepFillPlan {
                         cap_elems,
                         width,
                         pos_layout: PositionLayout::Flat,
+                        reset_before_exec,
+                        cache: TargetFillCache::Empty,
                     });
                 }
             }
@@ -1491,6 +1503,8 @@ impl StepFillPlan {
                 if seen_names.insert(tbl.name.clone()) {
                     let cap_bytes = buf_bytes(&tbl.name).unwrap_or(0);
                     let cap_elems = if cap_bytes > 0 { dtype_elems_for_bytes(tbl.dtype, cap_bytes).max(1) } else { 1 };
+                    let reset_before_exec =
+                        manifest.buffers.get(&tbl.name).is_some_and(|b| b.reset_before_exec.is_some());
                     targets.push(FillTarget {
                         name: tbl.name.clone(),
                         fill: Fill::LineTable,
@@ -1499,6 +1513,8 @@ impl StepFillPlan {
                         cap_elems,
                         width: 1,
                         pos_layout: PositionLayout::Flat,
+                        reset_before_exec,
+                        cache: TargetFillCache::Empty,
                     });
                 }
             }
@@ -1540,11 +1556,13 @@ impl StepFillPlan {
                     cap_elems,
                     width,
                     pos_layout,
+                    reset_before_exec: bspec.reset_before_exec.is_some(),
+                    cache: TargetFillCache::Empty,
                 });
             }
         }
 
-        Self { targets, ngram_width, cached: CachedScalarFills::default(), scratch: Vec::with_capacity(256) }
+        Self { targets, ngram_width, scratch: Vec::with_capacity(256) }
     }
 
     /// Pre-projects all runtime input `Fill` buffers once from a live [`ExecMemory`].
@@ -1583,11 +1601,13 @@ impl StepFillPlan {
         self.targets.iter().find(|t| t.fill == fill).map(|t| t.width)
     }
 
-    /// Clears dirty-tracked cached scalar fills (MUST be called after `Engine::reset_sequence_state`,
+    /// Clears dirty-tracked cached fills (MUST be called after `Engine::reset_sequence_state`,
     /// which zeroes `Input` buffers on device/host).
     #[inline]
     pub fn invalidate_cache(&mut self) {
-        self.cached = CachedScalarFills::default();
+        for t in &mut self.targets {
+            t.cache = TargetFillCache::Empty;
+        }
     }
 
     /// Stages all dynamic and dirty scalar fills asynchronously onto `engine`'s `lanes[0].stream`
@@ -1734,150 +1754,171 @@ impl StepFillPlan {
             (row_idx / rps).min(seqs - 1)
         };
 
-        for t in &self.targets {
+        let StepFillPlan { targets, scratch, .. } = self;
+        for t in targets.iter_mut() {
             match t.fill {
                 Fill::InputTokens => {
                     if !fills.tokens.is_empty() {
-                        encode_ints_into(t.dtype, fills.tokens, &mut self.scratch)?;
-                        write_buf(&t.name, &self.scratch)?;
+                        encode_ints_into(t.dtype, fills.tokens, scratch)?;
+                        write_buf(&t.name, scratch)?;
                     }
                 }
                 Fill::Position => {
                     if let Some(pos3d) = fills.positions_3d {
                         if !pos3d.is_empty() {
-                            self.scratch.clear();
+                            scratch.clear();
                             match t.pos_layout {
                                 PositionLayout::Flat => {
-                                    reserve_dtype_bytes(t.dtype, pos3d.len(), &mut self.scratch);
+                                    reserve_dtype_bytes(t.dtype, pos3d.len(), scratch);
                                     for p in pos3d {
-                                        push_int_le(t.dtype, i64::from(p[0]), &mut self.scratch)?;
+                                        push_int_le(t.dtype, i64::from(p[0]), scratch)?;
                                     }
                                 }
                                 PositionLayout::AxisMajor { axes } => {
-                                    reserve_dtype_bytes(t.dtype, pos3d.len().saturating_mul(axes), &mut self.scratch);
+                                    reserve_dtype_bytes(t.dtype, pos3d.len().saturating_mul(axes), scratch);
                                     for axis in 0..axes {
                                         for p in pos3d {
                                             let v = if axis < 3 { p[axis] } else { p[0] };
-                                            push_int_le(t.dtype, i64::from(v), &mut self.scratch)?;
+                                            push_int_le(t.dtype, i64::from(v), scratch)?;
                                         }
                                     }
                                 }
                                 PositionLayout::TokenMajor { axes } => {
-                                    reserve_dtype_bytes(t.dtype, pos3d.len().saturating_mul(axes), &mut self.scratch);
+                                    reserve_dtype_bytes(t.dtype, pos3d.len().saturating_mul(axes), scratch);
                                     for p in pos3d {
                                         for axis in 0..axes {
                                             let v = if axis < 3 { p[axis] } else { p[0] };
-                                            push_int_le(t.dtype, i64::from(v), &mut self.scratch)?;
+                                            push_int_le(t.dtype, i64::from(v), scratch)?;
                                         }
                                     }
                                 }
                             }
-                            write_buf(&t.name, &self.scratch)?;
+                            write_buf(&t.name, scratch)?;
                         }
                     } else if !fills.positions.is_empty() {
-                        self.scratch.clear();
+                        scratch.clear();
                         match t.pos_layout {
                             PositionLayout::Flat => {
-                                reserve_dtype_bytes(t.dtype, fills.positions.len(), &mut self.scratch);
+                                reserve_dtype_bytes(t.dtype, fills.positions.len(), scratch);
                                 for &p in fills.positions {
-                                    push_int_le(t.dtype, i64::from(p), &mut self.scratch)?;
+                                    push_int_le(t.dtype, i64::from(p), scratch)?;
                                 }
                             }
                             PositionLayout::AxisMajor { axes } => {
-                                reserve_dtype_bytes(
-                                    t.dtype,
-                                    fills.positions.len().saturating_mul(axes),
-                                    &mut self.scratch,
-                                );
+                                reserve_dtype_bytes(t.dtype, fills.positions.len().saturating_mul(axes), scratch);
                                 for _ in 0..axes {
                                     for &p in fills.positions {
-                                        push_int_le(t.dtype, i64::from(p), &mut self.scratch)?;
+                                        push_int_le(t.dtype, i64::from(p), scratch)?;
                                     }
                                 }
                             }
                             PositionLayout::TokenMajor { axes } => {
-                                reserve_dtype_bytes(
-                                    t.dtype,
-                                    fills.positions.len().saturating_mul(axes),
-                                    &mut self.scratch,
-                                );
+                                reserve_dtype_bytes(t.dtype, fills.positions.len().saturating_mul(axes), scratch);
                                 for &p in fills.positions {
                                     for _ in 0..axes {
-                                        push_int_le(t.dtype, i64::from(p), &mut self.scratch)?;
+                                        push_int_le(t.dtype, i64::from(p), scratch)?;
                                     }
                                 }
                             }
                         }
-                        write_buf(&t.name, &self.scratch)?;
+                        write_buf(&t.name, scratch)?;
                     }
                 }
                 Fill::Valid => {
                     if !fills.valid_mask.is_empty() {
                         let cnt = fills.valid_mask.len().min(t.cap_elems);
-                        self.scratch.clear();
-                        reserve_dtype_bytes(t.dtype, cnt, &mut self.scratch);
+                        scratch.clear();
+                        reserve_dtype_bytes(t.dtype, cnt, scratch);
                         for &v in &fills.valid_mask[..cnt] {
-                            push_int_le(t.dtype, i64::from(v), &mut self.scratch)?;
+                            push_int_le(t.dtype, i64::from(v), scratch)?;
                         }
-                        write_buf(&t.name, &self.scratch)?;
-                        self.cached.valid_n = None;
+                        write_buf(&t.name, scratch)?;
+                        t.cache = TargetFillCache::Empty;
                     } else if n > 0 {
                         let cnt = n.min(t.cap_elems);
-                        if self.cached.valid_n != Some(cnt) {
-                            encode_int_repeat_into(t.dtype, 1, cnt, &mut self.scratch)?;
-                            write_buf(&t.name, &self.scratch)?;
-                            self.cached.valid_n = Some(cnt);
+                        if t.reset_before_exec || t.cache != TargetFillCache::ValidOnes(cnt) {
+                            encode_int_repeat_into(t.dtype, 1, cnt, scratch)?;
+                            write_buf(&t.name, scratch)?;
+                            if !t.reset_before_exec {
+                                t.cache = TargetFillCache::ValidOnes(cnt);
+                            }
                         }
                     }
                 }
                 Fill::Slot => {
                     let cnt = seqs.min(t.cap_elems);
-                    self.scratch.clear();
-                    reserve_dtype_bytes(t.dtype, cnt, &mut self.scratch);
-                    for s in 0..cnt {
-                        let slot_val = fills.slots.get(s).copied().unwrap_or((s + 1) as i32);
-                        push_int_le(t.dtype, i64::from(slot_val), &mut self.scratch)?;
+                    let slot_at = |s: usize| fills.slots.get(s).copied().unwrap_or((s + 1) as i32);
+                    let cache_hit = !t.reset_before_exec
+                        && matches!(&t.cache, TargetFillCache::I32Vec(v) if v.len() == cnt && (0..cnt).all(|s| v[s] == slot_at(s)));
+                    if !cache_hit {
+                        scratch.clear();
+                        reserve_dtype_bytes(t.dtype, cnt, scratch);
+                        for s in 0..cnt {
+                            push_int_le(t.dtype, i64::from(slot_at(s)), scratch)?;
+                        }
+                        write_buf(&t.name, scratch)?;
+                        if !t.reset_before_exec {
+                            match &mut t.cache {
+                                TargetFillCache::I32Vec(v) => {
+                                    v.clear();
+                                    v.extend((0..cnt).map(slot_at));
+                                }
+                                _ => {
+                                    t.cache = TargetFillCache::I32Vec((0..cnt).map(slot_at).collect());
+                                }
+                            }
+                        }
                     }
-                    write_buf(&t.name, &self.scratch)?;
-                    self.cached.slot_seqs = None;
                 }
                 Fill::SeqLen => {
                     let cnt = seqs.min(t.cap_elems);
-                    self.scratch.clear();
-                    reserve_dtype_bytes(t.dtype, cnt, &mut self.scratch);
+                    scratch.clear();
+                    reserve_dtype_bytes(t.dtype, cnt, scratch);
                     let fallback = fills.seq_lens.last().copied().unwrap_or(1);
                     for s in 0..cnt {
                         let sl = fills.seq_lens.get(s).copied().unwrap_or(fallback);
-                        push_int_le(t.dtype, i64::from(sl), &mut self.scratch)?;
+                        push_int_le(t.dtype, i64::from(sl), scratch)?;
                     }
-                    write_buf(&t.name, &self.scratch)?;
+                    write_buf(&t.name, scratch)?;
                 }
                 Fill::CuSeqlens => {
                     let cnt = (seqs + 1).min(t.cap_elems);
-                    self.scratch.clear();
-                    reserve_dtype_bytes(t.dtype, cnt, &mut self.scratch);
-                    if !fills.cu_seqlens.is_empty() {
-                        let fallback = fills.cu_seqlens.last().copied().unwrap_or(n as i32);
-                        for s in 0..cnt {
-                            let v = fills.cu_seqlens.get(s).copied().unwrap_or(fallback);
-                            push_int_le(t.dtype, i64::from(v), &mut self.scratch)?;
+                    let rps = (n / seqs).max(1);
+                    let fallback = fills.cu_seqlens.last().copied().unwrap_or(n as i32);
+                    let cu_at = |s: usize| -> i32 {
+                        if !fills.cu_seqlens.is_empty() {
+                            fills.cu_seqlens.get(s).copied().unwrap_or(fallback)
+                        } else {
+                            (s * rps) as i32
                         }
-                    } else {
-                        let rps = (n / seqs).max(1);
+                    };
+                    let cache_hit = !t.reset_before_exec
+                        && matches!(&t.cache, TargetFillCache::I32Vec(v) if v.len() == cnt && (0..cnt).all(|s| v[s] == cu_at(s)));
+                    if !cache_hit {
+                        scratch.clear();
+                        reserve_dtype_bytes(t.dtype, cnt, scratch);
                         for s in 0..cnt {
-                            push_int_le(t.dtype, (s * rps) as i64, &mut self.scratch)?;
+                            push_int_le(t.dtype, i64::from(cu_at(s)), scratch)?;
+                        }
+                        write_buf(&t.name, scratch)?;
+                        if !t.reset_before_exec {
+                            match &mut t.cache {
+                                TargetFillCache::I32Vec(v) => {
+                                    v.clear();
+                                    v.extend((0..cnt).map(cu_at));
+                                }
+                                _ => {
+                                    t.cache = TargetFillCache::I32Vec((0..cnt).map(cu_at).collect());
+                                }
+                            }
                         }
                     }
-                    write_buf(&t.name, &self.scratch)?;
-                    self.cached.cu_seqlens_key = None;
                 }
                 Fill::PageTable => {
                     if !fills.page_tables.is_empty() {
                         let stride = t.width.max(1);
                         let max_rows = (t.cap_elems / stride).max(1);
                         let row_cnt = seqs.min(max_rows);
-                        self.scratch.clear();
-                        reserve_dtype_bytes(t.dtype, row_cnt.saturating_mul(stride), &mut self.scratch);
                         for s in 0..row_cnt {
                             let pt = fills.page_tables.get(s).copied().unwrap_or(&[]);
                             if stride > 1 && pt.len() > stride {
@@ -1887,46 +1928,157 @@ impl StepFillPlan {
                                     t.name
                                 ));
                             }
-                            if stride == 1 {
-                                push_int_le(t.dtype, i64::from(pt.first().copied().unwrap_or(0)), &mut self.scratch)?;
+                        }
+                        let cache_hit = !t.reset_before_exec
+                            && matches!(
+                                &t.cache,
+                                TargetFillCache::PageTable { stride: cs, rows, .. }
+                                if *cs == stride && rows.len() == row_cnt && (0..row_cnt).all(|s| {
+                                    let pt = fills.page_tables.get(s).copied().unwrap_or(&[]);
+                                    if stride == 1 {
+                                        let v = pt.first().copied().unwrap_or(0);
+                                        rows[s].as_slice() == [v]
+                                    } else {
+                                        rows[s].as_slice() == pt
+                                    }
+                                })
+                            );
+                        if !cache_hit {
+                            let prev_row0_hw = match &t.cache {
+                                TargetFillCache::PageTable { row0_high_water, .. } => *row0_high_water,
+                                _ => 0,
+                            };
+                            scratch.clear();
+                            if row_cnt == 1 && stride > 1 && !t.reset_before_exec {
+                                // Single-sequence fast path: write only `0..max(pt.len(), prev_row0_hw)`
+                                // instead of encoding and H2D-copying the full `MAX_PAGES` stride every step,
+                                // while zeroing any shrunk tail `[pt.len()..prev_row0_hw)` cleanly.
+                                let pt = fills.page_tables.first().copied().unwrap_or(&[]);
+                                let write_elems = pt.len().max(prev_row0_hw).min(stride);
+                                if write_elems > 0 {
+                                    reserve_dtype_bytes(t.dtype, write_elems, scratch);
+                                    for &pid in pt {
+                                        push_int_le(t.dtype, i64::from(pid), scratch)?;
+                                    }
+                                    for _ in pt.len()..write_elems {
+                                        push_int_le(t.dtype, 0, scratch)?;
+                                    }
+                                    write_buf(&t.name, scratch)?;
+                                }
                             } else {
-                                for p_idx in 0..stride {
-                                    let pid = pt.get(p_idx).copied().unwrap_or(0);
-                                    push_int_le(t.dtype, i64::from(pid), &mut self.scratch)?;
+                                reserve_dtype_bytes(t.dtype, row_cnt.saturating_mul(stride), scratch);
+                                for s in 0..row_cnt {
+                                    let pt = fills.page_tables.get(s).copied().unwrap_or(&[]);
+                                    if stride == 1 {
+                                        push_int_le(t.dtype, i64::from(pt.first().copied().unwrap_or(0)), scratch)?;
+                                    } else {
+                                        for p_idx in 0..stride {
+                                            let pid = pt.get(p_idx).copied().unwrap_or(0);
+                                            push_int_le(t.dtype, i64::from(pid), scratch)?;
+                                        }
+                                    }
+                                }
+                                write_buf(&t.name, scratch)?;
+                            }
+                            if !t.reset_before_exec {
+                                let new_row0_hw = if stride == 1 {
+                                    1
+                                } else {
+                                    fills.page_tables.first().map_or(0, |pt| pt.len()).min(stride)
+                                };
+                                match &mut t.cache {
+                                    TargetFillCache::PageTable { stride: cs, rows, row0_high_water } => {
+                                        *cs = stride;
+                                        *row0_high_water = new_row0_hw;
+                                        rows.resize_with(row_cnt, Vec::new);
+                                        for (s, dst_row) in rows.iter_mut().enumerate() {
+                                            dst_row.clear();
+                                            let pt = fills.page_tables.get(s).copied().unwrap_or(&[]);
+                                            if stride == 1 {
+                                                dst_row.push(pt.first().copied().unwrap_or(0));
+                                            } else {
+                                                dst_row.extend_from_slice(pt);
+                                            }
+                                        }
+                                    }
+                                    _ => {
+                                        let rows = (0..row_cnt)
+                                            .map(|s| {
+                                                let pt = fills.page_tables.get(s).copied().unwrap_or(&[]);
+                                                if stride == 1 {
+                                                    vec![pt.first().copied().unwrap_or(0)]
+                                                } else {
+                                                    pt.to_vec()
+                                                }
+                                            })
+                                            .collect();
+                                        t.cache =
+                                            TargetFillCache::PageTable { stride, rows, row0_high_water: new_row0_hw };
+                                    }
                                 }
                             }
                         }
-                        write_buf(&t.name, &self.scratch)?;
                     }
                 }
                 Fill::LineTable => {
                     let src = if !fills.line_tables.is_empty() { fills.line_tables } else { fills.slots };
                     let cnt = seqs.min(t.cap_elems);
-                    self.scratch.clear();
-                    reserve_dtype_bytes(t.dtype, cnt, &mut self.scratch);
-                    for s in 0..cnt {
-                        let line = src.get(s).copied().unwrap_or((s + 1) as i32);
-                        push_int_le(t.dtype, i64::from(line), &mut self.scratch)?;
+                    let line_at = |s: usize| src.get(s).copied().unwrap_or((s + 1) as i32);
+                    let cache_hit = !t.reset_before_exec
+                        && matches!(&t.cache, TargetFillCache::I32Vec(v) if v.len() == cnt && (0..cnt).all(|s| v[s] == line_at(s)));
+                    if !cache_hit {
+                        scratch.clear();
+                        reserve_dtype_bytes(t.dtype, cnt, scratch);
+                        for s in 0..cnt {
+                            push_int_le(t.dtype, i64::from(line_at(s)), scratch)?;
+                        }
+                        write_buf(&t.name, scratch)?;
+                        if !t.reset_before_exec {
+                            match &mut t.cache {
+                                TargetFillCache::I32Vec(v) => {
+                                    v.clear();
+                                    v.extend((0..cnt).map(line_at));
+                                }
+                                _ => {
+                                    t.cache = TargetFillCache::I32Vec((0..cnt).map(line_at).collect());
+                                }
+                            }
+                        }
                     }
-                    write_buf(&t.name, &self.scratch)?;
                 }
                 Fill::TokenToSeq => {
                     if n > 0 {
                         let cnt = n.min(t.cap_elems);
-                        self.scratch.clear();
-                        reserve_dtype_bytes(t.dtype, cnt, &mut self.scratch);
-                        for i in 0..cnt {
-                            push_int_le(t.dtype, seq_of_row(i) as i64, &mut self.scratch)?;
+                        let tts_at = |i: usize| seq_of_row(i) as i32;
+                        let cache_hit = !t.reset_before_exec
+                            && matches!(&t.cache, TargetFillCache::I32Vec(v) if v.len() == cnt && (0..cnt).all(|i| v[i] == tts_at(i)));
+                        if !cache_hit {
+                            scratch.clear();
+                            reserve_dtype_bytes(t.dtype, cnt, scratch);
+                            for i in 0..cnt {
+                                push_int_le(t.dtype, i64::from(tts_at(i)), scratch)?;
+                            }
+                            write_buf(&t.name, scratch)?;
+                            if !t.reset_before_exec {
+                                match &mut t.cache {
+                                    TargetFillCache::I32Vec(v) => {
+                                        v.clear();
+                                        v.extend((0..cnt).map(tts_at));
+                                    }
+                                    _ => {
+                                        t.cache = TargetFillCache::I32Vec((0..cnt).map(tts_at).collect());
+                                    }
+                                }
+                            }
                         }
-                        write_buf(&t.name, &self.scratch)?;
                     }
                 }
                 Fill::NgramIds => {
                     if n > 0 {
                         let w = t.width;
                         let w_isize = w as isize;
-                        self.scratch.clear();
-                        reserve_dtype_bytes(t.dtype, n.saturating_mul(w), &mut self.scratch);
+                        scratch.clear();
+                        reserve_dtype_bytes(t.dtype, n.saturating_mul(w), scratch);
                         for i in 0..n {
                             let p = fills
                                 .positions
@@ -1940,17 +2092,15 @@ impl StepFillPlan {
                             for k in 0..w_isize {
                                 let idx = pi + k - (w_isize - 1);
                                 let tok = hist.map_or(0, |h| h.token_at(idx));
-                                push_int_le(t.dtype, tok, &mut self.scratch)?;
+                                push_int_le(t.dtype, tok, scratch)?;
                             }
                         }
-                        write_buf(&t.name, &self.scratch)?;
+                        write_buf(&t.name, scratch)?;
                     }
                 }
                 Fill::Temperature => {
                     let cnt = seqs.min(t.cap_elems);
-                    self.scratch.clear();
-                    reserve_dtype_bytes(DType::F32, cnt, &mut self.scratch);
-                    for s in 0..cnt {
+                    let temp_bits_at = |s: usize| -> u32 {
                         let sp = fills
                             .samplings
                             .get(s)
@@ -1959,78 +2109,167 @@ impl StepFillPlan {
                             .unwrap_or_default()
                             .sanitized();
                         let eff_temp = if sp.is_greedy() { 0.0_f32 } else { sp.temperature };
-                        self.scratch.extend_from_slice(&eff_temp.to_le_bytes());
+                        eff_temp.to_bits()
+                    };
+                    let cache_hit = !t.reset_before_exec
+                        && matches!(&t.cache, TargetFillCache::U32Vec(v) if v.len() == cnt && (0..cnt).all(|s| v[s] == temp_bits_at(s)));
+                    if !cache_hit {
+                        scratch.clear();
+                        reserve_dtype_bytes(DType::F32, cnt, scratch);
+                        for s in 0..cnt {
+                            scratch.extend_from_slice(&temp_bits_at(s).to_le_bytes());
+                        }
+                        write_buf(&t.name, scratch)?;
+                        if !t.reset_before_exec {
+                            match &mut t.cache {
+                                TargetFillCache::U32Vec(v) => {
+                                    v.clear();
+                                    v.extend((0..cnt).map(temp_bits_at));
+                                }
+                                _ => {
+                                    t.cache = TargetFillCache::U32Vec((0..cnt).map(temp_bits_at).collect());
+                                }
+                            }
+                        }
                     }
-                    write_buf(&t.name, &self.scratch)?;
-                    self.cached.eff_temp_key = None;
                 }
                 Fill::TopK => {
                     let cnt = seqs.min(t.cap_elems);
-                    self.scratch.clear();
-                    reserve_dtype_bytes(t.dtype, cnt, &mut self.scratch);
-                    for s in 0..cnt {
-                        let sp = fills
+                    let topk_at = |s: usize| -> usize {
+                        fills
                             .samplings
                             .get(s)
                             .or_else(|| fills.samplings.first())
                             .copied()
                             .unwrap_or_default()
-                            .sanitized();
-                        push_int_le(t.dtype, sp.top_k as i64, &mut self.scratch)?;
+                            .sanitized()
+                            .top_k
+                    };
+                    let cache_hit = !t.reset_before_exec
+                        && matches!(&t.cache, TargetFillCache::UsizeVec(v) if v.len() == cnt && (0..cnt).all(|s| v[s] == topk_at(s)));
+                    if !cache_hit {
+                        scratch.clear();
+                        reserve_dtype_bytes(t.dtype, cnt, scratch);
+                        for s in 0..cnt {
+                            push_int_le(t.dtype, topk_at(s) as i64, scratch)?;
+                        }
+                        write_buf(&t.name, scratch)?;
+                        if !t.reset_before_exec {
+                            match &mut t.cache {
+                                TargetFillCache::UsizeVec(v) => {
+                                    v.clear();
+                                    v.extend((0..cnt).map(topk_at));
+                                }
+                                _ => {
+                                    t.cache = TargetFillCache::UsizeVec((0..cnt).map(topk_at).collect());
+                                }
+                            }
+                        }
                     }
-                    write_buf(&t.name, &self.scratch)?;
-                    self.cached.top_k_key = None;
                 }
                 Fill::TopP => {
                     let cnt = seqs.min(t.cap_elems);
-                    self.scratch.clear();
-                    reserve_dtype_bytes(DType::F32, cnt, &mut self.scratch);
-                    for s in 0..cnt {
-                        let sp = fills
+                    let topp_bits_at = |s: usize| -> u32 {
+                        fills
                             .samplings
                             .get(s)
                             .or_else(|| fills.samplings.first())
                             .copied()
                             .unwrap_or_default()
-                            .sanitized();
-                        self.scratch.extend_from_slice(&sp.top_p.to_le_bytes());
+                            .sanitized()
+                            .top_p
+                            .to_bits()
+                    };
+                    let cache_hit = !t.reset_before_exec
+                        && matches!(&t.cache, TargetFillCache::U32Vec(v) if v.len() == cnt && (0..cnt).all(|s| v[s] == topp_bits_at(s)));
+                    if !cache_hit {
+                        scratch.clear();
+                        reserve_dtype_bytes(DType::F32, cnt, scratch);
+                        for s in 0..cnt {
+                            scratch.extend_from_slice(&topp_bits_at(s).to_le_bytes());
+                        }
+                        write_buf(&t.name, scratch)?;
+                        if !t.reset_before_exec {
+                            match &mut t.cache {
+                                TargetFillCache::U32Vec(v) => {
+                                    v.clear();
+                                    v.extend((0..cnt).map(topp_bits_at));
+                                }
+                                _ => {
+                                    t.cache = TargetFillCache::U32Vec((0..cnt).map(topp_bits_at).collect());
+                                }
+                            }
+                        }
                     }
-                    write_buf(&t.name, &self.scratch)?;
-                    self.cached.top_p_key = None;
                 }
                 Fill::MinP => {
                     let cnt = seqs.min(t.cap_elems);
-                    self.scratch.clear();
-                    reserve_dtype_bytes(DType::F32, cnt, &mut self.scratch);
-                    for s in 0..cnt {
-                        let sp = fills
+                    let minp_bits_at = |s: usize| -> u32 {
+                        fills
                             .samplings
                             .get(s)
                             .or_else(|| fills.samplings.first())
                             .copied()
                             .unwrap_or_default()
-                            .sanitized();
-                        self.scratch.extend_from_slice(&sp.min_p.to_le_bytes());
+                            .sanitized()
+                            .min_p
+                            .to_bits()
+                    };
+                    let cache_hit = !t.reset_before_exec
+                        && matches!(&t.cache, TargetFillCache::U32Vec(v) if v.len() == cnt && (0..cnt).all(|s| v[s] == minp_bits_at(s)));
+                    if !cache_hit {
+                        scratch.clear();
+                        reserve_dtype_bytes(DType::F32, cnt, scratch);
+                        for s in 0..cnt {
+                            scratch.extend_from_slice(&minp_bits_at(s).to_le_bytes());
+                        }
+                        write_buf(&t.name, scratch)?;
+                        if !t.reset_before_exec {
+                            match &mut t.cache {
+                                TargetFillCache::U32Vec(v) => {
+                                    v.clear();
+                                    v.extend((0..cnt).map(minp_bits_at));
+                                }
+                                _ => {
+                                    t.cache = TargetFillCache::U32Vec((0..cnt).map(minp_bits_at).collect());
+                                }
+                            }
+                        }
                     }
-                    write_buf(&t.name, &self.scratch)?;
-                    self.cached.min_p_key = None;
                 }
                 Fill::Seed => {
                     let cnt = seqs.min(t.cap_elems);
-                    self.scratch.clear();
-                    reserve_dtype_bytes(t.dtype, cnt, &mut self.scratch);
-                    for s in 0..cnt {
-                        let sp = fills
+                    let seed_at = |s: usize| -> u64 {
+                        fills
                             .samplings
                             .get(s)
                             .or_else(|| fills.samplings.first())
                             .copied()
                             .unwrap_or_default()
-                            .sanitized();
-                        push_int_le(t.dtype, sp.seed as i64, &mut self.scratch)?;
+                            .sanitized()
+                            .seed
+                    };
+                    let cache_hit = !t.reset_before_exec
+                        && matches!(&t.cache, TargetFillCache::U64Vec(v) if v.len() == cnt && (0..cnt).all(|s| v[s] == seed_at(s)));
+                    if !cache_hit {
+                        scratch.clear();
+                        reserve_dtype_bytes(t.dtype, cnt, scratch);
+                        for s in 0..cnt {
+                            push_int_le(t.dtype, seed_at(s) as i64, scratch)?;
+                        }
+                        write_buf(&t.name, scratch)?;
+                        if !t.reset_before_exec {
+                            match &mut t.cache {
+                                TargetFillCache::U64Vec(v) => {
+                                    v.clear();
+                                    v.extend((0..cnt).map(seed_at));
+                                }
+                                _ => {
+                                    t.cache = TargetFillCache::U64Vec((0..cnt).map(seed_at).collect());
+                                }
+                            }
+                        }
                     }
-                    write_buf(&t.name, &self.scratch)?;
-                    self.cached.seed_key = None;
                 }
                 Fill::MediaPixels => {
                     if let Some(raw) = fills.media_pixels {
@@ -2058,12 +2297,12 @@ impl StepFillPlan {
                             ));
                         }
                         if !grid.is_empty() {
-                            self.scratch.clear();
-                            reserve_dtype_bytes(t.dtype, grid.len(), &mut self.scratch);
+                            scratch.clear();
+                            reserve_dtype_bytes(t.dtype, grid.len(), scratch);
                             for &g in grid {
-                                push_int_le(t.dtype, i64::from(g), &mut self.scratch)?;
+                                push_int_le(t.dtype, i64::from(g), scratch)?;
                             }
-                            write_buf(&t.name, &self.scratch)?;
+                            write_buf(&t.name, scratch)?;
                         }
                     }
                 }
@@ -2071,20 +2310,22 @@ impl StepFillPlan {
                     if let Some(mask) = fills.media_mask {
                         let cnt = mask.len().min(t.cap_elems);
                         if cnt > 0 {
-                            self.scratch.clear();
-                            reserve_dtype_bytes(t.dtype, cnt, &mut self.scratch);
+                            scratch.clear();
+                            reserve_dtype_bytes(t.dtype, cnt, scratch);
                             for &m in &mask[..cnt] {
-                                push_int_le(t.dtype, i64::from(m), &mut self.scratch)?;
+                                push_int_le(t.dtype, i64::from(m), scratch)?;
                             }
-                            write_buf(&t.name, &self.scratch)?;
-                            self.cached.media_mask_zero_n = None;
+                            write_buf(&t.name, scratch)?;
+                            t.cache = TargetFillCache::Empty;
                         }
                     } else if n > 0 {
                         let cnt = n.min(t.cap_elems);
-                        if self.cached.media_mask_zero_n != Some(cnt) {
-                            encode_int_repeat_into(t.dtype, 0, cnt, &mut self.scratch)?;
-                            write_buf(&t.name, &self.scratch)?;
-                            self.cached.media_mask_zero_n = Some(cnt);
+                        if t.reset_before_exec || t.cache != TargetFillCache::MediaMaskZeros(cnt) {
+                            encode_int_repeat_into(t.dtype, 0, cnt, scratch)?;
+                            write_buf(&t.name, scratch)?;
+                            if !t.reset_before_exec {
+                                t.cache = TargetFillCache::MediaMaskZeros(cnt);
+                            }
                         }
                     }
                 }
@@ -2121,172 +2362,296 @@ impl StepFillPlan {
         let seqs = seqs.max(1);
         let sampling = sampling.sanitized();
 
-        for t in &self.targets {
+        let StepFillPlan { targets, scratch, .. } = self;
+        for t in targets.iter_mut() {
             match t.fill {
                 Fill::InputTokens => {
-                    encode_ints_into(t.dtype, tokens, &mut self.scratch)?;
-                    write_buf(&t.name, &self.scratch)?;
+                    encode_ints_into(t.dtype, tokens, scratch)?;
+                    write_buf(&t.name, scratch)?;
                 }
                 Fill::Position => {
-                    self.scratch.clear();
+                    scratch.clear();
                     match t.pos_layout {
                         PositionLayout::Flat => {
-                            reserve_dtype_bytes(t.dtype, positions.len(), &mut self.scratch);
+                            reserve_dtype_bytes(t.dtype, positions.len(), scratch);
                             for &p in positions {
-                                push_int_le(t.dtype, i64::from(p), &mut self.scratch)?;
+                                push_int_le(t.dtype, i64::from(p), scratch)?;
                             }
                         }
                         PositionLayout::AxisMajor { axes } => {
-                            reserve_dtype_bytes(t.dtype, positions.len().saturating_mul(axes), &mut self.scratch);
+                            reserve_dtype_bytes(t.dtype, positions.len().saturating_mul(axes), scratch);
                             for _ in 0..axes {
                                 for &p in positions {
-                                    push_int_le(t.dtype, i64::from(p), &mut self.scratch)?;
+                                    push_int_le(t.dtype, i64::from(p), scratch)?;
                                 }
                             }
                         }
                         PositionLayout::TokenMajor { axes } => {
-                            reserve_dtype_bytes(t.dtype, positions.len().saturating_mul(axes), &mut self.scratch);
+                            reserve_dtype_bytes(t.dtype, positions.len().saturating_mul(axes), scratch);
                             for &p in positions {
                                 for _ in 0..axes {
-                                    push_int_le(t.dtype, i64::from(p), &mut self.scratch)?;
+                                    push_int_le(t.dtype, i64::from(p), scratch)?;
                                 }
                             }
                         }
                     }
-                    write_buf(&t.name, &self.scratch)?;
+                    write_buf(&t.name, scratch)?;
                 }
                 Fill::Valid => {
-                    if self.cached.valid_n == Some(n) {
+                    if !t.reset_before_exec && t.cache == TargetFillCache::ValidOnes(n) {
                         continue;
                     }
-                    encode_int_repeat_into(t.dtype, 1, n, &mut self.scratch)?;
-                    write_buf(&t.name, &self.scratch)?;
-                    self.cached.valid_n = Some(n);
+                    encode_int_repeat_into(t.dtype, 1, n, scratch)?;
+                    write_buf(&t.name, scratch)?;
+                    if !t.reset_before_exec {
+                        t.cache = TargetFillCache::ValidOnes(n);
+                    }
                 }
                 Fill::Slot => {
                     let cnt = seqs.min(t.cap_elems);
-                    if self.cached.slot_seqs == Some(cnt) {
+                    let slot_at = |s: usize| (s + 1) as i32;
+                    let cache_hit = !t.reset_before_exec
+                        && matches!(&t.cache, TargetFillCache::I32Vec(v) if v.len() == cnt && (0..cnt).all(|s| v[s] == slot_at(s)));
+                    if cache_hit {
                         continue;
                     }
-                    self.scratch.clear();
-                    reserve_dtype_bytes(t.dtype, cnt, &mut self.scratch);
-                    for s in 1..=(cnt as i64) {
-                        push_int_le(t.dtype, s, &mut self.scratch)?;
+                    scratch.clear();
+                    reserve_dtype_bytes(t.dtype, cnt, scratch);
+                    for s in 0..cnt {
+                        push_int_le(t.dtype, i64::from(slot_at(s)), scratch)?;
                     }
-                    write_buf(&t.name, &self.scratch)?;
-                    self.cached.slot_seqs = Some(cnt);
+                    write_buf(&t.name, scratch)?;
+                    if !t.reset_before_exec {
+                        match &mut t.cache {
+                            TargetFillCache::I32Vec(v) => {
+                                v.clear();
+                                v.extend((0..cnt).map(slot_at));
+                            }
+                            _ => {
+                                t.cache = TargetFillCache::I32Vec((0..cnt).map(slot_at).collect());
+                            }
+                        }
+                    }
                 }
                 Fill::LineTable => {
                     let cnt = seqs.min(t.cap_elems);
-                    self.scratch.clear();
-                    reserve_dtype_bytes(t.dtype, cnt, &mut self.scratch);
-                    for s in 1..=(cnt as i64) {
-                        push_int_le(t.dtype, s, &mut self.scratch)?;
+                    let line_at = |s: usize| (s + 1) as i32;
+                    let cache_hit = !t.reset_before_exec
+                        && matches!(&t.cache, TargetFillCache::I32Vec(v) if v.len() == cnt && (0..cnt).all(|s| v[s] == line_at(s)));
+                    if cache_hit {
+                        continue;
                     }
-                    write_buf(&t.name, &self.scratch)?;
+                    scratch.clear();
+                    reserve_dtype_bytes(t.dtype, cnt, scratch);
+                    for s in 0..cnt {
+                        push_int_le(t.dtype, i64::from(line_at(s)), scratch)?;
+                    }
+                    write_buf(&t.name, scratch)?;
+                    if !t.reset_before_exec {
+                        match &mut t.cache {
+                            TargetFillCache::I32Vec(v) => {
+                                v.clear();
+                                v.extend((0..cnt).map(line_at));
+                            }
+                            _ => {
+                                t.cache = TargetFillCache::I32Vec((0..cnt).map(line_at).collect());
+                            }
+                        }
+                    }
                 }
                 Fill::TokenToSeq => {
                     let cnt = n.min(t.cap_elems);
                     let rps = rows_per_seq.max(1);
-                    self.scratch.clear();
-                    reserve_dtype_bytes(t.dtype, cnt, &mut self.scratch);
-                    for i in 0..cnt {
-                        push_int_le(t.dtype, (i / rps).min(seqs - 1) as i64, &mut self.scratch)?;
+                    let tts_at = |i: usize| (i / rps).min(seqs - 1) as i32;
+                    let cache_hit = !t.reset_before_exec
+                        && matches!(&t.cache, TargetFillCache::I32Vec(v) if v.len() == cnt && (0..cnt).all(|i| v[i] == tts_at(i)));
+                    if cache_hit {
+                        continue;
                     }
-                    write_buf(&t.name, &self.scratch)?;
+                    scratch.clear();
+                    reserve_dtype_bytes(t.dtype, cnt, scratch);
+                    for i in 0..cnt {
+                        push_int_le(t.dtype, i64::from(tts_at(i)), scratch)?;
+                    }
+                    write_buf(&t.name, scratch)?;
+                    if !t.reset_before_exec {
+                        match &mut t.cache {
+                            TargetFillCache::I32Vec(v) => {
+                                v.clear();
+                                v.extend((0..cnt).map(tts_at));
+                            }
+                            _ => {
+                                t.cache = TargetFillCache::I32Vec((0..cnt).map(tts_at).collect());
+                            }
+                        }
+                    }
                 }
                 Fill::SeqLen => {
                     let cnt = seqs.min(t.cap_elems);
-                    encode_int_repeat_into(t.dtype, i64::from(seq_len), cnt, &mut self.scratch)?;
-                    write_buf(&t.name, &self.scratch)?;
+                    encode_int_repeat_into(t.dtype, i64::from(seq_len), cnt, scratch)?;
+                    write_buf(&t.name, scratch)?;
                 }
                 Fill::CuSeqlens => {
-                    let key = (seqs, rows_per_seq);
-                    if self.cached.cu_seqlens_key == Some(key) {
+                    let cnt = (seqs + 1).min(t.cap_elems);
+                    let cu_at = |s: usize| (s * rows_per_seq) as i32;
+                    let cache_hit = !t.reset_before_exec
+                        && matches!(&t.cache, TargetFillCache::I32Vec(v) if v.len() == cnt && (0..cnt).all(|s| v[s] == cu_at(s)));
+                    if cache_hit {
                         continue;
                     }
-                    let cnt = (seqs + 1).min(t.cap_elems);
-                    self.scratch.clear();
-                    reserve_dtype_bytes(t.dtype, cnt, &mut self.scratch);
+                    scratch.clear();
+                    reserve_dtype_bytes(t.dtype, cnt, scratch);
                     for s in 0..cnt {
-                        push_int_le(t.dtype, (s * rows_per_seq) as i64, &mut self.scratch)?;
+                        push_int_le(t.dtype, i64::from(cu_at(s)), scratch)?;
                     }
-                    write_buf(&t.name, &self.scratch)?;
-                    self.cached.cu_seqlens_key = Some(key);
+                    write_buf(&t.name, scratch)?;
+                    if !t.reset_before_exec {
+                        match &mut t.cache {
+                            TargetFillCache::I32Vec(v) => {
+                                v.clear();
+                                v.extend((0..cnt).map(cu_at));
+                            }
+                            _ => {
+                                t.cache = TargetFillCache::I32Vec((0..cnt).map(cu_at).collect());
+                            }
+                        }
+                    }
                 }
                 Fill::NgramIds => {
                     let w = t.width;
                     let w_isize = w as isize;
-                    self.scratch.clear();
-                    reserve_dtype_bytes(t.dtype, n.saturating_mul(w), &mut self.scratch);
+                    scratch.clear();
+                    reserve_dtype_bytes(t.dtype, n.saturating_mul(w), scratch);
                     for &p in positions {
                         let pi = p as isize;
                         for k in 0..w_isize {
                             let idx = pi + k - (w_isize - 1);
-                            push_int_le(t.dtype, history.token_at(idx), &mut self.scratch)?;
+                            push_int_le(t.dtype, history.token_at(idx), scratch)?;
                         }
                     }
-                    write_buf(&t.name, &self.scratch)?;
+                    write_buf(&t.name, scratch)?;
                 }
                 Fill::Temperature => {
                     // Effective greedy (`temperature <= 0`, `top_k == 1`, or `top_p == 0.0`) always
                     // writes `0.0` so device samplers stay strictly greedy.
                     let eff_temp = if sampling.is_greedy() { 0.0_f32 } else { sampling.temperature };
+                    let bits = eff_temp.to_bits();
                     let cnt = seqs.min(t.cap_elems);
-                    let key = (eff_temp.to_bits(), cnt);
-                    if self.cached.eff_temp_key == Some(key) {
+                    let cache_hit = !t.reset_before_exec
+                        && matches!(&t.cache, TargetFillCache::U32Vec(v) if v.len() == cnt && v.iter().all(|&x| x == bits));
+                    if cache_hit {
                         continue;
                     }
-                    encode_f32_repeat_into(eff_temp, cnt, &mut self.scratch);
-                    write_buf(&t.name, &self.scratch)?;
-                    self.cached.eff_temp_key = Some(key);
+                    encode_f32_repeat_into(eff_temp, cnt, scratch);
+                    write_buf(&t.name, scratch)?;
+                    if !t.reset_before_exec {
+                        match &mut t.cache {
+                            TargetFillCache::U32Vec(v) => {
+                                v.clear();
+                                v.resize(cnt, bits);
+                            }
+                            _ => {
+                                t.cache = TargetFillCache::U32Vec(vec![bits; cnt]);
+                            }
+                        }
+                    }
                 }
                 Fill::TopK => {
                     let cnt = seqs.min(t.cap_elems);
-                    let key = (sampling.top_k, cnt);
-                    if self.cached.top_k_key == Some(key) {
+                    let val = sampling.top_k;
+                    let cache_hit = !t.reset_before_exec
+                        && matches!(&t.cache, TargetFillCache::UsizeVec(v) if v.len() == cnt && v.iter().all(|&x| x == val));
+                    if cache_hit {
                         continue;
                     }
-                    encode_int_repeat_into(t.dtype, sampling.top_k as i64, cnt, &mut self.scratch)?;
-                    write_buf(&t.name, &self.scratch)?;
-                    self.cached.top_k_key = Some(key);
+                    encode_int_repeat_into(t.dtype, val as i64, cnt, scratch)?;
+                    write_buf(&t.name, scratch)?;
+                    if !t.reset_before_exec {
+                        match &mut t.cache {
+                            TargetFillCache::UsizeVec(v) => {
+                                v.clear();
+                                v.resize(cnt, val);
+                            }
+                            _ => {
+                                t.cache = TargetFillCache::UsizeVec(vec![val; cnt]);
+                            }
+                        }
+                    }
                 }
                 Fill::TopP => {
                     let cnt = seqs.min(t.cap_elems);
-                    let key = (sampling.top_p.to_bits(), cnt);
-                    if self.cached.top_p_key == Some(key) {
+                    let bits = sampling.top_p.to_bits();
+                    let cache_hit = !t.reset_before_exec
+                        && matches!(&t.cache, TargetFillCache::U32Vec(v) if v.len() == cnt && v.iter().all(|&x| x == bits));
+                    if cache_hit {
                         continue;
                     }
-                    encode_f32_repeat_into(sampling.top_p, cnt, &mut self.scratch);
-                    write_buf(&t.name, &self.scratch)?;
-                    self.cached.top_p_key = Some(key);
+                    encode_f32_repeat_into(sampling.top_p, cnt, scratch);
+                    write_buf(&t.name, scratch)?;
+                    if !t.reset_before_exec {
+                        match &mut t.cache {
+                            TargetFillCache::U32Vec(v) => {
+                                v.clear();
+                                v.resize(cnt, bits);
+                            }
+                            _ => {
+                                t.cache = TargetFillCache::U32Vec(vec![bits; cnt]);
+                            }
+                        }
+                    }
                 }
                 Fill::MinP => {
                     let cnt = seqs.min(t.cap_elems);
-                    let key = (sampling.min_p.to_bits(), cnt);
-                    if self.cached.min_p_key == Some(key) {
+                    let bits = sampling.min_p.to_bits();
+                    let cache_hit = !t.reset_before_exec
+                        && matches!(&t.cache, TargetFillCache::U32Vec(v) if v.len() == cnt && v.iter().all(|&x| x == bits));
+                    if cache_hit {
                         continue;
                     }
-                    encode_f32_repeat_into(sampling.min_p, cnt, &mut self.scratch);
-                    write_buf(&t.name, &self.scratch)?;
-                    self.cached.min_p_key = Some(key);
+                    encode_f32_repeat_into(sampling.min_p, cnt, scratch);
+                    write_buf(&t.name, scratch)?;
+                    if !t.reset_before_exec {
+                        match &mut t.cache {
+                            TargetFillCache::U32Vec(v) => {
+                                v.clear();
+                                v.resize(cnt, bits);
+                            }
+                            _ => {
+                                t.cache = TargetFillCache::U32Vec(vec![bits; cnt]);
+                            }
+                        }
+                    }
                 }
                 Fill::Seed => {
                     let cnt = seqs.min(t.cap_elems);
-                    let key = (sampling.seed, cnt);
-                    if self.cached.seed_key == Some(key) {
+                    let val = sampling.seed;
+                    let cache_hit = !t.reset_before_exec
+                        && matches!(&t.cache, TargetFillCache::U64Vec(v) if v.len() == cnt && v.iter().all(|&x| x == val));
+                    if cache_hit {
                         continue;
                     }
-                    encode_int_repeat_into(t.dtype, sampling.seed as i64, cnt, &mut self.scratch)?;
-                    write_buf(&t.name, &self.scratch)?;
-                    self.cached.seed_key = Some(key);
+                    encode_int_repeat_into(t.dtype, val as i64, cnt, scratch)?;
+                    write_buf(&t.name, scratch)?;
+                    if !t.reset_before_exec {
+                        match &mut t.cache {
+                            TargetFillCache::U64Vec(v) => {
+                                v.clear();
+                                v.resize(cnt, val);
+                            }
+                            _ => {
+                                t.cache = TargetFillCache::U64Vec(vec![val; cnt]);
+                            }
+                        }
+                    }
                 }
                 Fill::MediaMask => {
                     let cnt = n.min(t.cap_elems);
-                    if cnt > 0 && self.cached.media_mask_zero_n != Some(cnt) {
-                        encode_int_repeat_into(t.dtype, 0, cnt, &mut self.scratch)?;
-                        write_buf(&t.name, &self.scratch)?;
-                        self.cached.media_mask_zero_n = Some(cnt);
+                    if cnt > 0 && (t.reset_before_exec || t.cache != TargetFillCache::MediaMaskZeros(cnt)) {
+                        encode_int_repeat_into(t.dtype, 0, cnt, scratch)?;
+                        write_buf(&t.name, scratch)?;
+                        if !t.reset_before_exec {
+                            t.cache = TargetFillCache::MediaMaskZeros(cnt);
+                        }
                     }
                 }
                 Fill::PageTable
@@ -4758,7 +5123,10 @@ mod tests {
             buf.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
         };
 
-        assert_eq!(decode_u32(&written["in_pt"]), vec![5, 2, 7, 9, 0, 0, 0, 0]);
+        // Compact single-row PageTable writes ONLY the 4 live entries `[5, 2, 7, 9]` (not full
+        // `MAX_PAGES` zero padding) on first write, skips completely on unchanged next rounds,
+        // and zeroes any shrunk tail cleanly when a shorter session follows!
+        assert_eq!(decode_u32(&written["in_pt"]), vec![5, 2, 7, 9]);
         assert_eq!(decode_i32(&written["in_slot"]), vec![3]);
         assert_eq!(decode_i32(&written["in_lt"]), vec![3]);
         assert_eq!(decode_i32(&written["in_toks"]), vec![42, 0, 0, 0]);
@@ -4767,5 +5135,71 @@ mod tests {
         assert_eq!(decode_i32(&written["in_cu"]), vec![0, 4]);
         // Row 0 (`logical pos = 32`, width = 2) reads `(hist[31], seed_token) = (11, 42)` despite `mrope_pos_delta = 2`!
         assert_eq!(&decode_i32(&written["in_ngram"])[..2], &[11, 42]);
+
+        // Round 2 with unchanged `page_table`, `slot_id`, `cu_seqlens`: MUST NOT rewrite
+        // `in_pt`, `in_slot`, `in_lt`, or `in_cu`!
+        written.clear();
+        step_multi
+            .stage_round_with_writer(
+                &mut plan,
+                |name, raw_bytes| {
+                    written.insert(name.to_string(), raw_bytes.to_vec());
+                    Ok(())
+                },
+                33,
+                1,
+                43,
+                &hist,
+                SamplingParams::default(),
+                Some(SpecRoundRagged { slot_id: 3, page_table: &pt, mrope_pos_delta: 2 }),
+            )
+            .expect("stage cached ragged spec round");
+        assert!(!written.contains_key("in_pt"), "unchanged page_table must be skipped");
+        assert!(!written.contains_key("in_slot"), "unchanged slot must be skipped");
+        assert!(!written.contains_key("in_lt"), "unchanged line_table must be skipped");
+        assert!(!written.contains_key("in_cu"), "unchanged cu_seqlens must be skipped");
+        assert!(written.contains_key("in_toks"), "dynamic tokens must always be staged");
+        assert!(written.contains_key("in_pos"), "dynamic positions must always be staged");
+        assert!(written.contains_key("in_seqlen"), "dynamic seq_len must always be staged");
+
+        // Round 3 with SHRUNK page_table `[5, 2]` (len 2 < prev_hw 4): MUST zero stale tail [2..4)!
+        written.clear();
+        let pt_short = [5u32, 2];
+        step_multi
+            .stage_round_with_writer(
+                &mut plan,
+                |name, raw_bytes| {
+                    written.insert(name.to_string(), raw_bytes.to_vec());
+                    Ok(())
+                },
+                18,
+                1,
+                44,
+                &hist,
+                SamplingParams::default(),
+                Some(SpecRoundRagged { slot_id: 3, page_table: &pt_short, mrope_pos_delta: 0 }),
+            )
+            .expect("stage shrunk page_table round");
+        assert_eq!(decode_u32(&written["in_pt"]), vec![5, 2, 0, 0]);
+
+        // Round 4 with GROWN page_table `[5, 2, 8]` (len 3 > prev_hw 2): writes ONLY 3 entries!
+        written.clear();
+        let pt_grow = [5u32, 2, 8];
+        step_multi
+            .stage_round_with_writer(
+                &mut plan,
+                |name, raw_bytes| {
+                    written.insert(name.to_string(), raw_bytes.to_vec());
+                    Ok(())
+                },
+                34,
+                1,
+                45,
+                &hist,
+                SamplingParams::default(),
+                Some(SpecRoundRagged { slot_id: 3, page_table: &pt_grow, mrope_pos_delta: 0 }),
+            )
+            .expect("stage grown page_table round");
+        assert_eq!(decode_u32(&written["in_pt"]), vec![5, 2, 8]);
     }
 }

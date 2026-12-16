@@ -635,7 +635,10 @@ impl SessionStore {
 
     /// Binds a physical `(slot_id, page_table)` assigned by `kern-edge-pool` to `session_id`
     /// without disturbing sibling resident sessions occupying other slots.
-    fn bind_session_physical(&mut self, session_id: &str, binding: &SessionPhysicalBinding) {
+    ///
+    /// `cow_copies` lists `(old_page, new_page)` pairs whose contents were already copied D2D so
+    /// an in-place `VramIdle` slot handoff counts CoW-cloned boundary pages as physically valid.
+    fn bind_session_physical(&mut self, session_id: &str, binding: &SessionPhysicalBinding, cow_copies: &[(u32, u32)]) {
         let lru_seq = self.next_lru_seq();
         let target_slot = binding.slot_id.unwrap_or_else(|| self.session_slot_id(session_id)).max(1);
 
@@ -646,14 +649,101 @@ impl SessionStore {
             }
         }
 
-        // If another session previously occupied `target_slot`, mark only that displaced session non-resident.
+        // If another session previously occupied `target_slot`, transfer its live resident prefix
+        // across an in-place `VramIdle` slot handoff when shared KV pages survive, or invalidate
+        // the slot generation cleanly if the takeover shares zero pages. If the same session
+        // rebinds with a trimmed `page_table` (e.g. `<think>` tail release), cap `slot_valid_tokens`
+        // to the surviving pages so checkpoints past freed KV pages can never match.
+        let mut inherited: Option<(Vec<i64>, usize, bool)> = None;
+        let min_page_tokens = self.kv_state_geometry.values().map(|&(p, _)| p).min().unwrap_or(1).max(1);
         if let Some(old_owner) = self.slot_owners.get(&target_slot).cloned() {
             if old_owner != session_id {
                 if let Some(old_slot) = self.active_slots.get_mut(&old_owner) {
+                    if old_slot.resident && old_slot.resident_tokens > 0 {
+                        let old_len = old_slot.resident_tokens.min(old_slot.token_history.len());
+                        let kv_valid_cap = if old_slot.page_table.is_empty() {
+                            old_len
+                        } else {
+                            let shared_pages = binding
+                                .page_table
+                                .iter()
+                                .zip(old_slot.page_table.iter())
+                                .take_while(|&(&new_pid, &old_pid)| {
+                                    new_pid == old_pid || cow_copies.contains(&(old_pid, new_pid))
+                                })
+                                .count();
+                            if shared_pages == 0 {
+                                0
+                            } else if shared_pages >= old_slot.page_table.len() {
+                                old_len
+                            } else {
+                                shared_pages.saturating_mul(min_page_tokens).min(old_len)
+                            }
+                        };
+                        let full_resident =
+                            old_slot.page_table.is_empty() || kv_valid_cap >= old_len || self.is_pure_kv;
+                        if kv_valid_cap > 0 {
+                            let hist = if full_resident {
+                                let mut h = std::mem::take(&mut old_slot.token_history);
+                                h.truncate(kv_valid_cap);
+                                h
+                            } else {
+                                Vec::new()
+                            };
+                            inherited = Some((hist, kv_valid_cap, full_resident));
+                        }
+                    }
                     old_slot.resident = false;
                     old_slot.resident_tokens = 0;
                     old_slot.has_pending = false;
                     old_slot.pending_logprob = None;
+                    old_slot.page_table.clear();
+                    old_slot.token_history.clear();
+                }
+                if inherited.is_none() {
+                    self.bump_slot_generation(target_slot);
+                }
+            } else if !binding.page_table.is_empty() {
+                let same_trunc = self.active_slots.get(&old_owner).and_then(|cur| {
+                    if !cur.resident || cur.resident_tokens == 0 || cur.page_table.is_empty() {
+                        return None;
+                    }
+                    let old_len = cur.resident_tokens.min(cur.token_history.len());
+                    let shared_pages = binding
+                        .page_table
+                        .iter()
+                        .zip(cur.page_table.iter())
+                        .take_while(|&(&new_pid, &old_pid)| {
+                            new_pid == old_pid || cow_copies.contains(&(old_pid, new_pid))
+                        })
+                        .count();
+                    if shared_pages == 0 {
+                        Some((0usize, true))
+                    } else if shared_pages < cur.page_table.len() && !self.kv_state_geometry.is_empty() {
+                        let cap = shared_pages.saturating_mul(min_page_tokens).min(old_len);
+                        (cap < old_len).then_some((cap, false))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((cap, bump_gen)) = same_trunc {
+                    if let Some(cur) = self.active_slots.get_mut(&old_owner) {
+                        if bump_gen {
+                            cur.resident = false;
+                            cur.resident_tokens = 0;
+                        } else if self.is_pure_kv {
+                            cur.token_history.truncate(cap);
+                            cur.resident_tokens = cur.token_history.len();
+                        } else {
+                            cur.resident = false;
+                            cur.resident_tokens = 0;
+                        }
+                    }
+                    if bump_gen {
+                        self.bump_slot_generation(target_slot);
+                    } else {
+                        self.set_slot_valid_tokens(target_slot, cap);
+                    }
                 }
             }
         }
@@ -680,6 +770,16 @@ impl SessionStore {
         entry.slot_id = target_slot;
         entry.page_table = binding.page_table.clone();
         entry.last_used_seq = lru_seq;
+        if let Some((hist, kv_valid_cap, full_resident)) = inherited {
+            if !entry.resident {
+                if full_resident && !hist.is_empty() {
+                    entry.token_history = hist;
+                    entry.resident = true;
+                    entry.resident_tokens = entry.token_history.len();
+                }
+                self.set_slot_valid_tokens(target_slot, kv_valid_cap);
+            }
+        }
         self.slot_owners.insert(target_slot, session_id.to_string());
     }
 
@@ -699,12 +799,22 @@ impl SessionStore {
     }
 
     /// Updates slot ownership, KV generation metadata, and checkpoints after `PerSeq` slot compaction.
+    ///
+    /// If an in-place `VramIdle` handoff transferred `old_slot` from `prev_owner` to `session_id`
+    /// in the pool before `bind_session_physical` ran, migrates `prev_owner`'s live slot record
+    /// onto `new_slot` under `session_id` so residency, history, and page tables stay coherent.
     fn remap_slot(&mut self, session_id: &str, old_slot: u32, new_slot: u32) {
         if old_slot == new_slot {
             return;
         }
-        if self.slot_owners.get(&old_slot).map(String::as_str) == Some(session_id) {
-            self.slot_owners.remove(&old_slot);
+        let prev_owner = self.slot_owners.remove(&old_slot);
+        if let Some(ref prev_sid) = prev_owner {
+            if prev_sid != session_id && !self.active_slots.get(session_id).is_some_and(|s| s.resident) {
+                if let Some(mut old_entry) = self.active_slots.remove(prev_sid) {
+                    old_entry.slot_id = new_slot;
+                    self.active_slots.insert(session_id.to_string(), old_entry);
+                }
+            }
         }
         self.slot_owners.insert(new_slot, session_id.to_string());
         if let Some(slot) = self.active_slots.get_mut(session_id) {
@@ -3639,7 +3749,7 @@ impl ServeBackend for CliServeBackend {
                 st.engine.copy_state_pages_d2d(sname, cow_copies).map_err(|e| ServeError::Backend(e.to_string()))?;
             }
         }
-        st.store.bind_session_physical(session_id, binding);
+        st.store.bind_session_physical(session_id, binding, cow_copies);
         Ok(())
     }
 
@@ -3768,7 +3878,7 @@ impl ServeBackend for CliServeBackend {
             return Ok(());
         }
         if let Some(b) = binding {
-            st.store.bind_session_physical(session_id, b);
+            st.store.bind_session_physical(session_id, b, &[]);
         }
         let target_slot = binding
             .and_then(|b| b.slot_id)
@@ -4338,7 +4448,7 @@ impl ServeBackend for CliServeBackend {
                 let mut st = self.lock_state()?;
                 if item.slot_id.is_some() || !item.page_table.is_empty() {
                     let b = SessionPhysicalBinding { slot_id: item.slot_id, page_table: item.page_table.clone() };
-                    st.store.bind_session_physical(&item.session_id, &b);
+                    st.store.bind_session_physical(&item.session_id, &b, &[]);
                 }
                 st.store
                     .active_slots
@@ -4375,7 +4485,7 @@ impl ServeBackend for CliServeBackend {
         for (orig_idx, item) in items.iter().enumerate() {
             if item.slot_id.is_some() || !item.page_table.is_empty() {
                 let b = SessionPhysicalBinding { slot_id: item.slot_id, page_table: item.page_table.clone() };
-                st.store.bind_session_physical(&item.session_id, &b);
+                st.store.bind_session_physical(&item.session_id, &b, &[]);
             }
             let (slot_id, page_table, emit_tok, emit_logprob, pos, emitted_idx, active_seed, mrope_pos_delta) = {
                 let cur = st.store.active_slots.get_mut(&item.session_id).ok_or_else(|| {
@@ -4477,7 +4587,6 @@ impl ServeBackend for CliServeBackend {
             let slots: Vec<i32> = active.iter().map(|e| e.slot_id as i32).collect();
             let seq_lens: Vec<i32> = active.iter().map(|e| (e.pos + 1) as i32).collect();
             let cu_seqlens: Vec<i32> = (0..=batch_b as i32).collect();
-            let valid_mask: Vec<u8> = vec![1u8; batch_b];
             let token_to_seq: Vec<i32> = (0..batch_b as i32).collect();
             let page_table_refs: Vec<&[u32]> = active.iter().map(|e| e.page_table.as_slice()).collect();
             let max_ctx_needed = seq_lens.iter().copied().max().unwrap_or(1) as u64;
@@ -4506,7 +4615,7 @@ impl ServeBackend for CliServeBackend {
                     slots: &slots,
                     seq_lens: &seq_lens,
                     cu_seqlens: &cu_seqlens,
-                    valid_mask: &valid_mask,
+                    valid_mask: &[],
                     page_tables: &page_table_refs,
                     line_tables: &slots,
                     token_to_seq: &token_to_seq,
@@ -5376,9 +5485,9 @@ mod tests {
         let mut store = SessionStore::new(1024, None, true, true);
 
         // Bind 3 concurrent sessions to distinct slots (1, 2, 3) sharing prefix pages [0, 1].
-        store.bind_session_physical("A", &SessionPhysicalBinding { slot_id: Some(1), page_table: vec![0, 1, 2] });
-        store.bind_session_physical("B", &SessionPhysicalBinding { slot_id: Some(2), page_table: vec![0, 1, 5] });
-        store.bind_session_physical("C", &SessionPhysicalBinding { slot_id: Some(3), page_table: vec![0, 1, 6] });
+        store.bind_session_physical("A", &SessionPhysicalBinding { slot_id: Some(1), page_table: vec![0, 1, 2] }, &[]);
+        store.bind_session_physical("B", &SessionPhysicalBinding { slot_id: Some(2), page_table: vec![0, 1, 5] }, &[]);
+        store.bind_session_physical("C", &SessionPhysicalBinding { slot_id: Some(3), page_table: vec![0, 1, 6] }, &[]);
 
         for (sid, suffix) in [("A", 100i64), ("B", 200), ("C", 300)] {
             let s = store.active_slots.get_mut(sid).unwrap();
@@ -6108,5 +6217,109 @@ mod tests {
         expected_main.extend_from_slice(&[0x11u8; 32]);
         assert_eq!(restored_map["kv_main"], expected_main);
         assert_eq!(restored_map["kv_sparse"], vec![0x20u8; 16]);
+    }
+
+    #[test]
+    fn bind_session_physical_in_place_handoff_preserves_exact_checkpoint_and_cow_boundary() {
+        // Hybrid GDN+KV store (`is_pure_kv = false`) with `page_tokens = 16`.
+        let mut store = SessionStore::new(64 * 1024 * 1024, None, true, false);
+        store.kv_state_geometry.insert("kv_cache".into(), (16, 1024));
+
+        // Seed Turn 1 (`t1`) resident on slot 1 with 40 tokens (pages `[0, 1, 2]`) plus a `<think>`
+        // checkpoint at 24 tokens (covered by pages `[0, 1]` = 32 tokens).
+        let t1_hist: Vec<i64> = (1..=40).collect();
+        store.bind_session_physical("t1", &SessionPhysicalBinding { slot_id: Some(1), page_table: vec![0, 1, 2] }, &[]);
+        if let Some(s) = store.active_slots.get_mut("t1") {
+            s.resident = true;
+            s.resident_tokens = 40;
+            s.token_history = t1_hist.clone();
+        }
+        store.set_slot_valid_tokens(1, 40);
+        let gen0 = store.slot_generation(1);
+        assert!(store.store_checkpoint(
+            1,
+            (1..=24).collect(),
+            BTreeMap::from([("gdn_rec".into(), vec![0xABu8; 64])]),
+            BTreeMap::new(),
+            64,
+            true,
+        ));
+
+        // 1. Exact follow-up `t2` adopts `t1`'s slot 1 sharing all 3 pages `[0, 1, 2, 3]`:
+        //    MUST inherit `t1`'s live resident history (`ExactAdopt`) without bumping generation!
+        store.bind_session_physical(
+            "t2",
+            &SessionPhysicalBinding { slot_id: Some(1), page_table: vec![0, 1, 2, 3] },
+            &[],
+        );
+        assert_eq!(store.slot_generation(1), gen0);
+        assert_eq!(store.slot_resident_tokens(1).map(|(sid, toks)| (sid, toks.len())), Some(("t2", 40)));
+        let prompt_exact: Vec<u32> = (1..=45).collect();
+        assert_eq!(store.live_reusable_prefix_len("t2", &prompt_exact), 40);
+
+        // 2. `<think>`-stripped follow-up `t3` adopts `t2`'s slot 1 keeping `[0, 9]` where page `1`
+        //    was CoW-copied to `9` (`cow_copies = &[(1, 9)]`) and tail pages `[2, 3]` were freed:
+        //    MUST keep generation unbumped, cap `slot_valid_tokens(1)` to `2 * 16 = 32`, NOT falsely
+        //    claim full 40-token GDN residency, and STILL expose the 24-token `<think>` checkpoint!
+        store.bind_session_physical(
+            "t3",
+            &SessionPhysicalBinding { slot_id: Some(1), page_table: vec![0, 9] },
+            &[(1, 9)],
+        );
+        assert_eq!(store.slot_generation(1), gen0, "shared handoff must preserve slot generation for checkpoints");
+        assert_eq!(store.slot_valid_tokens(1), 32, "CoW-cloned boundary page 1->9 must count toward valid KV");
+        assert!(store.slot_resident_tokens(1).is_none(), "truncated hybrid handoff must not expose stale 40-tok GDN");
+        let mut prompt_stripped: Vec<u32> = (1..=24).collect();
+        prompt_stripped.extend(900..910);
+        assert_eq!(store.live_reusable_prefix_len("t3", &prompt_stripped), 24);
+        assert!(store.find_checkpoint_for_rewind_u32(1, &prompt_stripped[..24]).is_some());
+
+        // 3. Unrelated takeover `t4` with disjoint pages `[7, 8]` (zero shared pages):
+        //    MUST bump slot generation and clear stale checkpoints on slot 1!
+        store.bind_session_physical("t4", &SessionPhysicalBinding { slot_id: Some(1), page_table: vec![7, 8] }, &[]);
+        assert_ne!(store.slot_generation(1), gen0);
+        assert_eq!(store.live_reusable_prefix_len("t4", &prompt_stripped), 0);
+
+        // 4. Adopted `VramIdle` slot compaction (`remap_slot("b", 2 -> 1)` BEFORE `bind_session_physical("b")`)
+        //    followed by same-session page-table truncation (`[0, 1, 2]` -> `[0, 1]`):
+        //    MUST migrate `a`'s live history onto `b` at slot 1, cap `slot_valid_tokens(1)` to 32,
+        //    preserve checkpoint <= 32, and refuse checkpoint > 32 whose page 2 was freed!
+        store.bind_session_physical("a", &SessionPhysicalBinding { slot_id: Some(2), page_table: vec![0, 1, 2] }, &[]);
+        if let Some(s) = store.active_slots.get_mut("a") {
+            s.resident = true;
+            s.resident_tokens = 48;
+            s.token_history = (101..=148).collect();
+        }
+        store.set_slot_valid_tokens(2, 48);
+        assert!(store.store_checkpoint(
+            2,
+            (101..=124).collect(),
+            BTreeMap::from([("gdn_rec".into(), vec![0x11u8; 64])]),
+            BTreeMap::new(),
+            64,
+            true,
+        ));
+        assert!(store.store_checkpoint(
+            2,
+            (101..=140).collect(),
+            BTreeMap::from([("gdn_rec".into(), vec![0x22u8; 64])]),
+            BTreeMap::new(),
+            64,
+            false,
+        ));
+        let gen2 = store.slot_generation(2);
+        store.remap_slot("b", 2, 1);
+        assert!(!store.active_slots.contains_key("a"), "adopted donor `a` must migrate cleanly to `b`");
+        assert_eq!(store.slot_resident_tokens(1).map(|(sid, toks)| (sid, toks.len())), Some(("b", 48)));
+        assert_eq!(store.slot_generation(1), gen2);
+
+        // Same-session trim on `b` frees page 2 (`[0, 1]` covers 32 tokens):
+        // checkpoint at 24 stays valid, checkpoint at 40 (> 32) must NOT match!
+        store.bind_session_physical("b", &SessionPhysicalBinding { slot_id: Some(1), page_table: vec![0, 1] }, &[]);
+        assert_eq!(store.slot_generation(1), gen2);
+        assert_eq!(store.slot_valid_tokens(1), 32);
+        assert!(store.slot_resident_tokens(1).is_none());
+        let p40: Vec<u32> = (101..=145).collect();
+        assert_eq!(store.live_reusable_prefix_len("b", &p40), 24);
     }
 }
