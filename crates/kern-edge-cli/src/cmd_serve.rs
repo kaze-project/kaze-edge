@@ -5,8 +5,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use kern_edge_manifest::{Protocol, ReasoningParser, ToolParser};
-use kern_edge_mem::RamBudgetLedger;
+use kern_edge_mem::{parse_byte_size, RamBudgetLedger};
+use kern_edge_pool::DEFAULT_STOP_IDLE_GRACE_MS;
 use kern_edge_serve::{describe_server, run_server, ServeBackend, ServeConfig};
+
+/// Default upper bound (`16 GiB` combined, split `8 GiB` pool / `8 GiB` backend store when
+/// device-state demotion is enabled) on cold-session Host DRAM caching when neither
+/// `--ram-budget` nor `--dram-cache-budget` is explicitly provided. Prevents unbounded
+/// multi-dozen-GiB RSS growth on high-RAM servers while still retaining multiple 224K+ sessions.
+const DEFAULT_UNRESTRICTED_DRAM_CACHE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
 #[cfg(test)]
 use crate::common::resolve_vmm_granularity;
@@ -39,6 +46,8 @@ pub struct ServeOpts {
     pub host: String,
     pub port: u16,
     pub max_concurrent_offload: Option<usize>,
+    pub dram_cache_budget: Option<String>,
+    pub stop_idle_grace_ms: Option<u64>,
     pub tool_parser: Option<ToolParser>,
     pub reasoning_parser: Option<ReasoningParser>,
     pub seed: Option<u64>,
@@ -91,14 +100,29 @@ pub fn run(opts: ServeOpts) -> Result<(), String> {
     let (live_states, live_chunk_bytes, vmm_gran, min_vmm_chunk, total_vmm_bytes) =
         probe_live_vmm_states(&engine, &protocol);
 
+    let explicit_dram_cache_bytes = opts
+        .dram_cache_budget
+        .as_deref()
+        .map(|raw| {
+            parse_byte_size(raw).map_err(|e| format!("invalid --dram-cache-budget `{raw}`: {e}")).and_then(|b| {
+                if b == 0 {
+                    Err("invalid --dram-cache-budget `0`: specify a positive byte size (e.g. `4G`, `16G`)".to_string())
+                } else {
+                    Ok(b)
+                }
+            })
+        })
+        .transpose()?;
+
     // Derive serving DRAM budget strictly from `RamBudgetLedger::remaining_bytes()` AFTER
-    // `run_derive_programs` releases `Source` (never subtracting `FileMmapReadOnly` or
-    // double-granting budget independently to both `SessionPoolManager` and `SessionStore`).
+    // `run_derive_programs` releases `Source` (or bounded by `DEFAULT_UNRESTRICTED_DRAM_CACHE_BYTES`
+    // / explicit `--dram-cache-budget`), never double-granting across `SessionPoolManager` and `SessionStore`.
     let projected_caps = CliServeBackend::capabilities_for_protocol(&protocol);
     let ram_budget_ledger = load_tel.ram_budget().cloned();
     let (pool_dram_budget_bytes, session_dram_budget_bytes) = derive_serve_dram_budgets(
         ram_budget_ledger.as_deref(),
         probe_host_available_ram_bytes(),
+        explicit_dram_cache_bytes,
         projected_caps.supports_device_state_demote,
     );
 
@@ -124,6 +148,7 @@ pub fn run(opts: ServeOpts) -> Result<(), String> {
         serve_cfg.gate_config.hard_max_batch = cap;
     }
     serve_cfg.lifecycle_config.spill_dir = opts.nvme_dir.to_string_lossy().into_owned();
+    serve_cfg.lifecycle_config.stop_idle_grace_ms = opts.stop_idle_grace_ms.unwrap_or(DEFAULT_STOP_IDLE_GRACE_MS);
 
     let model_name = engine.manifest().model.clone();
     let mut backend = CliServeBackend::new(
@@ -164,16 +189,25 @@ pub fn run(opts: ServeOpts) -> Result<(), String> {
 }
 
 /// Computes `(pool_dram_budget_bytes, session_dram_budget_bytes)` from the live post-`derive`
-/// [`RamBudgetLedger`] (or half of probed host available RAM when unrestricted), guaranteeing
-/// zero double-granting across `SessionPoolManager` and `SessionStore`.
+/// [`RamBudgetLedger`], optional explicit `--dram-cache-budget`, and probed available host RAM
+/// (capped to [`DEFAULT_UNRESTRICTED_DRAM_CACHE_BYTES`] when unrestricted), guaranteeing zero
+/// double-granting across `SessionPoolManager` and `SessionStore`.
 fn derive_serve_dram_budgets(
     ram_budget: Option<&RamBudgetLedger>,
     probed_available_ram: Option<u64>,
+    explicit_dram_cache_bytes: Option<u64>,
     supports_device_state_demote: bool,
 ) -> (u64, u64) {
-    let total_available = match ram_budget {
+    let base_available = match ram_budget {
         Some(ledger) if !ledger.is_unrestricted() => ledger.remaining_bytes(),
-        _ => probed_available_ram.map(|avail| avail / 2).unwrap_or(0),
+        _ => probed_available_ram.map(|avail| (avail / 2).min(DEFAULT_UNRESTRICTED_DRAM_CACHE_BYTES)).unwrap_or(0),
+    };
+    let total_available = match explicit_dram_cache_bytes {
+        Some(explicit) => match ram_budget {
+            Some(ledger) if !ledger.is_unrestricted() => explicit.min(ledger.remaining_bytes()),
+            _ => explicit,
+        },
+        None => base_available,
     };
     if supports_device_state_demote {
         // Split budget cleanly between pool cold-session accounting and backend checkpoints.
@@ -304,7 +338,7 @@ mod tests {
     use kern_edge_serve::{PromptFrontend, SimBackend};
 
     fn live_bounds(active_bytes: u64, reserved_bytes: u64, min_bytes: Option<u64>) -> LiveVmmStateBounds {
-        LiveVmmStateBounds { active_bytes, reserved_bytes, min_bytes }
+        LiveVmmStateBounds { active_bytes, reserved_bytes, min_bytes, backing_bytes: 0 }
     }
 
     #[test]
@@ -505,22 +539,41 @@ mod tests {
     fn derive_serve_dram_budgets_reads_remaining_ledger_without_double_granting() {
         let ledger = RamBudgetLedger::new(1024 * MIB);
         let _guard = ledger.try_reserve(256 * MIB).expect("reserve weights");
-        let (pool_b, sess_b) = derive_serve_dram_budgets(Some(&ledger), Some(64 * 1024 * MIB), false);
+        let (pool_b, sess_b) = derive_serve_dram_budgets(Some(&ledger), Some(64 * 1024 * MIB), None, false);
         assert_eq!(pool_b, 0);
         assert_eq!(sess_b, 768 * MIB);
         assert_eq!(pool_b + sess_b, 768 * MIB, "must never double-grant remaining RAM budget");
 
         // With `supports_device_state_demote == true`, budget splits cleanly without double-granting.
-        let (pool_d, sess_d) = derive_serve_dram_budgets(Some(&ledger), Some(64 * 1024 * MIB), true);
+        let (pool_d, sess_d) = derive_serve_dram_budgets(Some(&ledger), Some(64 * 1024 * MIB), None, true);
         assert_eq!(pool_d, 384 * MIB);
         assert_eq!(sess_d, 384 * MIB);
         assert_eq!(pool_d + sess_d, 768 * MIB);
 
-        // When unrestricted (`limit_bytes == 0`), fall back to half of probed available RAM.
+        // Explicit `--dram-cache-budget` under `--ram-budget` clamps to remaining RAM budget.
+        let (pool_c, sess_c) = derive_serve_dram_budgets(Some(&ledger), Some(64 * 1024 * MIB), Some(2048 * MIB), true);
+        assert_eq!(pool_c + sess_c, 768 * MIB);
+        let (pool_s, sess_s) = derive_serve_dram_budgets(Some(&ledger), Some(64 * 1024 * MIB), Some(256 * MIB), true);
+        assert_eq!(pool_s, 128 * MIB);
+        assert_eq!(sess_s, 128 * MIB);
+
+        // When unrestricted (`limit_bytes == 0`), fall back to min(avail/2, DEFAULT_UNRESTRICTED_DRAM_CACHE_BYTES).
         let unres = RamBudgetLedger::new(0);
-        let (pool_u, sess_u) = derive_serve_dram_budgets(Some(&unres), Some(16 * 1024 * MIB), false);
+        let (pool_u, sess_u) = derive_serve_dram_budgets(Some(&unres), Some(16 * 1024 * MIB), None, false);
         assert_eq!(pool_u, 0);
         assert_eq!(sess_u, 8 * 1024 * MIB);
+
+        // On a 1 TB RAM server, unrestricted cold cache MUST cap at 16 GiB (8 GiB pool + 8 GiB store),
+        // never auto-granting 500 GiB!
+        let (pool_1tb, sess_1tb) = derive_serve_dram_budgets(Some(&unres), Some(1024 * 1024 * MIB), None, true);
+        assert_eq!(pool_1tb, 8 * 1024 * MIB);
+        assert_eq!(sess_1tb, 8 * 1024 * MIB);
+
+        // Explicit `--dram-cache-budget 32G` overrides the 16 GiB default cap when unrestricted.
+        let (pool_ov, sess_ov) =
+            derive_serve_dram_budgets(Some(&unres), Some(1024 * 1024 * MIB), Some(32 * 1024 * MIB), true);
+        assert_eq!(pool_ov, 16 * 1024 * MIB);
+        assert_eq!(sess_ov, 16 * 1024 * MIB);
     }
 
     #[test]

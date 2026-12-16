@@ -36,7 +36,8 @@ use crate::common::{
     compute_buffer_chunked_checksum, find_decode_program, find_device_output_tokens_buffer,
     find_device_output_tokens_buffer_for_batch, find_logits_buffer, find_prefill_program, max_total_tokens,
     program_supports_device_sampling, program_writes_buffer, read_device_output_tokens_batch, read_int_buffer,
-    read_logits_last_row_into, read_logits_rows_into, HistoryTail, RaggedBatchFills, SpecDecodeStep, StepFillPlan,
+    read_logits_last_row_into, read_logits_rows_into, HistoryTail, RaggedBatchFills, SpecDecodeStep, SpecRoundRagged,
+    StepFillPlan,
 };
 use crate::sampler::{
     sample_logits_with_scratch, splitmix64_mix, Rng, SamplerScratch, SamplingContext, SamplingParams,
@@ -2509,17 +2510,21 @@ impl CliServeBackend {
         let Some(page_bytes) = info.page_bytes().filter(|&b| b > 0) else {
             return Vec::new();
         };
-        let Some(sr) = st.engine.memory().state(state_name).filter(|r| r.base_dev_ptr != 0 && r.active_bytes > 0)
+        let Some(sr) = st
+            .engine
+            .memory()
+            .state(state_name)
+            .filter(|r| (r.base_dev_ptr != 0 && r.active_bytes > 0) || r.backing_bytes > 0)
         else {
             return Vec::new();
         };
-        let active_pages = sr.active_bytes / page_bytes;
+        let total_pages = (sr.active_bytes / page_bytes).saturating_add(sr.backing_bytes / page_bytes);
         let resident_toks = st.store.active_slots.get(session_id).map(|s| s.resident_tokens).unwrap_or(0) as u64;
         if resident_toks == 0 {
             return Vec::new();
         }
         let page_tokens = info.page_tokens.unwrap_or(1).max(1);
-        let needed_pages = resident_toks.div_ceil(page_tokens).min(active_pages);
+        let needed_pages = resident_toks.div_ceil(page_tokens).min(total_pages);
         (0..needed_pages as u32).collect()
     }
 
@@ -2611,7 +2616,7 @@ impl CliServeBackend {
             let Some(sr) = st.engine.memory().state(sname) else {
                 continue;
             };
-            if sr.base_dev_ptr == 0 || sr.active_bytes == 0 {
+            if (sr.base_dev_ptr == 0 || sr.active_bytes == 0) && sr.backing_bytes == 0 {
                 continue;
             }
             let pages = self.resolve_session_kv_pages(st, session_id, sname, binding);
@@ -3333,15 +3338,19 @@ impl CliServeBackend {
     }
 
     /// Selects the widest compatible [`SpecDecodeStep`] fitting `(pos, remaining_max_tokens,
-    /// requested_draft_tokens, sampling)`, falling back cleanly to 1-token `decode_step`.
+    /// requested_draft_tokens, sampling, slot_id, available_kv_tokens)`, falling back cleanly to
+    /// 1-token `decode_step`.
+    #[allow(clippy::too_many_arguments)]
     fn select_spec_decode_step(
         &self,
         pos: usize,
         remaining_max_tokens: usize,
         requested_draft_tokens: usize,
         sampling: SamplingParams,
+        slot_id: u32,
+        available_kv_tokens: Option<usize>,
     ) -> Result<Option<&SpecDecodeStep>, ServeError> {
-        select_compatible_spec_step(
+        select_compatible_spec_step_for_slot(
             &self.manifest,
             Some(&self.protocol),
             &self.spec_decode_steps,
@@ -3350,6 +3359,8 @@ impl CliServeBackend {
             remaining_max_tokens,
             requested_draft_tokens,
             sampling,
+            slot_id,
+            available_kv_tokens,
         )
         .map_err(ServeError::Http)
     }
@@ -3383,6 +3394,7 @@ fn check_token_finish_inner(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn select_compatible_spec_step<'a>(
     manifest: &Manifest,
     protocol: Option<&Protocol>,
@@ -3393,6 +3405,33 @@ fn select_compatible_spec_step<'a>(
     requested_draft_tokens: usize,
     sampling: SamplingParams,
 ) -> Result<Option<&'a SpecDecodeStep>, String> {
+    select_compatible_spec_step_for_slot(
+        manifest,
+        protocol,
+        steps,
+        has_decode_fallback,
+        pos,
+        remaining_max_tokens,
+        requested_draft_tokens,
+        sampling,
+        1,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_compatible_spec_step_for_slot<'a>(
+    manifest: &Manifest,
+    protocol: Option<&Protocol>,
+    steps: &'a [SpecDecodeStep],
+    has_decode_fallback: bool,
+    pos: usize,
+    remaining_max_tokens: usize,
+    requested_draft_tokens: usize,
+    sampling: SamplingParams,
+    slot_id: u32,
+    available_kv_tokens: Option<usize>,
+) -> Result<Option<&'a SpecDecodeStep>, String> {
     if requested_draft_tokens <= 1 || remaining_max_tokens < 2 || steps.is_empty() {
         return Ok(None);
     }
@@ -3400,6 +3439,14 @@ fn select_compatible_spec_step<'a>(
     for step in steps.iter().rev() {
         if step.block_k > requested_draft_tokens || !step.fits_context(pos) {
             continue;
+        }
+        if slot_id > 1 && !step.supports_multislot(manifest, protocol) {
+            continue;
+        }
+        if let Some(avail_toks) = available_kv_tokens {
+            if pos.saturating_add(step.block_k) > avail_toks {
+                continue;
+            }
         }
         match program_supports_device_sampling(manifest, protocol, &step.spec_prog, sampling, has_decode_fallback) {
             Ok(true) => return Ok(Some(step)),
@@ -3541,19 +3588,24 @@ impl ServeBackend for CliServeBackend {
             st.engine.set_state_active_bytes(state_name, clamped).map_err(|e| ServeError::Backend(e.to_string()))?;
 
         // Selectively invalidate ONLY sessions whose pages or slot were unmapped by the tail
-        // shrink (preserving sessions cleanly compacted into surviving low pages / low slots!).
-        if self.sequence_state_names.contains(state_name) && actual < prev_active {
+        // shrink (or whose DRAM-backed overflow page offset shifted if `actual != prev_active`).
+        let state_has_backing = st.engine.memory().state(state_name).is_some_and(|sr| sr.backing_bytes > 0);
+        if self.sequence_state_names.contains(state_name)
+            && (actual < prev_active || (state_has_backing && actual != prev_active))
+        {
             if let Some(info) = self.protocol.state_info(state_name) {
                 if let Some(page_bytes) = info.page_bytes().filter(|&b| b > 0) {
-                    let surviving_pages = u32::try_from(actual / page_bytes).unwrap_or(u32::MAX);
+                    let surviving_pages = u32::try_from(actual.min(prev_active) / page_bytes).unwrap_or(u32::MAX);
                     st.store.invalidate_kv_pages_above(surviving_pages);
-                } else if let Some(bps) = info.bytes_per_seq.filter(|&b| b > 0) {
-                    let surviving_slots = actual / bps;
-                    st.store.invalidate_slots_at_or_above(surviving_slots);
-                } else {
-                    st.store.invalidate_all_residency();
+                } else if actual < prev_active {
+                    if let Some(bps) = info.bytes_per_seq.filter(|&b| b > 0) {
+                        let surviving_slots = actual / bps;
+                        st.store.invalidate_slots_at_or_above(surviving_slots);
+                    } else {
+                        st.store.invalidate_all_residency();
+                    }
                 }
-            } else {
+            } else if actual < prev_active {
                 st.store.invalidate_all_residency();
             }
         }
@@ -3581,7 +3633,7 @@ impl ServeBackend for CliServeBackend {
                 let Some(sr) = st.engine.memory().state(sname) else {
                     continue;
                 };
-                if sr.base_dev_ptr == 0 || sr.active_bytes == 0 {
+                if (sr.base_dev_ptr == 0 || sr.active_bytes == 0) && sr.backing_bytes == 0 {
                     continue;
                 }
                 st.engine.copy_state_pages_d2d(sname, cow_copies).map_err(|e| ServeError::Backend(e.to_string()))?;
@@ -3603,7 +3655,7 @@ impl ServeBackend for CliServeBackend {
             let Some(sr) = st.engine.memory().state(sname) else {
                 continue;
             };
-            if sr.base_dev_ptr == 0 || sr.active_bytes == 0 {
+            if (sr.base_dev_ptr == 0 || sr.active_bytes == 0) && sr.backing_bytes == 0 {
                 continue;
             }
             st.engine.copy_state_pages_d2d(sname, moves).map_err(|e| ServeError::Backend(e.to_string()))?;
@@ -4062,6 +4114,12 @@ impl ServeBackend for CliServeBackend {
                     st.store.find_resident_donor_for_prefix(session_id, expected_prefix)
                 {
                     SlotResolution::CowShareFromSlot { donor_slot_id, exact_match }
+                } else if st.store.checkpoints.iter().any(|c| {
+                    st.store.slot_generation(c.slot_id) == c.kv_generation
+                        && st.store.slot_valid_tokens(c.slot_id) >= expected_prefix.len()
+                        && eq_i64_u32(&c.token_history, expected_prefix)
+                }) {
+                    SlotResolution::RewindCheckpoint
                 } else {
                     SlotResolution::Rebuild
                 }
@@ -4125,6 +4183,15 @@ impl ServeBackend for CliServeBackend {
                                 prefill_dev_out,
                                 cancel,
                             );
+                        }
+                    }
+                    if let Some(old_sid) = st.store.slot_owners.get(&slot_id).cloned() {
+                        if old_sid != session_id {
+                            if let Some(old_cur) = st.store.active_slots.get_mut(&old_sid) {
+                                old_cur.resident = false;
+                                old_cur.resident_tokens = 0;
+                                old_cur.has_pending = false;
+                            }
                         }
                     }
                     st.store.slot_owners.insert(slot_id, session_id.to_string());
@@ -4396,9 +4463,17 @@ impl ServeBackend for CliServeBackend {
             };
 
             let tokens: Vec<i64> = active.iter().map(|e| e.emit_tok).collect();
-            let positions: Vec<i32> = active.iter().map(|e| (e.pos as i32).saturating_add(e.mrope_pos_delta)).collect();
+            let logical_positions: Vec<i32> = active.iter().map(|e| e.pos as i32).collect();
             let any_mrope = active.iter().any(|e| e.mrope_pos_delta != 0);
-            let positions_3d: Option<Vec<[i32; 3]>> = any_mrope.then(|| positions.iter().map(|&p| [p, p, p]).collect());
+            let positions_3d: Option<Vec<[i32; 3]>> = any_mrope.then(|| {
+                active
+                    .iter()
+                    .map(|e| {
+                        let eff = (e.pos as i32).saturating_add(e.mrope_pos_delta);
+                        [eff, eff, eff]
+                    })
+                    .collect()
+            });
             let slots: Vec<i32> = active.iter().map(|e| e.slot_id as i32).collect();
             let seq_lens: Vec<i32> = active.iter().map(|e| (e.pos + 1) as i32).collect();
             let cu_seqlens: Vec<i32> = (0..=batch_b as i32).collect();
@@ -4426,7 +4501,7 @@ impl ServeBackend for CliServeBackend {
                 }
                 let ragged = RaggedBatchFills {
                     tokens: &tokens,
-                    positions: &positions,
+                    positions: &logical_positions,
                     positions_3d: positions_3d.as_deref(),
                     slots: &slots,
                     seq_lens: &seq_lens,
@@ -4574,7 +4649,7 @@ impl ServeBackend for CliServeBackend {
         speculative_draft_tokens: usize,
     ) -> Result<Vec<DecodeStepOutput>, ServeError> {
         let mut st = self.lock_state()?;
-        let (slot_id, emit_tok, emit_logprob, pos, active_seed) = {
+        let (slot_id, page_table, emit_tok, emit_logprob, pos, active_seed, mrope_pos_delta) = {
             let cur = st.store.active_slots.get_mut(session_id).ok_or_else(|| {
                 ServeError::Backend(format!("decode_step_batch called for unknown session `{session_id}`"))
             })?;
@@ -4585,21 +4660,36 @@ impl ServeBackend for CliServeBackend {
             }
             (
                 cur.slot_id.max(1),
+                cur.page_table.clone(),
                 cur.pending_token,
                 cur.pending_logprob.take(),
                 cur.token_history.len(),
                 cur.active_seed,
+                cur.mrope_pos_delta,
             )
         };
         let sampling_params = SamplingParams::try_from_serve_request(sampling, active_seed)
             .map_err(|e| ServeError::Http(e.to_string()))?;
 
+        let kv_page_tokens = self
+            .kv_states
+            .iter()
+            .filter_map(|sname| self.protocol.state_info(sname).and_then(|info| info.page_tokens))
+            .filter(|&pt| pt > 0)
+            .min()
+            .unwrap_or(0) as usize;
+        let available_kv_tokens =
+            (!page_table.is_empty() && kv_page_tokens > 0).then(|| page_table.len().saturating_mul(kv_page_tokens));
+
         let remaining_max_tokens = max_tokens.saturating_sub(step_idx);
-        let selected_spec = if slot_id == 1 {
-            self.select_spec_decode_step(pos, remaining_max_tokens, speculative_draft_tokens, sampling_params)?
-        } else {
-            None
-        };
+        let selected_spec = self.select_spec_decode_step(
+            pos,
+            remaining_max_tokens,
+            speculative_draft_tokens,
+            sampling_params,
+            slot_id,
+            available_kv_tokens,
+        )?;
         let Some(spec_step) = selected_spec else {
             if let Some(cur) = st.store.active_slots.get_mut(session_id) {
                 cur.pending_logprob = emit_logprob;
@@ -4626,25 +4716,55 @@ impl ServeBackend for CliServeBackend {
 
         self.ensure_slot_resident(&mut st, session_id, sampling_params)?;
 
+        // Re-read binding after `ensure_slot_resident` so staged `page_table` / `slot_id` / mRoPE
+        // delta always reflect the live resident slot.
+        let (live_slot_id, live_page_table, live_mrope_delta) = st
+            .store
+            .active_slots
+            .get(session_id)
+            .map(|c| (c.slot_id.max(1), c.page_table.clone(), c.mrope_pos_delta))
+            .unwrap_or((slot_id, page_table, mrope_pos_delta));
+        let use_ragged = self.requires_ragged_staging(live_slot_id, &live_page_table, live_mrope_delta != 0, false);
+
         let step_fill_sampling =
             SamplingParams { seed: active_seed.wrapping_add((step_idx + 1) as u64), ..sampling_params };
         let spec_res = {
             let st_ref: &mut BackendState = &mut st;
+            st_ref.engine.reset_cancel();
             let hist_slice: &[i64] =
                 st_ref.store.active_slots.get(session_id).map(|c| c.token_history.as_slice()).unwrap_or(&[]);
-            match spec_step.execute_round(
-                &mut st_ref.engine,
-                &self.manifest,
-                Some(&self.protocol),
-                &mut st_ref.fill_plan,
-                pos,
-                emit_tok,
-                hist_slice,
-                step_fill_sampling,
-            ) {
+            let res = if use_ragged {
+                spec_step.execute_round_ragged(
+                    &mut st_ref.engine,
+                    &self.manifest,
+                    Some(&self.protocol),
+                    &mut st_ref.fill_plan,
+                    pos,
+                    emit_tok,
+                    hist_slice,
+                    step_fill_sampling,
+                    SpecRoundRagged {
+                        slot_id: live_slot_id,
+                        page_table: &live_page_table,
+                        mrope_pos_delta: live_mrope_delta,
+                    },
+                )
+            } else {
+                spec_step.execute_round(
+                    &mut st_ref.engine,
+                    &self.manifest,
+                    Some(&self.protocol),
+                    &mut st_ref.fill_plan,
+                    pos,
+                    emit_tok,
+                    hist_slice,
+                    step_fill_sampling,
+                )
+            };
+            match res {
                 Ok(r) => r,
                 Err(e) => {
-                    st_ref.store.invalidate_slot(slot_id);
+                    st_ref.store.invalidate_slot(live_slot_id);
                     return Err(ServeError::Backend(e));
                 }
             }
@@ -4689,12 +4809,12 @@ impl ServeBackend for CliServeBackend {
             }
         }
         if !hit_terminal {
-            st.store.set_slot_valid_tokens(slot_id, pos + n_acc);
+            st.store.set_slot_valid_tokens(live_slot_id, pos + n_acc);
         } else if device_overshot && !is_pure_kv {
-            st.store.set_slot_valid_tokens(slot_id, final_hist_len);
-            st.store.prune_checkpoints_after(slot_id, final_hist_len);
+            st.store.set_slot_valid_tokens(live_slot_id, final_hist_len);
+            st.store.prune_checkpoints_after(live_slot_id, final_hist_len);
         } else {
-            st.store.set_slot_valid_tokens(slot_id, final_hist_len);
+            st.store.set_slot_valid_tokens(live_slot_id, final_hist_len);
         }
 
         Ok(outputs)
@@ -4755,7 +4875,8 @@ impl ServeBackend for CliServeBackend {
             self.ensure_slot_resident(st, session_id, sampling_params)?;
 
             let seq_len = (pos + 1) as i32;
-            let eff_pos = (pos as i32).saturating_add(mrope_pos_delta);
+            let logical_pos = pos as i32;
+            let eff_pos = logical_pos.saturating_add(mrope_pos_delta);
             let vars = build_step_vars_for_program(
                 &self.manifest,
                 Some(&self.protocol),
@@ -4765,7 +4886,8 @@ impl ServeBackend for CliServeBackend {
                 seq_len as u64,
             );
             let tok_arr = [emit_tok];
-            let pos_arr = [eff_pos];
+            let logical_pos_arr = [logical_pos];
+            let eff_pos_arr = [eff_pos];
             {
                 let hist_slice: &[i64] =
                     st.store.active_slots.get(session_id).map(|c| c.token_history.as_slice()).unwrap_or(&[]);
@@ -4780,7 +4902,7 @@ impl ServeBackend for CliServeBackend {
                     let samplings = [step_fill_sampling];
                     let ragged = RaggedBatchFills {
                         tokens: &tok_arr,
-                        positions: &pos_arr,
+                        positions: &logical_pos_arr,
                         positions_3d: pos3d.as_ref().map(|a| a.as_slice()),
                         slots: &slots,
                         seq_lens: &seq_lens,
@@ -4798,7 +4920,16 @@ impl ServeBackend for CliServeBackend {
                     st.fill_plan.stage_ragged_batch_async(&mut st.engine, &ragged).map_err(ServeError::Backend)?;
                 } else {
                     st.fill_plan
-                        .stage_async(&mut st.engine, &tok_arr, &pos_arr, seq_len, 1, 1, hist_tail, step_fill_sampling)
+                        .stage_async(
+                            &mut st.engine,
+                            &tok_arr,
+                            &eff_pos_arr,
+                            seq_len,
+                            1,
+                            1,
+                            hist_tail,
+                            step_fill_sampling,
+                        )
                         .map_err(ServeError::Backend)?;
                 }
             }

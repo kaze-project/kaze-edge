@@ -452,6 +452,12 @@ enum Command {
         /// Optional concurrency cap overriding the manifest's `Protocol` max batch size.
         #[arg(long)]
         max_concurrent_offload: Option<usize>,
+        /// Optional host DRAM cache cap for cold KV/checkpoint snapshots (e.g. `4G`, `16G`, `32G`; defaults to `min(avail/2, 16G)` when `--ram-budget` is omitted).
+        #[arg(long)]
+        dram_cache_budget: Option<String>,
+        /// Optional grace window in ms to retain completed (`Stop`) sessions warm in VRAM before DRAM demotion (default `10000`; `0` demotes immediately).
+        #[arg(long)]
+        stop_idle_grace_ms: Option<u64>,
         /// Optional override for `manifest.chat.tool_parser` (`none|xml_function|json_tag|json_array|auto`).
         #[arg(long)]
         tool_parser: Option<ToolParser>,
@@ -937,6 +943,8 @@ fn dispatch(cli: Cli) -> Result<i32, String> {
             host,
             port,
             max_concurrent_offload,
+            dram_cache_budget,
+            stop_idle_grace_ms,
             tool_parser,
             reasoning_parser,
             seed,
@@ -963,6 +971,8 @@ fn dispatch(cli: Cli) -> Result<i32, String> {
                 host,
                 port,
                 max_concurrent_offload,
+                dram_cache_budget,
+                stop_idle_grace_ms,
                 tool_parser,
                 reasoning_parser,
                 seed,
@@ -1168,15 +1178,22 @@ ram_budget = "48G"
             "16G",
             "--port",
             "9090",
+            "--dram-cache-budget",
+            "8G",
+            "--stop-idle-grace-ms",
+            "5000",
             "--seed",
             "1337",
         ])
         .expect("parse serve override");
         assert_eq!(cli_override.target.as_deref(), Some("prod"));
-        let Command::Serve { engine, port, seed, .. } = cli_override.command else {
+        let Command::Serve { engine, port, dram_cache_budget, stop_idle_grace_ms, seed, .. } = cli_override.command
+        else {
             panic!("expected Serve");
         };
         assert_eq!(port, 9090);
+        assert_eq!(dram_cache_budget.as_deref(), Some("8G"));
+        assert_eq!(stop_idle_grace_ms, Some(5000));
         assert_eq!(seed, Some(1337));
         let res_ov = engine.resolve(&target_cfg).expect("resolve overrides");
         assert_eq!(res_ov.paths.manifest, Path::new("/override/m.json"));

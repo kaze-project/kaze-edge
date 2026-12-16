@@ -2430,6 +2430,15 @@ pub struct SpecDecodeStep {
     pub max_context: Option<usize>,
 }
 
+/// Optional ragged physical binding for single-sequence speculative decoding in `kern-edge serve`
+/// (`Fill::Slot`, `Fill::LineTable`, `Fill::PageTable`, and optional 3D mRoPE position delta).
+#[derive(Debug, Clone, Copy)]
+pub struct SpecRoundRagged<'a> {
+    pub slot_id: u32,
+    pub page_table: &'a [u32],
+    pub mrope_pos_delta: i32,
+}
+
 impl SpecDecodeStep {
     /// Discovers ALL compatible `spec_decode` programs (sorted ascending by `block_k > 1`)
     /// that unconditionally write both `Fill::OutputTokens` and `Fill::AcceptedCount`.
@@ -2509,6 +2518,110 @@ impl SpecDecodeStep {
         self.max_context.is_none_or(|mc| base_pos.saturating_add(self.block_k) <= mc)
     }
 
+    /// Returns `true` when this speculative round can safely execute on a non-default physical
+    /// slot (`slot_id != 1`): either the manifest has no `PerSeq` recurrent states, or both
+    /// `spec_prog` and any auxiliary `draft_prog` unconditionally read `Fill::Slot` or
+    /// `Fill::LineTable`.
+    pub fn supports_multislot(&self, manifest: &Manifest, protocol: Option<&Protocol>) -> bool {
+        let has_per_seq = protocol
+            .map(|p| !p.per_seq_states.is_empty())
+            .unwrap_or_else(|| manifest.states.values().any(|s| matches!(s, StateSpec::PerSeq { .. })));
+        if !has_per_seq {
+            return true;
+        }
+        let reads_slot_or_line = |pname: &str| {
+            program_reads_fill_unconditional(manifest, protocol, pname, Fill::Slot)
+                || program_reads_fill_unconditional(manifest, protocol, pname, Fill::LineTable)
+                || protocol.is_some_and(|p| {
+                    p.line_tables.iter().any(|t| program_reads_buffer_unconditional(manifest, pname, &t.name))
+                })
+        };
+        reads_slot_or_line(&self.spec_prog) && self.draft_prog.as_deref().is_none_or(reads_slot_or_line)
+    }
+
+    /// Stages all dynamic input fills for a speculative verification round using `write_buf`,
+    /// routing through ragged staging whenever `ragged` is `Some` so `Fill::PageTable`,
+    /// `Fill::Slot`, `Fill::LineTable`, and 3D mRoPE positions are updated before every launch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_round_with_writer<F>(
+        &self,
+        fill_plan: &mut StepFillPlan,
+        write_buf: F,
+        base_pos: usize,
+        seqs: usize,
+        seed_token: i64,
+        history_before: &[i64],
+        sampling: SamplingParams,
+        ragged: Option<SpecRoundRagged<'_>>,
+    ) -> Result<(), String>
+    where
+        F: FnMut(&str, &[u8]) -> Result<(), String>,
+    {
+        let seqs = seqs.max(1);
+        let total_rows = self.block_k.saturating_mul(seqs);
+        let mut round_in_tokens = vec![0i64; total_rows];
+        let mut positions = Vec::with_capacity(total_rows);
+        for s in 0..seqs {
+            round_in_tokens[s * self.block_k] = seed_token;
+            for i in 0..self.block_k {
+                positions.push((base_pos + i) as i32);
+            }
+        }
+        let seq_len = (base_pos + 1) as i32;
+        let seed_slice = [seed_token];
+        let hist_tail = HistoryTail::tail_with_extra(history_before, &seed_slice, fill_plan.ngram_width());
+
+        if let Some(r) = ragged {
+            let slot = r.slot_id.max(1) as i32;
+            // Keep logical token indices in `positions` so `Fill::NgramIds` indexes `HistoryTail`
+            // accurately, while `positions_3d` carries the mRoPE-shifted coordinates for `Fill::Position`.
+            let pos3d: Option<Vec<[i32; 3]>> = (r.mrope_pos_delta != 0).then(|| {
+                positions
+                    .iter()
+                    .map(|&p| {
+                        let eff = p.saturating_add(r.mrope_pos_delta);
+                        [eff, eff, eff]
+                    })
+                    .collect()
+            });
+            let slots = [slot];
+            let seq_lens = [seq_len];
+            let cu_seqlens = [0i32, self.block_k as i32];
+            let pt_slices: [&[u32]; 1] = [r.page_table];
+            let histories = [hist_tail];
+            let samplings = [sampling];
+            let ragged_fills = RaggedBatchFills {
+                tokens: &round_in_tokens,
+                positions: &positions,
+                positions_3d: pos3d.as_deref(),
+                slots: &slots,
+                seq_lens: &seq_lens,
+                cu_seqlens: &cu_seqlens,
+                valid_mask: &[],
+                page_tables: &pt_slices,
+                line_tables: &slots,
+                token_to_seq: &[],
+                histories: &histories,
+                samplings: &samplings,
+                media_pixels: None,
+                media_grid: None,
+                media_mask: None,
+            };
+            fill_plan.stage_ragged_batch_with_writer(write_buf, &ragged_fills)
+        } else {
+            fill_plan.stage_with_writer(
+                write_buf,
+                &round_in_tokens,
+                &positions,
+                seq_len,
+                seqs,
+                self.block_k,
+                hist_tail,
+                sampling,
+            )
+        }
+    }
+
     /// Executes one single-sequence speculative verification round (`seqs = 1`) using `fill_plan`,
     /// returning accepted tokens (`1..=block_k`), combined `draft + spec` wall microseconds, and
     /// `StepTelemetry`.
@@ -2524,7 +2637,7 @@ impl SpecDecodeStep {
         history_before: &[i64],
         sampling: SamplingParams,
     ) -> Result<SpecRoundResult, String> {
-        self.execute_round_batched(
+        self.execute_round_inner(
             engine,
             manifest,
             protocol,
@@ -2534,6 +2647,37 @@ impl SpecDecodeStep {
             seed_token,
             history_before,
             sampling,
+            None,
+        )
+    }
+
+    /// Executes one single-sequence speculative verification round with explicit ragged physical
+    /// bindings (`slot_id`, `page_table`, `mrope_pos_delta`) so paged KV and multi-slot `serve`
+    /// sessions update `Fill::PageTable` / `Fill::Slot` / `Fill::LineTable` before every round.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_round_ragged(
+        &self,
+        engine: &mut Engine,
+        manifest: &Manifest,
+        protocol: Option<&Protocol>,
+        fill_plan: &mut StepFillPlan,
+        base_pos: usize,
+        seed_token: i64,
+        history_before: &[i64],
+        sampling: SamplingParams,
+        ragged: SpecRoundRagged<'_>,
+    ) -> Result<SpecRoundResult, String> {
+        self.execute_round_inner(
+            engine,
+            manifest,
+            protocol,
+            fill_plan,
+            base_pos,
+            1,
+            seed_token,
+            history_before,
+            sampling,
+            Some(ragged),
         )
     }
 
@@ -2551,7 +2695,35 @@ impl SpecDecodeStep {
         history_before: &[i64],
         sampling: SamplingParams,
     ) -> Result<SpecRoundResult, String> {
-        let seqs = seqs.max(1);
+        self.execute_round_inner(
+            engine,
+            manifest,
+            protocol,
+            fill_plan,
+            base_pos,
+            seqs,
+            seed_token,
+            history_before,
+            sampling,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_round_inner(
+        &self,
+        engine: &mut Engine,
+        manifest: &Manifest,
+        protocol: Option<&Protocol>,
+        fill_plan: &mut StepFillPlan,
+        base_pos: usize,
+        seqs: usize,
+        seed_token: i64,
+        history_before: &[i64],
+        sampling: SamplingParams,
+        ragged: Option<SpecRoundRagged<'_>>,
+    ) -> Result<SpecRoundResult, String> {
+        let seqs = if ragged.is_some() { 1 } else { seqs.max(1) };
         if !self.fits_context(base_pos) {
             return Err(format!(
                 "spec_decode `{}` at pos={base_pos} with block_k={} exceeds max_context={}",
@@ -2562,15 +2734,6 @@ impl SpecDecodeStep {
         }
 
         let total_rows = self.block_k.saturating_mul(seqs);
-        let mut round_in_tokens = vec![0i64; total_rows];
-        let mut positions = Vec::with_capacity(total_rows);
-        for s in 0..seqs {
-            round_in_tokens[s * self.block_k] = seed_token;
-            for i in 0..self.block_k {
-                positions.push((base_pos + i) as i32);
-            }
-        }
-        let seq_len = (base_pos + 1) as i32;
         let max_ctx_needed = (base_pos + self.block_k) as u64;
         let vars = build_step_vars_for_program(
             manifest,
@@ -2581,17 +2744,15 @@ impl SpecDecodeStep {
             max_ctx_needed,
         );
 
-        let seed_slice = [seed_token];
-        let hist_tail = HistoryTail::tail_with_extra(history_before, &seed_slice, fill_plan.ngram_width());
-        fill_plan.stage_async(
-            engine,
-            &round_in_tokens,
-            &positions,
-            seq_len,
+        self.stage_round_with_writer(
+            fill_plan,
+            |bname, raw| engine.stage_fill_async(bname, raw).map_err(|e| e.to_string()),
+            base_pos,
             seqs,
-            self.block_k,
-            hist_tail,
+            seed_token,
+            history_before,
             sampling,
+            ragged,
         )?;
 
         let t0 = Instant::now();
@@ -3250,6 +3411,7 @@ pub struct LiveVmmStateBounds {
     pub active_bytes: u64,
     pub reserved_bytes: u64,
     pub min_bytes: Option<u64>,
+    pub backing_bytes: u64,
 }
 
 /// Derives `(min_bytes, initial_bytes, max_bytes)` directly from `Protocol::StateInfo`
@@ -3314,11 +3476,16 @@ pub fn apply_live_vmm_bounds_to_config(
             vmm_config.kv_min_bytes = min_b;
             vmm_config.kv_initial_bytes = Some(init_b);
             vmm_config.kv_max_bytes = Some(max_b);
+            vmm_config.kv_backing_bytes = live.backing_bytes;
+            if live.backing_bytes > 0 {
+                vmm_config.kv_has_dram_backing = true;
+            }
         } else {
             vmm_config.kv_state_name = None;
             vmm_config.kv_initial_bytes = None;
             vmm_config.kv_max_bytes = None;
             vmm_config.kv_min_bytes = 0;
+            vmm_config.kv_backing_bytes = 0;
         }
     }
 
@@ -3391,6 +3558,7 @@ pub fn probe_live_vmm_states(
                         active_bytes: st.active_bytes,
                         reserved_bytes: st.reserved_bytes,
                         min_bytes: engine.state_min_bytes(sname),
+                        backing_bytes: st.backing_bytes,
                     },
                 )
             })
@@ -4463,5 +4631,141 @@ mod tests {
         assert!(!moe_acts.is_empty());
         assert_eq!(big_ctrl.ledger().kv_mapped_bytes(), 64 * MIB);
         assert_eq!(big_ctrl.ledger().expert_mapped_bytes(), 16 * GIB - 64 * MIB);
+    }
+
+    #[test]
+    fn spec_decode_ragged_staging_updates_page_table_slot_and_multislot_gate() {
+        let sha = "0".repeat(64);
+        let raw = serde_json::json!({
+            "schema_version": "edge-1",
+            "model": "spec-ragged-stage-test",
+            "constants": { "MAX_PAGES": 8 },
+            "vars": {
+                "t": { "role": "total_tokens", "max": 64, "graph_mode": "dynamic" },
+                "b": { "role": "num_seqs", "max": 4, "graph_mode": "bucket", "buckets": [1, 4] },
+                "ctx": { "role": "max_context", "max": 128, "graph_mode": "bucket", "buckets": [128] }
+            },
+            "arenas": { "vram": { "tier": "vram_static" } },
+            "states": {
+                "kv": { "kind": "paged_tokens", "arena": "vram", "bytes_per_token": 64, "page_tokens": 16, "initial_pages": 8 },
+                "rec": { "kind": "per_seq", "arena": "vram", "bytes_per_seq": 64, "initial_seqs": 4, "max_seqs": 4 }
+            },
+            "buffers": {
+                "in_toks": { "arena": "vram", "kind": "input", "fill": "input_tokens", "dtype": "i32", "shape": ["t"] },
+                "in_pos": { "arena": "vram", "kind": "input", "fill": "position", "dtype": "i32", "shape": ["t"] },
+                "in_slot": { "arena": "vram", "kind": "input", "fill": "slot", "dtype": "i32", "shape": ["b"] },
+                "in_seqlen": { "arena": "vram", "kind": "input", "fill": "seq_len", "dtype": "i32", "shape": ["b"] },
+                "in_cu": { "arena": "vram", "kind": "input", "fill": "cu_seqlens", "dtype": "i32", "shape": [5] },
+                "in_pt": { "arena": "vram", "kind": "input", "fill": "page_table", "dtype": "u32", "shape": ["b", "MAX_PAGES"] },
+                "in_lt": { "arena": "vram", "kind": "input", "fill": "line_table", "dtype": "i32", "shape": ["b"] },
+                "in_ngram": { "arena": "vram", "kind": "input", "fill": "ngram_ids", "dtype": "i32", "shape": ["t", 2] },
+                "out_toks": { "arena": "vram", "kind": "output", "fill": "output_tokens", "dtype": "i32", "shape": [16] },
+                "out_acc": { "arena": "vram", "kind": "output", "fill": "accepted_count", "dtype": "i32", "shape": [1] }
+            },
+            "modules": { "m0": { "target": "cubin", "source": "m0.cubin", "sha256": sha } },
+            "ops": {
+                "op_spec_multi": {
+                    "params": [
+                        "in buffer<i32>", "in buffer<i32>", "in buffer<i32>", "in buffer<i32>",
+                        "in buffer<i32>", "in buffer<u32>", "in buffer<i32>", "in buffer<i32>",
+                        "out buffer<i32>", "out buffer<i32>", "inout state", "inout state", "u32"
+                    ],
+                    "impl": { "launches": [{ "module": "m0", "entry": "k", "grid": [1,1,1], "block": [32,1,1] }] }
+                },
+                "op_spec_single": {
+                    "params": [
+                        "in buffer<i32>", "in buffer<i32>", "in buffer<i32>",
+                        "in buffer<u32>", "out buffer<i32>", "out buffer<i32>",
+                        "inout state", "inout state", "u32"
+                    ],
+                    "impl": { "launches": [{ "module": "m0", "entry": "k", "grid": [1,1,1], "block": [32,1,1] }] }
+                }
+            },
+            "programs": {
+                "decode": {
+                    "graph": true,
+                    "step": { "max_seqs": 4, "tokens_per_seq": 1 },
+                    "calls": [{ "label": "c0", "op": "op_spec_multi", "args": [
+                        { "buf": "in_toks" }, { "buf": "in_pos" }, { "buf": "in_slot" }, { "buf": "in_seqlen" },
+                        { "buf": "in_cu" }, { "buf": "in_pt" }, { "buf": "in_lt" }, { "buf": "in_ngram" },
+                        { "buf": "out_toks" }, { "buf": "out_acc" }, { "state": "kv" }, { "state": "rec" }, { "var": "ctx" }
+                    ] }]
+                },
+                "spec_multi": {
+                    "graph": true,
+                    "step": { "max_seqs": 1, "tokens_per_seq": 4 },
+                    "calls": [{ "label": "c0", "op": "op_spec_multi", "args": [
+                        { "buf": "in_toks" }, { "buf": "in_pos" }, { "buf": "in_slot" }, { "buf": "in_seqlen" },
+                        { "buf": "in_cu" }, { "buf": "in_pt" }, { "buf": "in_lt" }, { "buf": "in_ngram" },
+                        { "buf": "out_toks" }, { "buf": "out_acc" }, { "state": "kv" }, { "state": "rec" }, { "var": "ctx" }
+                    ] }]
+                },
+                "spec_single": {
+                    "graph": true,
+                    "step": { "max_seqs": 1, "tokens_per_seq": 8 },
+                    "calls": [{ "label": "c0", "op": "op_spec_single", "args": [
+                        { "buf": "in_toks" }, { "buf": "in_pos" }, { "buf": "in_seqlen" },
+                        { "buf": "in_pt" }, { "buf": "out_toks" }, { "buf": "out_acc" },
+                        { "state": "kv" }, { "state": "rec" }, { "var": "ctx" }
+                    ] }]
+                }
+            }
+        });
+        let m = Manifest::from_json_str(&serde_json::to_string(&raw).unwrap()).expect("parse manifest");
+        let verified = verify(&m, None).expect("verify");
+        let proto = Protocol::check(&verified).expect("proto");
+        let mut plan = StepFillPlan::from_sizes(&m, Some(&proto), |name| match name {
+            "in_toks" | "in_pos" => Some(64 * 4),
+            "in_slot" | "in_seqlen" | "in_lt" => Some(4 * 4),
+            "in_cu" => Some(5 * 4),
+            "in_pt" => Some(4 * 8 * 4),
+            "in_ngram" => Some(64 * 2 * 4),
+            _ => Some(64 * 4),
+        });
+
+        let step_multi = SpecDecodeStep::for_program(&m, Some(&proto), "spec_multi").expect("spec_multi");
+        let step_single = SpecDecodeStep::for_program(&m, Some(&proto), "spec_single").expect("spec_single");
+        assert!(step_multi.supports_multislot(&m, Some(&proto)), "spec_multi reads slot/line_table");
+        assert!(!step_single.supports_multislot(&m, Some(&proto)), "spec_single omits slot/line_table");
+
+        // Ragged staging MUST write live `page_table` (not trailing zeros!), `slot`, `line_table`,
+        // mRoPE-shifted `positions`, AND logical-indexed `ngram_ids` (unaffected by `mrope_pos_delta`)!
+        let mut written: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let pt = [5u32, 2, 7, 9];
+        let mut hist = vec![100i64; 32];
+        hist[30] = 10;
+        hist[31] = 11;
+        step_multi
+            .stage_round_with_writer(
+                &mut plan,
+                |name, raw_bytes| {
+                    written.insert(name.to_string(), raw_bytes.to_vec());
+                    Ok(())
+                },
+                32,
+                1,
+                42,
+                &hist,
+                SamplingParams::default(),
+                Some(SpecRoundRagged { slot_id: 3, page_table: &pt, mrope_pos_delta: 2 }),
+            )
+            .expect("stage ragged spec round");
+
+        let decode_u32 = |buf: &[u8]| -> Vec<u32> {
+            buf.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+        };
+        let decode_i32 = |buf: &[u8]| -> Vec<i32> {
+            buf.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+        };
+
+        assert_eq!(decode_u32(&written["in_pt"]), vec![5, 2, 7, 9, 0, 0, 0, 0]);
+        assert_eq!(decode_i32(&written["in_slot"]), vec![3]);
+        assert_eq!(decode_i32(&written["in_lt"]), vec![3]);
+        assert_eq!(decode_i32(&written["in_toks"]), vec![42, 0, 0, 0]);
+        assert_eq!(decode_i32(&written["in_pos"]), vec![34, 35, 36, 37]);
+        assert_eq!(decode_i32(&written["in_seqlen"]), vec![33]);
+        assert_eq!(decode_i32(&written["in_cu"]), vec![0, 4]);
+        // Row 0 (`logical pos = 32`, width = 2) reads `(hist[31], seed_token) = (11, 42)` despite `mrope_pos_delta = 2`!
+        assert_eq!(&decode_i32(&written["in_ngram"])[..2], &[11, 42]);
     }
 }
