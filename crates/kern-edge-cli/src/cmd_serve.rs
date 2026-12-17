@@ -48,6 +48,7 @@ pub struct ServeOpts {
     pub max_concurrent_offload: Option<usize>,
     pub dram_cache_budget: Option<String>,
     pub stop_idle_grace_ms: Option<u64>,
+    pub preserve_expert_cache: bool,
     pub tool_parser: Option<ToolParser>,
     pub reasoning_parser: Option<ReasoningParser>,
     pub seed: Option<u64>,
@@ -147,6 +148,7 @@ pub fn run(opts: ServeOpts) -> Result<(), String> {
             .with_overlap_bandwidths(mcfg.bandwidth.pcie_h2d_overlap_gbps, mcfg.bandwidth.cpu_moe_overlap_gbps);
     }
     apply_live_vmm_bounds(&mut serve_cfg, &protocol, &live_states, live_chunk_bytes, min_vmm_chunk);
+    serve_cfg.vmm_config.preserve_expert_cache_before_kv_grow = opts.preserve_expert_cache;
     if let Some(max_conc) = opts.max_concurrent_offload {
         let cap = max_conc.max(1);
         serve_cfg.max_concurrent_offload = cap;

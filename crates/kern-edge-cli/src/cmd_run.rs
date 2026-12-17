@@ -36,6 +36,7 @@ pub struct RunOpts {
     pub expert_cache_mib: Option<u64>,
     pub kv_resident: Option<u64>,
     pub kv_backing_pages: Option<u64>,
+    pub preserve_expert_cache: bool,
     pub context_override: Option<u64>,
     pub context_sweep: Option<String>,
     pub test_spill_cost: bool,
@@ -1051,7 +1052,8 @@ fn run_single_turn(
     let logits_buf = find_logits_buffer(manifest, protocol);
     let mut rng = Rng::new(opts.sampling.seed);
     let mut fill_plan = StepFillPlan::new(manifest, protocol, engine.memory());
-    let mut vmm_ctrl = ElasticCliVmmController::try_from_engine(engine, opts.kv_resident.is_some());
+    let mut vmm_ctrl =
+        ElasticCliVmmController::try_from_engine(engine, opts.kv_resident.is_some(), opts.preserve_expert_cache);
     let mut logits_scratch: Vec<u8> = Vec::new();
     let mut sampler_scratch = SamplerScratch::new();
 
@@ -1586,7 +1588,8 @@ fn run_batch(opts: RunOpts) -> Result<(), String> {
         (opts.speculative || opts.draft_weights.is_some() || decode_name.is_none()) && !spec_steps.is_empty();
 
     let mut fill_plan = StepFillPlan::new(&manifest, protocol.as_ref(), engine.memory());
-    let mut vmm_ctrl = ElasticCliVmmController::try_from_engine(&engine, opts.kv_resident.is_some());
+    let mut vmm_ctrl =
+        ElasticCliVmmController::try_from_engine(&engine, opts.kv_resident.is_some(), opts.preserve_expert_cache);
     let mut logits_scratch: Vec<u8> = Vec::new();
     let mut sampler_scratch = SamplerScratch::new();
 

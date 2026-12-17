@@ -36,6 +36,8 @@ pub struct WorkspaceConfig {
     #[serde(default)]
     pub ram_budget: Option<String>,
     #[serde(default)]
+    pub preserve_expert_cache: Option<bool>,
+    #[serde(default)]
     pub defaults: DefaultsConfig,
     #[serde(default)]
     pub targets: BTreeMap<String, TargetConfig>,
@@ -72,6 +74,8 @@ pub struct TargetConfig {
     pub nvme_dir: Option<PathBuf>,
     #[serde(default)]
     pub ram_budget: Option<String>,
+    #[serde(default)]
+    pub preserve_expert_cache: Option<bool>,
 }
 
 /// Loaded `kern-edge.toml` paired with its base directory for relative path resolution.
@@ -139,6 +143,7 @@ impl LoadedConfig {
             workload: None,
             nvme_dir: self.config.nvme_dir.clone(),
             ram_budget: self.config.ram_budget.clone(),
+            preserve_expert_cache: self.config.preserve_expert_cache,
         };
 
         overlay_target(&mut merged, &self.config.defaults);
@@ -195,6 +200,9 @@ fn overlay_target(dst: &mut TargetConfig, src: &TargetConfig) {
     if src.ram_budget.is_some() {
         dst.ram_budget.clone_from(&src.ram_budget);
     }
+    if src.preserve_expert_cache.is_some() {
+        dst.preserve_expert_cache = src.preserve_expert_cache;
+    }
 }
 
 fn resolve_rel(base: &Path, path: &mut Option<PathBuf>) {
@@ -237,6 +245,7 @@ mod tests {
 default_target = "uva"
 gpu = 1
 ram_budget = "64G"
+preserve_expert_cache = true
 
 [defaults]
 kernels = "build"
@@ -246,6 +255,7 @@ machine = "machine.toml"
 manifest = "manifests/model_uva.json"
 reference = "manifests/model_ref.json"
 ram_budget = "48G"
+preserve_expert_cache = false
 
 [targets.dma]
 gpu = 2
@@ -261,6 +271,7 @@ tokenizer = "tok"
         assert_eq!(uva.reference.as_deref(), Some(Path::new("/workspace/model/manifests/model_ref.json")));
         assert_eq!(uva.kernels.as_deref(), Some(Path::new("/workspace/model/build")));
         assert_eq!(uva.ram_budget.as_deref(), Some("48G"));
+        assert_eq!(uva.preserve_expert_cache, Some(false));
 
         let dma = loaded.resolve_target(Some("dma")).expect("resolve dma");
         assert_eq!(dma.gpu, Some(2));
@@ -268,6 +279,7 @@ tokenizer = "tok"
         assert_eq!(dma.tokenizer.as_deref(), Some(Path::new("/workspace/model/tok")));
         assert_eq!(dma.machine.as_deref(), Some(Path::new("/workspace/model/machine.toml")));
         assert_eq!(dma.ram_budget.as_deref(), Some("64G"));
+        assert_eq!(dma.preserve_expert_cache, Some(true));
     }
 
     #[test]

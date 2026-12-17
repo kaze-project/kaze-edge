@@ -4194,7 +4194,7 @@ impl ElasticCliVmmController {
 
     /// Creates an elastic VMM controller for `engine` when `--kv-resident` was not explicitly
     /// locked and the manifest exposes an elastic `vram_vmm` KV or `PerSeq` sequence state.
-    pub fn try_from_engine(engine: &Engine, kv_resident_locked: bool) -> Option<Self> {
+    pub fn try_from_engine(engine: &Engine, kv_resident_locked: bool, preserve_expert_cache: bool) -> Option<Self> {
         if kv_resident_locked {
             return None;
         }
@@ -4212,6 +4212,7 @@ impl ElasticCliVmmController {
                 .with_overlap_bandwidths(mcfg.bandwidth.pcie_h2d_overlap_gbps, mcfg.bandwidth.cpu_moe_overlap_gbps);
         }
         apply_live_vmm_bounds_to_config(&mut vmm_cfg, protocol, &live_states, live_chunk_bytes, min_vmm_chunk);
+        vmm_cfg.preserve_expert_cache_before_kv_grow = preserve_expert_cache;
 
         let kv_elastic = vmm_cfg
             .kv_state_name
@@ -4320,7 +4321,7 @@ impl ElasticCliVmmController {
         };
 
         let desired_kv = raw_kv.max(free_kv_floor);
-        let eff_kv = if cfg.kv_has_dram_backing {
+        let eff_kv = if cfg.kv_has_dram_backing && !cfg.preserve_expert_cache_before_kv_grow {
             let avail_kv = self.ledger.max_kv_plus_gdn_bytes().saturating_sub(want_gdn);
             let kv_cap = if avail_kv <= cfg.kv_min_bytes {
                 cfg.kv_min_bytes
@@ -5227,6 +5228,57 @@ mod tests {
         assert!(!moe_acts.is_empty());
         assert_eq!(big_ctrl.ledger().kv_mapped_bytes(), 64 * MIB);
         assert_eq!(big_ctrl.ledger().expert_mapped_bytes(), 16 * GIB - 64 * MIB);
+    }
+
+    #[test]
+    fn elastic_cli_vmm_controller_preserve_expert_cache_waterfall() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        let chunk = 2 * MIB;
+
+        // 16 GiB VMM pool, 15 GiB experts (100% fits with 1 GiB slack for KV), 4 GiB DRAM KV backing.
+        let cfg = VmmLedgerConfig {
+            total_vmm_bytes: 16 * GIB,
+            chunk_bytes: chunk,
+            expert_cache_min_bytes: 8 * GIB,
+            expert_cache_max_bytes: Some(15 * GIB),
+            kv_min_bytes: 64 * MIB,
+            kv_initial_bytes: Some(256 * MIB),
+            kv_max_bytes: Some(6 * GIB),
+            kv_has_dram_backing: true,
+            kv_backing_bytes: 4 * GIB,
+            preserve_expert_cache_before_kv_grow: true,
+            kv_state_name: Some("kv_cache".into()),
+            gdn_state_name: None,
+            expert_cache_state_name: Some("expert_cache".into()),
+            shrink_tail_first: true,
+            ..VmmLedgerConfig::default()
+        };
+        let mut ctrl =
+            ElasticCliVmmController::from_config(cfg, 16, 256 * 1024, 0, Some(15 * GIB), 32_768).expect("init");
+        assert_eq!(ctrl.ledger().kv_mapped_bytes(), 256 * MIB);
+        assert_eq!(ctrl.ledger().expert_mapped_bytes(), 15 * GIB);
+
+        // Tier 1 + Tier 2: 256K context needs 4 GiB KV <= 1 GiB slack + 4 GiB DRAM backing.
+        // Must grow KV only into the 1 GiB slack and keep 100% (15 GiB) of expert_cache intact!
+        let (acts_256k, pol_256k) = ctrl.plan_for_tokens(262_144, 1).expect("256K Tier 1+2");
+        assert!(!acts_256k.is_empty());
+        assert_eq!(ctrl.ledger().kv_mapped_bytes(), GIB);
+        assert_eq!(ctrl.ledger().expert_mapped_bytes(), 15 * GIB);
+        assert!(pol_256k.is_none() || ctrl.ledger().expert_residency_ratio(Some(15 * GIB)) == Some(1.0));
+
+        // Tier 3 emergency borrow: 384K context needs 6 GiB KV > 1 GiB slack + 4 GiB DRAM backing.
+        // Must borrow ONLY 1 GiB from expert_cache (kv=2 GiB + 4 GiB backing = 6 GiB, experts=14 GiB).
+        let (acts_384k, _) = ctrl.plan_for_tokens(393_216, 1).expect("384K Tier 3");
+        assert!(!acts_384k.is_empty());
+        assert_eq!(ctrl.ledger().kv_mapped_bytes(), 2 * GIB);
+        assert_eq!(ctrl.ledger().expert_mapped_bytes(), 14 * GIB);
+
+        // Returning to short 4K context shrinks KV back to 256 MiB and restores 100% expert_cache!
+        let (acts_4k, _) = ctrl.plan_for_tokens(4096, 1).expect("return 4K");
+        assert!(!acts_4k.is_empty());
+        assert_eq!(ctrl.ledger().kv_mapped_bytes(), 256 * MIB);
+        assert_eq!(ctrl.ledger().expert_mapped_bytes(), 15 * GIB);
     }
 
     #[test]

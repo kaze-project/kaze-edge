@@ -35,6 +35,7 @@ pub struct BenchOpts {
     pub expert_cache_mib: Option<u64>,
     pub kv_resident: Option<u64>,
     pub kv_backing_pages: Option<u64>,
+    pub preserve_expert_cache: bool,
     pub context_override: Option<u64>,
     pub numa_node: Option<i32>,
     pub cpu_threads: Option<usize>,
@@ -604,7 +605,8 @@ fn aggregate_load_stats(samples: &[LoadTelemetry]) -> serde_json::Value {
 fn run_single_manifest(opts: &BenchOpts, side: BenchSide<'_>) -> Result<serde_json::Value, String> {
     let (mut engine, load_tel) = init_bench_engine(opts, side)?;
     let manifest = engine.manifest().clone();
-    let mut vmm_ctrl = ElasticCliVmmController::try_from_engine(&engine, opts.kv_resident.is_some());
+    let mut vmm_ctrl =
+        ElasticCliVmmController::try_from_engine(&engine, opts.kv_resident.is_some(), opts.preserve_expert_cache);
 
     let (sc_runs, weighted_score) =
         execute_scenarios(&mut engine, &mut vmm_ctrl, opts, side.weights, side.scenarios, 0)?;
@@ -726,7 +728,8 @@ fn measure_manifest_scenarios(
     let (mut engine, mut load_tel) = init_bench_engine(opts, side)?;
     // Construct `ElasticCliVmmController` ONCE right after startup so thermal prewarm never shifts
     // `kv_initial_bytes` before formal scenario measurement.
-    let mut vmm_ctrl = ElasticCliVmmController::try_from_engine(&engine, opts.kv_resident.is_some());
+    let mut vmm_ctrl =
+        ElasticCliVmmController::try_from_engine(&engine, opts.kv_resident.is_some(), opts.preserve_expert_cache);
     if do_prewarm {
         if let Some(first_sc) = side.scenarios.first() {
             // Strip per-scenario `warmup`/`iters` overrides so thermal prewarm always stays brief.
@@ -1606,6 +1609,7 @@ mod tests {
             expert_cache_mib: None,
             kv_resident: None,
             kv_backing_pages: None,
+            preserve_expert_cache: false,
             context_override: None,
             numa_node: None,
             cpu_threads: None,

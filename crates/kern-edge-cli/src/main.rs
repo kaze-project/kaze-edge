@@ -101,6 +101,9 @@ struct CommonEngineArgs {
     kv_resident: Option<u64>,
     #[arg(long)]
     kv_backing_pages: Option<u64>,
+    /// Keep `expert_cache` resident in VRAM and spill excess KV pages to DRAM `backing_arena` before shrinking `expert_cache` (accepts optional `true`/`false` to override `kern-edge.toml`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    preserve_expert_cache: Option<bool>,
     #[arg(long)]
     numa_node: Option<i32>,
     #[arg(long)]
@@ -148,6 +151,7 @@ struct ResolvedEngineArgs {
     expert_cache_mib: Option<u64>,
     kv_resident: Option<u64>,
     kv_backing_pages: Option<u64>,
+    preserve_expert_cache: bool,
     numa_node: Option<i32>,
     cpu_threads: Option<usize>,
     pin_mode: CliPinMode,
@@ -207,6 +211,7 @@ impl CommonEngineArgs {
             expert_cache_mib: self.expert_cache_mib,
             kv_resident: self.kv_resident,
             kv_backing_pages: self.kv_backing_pages,
+            preserve_expert_cache: self.preserve_expert_cache.or(cfg.preserve_expert_cache).unwrap_or(false),
             numa_node: self.numa_node,
             cpu_threads: self.cpu_threads,
             pin_mode: self.pin_mode,
@@ -817,6 +822,7 @@ fn dispatch(cli: Cli) -> Result<i32, String> {
                 expert_cache_mib: eng.expert_cache_mib,
                 kv_resident: eng.kv_resident,
                 kv_backing_pages: eng.kv_backing_pages,
+                preserve_expert_cache: eng.preserve_expert_cache,
                 context_override,
                 numa_node: eng.numa_node,
                 cpu_threads: eng.cpu_threads,
@@ -905,6 +911,7 @@ fn dispatch(cli: Cli) -> Result<i32, String> {
                 expert_cache_mib: eng.expert_cache_mib,
                 kv_resident: eng.kv_resident,
                 kv_backing_pages: eng.kv_backing_pages,
+                preserve_expert_cache: eng.preserve_expert_cache,
                 context_override,
                 context_sweep,
                 test_spill_cost,
@@ -973,6 +980,7 @@ fn dispatch(cli: Cli) -> Result<i32, String> {
                 max_concurrent_offload,
                 dram_cache_budget,
                 stop_idle_grace_ms,
+                preserve_expert_cache: eng.preserve_expert_cache,
                 tool_parser,
                 reasoning_parser,
                 seed,
@@ -1182,6 +1190,7 @@ ram_budget = "48G"
             "8G",
             "--stop-idle-grace-ms",
             "5000",
+            "--preserve-expert-cache",
             "--seed",
             "1337",
         ])
@@ -1196,6 +1205,16 @@ ram_budget = "48G"
         assert_eq!(stop_idle_grace_ms, Some(5000));
         assert_eq!(seed, Some(1337));
         let res_ov = engine.resolve(&target_cfg).expect("resolve overrides");
+        assert!(res_ov.preserve_expert_cache);
+
+        // Verify explicit `--preserve-expert-cache=false` overrides `kern-edge.toml` `true`.
+        let mut cfg_with_preserve = target_cfg.clone();
+        cfg_with_preserve.preserve_expert_cache = Some(true);
+        let cli_disable =
+            Cli::try_parse_from(["kern-edge", "serve", "--preserve-expert-cache=false"]).expect("parse false override");
+        let Command::Serve { engine: eng_dis, .. } = cli_disable.command else { panic!("expected Serve") };
+        let res_dis = eng_dis.resolve(&cfg_with_preserve).expect("resolve false override");
+        assert!(!res_dis.preserve_expert_cache);
         assert_eq!(res_ov.paths.manifest, Path::new("/override/m.json"));
         assert_eq!(res_ov.paths.kernels, Path::new("/override/k"));
         assert_eq!(res_ov.paths.gpu, 3);
