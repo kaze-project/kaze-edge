@@ -740,21 +740,16 @@ impl SessionPoolManager {
             return None;
         }
         let target_kv = (projected_allocated_pages as u64).saturating_mul(bytes_per_page);
-        let (raw_want_kv, _) = self.vmm.plan_kv_gdn_targets(target_kv, 0).ok()?;
         let cur_mapped = self.vmm.kv_mapped_bytes();
+        let max_state = self.vmm.max_kv_plus_gdn_bytes();
+        let gdn_req =
+            if self.vmm.config().preserve_expert_cache_before_kv_grow { self.effective_vmm_demand().1 } else { 0 };
+        let (raw_want_kv, want_gdn) = self.vmm.plan_kv_gdn_targets(target_kv, gdn_req).ok()?;
         if raw_want_kv <= cur_mapped {
             return None;
         }
-        let max_state = self.vmm.max_kv_plus_gdn_bytes();
-        let gdn_floor = if self.vmm.config().gdn_state_name.is_some() { self.vmm.config().gdn_min_bytes } else { 0 };
-        let avail_for_kv = max_state.saturating_sub(gdn_floor);
-        let kv_min = self.vmm.config().kv_min_bytes;
-        if avail_for_kv < kv_min {
-            return None;
-        }
-        let chunk = self.vmm.config().chunk_bytes.max(1);
-        let max_possible_kv = kv_min.saturating_add(((avail_for_kv - kv_min) / chunk) * chunk);
-        (max_possible_kv > cur_mapped).then_some(target_kv)
+        let eff_want_kv = self.vmm.clamp_hybrid_kv_target_for(raw_want_kv, want_gdn, max_state, target_kv);
+        (eff_want_kv > cur_mapped).then_some(target_kv)
     }
 
     /// Validates the KV VMM transition invariant after updating `self.vmm`:
@@ -2034,7 +2029,7 @@ impl SessionPoolManager {
                 let req_kv = projected_kv.max(min_live_kv);
                 let fits_without_evict = match self.vmm.plan_kv_gdn_targets(req_kv, cur_gdn) {
                     Ok((raw_k, g)) => {
-                        let eff_k = self.vmm.clamp_hybrid_kv_target(raw_k, g, max_state);
+                        let eff_k = self.vmm.clamp_hybrid_kv_target_for(raw_k, g, max_state, req_kv);
                         eff_k >= min_live_kv && eff_k.saturating_add(g) <= max_state
                     }
                     Err(_) => false,
@@ -3277,7 +3272,7 @@ impl SessionPoolManager {
         let req_kv = kv.max(min_kv_bytes).max(min_live_kv);
         match self.vmm.plan_kv_gdn_targets(req_kv, gdn) {
             Ok((raw_k, g)) => {
-                let eff_k = self.vmm.clamp_hybrid_kv_target(raw_k, g, max_state);
+                let eff_k = self.vmm.clamp_hybrid_kv_target_for(raw_k, g, max_state, req_kv);
                 if eff_k < min_live_kv {
                     return false;
                 }

@@ -4552,4 +4552,89 @@ prefill_cpu_threshold = 256
             assert_eq!(pool.page_allocator().refcount(pid), 1, "promoted page {pid} must be exclusively owned");
         }
     }
+
+    #[test]
+    fn preserve_expert_cache_before_kv_grow_three_tier_waterfall_and_overflow_invariance() {
+        // Geometry: total=100 MiB, chunk=2 MiB, expert_max=80 MiB (100% residency),
+        // expert_min=16 MiB, gdn=4 MiB/slot, kv page=2 MiB (16 tokens * 131072 B/tok),
+        // kv_initial=4 MiB, kv_max=64 MiB, kv_backing=20 MiB (10 pages).
+        let vmm_cfg = VmmLedgerConfig {
+            total_vmm_bytes: 100 * MIB,
+            chunk_bytes: 2 * MIB,
+            expert_cache_min_bytes: 16 * MIB,
+            expert_cache_max_bytes: Some(80 * MIB),
+            kv_min_bytes: 0,
+            kv_initial_bytes: Some(4 * MIB),
+            kv_max_bytes: Some(64 * MIB),
+            kv_has_dram_backing: true,
+            kv_backing_bytes: 20 * MIB,
+            kv_state_name: Some("kv_cache".into()),
+            gdn_min_bytes: 0,
+            gdn_initial_bytes: Some(4 * MIB),
+            gdn_max_bytes: Some(16 * MIB),
+            gdn_state_name: Some("gdn_rec".into()),
+            expert_cache_state_name: Some("expert_cache".into()),
+            preserve_expert_cache_before_kv_grow: true,
+            ..VmmLedgerConfig::default()
+        };
+        let lcfg = LifecycleConfig {
+            max_resident_slots: 4,
+            page_tokens: 16,
+            bytes_per_kv_token: 131_072,
+            gdn_bytes_per_seq: 4 * MIB,
+            dram_budget_bytes: 64 * MIB,
+            stop_idle_grace_ms: 0,
+            supports_device_state_demote: true,
+            ..LifecycleConfig::default()
+        };
+
+        let mut pool = SessionPoolManager::new(vmm_cfg.clone(), lcfg).unwrap();
+        assert_eq!(pool.vmm().expert_mapped_bytes(), 80 * MIB);
+        assert_eq!(pool.vmm().kv_mapped_bytes(), 4 * MIB);
+
+        // Tier 1 + Tier 2: request 24 MiB of KV (12 pages = 192 tokens).
+        // `PerSeq` bills null slot 0 + slot 1 = 8 MiB of GDN, leaving
+        // `100 - 80 (experts) - 8 (gdn) = 12 MiB` (6 VRAM pages) of slack VRAM!
+        // Combined slack(12 MiB) + backing(20 MiB) = 32 MiB >= 24 MiB ->
+        // `kv_vram` grows ONLY into the 12 MiB slack, keeps `expert_cache` at 100% (80 MiB),
+        // and spills the remaining 6 pages into DRAM backing (`pid >= 6`)!
+        let toks_192: Vec<u32> = (1..=192).collect();
+        let act = pool.activate_session("s1", &toks_192, 100).unwrap();
+        assert_eq!(pool.vmm().expert_mapped_bytes(), 80 * MIB, "expert_cache must stay 100% resident");
+        assert_eq!(pool.vmm().expert_residency_ratio(Some(80 * MIB)), Some(1.0));
+        assert_eq!(pool.vmm().kv_mapped_bytes(), 12 * MIB, "kv_vram must use slack VRAM without shrinking experts");
+        assert_eq!(act.binding.page_table.len(), 12);
+        assert!(
+            act.binding.page_table.iter().any(|&pid| pid >= 6),
+            "excess pages must overflow into DRAM backing: {:?}",
+            act.binding.page_table
+        );
+        assert!(
+            !act.actions
+                .iter()
+                .any(|a| matches!(a, PoolAction::VmmResize(VmmResizeAction::ShrinkState { state_name, .. }) if state_name == "expert_cache")),
+            "must emit ZERO ShrinkState on expert_cache: {:?}",
+            act.actions
+        );
+
+        // Live-overflow invariance: while s1 holds overflow pages (`pid >= 6`), activating a 2nd
+        // session (growing GDN 8 -> 12 MiB) must NOT shift `kv_mapped_bytes` (12 MiB stays pinned!).
+        let toks_16: Vec<u32> = (1000..1016).collect();
+        let act2 = pool.activate_session("s2", &toks_16, 110).unwrap();
+        assert_eq!(
+            pool.vmm().kv_mapped_bytes(),
+            12 * MIB,
+            "kv_mapped_bytes must remain invariant during live overflow"
+        );
+        assert_eq!(pool.vmm().gdn_mapped_bytes(), 12 * MIB);
+        assert_eq!(act2.binding.page_table.len(), 1);
+
+        // Tier 3 emergency fallback: when required KV (40 MiB = 20 pages) exceeds
+        // slack(16 MiB) + backing(20 MiB) = 36 MiB, ledger borrows ONLY the minimal 4 MiB needed
+        // from `expert_cache` (80 -> 76 MiB) rather than failing or shrinking all the way to 60 MiB.
+        let mut ledger = ElasticVmmLedger::new(vmm_cfg).unwrap();
+        let _ = ledger.reconcile(40 * MIB, 4 * MIB).expect("Tier 3 emergency fallback must succeed");
+        assert_eq!(ledger.kv_mapped_bytes(), 20 * MIB, "borrows only exact 4 MiB deficit above 16 MiB slack");
+        assert_eq!(ledger.expert_mapped_bytes(), 76 * MIB, "expert_cache keeps 95% instead of dropping to 56%");
+    }
 }

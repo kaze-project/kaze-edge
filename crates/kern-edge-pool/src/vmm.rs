@@ -117,6 +117,12 @@ pub struct VmmLedgerConfig {
     /// Whether shrinking `expert_cache` unmaps high-address tail chunks first so hot
     /// low-address experts survive intact (default `true`).
     pub shrink_tail_first: bool,
+    /// When `true` and `kv_has_dram_backing && kv_backing_bytes > 0`, `kv_vram` grows ONLY into
+    /// slack VRAM above `expert_cache` (up to `expert_cache_max_bytes` / live residency) and
+    /// spills excess KV pages into host DRAM `kv_backing_bytes` before shrinking `expert_cache`.
+    /// Falls back to borrowing minimal chunks from `expert_cache` only if `required_kv_bytes`
+    /// exceeds `slack_kv_vram + kv_backing_bytes` (default `false`).
+    pub preserve_expert_cache_before_kv_grow: bool,
     /// Spill policy reported in [`ElasticBudget`].
     pub spill_policy: SpillPolicy,
     /// Optional calibrated PCIe-vs-CPU overlap share in Q0.16 (`round(65536 * p_ov / (p_ov + c_ov))`),
@@ -147,6 +153,7 @@ impl Default for VmmLedgerConfig {
             secondary_vmm_state_names: Vec::new(),
             secondary_vmm_fixed_bytes: 0,
             shrink_tail_first: true,
+            preserve_expert_cache_before_kv_grow: false,
             spill_policy: SpillPolicy::SpillCost,
             calibrated_overlap_frac_q16: None,
         }
@@ -265,6 +272,7 @@ impl VmmLedgerConfig {
             secondary_vmm_state_names,
             secondary_vmm_fixed_bytes,
             shrink_tail_first,
+            preserve_expert_cache_before_kv_grow: false,
             spill_policy,
             calibrated_overlap_frac_q16,
         }
@@ -531,9 +539,7 @@ impl ElasticVmmLedger {
         Ok((want_kv, want_gdn))
     }
 
-    /// Clamps `want_kv` down to fit within `max_state - want_gdn` (aligned down to `chunk_bytes`
-    /// above `kv_min_bytes`) ONLY when `kv_has_dram_backing == true` and `kv_min_bytes + want_gdn <= max_state`.
-    pub(crate) fn clamp_hybrid_kv_target(&self, want_kv: u64, want_gdn: u64, max_state: u64) -> u64 {
+    fn clamp_to_state_budget(&self, want_kv: u64, want_gdn: u64, max_state: u64) -> u64 {
         if !self.cfg.kv_has_dram_backing || self.cfg.kv_state_name.is_none() {
             return want_kv;
         }
@@ -548,11 +554,77 @@ impl ElasticVmmLedger {
         self.cfg.kv_min_bytes.saturating_add(above_min).min(want_kv)
     }
 
+    /// Clamps `want_kv` down to fit within `max_state - want_gdn` (aligned down to `chunk_bytes`
+    /// above `kv_min_bytes`) ONLY when `kv_has_dram_backing == true` and
+    /// `kv_min_bytes + want_gdn <= max_state`.
+    ///
+    /// When `preserve_expert_cache_before_kv_grow == true` and `kv_backing_bytes > 0`, applies a
+    /// 3-tier waterfall on KV growth:
+    /// 1. Grow `kv_vram` into free slack VRAM above `expert_cache` (preserving 100% of
+    ///    `expert_cache` residency up to `expert_cache_max_bytes` / live mapped bytes).
+    /// 2. Spill excess KV pages into host DRAM `kv_backing_bytes` while keeping `expert_cache`
+    ///    untouched.
+    /// 3. Borrow only the minimal extra chunks from `expert_cache` if `required_kv_bytes` exceeds
+    ///    `grow_cap + kv_backing_bytes`, never rejecting a feasible request.
+    ///
+    /// Never shrinks `kv_vram` below `self.kv_mapped_bytes.min(hard_cap)` when holding/growing so
+    /// live DRAM-backed overflow page offsets remain invariant.
+    pub(crate) fn clamp_hybrid_kv_target_for(
+        &self,
+        want_kv: u64,
+        want_gdn: u64,
+        max_state: u64,
+        required_kv_bytes: u64,
+    ) -> u64 {
+        let hard_cap = self.clamp_to_state_budget(want_kv, want_gdn, max_state);
+        if !self.cfg.preserve_expert_cache_before_kv_grow
+            || !self.cfg.kv_has_dram_backing
+            || self.cfg.kv_backing_bytes == 0
+            || self.cfg.kv_state_name.is_none()
+            || self.cfg.expert_cache_state_name.is_none()
+        {
+            return hard_cap;
+        }
+        let chunk = self.cfg.chunk_bytes;
+        let effective_total =
+            max_state.saturating_add(self.expert_min_aligned_bytes).saturating_add(self.cfg.secondary_vmm_fixed_bytes);
+        let max_possible_expert = effective_total
+            .saturating_sub(self.cfg.secondary_vmm_fixed_bytes)
+            .saturating_sub(want_gdn)
+            .saturating_sub(self.cfg.kv_min_bytes);
+        let desired_expert = match self.cfg.expert_cache_max_bytes {
+            Some(cap) => align_down(cap, chunk).min(max_possible_expert),
+            None => self.expert_mapped_bytes.min(max_possible_expert),
+        };
+        let protected_expert = desired_expert.max(self.expert_min_aligned_bytes);
+        let slack_max_state =
+            effective_total.saturating_sub(protected_expert).saturating_sub(self.cfg.secondary_vmm_fixed_bytes);
+        let slack_kv_cap = self.clamp_to_state_budget(hard_cap, want_gdn, slack_max_state);
+        let grow_cap = slack_kv_cap.max(self.kv_mapped_bytes.min(hard_cap));
+        if hard_cap <= grow_cap {
+            return hard_cap;
+        }
+        // Tier 2: fits in `grow_cap + kv_backing_bytes` -> spill cold KV to DRAM, keep experts intact!
+        if required_kv_bytes <= grow_cap.saturating_add(self.cfg.kv_backing_bytes) {
+            return grow_cap;
+        }
+        // Tier 3: emergency fallback when `required_kv_bytes` exceeds `grow_cap + kv_backing_bytes`.
+        let min_vram_needed = required_kv_bytes.saturating_sub(self.cfg.kv_backing_bytes);
+        let aligned_needed = if min_vram_needed <= self.cfg.kv_min_bytes {
+            self.cfg.kv_min_bytes
+        } else {
+            align_up(min_vram_needed - self.cfg.kv_min_bytes, chunk)
+                .and_then(|a| self.cfg.kv_min_bytes.checked_add(a))
+                .unwrap_or(hard_cap)
+        };
+        aligned_needed.max(grow_cap).min(hard_cap)
+    }
+
     /// Combined planned mapped bytes (`want_kv + want_gdn`) for capacity/reclamation checks.
     pub fn planned_state_bytes(&self, required_kv_bytes: u64, required_gdn_bytes: u64) -> u64 {
         match self.plan_kv_gdn_targets(required_kv_bytes, required_gdn_bytes) {
             Ok((k, g)) => {
-                let eff_k = self.clamp_hybrid_kv_target(k, g, self.max_kv_plus_gdn_bytes());
+                let eff_k = self.clamp_hybrid_kv_target_for(k, g, self.max_kv_plus_gdn_bytes(), required_kv_bytes);
                 eff_k.saturating_add(g)
             }
             Err(_) => u64::MAX,
@@ -794,7 +866,7 @@ impl ElasticVmmLedger {
         let new_max_state = new_effective
             .saturating_sub(self.expert_min_aligned_bytes)
             .saturating_sub(self.cfg.secondary_vmm_fixed_bytes);
-        let want_kv = self.clamp_hybrid_kv_target(raw_want_kv, want_gdn, new_max_state);
+        let want_kv = self.clamp_hybrid_kv_target_for(raw_want_kv, want_gdn, new_max_state, required_kv_bytes);
         let want_state_total = want_kv.saturating_add(want_gdn);
         let min_required = self
             .expert_min_aligned_bytes
@@ -825,7 +897,7 @@ impl ElasticVmmLedger {
         let (raw_want_kv, want_gdn) = self.plan_kv_gdn_targets(required_kv_bytes, required_gdn_bytes)?;
 
         let max_state = self.max_kv_plus_gdn_bytes();
-        let want_kv = self.clamp_hybrid_kv_target(raw_want_kv, want_gdn, max_state);
+        let want_kv = self.clamp_hybrid_kv_target_for(raw_want_kv, want_gdn, max_state, required_kv_bytes);
         let want_state_total = want_kv.saturating_add(want_gdn);
         if want_state_total > max_state {
             return Err(PoolError::OutOfCapacity { requested_bytes: want_state_total, available_bytes: max_state });
