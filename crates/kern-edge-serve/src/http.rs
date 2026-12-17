@@ -699,8 +699,10 @@ fn build_validated_sampling(
     tokenizer: Option<&EdgeTokenizer>,
 ) -> Result<SamplingRequest, String> {
     let temperature = temperature.unwrap_or(0.0);
-    let default_top_p = if temperature > 0.0 { tokenizer.and_then(EdgeTokenizer::default_top_p).unwrap_or(1.0) } else { 1.0 };
-    let default_top_k = if temperature > 0.0 { tokenizer.and_then(EdgeTokenizer::default_top_k).unwrap_or(0) } else { 0 };
+    let default_top_p =
+        if temperature > 0.0 { tokenizer.and_then(EdgeTokenizer::default_top_p).unwrap_or(1.0) } else { 1.0 };
+    let default_top_k =
+        if temperature > 0.0 { tokenizer.and_then(EdgeTokenizer::default_top_k).unwrap_or(0) } else { 0 };
     let top_p = top_p.unwrap_or(default_top_p);
     let top_k = top_k.unwrap_or(default_top_k);
     let min_p = min_p.unwrap_or(0.0);

@@ -2631,14 +2631,7 @@ impl ProgramSamplingCaps {
                 true,
             )
             .unwrap_or(false);
-        Self {
-            output_tokens_buf,
-            reads_temp_and_seed,
-            reads_top_k,
-            reads_top_p,
-            reads_min_p,
-            supports_multislot,
-        }
+        Self { output_tokens_buf, reads_temp_and_seed, reads_top_k, reads_top_p, reads_min_p, supports_multislot }
     }
 
     #[inline]
@@ -5381,11 +5374,8 @@ impl ServeBackend for CliServeBackend {
 
             let emit_new = self.prefill_prog.is_some();
             for (entry, (next_tok, next_lp)) in active.into_iter().zip(next_tokens_out) {
-                let (out_tok, out_lp, carry_lp) = if emit_new {
-                    (next_tok, next_lp, None)
-                } else {
-                    (entry.emit_tok, entry.emit_logprob, next_lp)
-                };
+                let (out_tok, out_lp, carry_lp) =
+                    if emit_new { (next_tok, next_lp, None) } else { (entry.emit_tok, entry.emit_logprob, next_lp) };
                 let tok_u32 = out_tok.max(0) as u32;
                 let finish_reason =
                     self.check_token_finish(tok_u32, entry.emitted_idx, entry.max_tokens, entry.sampling_params);
@@ -5724,11 +5714,8 @@ impl ServeBackend for CliServeBackend {
         };
 
         let tok_u32 = emit_tok.max(0) as u32;
-        let finish_reason = if emit_new {
-            None
-        } else {
-            self.check_token_finish(tok_u32, step_idx, max_tokens, sampling_params)
-        };
+        let finish_reason =
+            if emit_new { None } else { self.check_token_finish(tok_u32, step_idx, max_tokens, sampling_params) };
 
         if emit_new || finish_reason.is_none() || self.prefill_prog.is_none() {
             let dev_out = match (self.decode_prog.as_deref(), self.decode_sampling_caps.as_ref()) {
@@ -5985,7 +5972,9 @@ impl CliServeBackend {
                 if let Some(split_abs) =
                     find_full_prompt_suffix_split(expected_prefix, tokens, &self.think_suffix_candidates)
                 {
-                    if split_abs >= MIN_RECURRENT_CHECKPOINT_TOKENS && split_abs >= token_offset && split_abs < total_end
+                    if split_abs >= MIN_RECURRENT_CHECKPOINT_TOKENS
+                        && split_abs >= token_offset
+                        && split_abs < total_end
                     {
                         splits.entry(split_abs).or_insert(false);
                         has_pre_think_checkpoint = true;

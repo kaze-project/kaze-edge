@@ -2,7 +2,7 @@
 //! `memop:*` v2 nodes, `update_node` partial parameter updates, `extern:cublaslt_*`,
 //! and the 5-step execution lifecycle (`Reset -> Arm -> Inputs/Update -> Launch -> Sync/Quiesce`).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -11,10 +11,9 @@ use std::time::Instant;
 use kern_edge_manifest::{
     arena_matches_constraint, normalize_vars, parse_memop, resolve_scratch_bytes, resolve_shape_bytes,
     validate_graph_bucket_vars, Arena, BufferKind, BuiltinLaunch, CalibRole, Call, CallArg, ConstValue, DType, Dir,
-    EvalEnv,
-    Fill, GraphMode, Launch, LaunchArg, MachineConfig, Manifest, MemOpInfo, ModuleLaunch, ModuleTarget, NumaPolicy,
-    OpSpec, Pack, PackFieldSrc, PackPlan, ParamType, PinStrategy, ProgramSpec, Protocol, ScalarType, StateSpec,
-    VarRole, Verified, WorkerArg, WorkerDevice, WorkerSpec,
+    EvalEnv, Fill, GraphMode, Launch, LaunchArg, MachineConfig, Manifest, MemOpInfo, ModuleLaunch, ModuleTarget,
+    NumaPolicy, OpSpec, Pack, PackFieldSrc, PackPlan, ParamType, PinStrategy, ProgramSpec, Protocol, ScalarType,
+    StateSpec, VarRole, Verified, WorkerArg, WorkerDevice, WorkerSpec,
 };
 use kern_edge_mem::cuda_driver::{
     CUdeviceptr, CUevent, CUfunction, CUgraph, CUgraphExec, CUgraphNode, CUstream, CudaContext, CudaContextGuard,
@@ -899,8 +898,8 @@ pub struct Engine {
     lanes: Vec<LaneCtx>,
     secondary_devices: BTreeMap<u32, DeviceExecState>,
     fill_staging: Option<PinnedStagingSlab>,
-    readonly_input_buffers: HashSet<String>,
-    last_staged_inputs: HashMap<String, Vec<u8>>,
+    readonly_input_buffers: BTreeSet<String>,
+    last_staged_inputs: BTreeMap<String, Vec<u8>>,
     op_scratches: BTreeMap<(String, String), OwnedScratch>,
     modules: ModuleRegistry,
     memory: SharedExecMemory,
@@ -1236,13 +1235,14 @@ impl Engine {
         let worker_pre_snap = vec![WorkerPreSnap::default(); worker_list.len()];
 
         // Compute strictly read-only `BufferKind::Input` buffers (never written by any op or
-        // worker or control sync) so `stage_fill_async` can safely skip redundant H2D copies
-        // when identical small scalar/metadata payloads repeat across decode steps.
-        let mut readonly_input_buffers: HashSet<String> = verified
+        // worker or control sync, and never cleared by `reset_before_exec`) so `stage_fill_async`
+        // can safely skip redundant H2D copies when identical small scalar/metadata payloads
+        // repeat across decode steps.
+        let mut readonly_input_buffers: BTreeSet<String> = verified
             .manifest()
             .buffers
             .iter()
-            .filter(|(_, b)| b.kind == BufferKind::Input)
+            .filter(|(_, b)| b.kind == BufferKind::Input && b.reset_before_exec.is_none())
             .map(|(name, _)| name.clone())
             .collect();
         for (bname, _) in &state_capacity_targets {
@@ -1275,6 +1275,9 @@ impl Engine {
                 if let WorkerArg::Call(CallArg::Buf { buf, .. }) = arg {
                     readonly_input_buffers.remove(buf);
                 }
+            }
+            for w in &wspec.writes {
+                readonly_input_buffers.remove(w);
             }
             readonly_input_buffers.remove(&wspec.watch.buf);
             readonly_input_buffers.remove(&wspec.signal.buf);
@@ -1327,7 +1330,7 @@ impl Engine {
             secondary_devices,
             fill_staging: None,
             readonly_input_buffers,
-            last_staged_inputs: HashMap::new(),
+            last_staged_inputs: BTreeMap::new(),
             op_scratches,
             modules,
             memory: shared_mem,
@@ -1471,9 +1474,10 @@ impl Engine {
         if data.is_empty() {
             return Ok(());
         }
-        if addr.host_ptr.is_some() || self.memory.buffer_device(buf_name).is_some_and(|dev| dev != self.primary_device)
+        let copy_res = if addr.host_ptr.is_some()
+            || self.memory.buffer_device(buf_name).is_some_and(|dev| dev != self.primary_device)
         {
-            self.memory.copy_h2d(buf_name, data)?;
+            self.memory.copy_h2d(buf_name, data)
         } else {
             self.ctx.bind()?;
             let drv = self.ctx.driver();
@@ -1486,7 +1490,11 @@ impl Engine {
             let staged = slab.stage_copy(stream0, data)?;
             // SAFETY: `stream0` is valid on the bound context, and `staged` lives inside `self.fill_staging`
             // whose cursor only wraps or frees after `cuStreamSynchronize(stream0)`.
-            unsafe { self.memory.copy_h2d_async(buf_name, staged, stream0)? };
+            unsafe { self.memory.copy_h2d_async(buf_name, staged, stream0) }
+        };
+        if let Err(err) = copy_res {
+            self.last_staged_inputs.remove(buf_name);
+            return Err(err);
         }
         if can_dedup {
             let entry = self.last_staged_inputs.entry(buf_name.to_owned()).or_default();
