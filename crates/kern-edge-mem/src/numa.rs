@@ -3,7 +3,7 @@
 //! Raw platform syscalls live in [`crate::os`] (`os/linux.rs` on Linux).
 
 pub use crate::os::{
-    advise_dontneed, advise_hugepage, cached_numa_topology, detect_gpu_numa_node, detect_numa_topology,
+    advise_dontneed, advise_hugepage, advise_random, cached_numa_topology, detect_gpu_numa_node, detect_numa_topology,
     fadvise_dontneed, mbind_pages, mmap_anonymous, mmap_file_readonly, munmap_region, numa_node_physical_cores,
     numa_nodes_by_distance, page_align_up, page_size, parse_cpulist, parse_mem_available_bytes,
     parse_numa_distances_for_online_nodes, parse_pcie_link_speed_gen, physical_cores_from_cpus,

@@ -783,24 +783,151 @@ impl SafetensorsIndex {
         // Validate bounds, arithmetic, and strict destination disjointness before spawning threads.
         validate_disjoint_work(&work, dst.len() as u64)?;
 
-        let threads = num_threads.clamp(1, 32).min(work.len());
+        // Separate contiguous ops from 2D strided ops, sort contiguous ops by physical disk
+        // location `(shard_idx, src_file_offset)`, merge adjacent `(src && dst)` runs into
+        // zero-copy direct reads, and batch remaining disk-contiguous reordered small tensors
+        // into <= 8 MiB sequential `pread` + in-memory scatter + single `fadvise(DONTNEED)`
+        // (eliminating tens of thousands of tiny random `pread`/`fadvise` syscalls on MoE shards).
+        let mut raw_contig: Vec<CopyOp> = Vec::with_capacity(work.len());
+        let mut strided_ops: Vec<CopyOp> = Vec::new();
+        for op in work {
+            if op.is_contiguous() {
+                raw_contig.push(op);
+            } else {
+                strided_ops.push(op);
+            }
+        }
+        raw_contig.sort_unstable_by_key(|op| (op.shard_idx, op.src_file_offset, op.dst_offset));
+
+        // Pass 1: coalesce ops that are contiguous in BOTH source file and destination buffer.
+        let mut contig: Vec<CopyOp> = Vec::with_capacity(raw_contig.len());
+        for op in raw_contig {
+            let op_len = op.total_bytes();
+            if let Some(last) = contig.last_mut() {
+                let last_len = last.total_bytes();
+                let merged_len = last_len.saturating_add(op_len);
+                if last.shard_idx == op.shard_idx
+                    && last.src_file_offset.checked_add(last_len) == Some(op.src_file_offset)
+                    && last.dst_offset.checked_add(last_len) == Some(op.dst_offset)
+                    && merged_len <= PREAD_CHUNK_BYTES as u64
+                {
+                    last.row_bytes = merged_len;
+                    last.rows = 1;
+                    last.src_pitch = merged_len;
+                    last.dst_pitch = merged_len;
+                    continue;
+                }
+            }
+            contig.push(op);
+        }
+
+        // Pass 2: group disk-contiguous reordered runs into <= 8 MiB sequential read batches.
+        enum WorkUnit {
+            DirectContig(usize),
+            CoalescedBatch { shard_idx: usize, start_off: u64, span_len: usize, op_begin: usize, op_end: usize },
+            DirectStrided(usize),
+        }
+
+        let mut units: Vec<WorkUnit> = Vec::with_capacity(contig.len() + strided_ops.len());
+        let mut ci = 0usize;
+        while ci < contig.len() {
+            let shard_idx = contig[ci].shard_idx;
+            let start_off = contig[ci].src_file_offset;
+            let mut end_off = start_off + contig[ci].total_bytes();
+            let mut cj = ci + 1;
+            while cj < contig.len() {
+                let next = &contig[cj];
+                let next_len = next.total_bytes();
+                if next.shard_idx == shard_idx
+                    && next.src_file_offset == end_off
+                    && end_off.saturating_sub(start_off).saturating_add(next_len) <= PREAD_CHUNK_BYTES as u64
+                {
+                    end_off += next_len;
+                    cj += 1;
+                } else {
+                    break;
+                }
+            }
+            if cj - ci == 1 {
+                units.push(WorkUnit::DirectContig(ci));
+            } else {
+                units.push(WorkUnit::CoalescedBatch {
+                    shard_idx,
+                    start_off,
+                    span_len: (end_off - start_off) as usize,
+                    op_begin: ci,
+                    op_end: cj,
+                });
+            }
+            ci = cj;
+        }
+        for si in 0..strided_ops.len() {
+            units.push(WorkUnit::DirectStrided(si));
+        }
+
+        let threads = num_threads.clamp(1, 32).min(units.len().max(1));
         let dst_addr = dst.as_mut_ptr() as usize;
+        let shard_files = &self.shard_files;
+
+        let exec_unit = |unit: &WorkUnit, batch_buf: &mut Vec<u8>| -> Result<(), MemError> {
+            match *unit {
+                WorkUnit::DirectContig(op_idx) => {
+                    let w = &contig[op_idx];
+                    exec_copy_to_raw(&shard_files[w.shard_idx], w, dst_addr)
+                }
+                WorkUnit::DirectStrided(op_idx) => {
+                    let w = &strided_ops[op_idx];
+                    exec_copy_to_raw(&shard_files[w.shard_idx], w, dst_addr)
+                }
+                WorkUnit::CoalescedBatch { shard_idx, start_off, span_len, op_begin, op_end } => {
+                    if batch_buf.len() < span_len {
+                        batch_buf.resize(span_len, 0);
+                    }
+                    let file = &shard_files[shard_idx];
+                    read_exact_at(file, &mut batch_buf[..span_len], start_off)
+                        .map_err(|e| MemError::Weights(format!("safetensors batch pread failed: {e}")))?;
+                    for w in &contig[op_begin..op_end] {
+                        let src_rel = (w.src_file_offset - start_off) as usize;
+                        let len = w.total_bytes() as usize;
+                        // SAFETY: `validate_disjoint_work` verified every destination slice
+                        // `[w.dst_offset, +len)` is in bounds and pairwise disjoint across all
+                        // workers, and `batch_buf` is thread-local with `src_rel + len <= span_len`.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                batch_buf.as_ptr().add(src_rel),
+                                (dst_addr + w.dst_offset as usize) as *mut u8,
+                                len,
+                            );
+                        }
+                    }
+                    fadvise_dontneed(file, start_off, span_len as u64);
+                    Ok(())
+                }
+            }
+        };
+
+        if threads == 1 {
+            let mut batch_buf: Vec<u8> = Vec::new();
+            for unit in &units {
+                exec_unit(unit, &mut batch_buf)?;
+            }
+            return Ok(());
+        }
+
         let next_idx = AtomicUsize::new(0);
         let has_err = AtomicBool::new(false);
         let first_err: Mutex<Option<MemError>> = Mutex::new(None);
-        let shard_files = &self.shard_files;
 
         std::thread::scope(|scope| {
             for _ in 0..threads {
                 scope.spawn(|| {
+                    let mut batch_buf: Vec<u8> = Vec::new();
                     while !has_err.load(Ordering::Relaxed) {
                         let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                        if idx >= work.len() {
+                        if idx >= units.len() {
                             break;
                         }
-                        let w = &work[idx];
-                        let file = &shard_files[w.shard_idx];
-                        if let Err(e) = exec_copy_to_raw(file, w, dst_addr) {
+                        if let Err(e) = exec_unit(&units[idx], &mut batch_buf) {
                             has_err.store(true, Ordering::Relaxed);
                             let mut err_guard = first_err.lock().unwrap_or_else(|e| e.into_inner());
                             if err_guard.is_none() {

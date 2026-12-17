@@ -3951,6 +3951,11 @@ impl MemoryManager {
                     ));
                 }
                 if main_err.is_none() {
+                    // Sort small buffers by physical disk location `(shard_idx, src_file_offset)` so
+                    // parallel reader threads stream sequentially across each shard in LBA order.
+                    tasks.sort_unstable_by_key(|(_, _, _, _, _, _, copies)| {
+                        copies.iter().map(|c| (c.shard_idx, c.src_file_offset)).min().unwrap_or((usize::MAX, u64::MAX))
+                    });
                     let tr_batch = Instant::now();
                     let next_task = AtomicUsize::new(0);
                     let batch_abort = AtomicBool::new(false);

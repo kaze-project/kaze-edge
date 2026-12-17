@@ -43,6 +43,7 @@ mod arch {
     pub const MAP_PRIVATE: c_int = 0x02;
     pub const MAP_ANONYMOUS: c_int = 0x20;
     pub const MAP_POPULATE: c_int = 0x8000;
+    pub const MADV_RANDOM: c_int = 1;
     pub const MADV_DONTNEED: c_int = 4;
     pub const MADV_HUGEPAGE: c_int = 14;
     pub const POSIX_FADV_DONTNEED: c_int = 4;
@@ -76,6 +77,7 @@ mod arch {
     pub const MAP_PRIVATE: c_int = 0x02;
     pub const MAP_ANONYMOUS: c_int = 0x20;
     pub const MAP_POPULATE: c_int = 0x8000;
+    pub const MADV_RANDOM: c_int = 1;
     pub const MADV_DONTNEED: c_int = 4;
     pub const MADV_HUGEPAGE: c_int = 14;
     pub const POSIX_FADV_DONTNEED: c_int = 4;
@@ -431,6 +433,21 @@ pub fn mmap_file_readonly(
     // SAFETY: `delta + byte_len <= mapped_len`, so `base.add(delta)` lies inside the mapping.
     let data_ptr = unsafe { base.add(delta) };
     Ok((base, data_ptr, mapped_len))
+}
+
+/// Advises the kernel that `[ptr, ptr + len)` will be accessed in random order, disabling
+/// speculative sequential readahead that would bloat page-cache `RssFile` on indexed gather tables.
+///
+/// # Safety
+/// `[ptr, ptr + len)` must be a valid page-aligned mapping.
+pub unsafe fn advise_random(ptr: *mut u8, len: usize) {
+    if !ptr.is_null() && len > 0 {
+        // SAFETY: Caller guarantees `[ptr, ptr + len)` is a valid page-aligned mapping;
+        // `MADV_RANDOM` is a pure advisory readahead hint that never invalidates memory.
+        unsafe {
+            let _ = madvise(ptr.cast::<c_void>(), len, MADV_RANDOM);
+        }
+    }
 }
 
 /// Advises the kernel to back `[ptr, ptr + len)` with 2 MiB Transparent Huge Pages (best-effort).

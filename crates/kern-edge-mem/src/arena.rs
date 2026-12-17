@@ -9,8 +9,8 @@ use crate::cuda_driver::{
     CU_MEM_ALLOC_GRANULARITY_MINIMUM, CU_MEM_HANDLE_TYPE_NONE, CU_MEM_LOCATION_TYPE_DEVICE,
 };
 use crate::numa::{
-    advise_hugepage, cached_numa_topology, mbind_pages, mmap_anonymous, mmap_file_readonly, munmap_region,
-    page_align_up, page_size, NumaBindTarget,
+    advise_hugepage, advise_random, cached_numa_topology, mbind_pages, mmap_anonymous, mmap_file_readonly,
+    munmap_region, page_align_up, page_size, NumaBindTarget,
 };
 use crate::nvme::NvmeGatherStats;
 use crate::safetensors::{coalesce_contiguous_copies, CopyOp, SafetensorsIndex};
@@ -1886,6 +1886,12 @@ impl SegmentedFileMmap {
                 Ok(v) => v,
                 Err(_) => return Ok(None),
             };
+            // Disable sequential kernel readahead (128-256 KiB/fault) on random-access indexed
+            // gather tables so sparse token lookups do not bloat `RssFile` with cold neighbor rows.
+            // SAFETY: `(mmap_base, mapped_len)` was just returned by `mmap_file_readonly`.
+            unsafe {
+                advise_random(mmap_base, mapped_len);
+            }
             let local_idx = shards.len();
             shards.push(MappedFileShard {
                 mmap_base,

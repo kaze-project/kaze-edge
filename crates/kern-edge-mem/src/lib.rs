@@ -30,12 +30,12 @@ pub use manager::{
     MemoryManager, StateRegion, TierBytesBreakdown, WeightLoadFilter, WeightLoadStats,
 };
 pub use numa::{
-    advise_hugepage, cached_numa_topology, detect_gpu_numa_node, detect_numa_topology, fadvise_dontneed, mbind_pages,
-    numa_node_physical_cores, numa_nodes_by_distance, parse_byte_size, parse_cpulist, parse_mem_available_bytes,
-    parse_numa_distances_for_online_nodes, parse_pcie_link_speed_gen, physical_cores_from_cpus,
-    pin_current_thread_to_cpu, probe_cpu_isa, probe_host_ram, probe_mem_available_bytes, probe_pcie_link,
-    probe_pcie_link_in_dir, query_page_numa_node, read_exact_at, read_proc_mem_status, DynLib, HostRamInfo,
-    NumaBindTarget, NumaTopology, PcieLinkInfo, ProcMemStatus,
+    advise_hugepage, advise_random, cached_numa_topology, detect_gpu_numa_node, detect_numa_topology, fadvise_dontneed,
+    mbind_pages, numa_node_physical_cores, numa_nodes_by_distance, parse_byte_size, parse_cpulist,
+    parse_mem_available_bytes, parse_numa_distances_for_online_nodes, parse_pcie_link_speed_gen,
+    physical_cores_from_cpus, pin_current_thread_to_cpu, probe_cpu_isa, probe_host_ram, probe_mem_available_bytes,
+    probe_pcie_link, probe_pcie_link_in_dir, query_page_numa_node, read_exact_at, read_proc_mem_status, DynLib,
+    HostRamInfo, NumaBindTarget, NumaTopology, PcieLinkInfo, ProcMemStatus,
 };
 pub use nvme::{
     read_bytes_odirect, restore_aligned_buf, restore_region_odirect, spill_aligned_buf, spill_region_odirect,
@@ -5263,6 +5263,125 @@ mod tests {
         let mut got = vec![0u8; 8192];
         mgr.copy_range_from_buffer("w.deferred", 0, &mut got).unwrap();
         assert_eq!(got, def_bytes);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cpu_safetensors_coalesced_batch_scatter_reordered_duplicate_and_strided() {
+        let dir = spill_test_dir("st_batch_scatter");
+        let s0_path = dir.join("model-00001-of-00002.safetensors");
+        let s1_path = dir.join("model-00002-of-00002.safetensors");
+
+        // Shard 0 stores [down0, gate0, up0, down1, gate1, up1] contiguously on disk (32 KiB each),
+        // mimicking MoE safetensors shards where destination binds reorder to [gate, up, down]!
+        let mk = |tag: u8, len: usize| -> Vec<u8> {
+            (0..len).map(|i| tag.wrapping_mul(31).wrapping_add((i & 0xFF) as u8)).collect()
+        };
+        let down0 = mk(1, 32_768);
+        let gate0 = mk(2, 32_768);
+        let up0 = mk(3, 32_768);
+        let down1 = mk(4, 32_768);
+        let gate1 = mk(5, 32_768);
+        let up1 = mk(6, 32_768);
+        let s1_a = mk(7, 16_384);
+        let s1_b = mk(8, 16_384);
+        let s1_2d = mk(9, 4 * 64); // 4 rows x 64 bytes
+
+        let sh32 = [32_768u64];
+        let sh16 = [16_384u64];
+        let sh2d = [4u64, 64u64];
+        write_safetensors_file(
+            &s0_path,
+            &[
+                ("down0", "U8", &sh32, &down0),
+                ("gate0", "U8", &sh32, &gate0),
+                ("up0", "U8", &sh32, &up0),
+                ("down1", "U8", &sh32, &down1),
+                ("gate1", "U8", &sh32, &gate1),
+                ("up1", "U8", &sh32, &up1),
+            ],
+        );
+        write_safetensors_file(
+            &s1_path,
+            &[("s1_a", "U8", &sh16, &s1_a), ("s1_b", "U8", &sh16, &s1_b), ("s1_2d", "U8", &sh2d, &s1_2d)],
+        );
+        let index_json = r#"{
+          "weight_map": {
+            "down0": "model-00001-of-00002.safetensors",
+            "gate0": "model-00001-of-00002.safetensors",
+            "up0":   "model-00001-of-00002.safetensors",
+            "down1": "model-00001-of-00002.safetensors",
+            "gate1": "model-00001-of-00002.safetensors",
+            "up1":   "model-00001-of-00002.safetensors",
+            "s1_a":  "model-00002-of-00002.safetensors",
+            "s1_b":  "model-00002-of-00002.safetensors",
+            "s1_2d": "model-00002-of-00002.safetensors"
+          }
+        }"#;
+        fs::write(dir.join("model.safetensors.index.json"), index_json).unwrap();
+
+        let idx = SafetensorsIndex::open(&dir).unwrap();
+        let meta = |name: &str| idx.get(name).unwrap();
+        let mk_contig = |name: &str, dst_off: u64| -> CopyOp {
+            let m = meta(name);
+            CopyOp {
+                shard_idx: m.shard_idx,
+                src_file_offset: m.file_offset,
+                dst_offset: dst_off,
+                row_bytes: m.byte_len,
+                rows: 1,
+                src_pitch: m.byte_len,
+                dst_pitch: m.byte_len,
+            }
+        };
+
+        // Destination layout exercises all 4 paths simultaneously:
+        // - Reordered disk-contiguous batch scatter: [gate0, up0, down0, gate1, up1, down1] (192 KiB)
+        // - Adjacent `(src && dst)` zero-copy merged direct run: [s1_a, s1_b] (32 KiB)
+        // - Duplicate source tensor bound to a second disjoint dst offset: [gate0 again] (32 KiB)
+        // - 2D strided copy (`src_pitch = 64, dst_pitch = 128, rows = 4, row_bytes = 32`) (512 B)
+        let m2d = meta("s1_2d");
+        let strided_base = 256 * 1024u64;
+        let copies = vec![
+            mk_contig("gate0", 0),
+            mk_contig("up0", 32_768),
+            mk_contig("down0", 65_536),
+            mk_contig("gate1", 98_304),
+            mk_contig("up1", 131_072),
+            mk_contig("down1", 163_840),
+            mk_contig("s1_a", 196_608),
+            mk_contig("s1_b", 212_992),
+            mk_contig("gate0", 229_376),
+            CopyOp {
+                shard_idx: m2d.shard_idx,
+                src_file_offset: m2d.file_offset,
+                dst_offset: strided_base,
+                row_bytes: 32,
+                rows: 4,
+                src_pitch: 64,
+                dst_pitch: 128,
+            },
+        ];
+
+        let mut dst = vec![0xEEu8; (strided_base as usize) + 512];
+        idx.load_into_slice(&copies, &mut dst, 4).unwrap();
+
+        assert_eq!(&dst[0..32_768], gate0.as_slice());
+        assert_eq!(&dst[32_768..65_536], up0.as_slice());
+        assert_eq!(&dst[65_536..98_304], down0.as_slice());
+        assert_eq!(&dst[98_304..131_072], gate1.as_slice());
+        assert_eq!(&dst[131_072..163_840], up1.as_slice());
+        assert_eq!(&dst[163_840..196_608], down1.as_slice());
+        assert_eq!(&dst[196_608..212_992], s1_a.as_slice());
+        assert_eq!(&dst[212_992..229_376], s1_b.as_slice());
+        assert_eq!(&dst[229_376..262_144], gate0.as_slice());
+        for r in 0..4usize {
+            let d0 = (strided_base as usize) + r * 128;
+            let s0 = r * 64;
+            assert_eq!(&dst[d0..d0 + 32], &s1_2d[s0..s0 + 32]);
+            assert!(dst[d0 + 32..d0 + 128].iter().all(|&b| b == 0xEE));
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
