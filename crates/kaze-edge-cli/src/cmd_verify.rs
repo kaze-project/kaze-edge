@@ -11,7 +11,7 @@ use kaze_edge_manifest::{
 };
 use kaze_edge_mem::os::probe_cpu_isa;
 
-use crate::common::format_json_output;
+use kaze_edge_runtime::format_json_output;
 
 pub struct VerifyOpts<'a> {
     pub manifest: &'a Path,

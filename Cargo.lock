@@ -598,6 +598,7 @@ dependencies = [
  "kaze-edge-manifest",
  "kaze-edge-mem",
  "kaze-edge-pool",
+ "kaze-edge-runtime",
  "kaze-edge-serve",
  "kaze-edge-test",
  "serde",
@@ -643,6 +644,21 @@ version = "0.1.0"
 dependencies = [
  "kaze-edge-manifest",
  "thiserror",
+]
+
+[[package]]
+name = "kaze-edge-runtime"
+version = "0.1.0"
+dependencies = [
+ "kaze-edge-exec",
+ "kaze-edge-manifest",
+ "kaze-edge-mem",
+ "kaze-edge-pool",
+ "kaze-edge-serve",
+ "kaze-edge-test",
+ "serde",
+ "serde_json",
+ "toml",
 ]
 
 [[package]]

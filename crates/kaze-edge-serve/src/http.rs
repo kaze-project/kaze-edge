@@ -187,17 +187,17 @@ pub struct PromptFrontend {
 impl PromptFrontend {
     /// Extracts pure-CPU frontend components from `backend` without cloning `Arc<dyn ServeBackend>`.
     pub fn from_backend(backend: &dyn ServeBackend) -> Self {
-        let chat_config = backend.chat_config();
-        let fallback_renderer = Arc::new(ChatRenderer::fallback_chatml_for_config(&chat_config));
+        let desc = backend.descriptor();
+        let fallback_renderer = Arc::new(ChatRenderer::fallback_chatml_for_config(&desc.chat_config));
         Self {
-            model_name: backend.model_name().to_string(),
-            chat_config,
-            chat_renderer: backend.chat_renderer(),
+            model_name: desc.model_name,
+            chat_config: desc.chat_config,
+            chat_renderer: desc.chat_renderer,
             fallback_renderer,
-            edge_tokenizer: backend.edge_tokenizer(),
-            default_speculative_draft_tokens: backend.default_speculative_draft_tokens().max(1),
-            supports_logprobs: backend.supports_logprobs(),
-            supports_vision: backend.capabilities().supports_vision || backend.supports_vision(),
+            edge_tokenizer: desc.edge_tokenizer,
+            default_speculative_draft_tokens: desc.default_speculative_draft_tokens.max(1),
+            supports_logprobs: desc.supports_logprobs,
+            supports_vision: desc.capabilities.supports_vision,
             delta_cache: Arc::new(Mutex::new(PromptTokenCache::default())),
         }
     }

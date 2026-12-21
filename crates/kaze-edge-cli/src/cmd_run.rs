@@ -11,16 +11,17 @@ use kaze_edge_serve::{ChatRenderer, EdgeTokenizer};
 use kaze_edge_test::{compute_median, write_dump_index, write_tensor_dump, DumpIndex};
 
 use crate::batch::{load_prompts_jsonl, load_resume_state, BatchResultRecord, ResumeState};
-use crate::common::{
+use crate::config::CliPinMode;
+use kaze_edge_runtime::{
     build_engine, build_step_vars_for_program, dtype_elems_for_bytes, dump_outputs_for_step, encode_prompt_tokens,
     find_decode_program, find_device_output_tokens_buffer, find_logits_buffer, find_prefill_program,
     find_slot_owner_buffer, is_eos_token, load_tokenizer_and_chat, max_context_limit, max_total_tokens,
     parse_after_hooks, parse_i64_csv, program_supports_device_sampling, program_tokens_per_seq, read_int_buffer,
     read_logits_last_row_into, read_proc_rss_hwm_mib, round2, round3, run_engine_spill_cost_check,
-    run_program_with_after_hooks, CliPinMode, ElasticCliVmmController, EngineLoadOpts, HistoryTail, LoadTelemetry,
-    SpecDecodeStep, StepFillPlan,
+    run_program_with_after_hooks, ElasticCliVmmController, EngineLoadOpts, HistoryTail, LoadTelemetry, SpecDecodeStep,
+    StepFillPlan,
 };
-use crate::sampler::{sample_logits_with_scratch, Rng, SamplerScratch, SamplingContext, SamplingParams};
+use kaze_edge_runtime::{sample_logits_with_scratch, Rng, SamplerScratch, SamplingContext, SamplingParams};
 
 pub struct RunOpts {
     pub manifest: PathBuf,
@@ -860,7 +861,7 @@ pub fn run(opts: RunOpts) -> Result<(), String> {
         kew_cache_dir: opts.kew_cache.as_deref(),
         numa_node_override: opts.numa_node,
         cpu_threads_override: opts.cpu_threads,
-        pin_mode: opts.pin_mode,
+        pin_mode: opts.pin_mode.to_mem_pin_mode(),
         pre_evict_cache: opts.pre_evict_cache,
     })?;
     if opts.eager || opts.dump_after_call.is_some() {
@@ -1565,7 +1566,7 @@ fn run_batch(opts: RunOpts) -> Result<(), String> {
         kew_cache_dir: opts.kew_cache.as_deref(),
         numa_node_override: opts.numa_node,
         cpu_threads_override: opts.cpu_threads,
-        pin_mode: opts.pin_mode,
+        pin_mode: opts.pin_mode.to_mem_pin_mode(),
         pre_evict_cache: opts.pre_evict_cache,
     })?;
     if opts.eager {

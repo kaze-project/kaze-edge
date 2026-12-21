@@ -15,7 +15,7 @@ use kaze_edge_mem::{
     MemoryManager, PackMode, PinMode, DEFAULT_MAX_SHARD_BYTES,
 };
 
-use crate::common::{round2, round3};
+use kaze_edge_runtime::{round2, round3};
 
 pub struct PackOpts<'a> {
     pub manifest: &'a Path,

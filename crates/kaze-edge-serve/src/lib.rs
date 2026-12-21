@@ -25,8 +25,10 @@ pub use actor::{
     DEFAULT_STREAM_BACKPRESSURE_TIMEOUT_MS, MAX_TOKENS_LIMIT,
 };
 pub use backend::{
-    BackendCapabilities, BatchDecodeItem, BatchDecodeResult, DecodeExecutionMeta, DecodeStepOutput, MediaAttachment,
-    SamplingRequest, ServeBackend, SimBackend, SimTrace, TokenLogprob, TopLogprobEntry, VisionEncodeOutput,
+    BackendCapabilities, BackendDescriptor, BatchDecodeItem, BatchDecodeResult, DecodeExecutionMeta, DecodeStepOutput,
+    MediaAttachment, PhysicalLayoutOp, PrefillChunkRequest, PrefixReuseInfo, SamplingRequest, ServeBackend,
+    SessionControlOp, SessionTransferOp, SimBackend, SimTrace, TokenLogprob, TopLogprobEntry, VisionEncodeOutput,
+    VmmBackendOp,
 };
 pub use chat::{ChatRenderOptions, ChatRenderer};
 pub use http::{build_router, run_server, start_server, AppState, CancelOnDropStream, PromptFrontend, ServeHandle};
@@ -1774,11 +1776,8 @@ mod tests {
         }
 
         impl ServeBackend for SingleSlotSimBackend {
-            fn model_name(&self) -> &str {
-                self.inner.model_name()
-            }
-            fn total_routed_expert_bytes(&self) -> Option<u64> {
-                self.inner.total_routed_expert_bytes()
+            fn descriptor(&self) -> BackendDescriptor {
+                self.inner.descriptor()
             }
             fn tokenize(&self, text: &str) -> Result<Vec<u32>, ServeError> {
                 if text.contains("[extend_tool]") {
@@ -1792,71 +1791,32 @@ mod tests {
             fn detokenize(&self, token_id: u32) -> String {
                 self.inner.detokenize(token_id)
             }
-            fn resize_vmm_state(
-                &self,
-                state_name: &str,
-                target_bytes: u64,
-                shrink_tail_first: bool,
-            ) -> Result<u64, ServeError> {
-                self.inner.resize_vmm_state(state_name, target_bytes, shrink_tail_first)
+            fn apply_vmm_op(&self, op: VmmBackendOp<'_>) -> Result<u64, ServeError> {
+                self.inner.apply_vmm_op(op)
             }
-            fn sync_state_capacity_scalar(&self, state_name: &str, active_bytes: u64) -> Result<(), ServeError> {
-                self.inner.sync_state_capacity_scalar(state_name, active_bytes)
-            }
-            fn schedule_dram_write_through(
-                &self,
-                session_id: &str,
-                kv_bytes: u64,
-                gdn_bytes: u64,
-            ) -> Result<(), ServeError> {
-                self.inner.schedule_dram_write_through(session_id, kv_bytes, gdn_bytes)
-            }
-            fn demote_session_to_dram(
-                &self,
-                session_id: &str,
-                kv_bytes: u64,
-                gdn_bytes: u64,
-                already_written_through: bool,
-            ) -> Result<(), ServeError> {
-                let mut slot = self.slot.lock().expect("slot mutex");
-                if slot.0.as_deref() == Some(session_id) {
-                    slot.0 = None;
-                    slot.1.clear();
+            fn transfer_session(&self, op: SessionTransferOp<'_>) -> Result<u64, ServeError> {
+                match op {
+                    SessionTransferOp::DemoteToDram { session_id, .. } => {
+                        let mut slot = self.slot.lock().expect("slot mutex");
+                        if slot.0.as_deref() == Some(session_id) {
+                            slot.0 = None;
+                            slot.1.clear();
+                        }
+                    }
+                    SessionTransferOp::PromoteToVram { session_id, .. } => {
+                        let mut slot = self.slot.lock().expect("slot mutex");
+                        if slot.0.as_deref() != Some(session_id) {
+                            slot.0 = None;
+                            slot.1.clear();
+                        }
+                    }
+                    _ => {}
                 }
-                self.inner.demote_session_to_dram(session_id, kv_bytes, gdn_bytes, already_written_through)
+                self.inner.transfer_session(op)
             }
-            fn promote_session_to_vram(
-                &self,
-                session_id: &str,
-                kv_bytes: u64,
-                gdn_bytes: u64,
-            ) -> Result<(), ServeError> {
-                let mut slot = self.slot.lock().expect("slot mutex");
-                if slot.0.as_deref() != Some(session_id) {
-                    slot.0 = None;
-                    slot.1.clear();
-                }
-                self.inner.promote_session_to_vram(session_id, kv_bytes, gdn_bytes)
-            }
-            fn spill_session_to_nvme(
-                &self,
-                session_id: &str,
-                path: &std::path::Path,
-                total_bytes: u64,
-            ) -> Result<u64, ServeError> {
-                self.inner.spill_session_to_nvme(session_id, path, total_bytes)
-            }
-            fn restore_session_from_nvme(
-                &self,
-                session_id: &str,
-                path: &std::path::Path,
-                total_bytes: u64,
-            ) -> Result<u64, ServeError> {
-                self.inner.restore_session_from_nvme(session_id, path, total_bytes)
-            }
-            fn reusable_prefix_len(&self, session_id: &str, prefix_tokens: &[u32]) -> usize {
+            fn query_prefix_reuse(&self, session_id: &str, prefix_tokens: &[u32]) -> PrefixReuseInfo {
                 let slot = self.slot.lock().expect("slot mutex");
-                if slot.0.as_deref() == Some(session_id)
+                let n = if slot.0.as_deref() == Some(session_id)
                     && !slot.1.is_empty()
                     && prefix_tokens.len() >= slot.1.len()
                     && prefix_tokens[..slot.1.len()] == slot.1[..]
@@ -1864,60 +1824,41 @@ mod tests {
                     slot.1.len()
                 } else {
                     0
-                }
+                };
+                PrefixReuseInfo::full(n)
             }
-            fn prefill_chunk(
-                &self,
-                session_id: &str,
-                expected_prefix: &[u32],
-                tokens: &[u32],
-                token_offset: usize,
-                is_final_chunk: bool,
-                sampling: SamplingRequest,
-                cancel: &std::sync::atomic::AtomicBool,
-            ) -> Result<(), ServeError> {
+            fn prefill_chunk(&self, req: &PrefillChunkRequest<'_>) -> Result<(), ServeError> {
                 let mut slot = self.slot.lock().expect("slot mutex");
-                if token_offset == 0 {
-                    slot.0 = Some(session_id.to_string());
-                    slot.1 = tokens.to_vec();
-                } else if slot.0.as_deref() == Some(session_id) && slot.1.as_slice() == expected_prefix {
-                    slot.1.extend_from_slice(tokens);
+                if req.token_offset == 0 {
+                    slot.0 = Some(req.session_id.to_string());
+                    slot.1 = req.tokens.to_vec();
+                } else if slot.0.as_deref() == Some(req.session_id) && slot.1.as_slice() == req.expected_prefix {
+                    slot.1.extend_from_slice(req.tokens);
                 } else {
                     return Err(ServeError::Backend(format!(
-                        "session `{session_id}` requested prefill at token_offset={token_offset} without resident sequence state"
+                        "session `{}` requested prefill at token_offset={} without resident sequence state",
+                        req.session_id, req.token_offset
                     )));
                 }
                 drop(slot);
                 self.prefill_calls.lock().expect("calls mutex").push((
-                    session_id.to_string(),
-                    token_offset,
-                    tokens.len(),
+                    req.session_id.to_string(),
+                    req.token_offset,
+                    req.tokens.len(),
                 ));
-                self.inner.prefill_chunk(
-                    session_id,
-                    expected_prefix,
-                    tokens,
-                    token_offset,
-                    is_final_chunk,
-                    sampling,
-                    cancel,
-                )
+                self.inner.prefill_chunk(req)
             }
-            fn decode_step(
-                &self,
-                session_id: &str,
-                step_idx: usize,
-                max_tokens: usize,
-                sampling: SamplingRequest,
-            ) -> Result<DecodeStepOutput, ServeError> {
-                let out = self.inner.decode_step(session_id, step_idx, max_tokens, sampling)?;
-                if out.finish_reason.is_none() {
-                    let mut slot = self.slot.lock().expect("slot mutex");
-                    if slot.0.as_deref() == Some(session_id) {
-                        slot.1.push(out.token_id);
+            fn decode_batch(&self, items: &[BatchDecodeItem]) -> Result<Vec<BatchDecodeResult>, ServeError> {
+                let res = self.inner.decode_batch(items)?;
+                let mut slot = self.slot.lock().expect("slot mutex");
+                for r in &res {
+                    for out in &r.outputs {
+                        if out.finish_reason.is_none() && slot.0.as_deref() == Some(r.session_id.as_str()) {
+                            slot.1.push(out.token_id);
+                        }
                     }
                 }
-                Ok(out)
+                Ok(res)
             }
         }
 
@@ -2039,11 +1980,8 @@ mod tests {
         }
 
         impl ServeBackend for ClampingVmmBackend {
-            fn model_name(&self) -> &str {
-                self.inner.model_name()
-            }
-            fn total_routed_expert_bytes(&self) -> Option<u64> {
-                self.inner.total_routed_expert_bytes()
+            fn descriptor(&self) -> BackendDescriptor {
+                self.inner.descriptor()
             }
             fn tokenize(&self, text: &str) -> Result<Vec<u32>, ServeError> {
                 self.inner.tokenize(text)
@@ -2051,91 +1989,24 @@ mod tests {
             fn detokenize(&self, token_id: u32) -> String {
                 self.inner.detokenize(token_id)
             }
-            fn resize_vmm_state(
-                &self,
-                state_name: &str,
-                target_bytes: u64,
-                shrink_tail_first: bool,
-            ) -> Result<u64, ServeError> {
-                let actual = self.inner.resize_vmm_state(state_name, target_bytes, shrink_tail_first)?;
-                if state_name == "kv_cache" && target_bytes > 0 {
-                    // Simulate backend silently clamping KV grow below the requested target.
-                    return Ok(target_bytes / 2);
+            fn apply_vmm_op(&self, op: VmmBackendOp<'_>) -> Result<u64, ServeError> {
+                let actual = self.inner.apply_vmm_op(op)?;
+                if let VmmBackendOp::ResizeState { state_name: "kv_cache", target_bytes, .. } = op {
+                    if target_bytes > 0 {
+                        // Simulate backend silently clamping KV grow below the requested target.
+                        return Ok(target_bytes / 2);
+                    }
                 }
                 Ok(actual)
             }
-            fn sync_state_capacity_scalar(&self, state_name: &str, active_bytes: u64) -> Result<(), ServeError> {
-                self.inner.sync_state_capacity_scalar(state_name, active_bytes)
+            fn transfer_session(&self, op: SessionTransferOp<'_>) -> Result<u64, ServeError> {
+                self.inner.transfer_session(op)
             }
-            fn schedule_dram_write_through(
-                &self,
-                session_id: &str,
-                kv_bytes: u64,
-                gdn_bytes: u64,
-            ) -> Result<(), ServeError> {
-                self.inner.schedule_dram_write_through(session_id, kv_bytes, gdn_bytes)
+            fn prefill_chunk(&self, req: &PrefillChunkRequest<'_>) -> Result<(), ServeError> {
+                self.inner.prefill_chunk(req)
             }
-            fn demote_session_to_dram(
-                &self,
-                session_id: &str,
-                kv_bytes: u64,
-                gdn_bytes: u64,
-                already_written_through: bool,
-            ) -> Result<(), ServeError> {
-                self.inner.demote_session_to_dram(session_id, kv_bytes, gdn_bytes, already_written_through)
-            }
-            fn promote_session_to_vram(
-                &self,
-                session_id: &str,
-                kv_bytes: u64,
-                gdn_bytes: u64,
-            ) -> Result<(), ServeError> {
-                self.inner.promote_session_to_vram(session_id, kv_bytes, gdn_bytes)
-            }
-            fn spill_session_to_nvme(
-                &self,
-                session_id: &str,
-                path: &std::path::Path,
-                total_bytes: u64,
-            ) -> Result<u64, ServeError> {
-                self.inner.spill_session_to_nvme(session_id, path, total_bytes)
-            }
-            fn restore_session_from_nvme(
-                &self,
-                session_id: &str,
-                path: &std::path::Path,
-                total_bytes: u64,
-            ) -> Result<u64, ServeError> {
-                self.inner.restore_session_from_nvme(session_id, path, total_bytes)
-            }
-            fn prefill_chunk(
-                &self,
-                session_id: &str,
-                expected_prefix: &[u32],
-                tokens: &[u32],
-                token_offset: usize,
-                is_final_chunk: bool,
-                sampling: SamplingRequest,
-                cancel: &std::sync::atomic::AtomicBool,
-            ) -> Result<(), ServeError> {
-                self.inner.prefill_chunk(
-                    session_id,
-                    expected_prefix,
-                    tokens,
-                    token_offset,
-                    is_final_chunk,
-                    sampling,
-                    cancel,
-                )
-            }
-            fn decode_step(
-                &self,
-                session_id: &str,
-                step_idx: usize,
-                max_tokens: usize,
-                sampling: SamplingRequest,
-            ) -> Result<DecodeStepOutput, ServeError> {
-                self.inner.decode_step(session_id, step_idx, max_tokens, sampling)
+            fn decode_batch(&self, items: &[BatchDecodeItem]) -> Result<Vec<BatchDecodeResult>, ServeError> {
+                self.inner.decode_batch(items)
             }
         }
 
@@ -2172,11 +2043,8 @@ mod tests {
         }
 
         impl ServeBackend for EmptyTokBackend {
-            fn model_name(&self) -> &str {
-                self.inner.model_name()
-            }
-            fn total_routed_expert_bytes(&self) -> Option<u64> {
-                self.inner.total_routed_expert_bytes()
+            fn descriptor(&self) -> BackendDescriptor {
+                self.inner.descriptor()
             }
             fn tokenize(&self, _text: &str) -> Result<Vec<u32>, ServeError> {
                 Ok(Vec::new())
@@ -2184,86 +2052,17 @@ mod tests {
             fn detokenize(&self, token_id: u32) -> String {
                 self.inner.detokenize(token_id)
             }
-            fn resize_vmm_state(
-                &self,
-                state_name: &str,
-                target_bytes: u64,
-                shrink_tail_first: bool,
-            ) -> Result<u64, ServeError> {
-                self.inner.resize_vmm_state(state_name, target_bytes, shrink_tail_first)
+            fn apply_vmm_op(&self, op: VmmBackendOp<'_>) -> Result<u64, ServeError> {
+                self.inner.apply_vmm_op(op)
             }
-            fn sync_state_capacity_scalar(&self, state_name: &str, active_bytes: u64) -> Result<(), ServeError> {
-                self.inner.sync_state_capacity_scalar(state_name, active_bytes)
+            fn transfer_session(&self, op: SessionTransferOp<'_>) -> Result<u64, ServeError> {
+                self.inner.transfer_session(op)
             }
-            fn schedule_dram_write_through(
-                &self,
-                session_id: &str,
-                kv_bytes: u64,
-                gdn_bytes: u64,
-            ) -> Result<(), ServeError> {
-                self.inner.schedule_dram_write_through(session_id, kv_bytes, gdn_bytes)
+            fn prefill_chunk(&self, req: &PrefillChunkRequest<'_>) -> Result<(), ServeError> {
+                self.inner.prefill_chunk(req)
             }
-            fn demote_session_to_dram(
-                &self,
-                session_id: &str,
-                kv_bytes: u64,
-                gdn_bytes: u64,
-                already_written_through: bool,
-            ) -> Result<(), ServeError> {
-                self.inner.demote_session_to_dram(session_id, kv_bytes, gdn_bytes, already_written_through)
-            }
-            fn promote_session_to_vram(
-                &self,
-                session_id: &str,
-                kv_bytes: u64,
-                gdn_bytes: u64,
-            ) -> Result<(), ServeError> {
-                self.inner.promote_session_to_vram(session_id, kv_bytes, gdn_bytes)
-            }
-            fn spill_session_to_nvme(
-                &self,
-                session_id: &str,
-                path: &std::path::Path,
-                total_bytes: u64,
-            ) -> Result<u64, ServeError> {
-                self.inner.spill_session_to_nvme(session_id, path, total_bytes)
-            }
-            fn restore_session_from_nvme(
-                &self,
-                session_id: &str,
-                path: &std::path::Path,
-                total_bytes: u64,
-            ) -> Result<u64, ServeError> {
-                self.inner.restore_session_from_nvme(session_id, path, total_bytes)
-            }
-            fn prefill_chunk(
-                &self,
-                session_id: &str,
-                expected_prefix: &[u32],
-                tokens: &[u32],
-                token_offset: usize,
-                is_final_chunk: bool,
-                sampling: SamplingRequest,
-                cancel: &std::sync::atomic::AtomicBool,
-            ) -> Result<(), ServeError> {
-                self.inner.prefill_chunk(
-                    session_id,
-                    expected_prefix,
-                    tokens,
-                    token_offset,
-                    is_final_chunk,
-                    sampling,
-                    cancel,
-                )
-            }
-            fn decode_step(
-                &self,
-                session_id: &str,
-                step_idx: usize,
-                max_tokens: usize,
-                sampling: SamplingRequest,
-            ) -> Result<DecodeStepOutput, ServeError> {
-                self.inner.decode_step(session_id, step_idx, max_tokens, sampling)
+            fn decode_batch(&self, items: &[BatchDecodeItem]) -> Result<Vec<BatchDecodeResult>, ServeError> {
+                self.inner.decode_batch(items)
             }
         }
 
@@ -2418,11 +2217,10 @@ mod tests {
             rounds: std::sync::atomic::AtomicUsize,
         }
         impl ServeBackend for BurstSpecBackend {
-            fn model_name(&self) -> &str {
-                self.inner.model_name()
-            }
-            fn total_routed_expert_bytes(&self) -> Option<u64> {
-                self.inner.total_routed_expert_bytes()
+            fn descriptor(&self) -> BackendDescriptor {
+                let mut d = self.inner.descriptor();
+                d.default_speculative_draft_tokens = 4;
+                d
             }
             fn tokenize(&self, text: &str) -> Result<Vec<u32>, ServeError> {
                 self.inner.tokenize(text)
@@ -2430,86 +2228,51 @@ mod tests {
             fn detokenize(&self, token_id: u32) -> String {
                 self.inner.detokenize(token_id)
             }
-            fn resize_vmm_state(&self, s: &str, t: u64, stf: bool) -> Result<u64, ServeError> {
-                self.inner.resize_vmm_state(s, t, stf)
+            fn apply_vmm_op(&self, op: VmmBackendOp<'_>) -> Result<u64, ServeError> {
+                self.inner.apply_vmm_op(op)
             }
-            fn sync_state_capacity_scalar(&self, s: &str, a: u64) -> Result<(), ServeError> {
-                self.inner.sync_state_capacity_scalar(s, a)
+            fn transfer_session(&self, op: SessionTransferOp<'_>) -> Result<u64, ServeError> {
+                self.inner.transfer_session(op)
             }
-            fn schedule_dram_write_through(&self, sid: &str, k: u64, g: u64) -> Result<(), ServeError> {
-                self.inner.schedule_dram_write_through(sid, k, g)
+            fn prefill_chunk(&self, req: &PrefillChunkRequest<'_>) -> Result<(), ServeError> {
+                self.inner.prefill_chunk(req)
             }
-            fn demote_session_to_dram(&self, sid: &str, k: u64, g: u64, awt: bool) -> Result<(), ServeError> {
-                self.inner.demote_session_to_dram(sid, k, g, awt)
-            }
-            fn promote_session_to_vram(&self, sid: &str, k: u64, g: u64) -> Result<(), ServeError> {
-                self.inner.promote_session_to_vram(sid, k, g)
-            }
-            fn spill_session_to_nvme(&self, sid: &str, p: &std::path::Path, b: u64) -> Result<u64, ServeError> {
-                self.inner.spill_session_to_nvme(sid, p, b)
-            }
-            fn restore_session_from_nvme(&self, sid: &str, p: &std::path::Path, b: u64) -> Result<u64, ServeError> {
-                self.inner.restore_session_from_nvme(sid, p, b)
-            }
-            fn prefill_chunk(
-                &self,
-                sid: &str,
-                expected_prefix: &[u32],
-                toks: &[u32],
-                off: usize,
-                fin: bool,
-                s: SamplingRequest,
-                cancel: &std::sync::atomic::AtomicBool,
-            ) -> Result<(), ServeError> {
-                self.inner.prefill_chunk(sid, expected_prefix, toks, off, fin, s, cancel)
-            }
-            fn default_speculative_draft_tokens(&self) -> usize {
-                4
-            }
-            fn decode_step(
-                &self,
-                sid: &str,
-                step_idx: usize,
-                max_tokens: usize,
-                s: SamplingRequest,
-            ) -> Result<DecodeStepOutput, ServeError> {
-                self.inner.decode_step(sid, step_idx, max_tokens, s)
-            }
-            fn decode_step_batch(
-                &self,
-                _sid: &str,
-                step_idx: usize,
-                max_tokens: usize,
-                _s: SamplingRequest,
-                spec_draft: usize,
-            ) -> Result<Vec<DecodeStepOutput>, ServeError> {
-                assert_eq!(spec_draft, 4, "OpenAI request should inherit default_speculative_draft_tokens=4");
-                self.rounds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let pieces = ["Alpha ", "Beta ", "Gamma", " STOP ", "Ignored"];
-                let mut out = Vec::new();
-                for offset in 0..3 {
-                    let idx = step_idx + offset;
-                    if idx >= pieces.len() || idx >= max_tokens {
-                        break;
+            fn decode_batch(&self, items: &[BatchDecodeItem]) -> Result<Vec<BatchDecodeResult>, ServeError> {
+                let mut results = Vec::with_capacity(items.len());
+                for item in items {
+                    assert_eq!(item.max_burst, 4, "OpenAI request should inherit default_speculative_draft_tokens=4");
+                    self.rounds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let pieces = ["Alpha ", "Beta ", "Gamma", " STOP ", "Ignored"];
+                    let mut out = Vec::new();
+                    for offset in 0..3 {
+                        let idx = item.step_idx + offset;
+                        if idx >= pieces.len() || idx >= item.max_tokens {
+                            break;
+                        }
+                        let fr = if idx + 1 >= pieces.len() {
+                            Some(kaze_edge_pool::FinishReason::Stop)
+                        } else if idx + 1 >= item.max_tokens {
+                            Some(kaze_edge_pool::FinishReason::Length)
+                        } else {
+                            None
+                        };
+                        out.push(DecodeStepOutput {
+                            token_id: 500 + idx as u32,
+                            text: pieces[idx].into(),
+                            finish_reason: fr,
+                            logprob: None,
+                        });
+                        if fr.is_some() {
+                            break;
+                        }
                     }
-                    let fr = if idx + 1 >= pieces.len() {
-                        Some(kaze_edge_pool::FinishReason::Stop)
-                    } else if idx + 1 >= max_tokens {
-                        Some(kaze_edge_pool::FinishReason::Length)
-                    } else {
-                        None
-                    };
-                    out.push(DecodeStepOutput {
-                        token_id: 500 + idx as u32,
-                        text: pieces[idx].into(),
-                        finish_reason: fr,
-                        logprob: None,
+                    results.push(BatchDecodeResult {
+                        session_id: item.session_id.clone(),
+                        outputs: out,
+                        exec_meta: DecodeExecutionMeta::default(),
                     });
-                    if fr.is_some() {
-                        break;
-                    }
                 }
-                Ok(out)
+                Ok(results)
             }
         }
 
@@ -2592,25 +2355,17 @@ mod tests {
             truncated_calls: std::sync::atomic::AtomicUsize,
         }
         impl ServeBackend for BoundedSingleSlotBackend {
-            fn model_name(&self) -> &str {
-                self.inner.model_name()
-            }
-            fn total_routed_expert_bytes(&self) -> Option<u64> {
-                self.inner.total_routed_expert_bytes()
-            }
-            fn capabilities(&self) -> BackendCapabilities {
-                BackendCapabilities {
+            fn descriptor(&self) -> BackendDescriptor {
+                let mut d = self.inner.descriptor();
+                d.capabilities = BackendCapabilities {
                     max_resident_slots: 1,
                     supports_batched_decode: false,
                     supports_device_state_demote: false,
                     supports_vision: false,
-                }
-            }
-            fn max_context_tokens(&self) -> Option<usize> {
-                Some(32)
-            }
-            fn default_speculative_draft_tokens(&self) -> usize {
-                4
+                };
+                d.max_context_tokens = Some(32);
+                d.default_speculative_draft_tokens = 4;
+                d
             }
             fn tokenize(&self, text: &str) -> Result<Vec<u32>, ServeError> {
                 self.inner.tokenize(text)
@@ -2618,64 +2373,34 @@ mod tests {
             fn detokenize(&self, id: u32) -> String {
                 self.inner.detokenize(id)
             }
-            fn resize_vmm_state(&self, s: &str, t: u64, f: bool) -> Result<u64, ServeError> {
-                self.inner.resize_vmm_state(s, t, f)
+            fn apply_vmm_op(&self, op: VmmBackendOp<'_>) -> Result<u64, ServeError> {
+                self.inner.apply_vmm_op(op)
             }
-            fn sync_state_capacity_scalar(&self, s: &str, a: u64) -> Result<(), ServeError> {
-                self.inner.sync_state_capacity_scalar(s, a)
+            fn transfer_session(&self, op: SessionTransferOp<'_>) -> Result<u64, ServeError> {
+                self.inner.transfer_session(op)
             }
-            fn schedule_dram_write_through(&self, sid: &str, k: u64, g: u64) -> Result<(), ServeError> {
-                self.inner.schedule_dram_write_through(sid, k, g)
+            fn prefill_chunk(&self, req: &PrefillChunkRequest<'_>) -> Result<(), ServeError> {
+                self.inner.prefill_chunk(req)
             }
-            fn demote_session_to_dram(&self, sid: &str, k: u64, g: u64, wt: bool) -> Result<(), ServeError> {
-                self.inner.demote_session_to_dram(sid, k, g, wt)
+            fn decode_batch(&self, items: &[BatchDecodeItem]) -> Result<Vec<BatchDecodeResult>, ServeError> {
+                Ok(items
+                    .iter()
+                    .map(|item| BatchDecodeResult {
+                        session_id: item.session_id.clone(),
+                        outputs: vec![
+                            DecodeStepOutput { token_id: 10, text: "A".into(), finish_reason: None, logprob: None },
+                            DecodeStepOutput { token_id: 11, text: "B".into(), finish_reason: None, logprob: None },
+                            DecodeStepOutput { token_id: 12, text: "C".into(), finish_reason: None, logprob: None },
+                        ],
+                        exec_meta: DecodeExecutionMeta::default(),
+                    })
+                    .collect())
             }
-            fn promote_session_to_vram(&self, sid: &str, k: u64, g: u64) -> Result<(), ServeError> {
-                self.inner.promote_session_to_vram(sid, k, g)
-            }
-            fn spill_session_to_nvme(&self, sid: &str, p: &std::path::Path, b: u64) -> Result<u64, ServeError> {
-                self.inner.spill_session_to_nvme(sid, p, b)
-            }
-            fn restore_session_from_nvme(&self, sid: &str, p: &std::path::Path, b: u64) -> Result<u64, ServeError> {
-                self.inner.restore_session_from_nvme(sid, p, b)
-            }
-            fn prefill_chunk(
-                &self,
-                sid: &str,
-                ep: &[u32],
-                toks: &[u32],
-                off: usize,
-                fin: bool,
-                s: SamplingRequest,
-                cancel: &std::sync::atomic::AtomicBool,
-            ) -> Result<(), ServeError> {
-                self.inner.prefill_chunk(sid, ep, toks, off, fin, s, cancel)
-            }
-            fn decode_step(
-                &self,
-                sid: &str,
-                step: usize,
-                max_t: usize,
-                s: SamplingRequest,
-            ) -> Result<DecodeStepOutput, ServeError> {
-                self.inner.decode_step(sid, step, max_t, s)
-            }
-            fn decode_step_batch(
-                &self,
-                _sid: &str,
-                _step: usize,
-                _max_t: usize,
-                _s: SamplingRequest,
-                _spec: usize,
-            ) -> Result<Vec<DecodeStepOutput>, ServeError> {
-                Ok(vec![
-                    DecodeStepOutput { token_id: 10, text: "A".into(), finish_reason: None, logprob: None },
-                    DecodeStepOutput { token_id: 11, text: "B".into(), finish_reason: None, logprob: None },
-                    DecodeStepOutput { token_id: 12, text: "C".into(), finish_reason: None, logprob: None },
-                ])
-            }
-            fn on_generation_truncated(&self, _sid: &str, discarded_tokens: usize) {
-                self.truncated_calls.store(discarded_tokens, std::sync::atomic::Ordering::Relaxed);
+            fn session_control(&self, op: SessionControlOp<'_>) -> Result<(), ServeError> {
+                if let SessionControlOp::TruncateGeneration { discarded_tokens, .. } = op {
+                    self.truncated_calls.store(discarded_tokens, std::sync::atomic::Ordering::Relaxed);
+                }
+                Ok(())
             }
         }
 
@@ -2749,22 +2474,16 @@ mod tests {
     }
 
     impl ServeBackend for DeviceStateFaithfulSingleSlotBackend {
-        fn model_name(&self) -> &str {
-            self.inner.model_name()
-        }
-        fn total_routed_expert_bytes(&self) -> Option<u64> {
-            self.inner.total_routed_expert_bytes()
-        }
-        fn capabilities(&self) -> BackendCapabilities {
-            BackendCapabilities {
+        fn descriptor(&self) -> BackendDescriptor {
+            let mut d = self.inner.descriptor();
+            d.capabilities = BackendCapabilities {
                 max_resident_slots: 1,
                 supports_batched_decode: false,
                 supports_device_state_demote: false,
                 supports_vision: false,
-            }
-        }
-        fn max_context_tokens(&self) -> Option<usize> {
-            Some(32_768)
+            };
+            d.max_context_tokens = Some(32_768);
+            d
         }
         fn tokenize(&self, text: &str) -> Result<Vec<u32>, ServeError> {
             self.inner.tokenize(text)
@@ -2775,110 +2494,79 @@ mod tests {
         fn query_vmm_active_bytes(&self) -> Option<(u64, u64, u64)> {
             Some(*self.vmm_active.lock().expect("vmm_active"))
         }
-        fn resize_vmm_state(
-            &self,
-            state_name: &str,
-            target_bytes: u64,
-            shrink_tail_first: bool,
-        ) -> Result<u64, ServeError> {
-            let mut active = self.vmm_active.lock().expect("vmm_active");
-            if state_name == "kv_cache"
-                && target_bytes > active.0
-                && self.fail_kv_grow.load(std::sync::atomic::Ordering::Acquire)
-            {
-                return Err(ServeError::Backend("simulated CUDA OOM on kv_cache GrowState".into()));
+        fn apply_vmm_op(&self, op: VmmBackendOp<'_>) -> Result<u64, ServeError> {
+            if let VmmBackendOp::ResizeState { state_name, target_bytes, .. } = op {
+                let mut active = self.vmm_active.lock().expect("vmm_active");
+                if state_name == "kv_cache"
+                    && target_bytes > active.0
+                    && self.fail_kv_grow.load(std::sync::atomic::Ordering::Acquire)
+                {
+                    return Err(ServeError::Backend("simulated CUDA OOM on kv_cache GrowState".into()));
+                }
+                if state_name == "kv_cache" && target_bytes < active.0 {
+                    // Replicates `EngineServeBackend`: any KV VMM shrink invalidates GPU slot-1 residency!
+                    self.slot_tokens.lock().expect("slot_tokens").clear();
+                }
+                match state_name {
+                    "kv_cache" => active.0 = target_bytes,
+                    "gdn_rec" => active.1 = target_bytes,
+                    "expert_cache" => active.2 = target_bytes,
+                    _ => {}
+                }
             }
-            if state_name == "kv_cache" && target_bytes < active.0 {
-                // Replicates `CliServeBackend`: any KV VMM shrink invalidates GPU slot-1 residency!
-                self.slot_tokens.lock().expect("slot_tokens").clear();
+            self.inner.apply_vmm_op(op)
+        }
+        fn transfer_session(&self, op: SessionTransferOp<'_>) -> Result<u64, ServeError> {
+            self.inner.transfer_session(op)
+        }
+        fn session_control(&self, op: SessionControlOp<'_>) -> Result<(), ServeError> {
+            if let SessionControlOp::Release { session_id } = op {
+                self.released_sessions.lock().expect("released").push(session_id.to_string());
             }
-            match state_name {
-                "kv_cache" => active.0 = target_bytes,
-                "gdn_rec" => active.1 = target_bytes,
-                "expert_cache" => active.2 = target_bytes,
-                _ => {}
-            }
-            drop(active);
-            self.inner.resize_vmm_state(state_name, target_bytes, shrink_tail_first)
+            Ok(())
         }
-        fn sync_state_capacity_scalar(&self, state_name: &str, active_bytes: u64) -> Result<(), ServeError> {
-            self.inner.sync_state_capacity_scalar(state_name, active_bytes)
-        }
-        fn schedule_dram_write_through(&self, sid: &str, k: u64, g: u64) -> Result<(), ServeError> {
-            self.inner.schedule_dram_write_through(sid, k, g)
-        }
-        fn demote_session_to_dram(&self, sid: &str, k: u64, g: u64, wt: bool) -> Result<(), ServeError> {
-            self.inner.demote_session_to_dram(sid, k, g, wt)
-        }
-        fn promote_session_to_vram(&self, sid: &str, k: u64, g: u64) -> Result<(), ServeError> {
-            self.inner.promote_session_to_vram(sid, k, g)
-        }
-        fn spill_session_to_nvme(&self, sid: &str, p: &std::path::Path, b: u64) -> Result<u64, ServeError> {
-            self.inner.spill_session_to_nvme(sid, p, b)
-        }
-        fn restore_session_from_nvme(&self, sid: &str, p: &std::path::Path, b: u64) -> Result<u64, ServeError> {
-            self.inner.restore_session_from_nvme(sid, p, b)
-        }
-        fn release_session(&self, session_id: &str) {
-            self.released_sessions.lock().expect("released").push(session_id.to_string());
-        }
-        fn reusable_prefix_len(&self, _session_id: &str, prefix_tokens: &[u32]) -> usize {
+        fn query_prefix_reuse(&self, _session_id: &str, prefix_tokens: &[u32]) -> PrefixReuseInfo {
             let slot = self.slot_tokens.lock().expect("slot_tokens");
-            slot.iter().zip(prefix_tokens.iter()).take_while(|(a, b)| a == b).count()
+            let n = slot.iter().zip(prefix_tokens.iter()).take_while(|(a, b)| a == b).count();
+            PrefixReuseInfo::full(n)
         }
-        fn prefill_chunk(
-            &self,
-            session_id: &str,
-            expected_prefix: &[u32],
-            tokens: &[u32],
-            token_offset: usize,
-            is_final_chunk: bool,
-            sampling: SamplingRequest,
-            cancel: &std::sync::atomic::AtomicBool,
-        ) -> Result<(), ServeError> {
+        fn prefill_chunk(&self, req: &PrefillChunkRequest<'_>) -> Result<(), ServeError> {
             if let Some((ref entered, ref release)) = self.prefill_barrier {
-                if session_id == "req_a" {
+                if req.session_id == "req_a" {
                     entered.wait();
                     release.wait();
                 }
             }
             let mut slot = self.slot_tokens.lock().expect("slot_tokens");
-            if token_offset == 0 {
-                *slot = tokens.to_vec();
+            if req.token_offset == 0 {
+                *slot = req.tokens.to_vec();
             } else {
                 assert!(
-                    slot.len() >= token_offset && &slot[..token_offset] == expected_prefix,
-                    "slot-1 prefix mismatch for {session_id} at offset {token_offset}"
+                    slot.len() >= req.token_offset && &slot[..req.token_offset] == req.expected_prefix,
+                    "slot-1 prefix mismatch for {} at offset {}",
+                    req.session_id,
+                    req.token_offset
                 );
-                slot.truncate(token_offset);
-                slot.extend_from_slice(tokens);
+                slot.truncate(req.token_offset);
+                slot.extend_from_slice(req.tokens);
             }
             drop(slot);
             self.prefill_calls.lock().expect("prefill_calls").push((
-                session_id.to_string(),
-                token_offset,
-                tokens.len(),
+                req.session_id.to_string(),
+                req.token_offset,
+                req.tokens.len(),
             ));
-            self.inner.prefill_chunk(
-                session_id,
-                expected_prefix,
-                tokens,
-                token_offset,
-                is_final_chunk,
-                sampling,
-                cancel,
-            )
+            self.inner.prefill_chunk(req)
         }
-        fn decode_step(
-            &self,
-            session_id: &str,
-            step_idx: usize,
-            max_tokens: usize,
-            sampling: SamplingRequest,
-        ) -> Result<DecodeStepOutput, ServeError> {
-            let out = self.inner.decode_step(session_id, step_idx, max_tokens, sampling)?;
-            self.slot_tokens.lock().expect("slot_tokens").push(out.token_id);
-            Ok(out)
+        fn decode_batch(&self, items: &[BatchDecodeItem]) -> Result<Vec<BatchDecodeResult>, ServeError> {
+            let res = self.inner.decode_batch(items)?;
+            let mut slot = self.slot_tokens.lock().expect("slot_tokens");
+            for r in &res {
+                for out in &r.outputs {
+                    slot.push(out.token_id);
+                }
+            }
+            Ok(res)
         }
     }
 
@@ -3144,11 +2832,8 @@ mod tests {
             payload_64k: String,
         }
         impl ServeBackend for FloodOrFastBackend {
-            fn model_name(&self) -> &str {
-                self.inner.model_name()
-            }
-            fn total_routed_expert_bytes(&self) -> Option<u64> {
-                self.inner.total_routed_expert_bytes()
+            fn descriptor(&self) -> BackendDescriptor {
+                self.inner.descriptor()
             }
             fn tokenize(&self, t: &str) -> Result<Vec<u32>, ServeError> {
                 self.inner.tokenize(t)
@@ -3156,55 +2841,36 @@ mod tests {
             fn detokenize(&self, id: u32) -> String {
                 self.inner.detokenize(id)
             }
-            fn resize_vmm_state(&self, s: &str, t: u64, f: bool) -> Result<u64, ServeError> {
-                self.inner.resize_vmm_state(s, t, f)
+            fn apply_vmm_op(&self, op: VmmBackendOp<'_>) -> Result<u64, ServeError> {
+                self.inner.apply_vmm_op(op)
             }
-            fn sync_state_capacity_scalar(&self, s: &str, a: u64) -> Result<(), ServeError> {
-                self.inner.sync_state_capacity_scalar(s, a)
+            fn transfer_session(&self, op: SessionTransferOp<'_>) -> Result<u64, ServeError> {
+                self.inner.transfer_session(op)
             }
-            fn schedule_dram_write_through(&self, sid: &str, k: u64, g: u64) -> Result<(), ServeError> {
-                self.inner.schedule_dram_write_through(sid, k, g)
+            fn prefill_chunk(&self, req: &PrefillChunkRequest<'_>) -> Result<(), ServeError> {
+                self.inner.prefill_chunk(req)
             }
-            fn demote_session_to_dram(&self, sid: &str, k: u64, g: u64, wt: bool) -> Result<(), ServeError> {
-                self.inner.demote_session_to_dram(sid, k, g, wt)
-            }
-            fn promote_session_to_vram(&self, sid: &str, k: u64, g: u64) -> Result<(), ServeError> {
-                self.inner.promote_session_to_vram(sid, k, g)
-            }
-            fn spill_session_to_nvme(&self, sid: &str, p: &std::path::Path, b: u64) -> Result<u64, ServeError> {
-                self.inner.spill_session_to_nvme(sid, p, b)
-            }
-            fn restore_session_from_nvme(&self, sid: &str, p: &std::path::Path, b: u64) -> Result<u64, ServeError> {
-                self.inner.restore_session_from_nvme(sid, p, b)
-            }
-            fn prefill_chunk(
-                &self,
-                sid: &str,
-                ep: &[u32],
-                toks: &[u32],
-                off: usize,
-                fin: bool,
-                s: SamplingRequest,
-                cancel: &std::sync::atomic::AtomicBool,
-            ) -> Result<(), ServeError> {
-                self.inner.prefill_chunk(sid, ep, toks, off, fin, s, cancel)
-            }
-            fn decode_step(
-                &self,
-                sid: &str,
-                step: usize,
-                max_t: usize,
-                s: SamplingRequest,
-            ) -> Result<DecodeStepOutput, ServeError> {
-                if sid == "stalled_sse" {
-                    return Ok(DecodeStepOutput {
-                        token_id: 100 + step as u32,
-                        text: self.payload_64k.clone(),
-                        finish_reason: (step + 1 >= max_t).then_some(kaze_edge_pool::FinishReason::Length),
-                        logprob: None,
+            fn decode_batch(&self, items: &[BatchDecodeItem]) -> Result<Vec<BatchDecodeResult>, ServeError> {
+                let mut results = Vec::with_capacity(items.len());
+                for item in items {
+                    let out = if item.session_id == "stalled_sse" {
+                        DecodeStepOutput {
+                            token_id: 100 + item.step_idx as u32,
+                            text: self.payload_64k.clone(),
+                            finish_reason: (item.step_idx + 1 >= item.max_tokens)
+                                .then_some(kaze_edge_pool::FinishReason::Length),
+                            logprob: None,
+                        }
+                    } else {
+                        self.inner.decode_step_sim(&item.session_id, item.step_idx, item.max_tokens, item.sampling)?
+                    };
+                    results.push(BatchDecodeResult {
+                        session_id: item.session_id.clone(),
+                        outputs: vec![out],
+                        exec_meta: DecodeExecutionMeta::default(),
                     });
                 }
-                self.inner.decode_step(sid, step, max_t, s)
+                Ok(results)
             }
         }
 
@@ -3339,11 +3005,8 @@ mod tests {
             }
         }
         impl ServeBackend for DropTrackerBackend {
-            fn model_name(&self) -> &str {
-                self.inner.model_name()
-            }
-            fn total_routed_expert_bytes(&self) -> Option<u64> {
-                self.inner.total_routed_expert_bytes()
+            fn descriptor(&self) -> BackendDescriptor {
+                self.inner.descriptor()
             }
             fn tokenize(&self, t: &str) -> Result<Vec<u32>, ServeError> {
                 self.inner.tokenize(t)
@@ -3351,47 +3014,17 @@ mod tests {
             fn detokenize(&self, id: u32) -> String {
                 self.inner.detokenize(id)
             }
-            fn resize_vmm_state(&self, s: &str, t: u64, f: bool) -> Result<u64, ServeError> {
-                self.inner.resize_vmm_state(s, t, f)
+            fn apply_vmm_op(&self, op: VmmBackendOp<'_>) -> Result<u64, ServeError> {
+                self.inner.apply_vmm_op(op)
             }
-            fn sync_state_capacity_scalar(&self, s: &str, a: u64) -> Result<(), ServeError> {
-                self.inner.sync_state_capacity_scalar(s, a)
+            fn transfer_session(&self, op: SessionTransferOp<'_>) -> Result<u64, ServeError> {
+                self.inner.transfer_session(op)
             }
-            fn schedule_dram_write_through(&self, sid: &str, k: u64, g: u64) -> Result<(), ServeError> {
-                self.inner.schedule_dram_write_through(sid, k, g)
+            fn prefill_chunk(&self, req: &PrefillChunkRequest<'_>) -> Result<(), ServeError> {
+                self.inner.prefill_chunk(req)
             }
-            fn demote_session_to_dram(&self, sid: &str, k: u64, g: u64, wt: bool) -> Result<(), ServeError> {
-                self.inner.demote_session_to_dram(sid, k, g, wt)
-            }
-            fn promote_session_to_vram(&self, sid: &str, k: u64, g: u64) -> Result<(), ServeError> {
-                self.inner.promote_session_to_vram(sid, k, g)
-            }
-            fn spill_session_to_nvme(&self, sid: &str, p: &std::path::Path, b: u64) -> Result<u64, ServeError> {
-                self.inner.spill_session_to_nvme(sid, p, b)
-            }
-            fn restore_session_from_nvme(&self, sid: &str, p: &std::path::Path, b: u64) -> Result<u64, ServeError> {
-                self.inner.restore_session_from_nvme(sid, p, b)
-            }
-            fn prefill_chunk(
-                &self,
-                sid: &str,
-                ep: &[u32],
-                toks: &[u32],
-                off: usize,
-                fin: bool,
-                s: SamplingRequest,
-                cancel: &std::sync::atomic::AtomicBool,
-            ) -> Result<(), ServeError> {
-                self.inner.prefill_chunk(sid, ep, toks, off, fin, s, cancel)
-            }
-            fn decode_step(
-                &self,
-                sid: &str,
-                step: usize,
-                max_t: usize,
-                s: SamplingRequest,
-            ) -> Result<DecodeStepOutput, ServeError> {
-                self.inner.decode_step(sid, step, max_t, s)
+            fn decode_batch(&self, items: &[BatchDecodeItem]) -> Result<Vec<BatchDecodeResult>, ServeError> {
+                self.inner.decode_batch(items)
             }
         }
 
@@ -3805,11 +3438,8 @@ mod tests {
             spill_entered: Arc<std::sync::atomic::AtomicBool>,
         }
         impl ServeBackend for SlowSpillBackend {
-            fn model_name(&self) -> &str {
-                self.inner.model_name()
-            }
-            fn total_routed_expert_bytes(&self) -> Option<u64> {
-                self.inner.total_routed_expert_bytes()
+            fn descriptor(&self) -> BackendDescriptor {
+                self.inner.descriptor()
             }
             fn tokenize(&self, t: &str) -> Result<Vec<u32>, ServeError> {
                 self.inner.tokenize(t)
@@ -3817,49 +3447,21 @@ mod tests {
             fn detokenize(&self, id: u32) -> String {
                 self.inner.detokenize(id)
             }
-            fn resize_vmm_state(&self, s: &str, t: u64, f: bool) -> Result<u64, ServeError> {
-                self.inner.resize_vmm_state(s, t, f)
+            fn apply_vmm_op(&self, op: VmmBackendOp<'_>) -> Result<u64, ServeError> {
+                self.inner.apply_vmm_op(op)
             }
-            fn sync_state_capacity_scalar(&self, s: &str, a: u64) -> Result<(), ServeError> {
-                self.inner.sync_state_capacity_scalar(s, a)
+            fn transfer_session(&self, op: SessionTransferOp<'_>) -> Result<u64, ServeError> {
+                if matches!(op, SessionTransferOp::SpillToNvme { .. }) {
+                    self.spill_entered.store(true, std::sync::atomic::Ordering::Release);
+                    thread::sleep(self.spill_delay);
+                }
+                self.inner.transfer_session(op)
             }
-            fn schedule_dram_write_through(&self, sid: &str, k: u64, g: u64) -> Result<(), ServeError> {
-                self.inner.schedule_dram_write_through(sid, k, g)
+            fn prefill_chunk(&self, req: &PrefillChunkRequest<'_>) -> Result<(), ServeError> {
+                self.inner.prefill_chunk(req)
             }
-            fn demote_session_to_dram(&self, sid: &str, k: u64, g: u64, wt: bool) -> Result<(), ServeError> {
-                self.inner.demote_session_to_dram(sid, k, g, wt)
-            }
-            fn promote_session_to_vram(&self, sid: &str, k: u64, g: u64) -> Result<(), ServeError> {
-                self.inner.promote_session_to_vram(sid, k, g)
-            }
-            fn spill_session_to_nvme(&self, sid: &str, p: &std::path::Path, b: u64) -> Result<u64, ServeError> {
-                self.spill_entered.store(true, std::sync::atomic::Ordering::Release);
-                thread::sleep(self.spill_delay);
-                self.inner.spill_session_to_nvme(sid, p, b)
-            }
-            fn restore_session_from_nvme(&self, sid: &str, p: &std::path::Path, b: u64) -> Result<u64, ServeError> {
-                self.inner.restore_session_from_nvme(sid, p, b)
-            }
-            fn prefill_chunk(
-                &self,
-                sid: &str,
-                ep: &[u32],
-                toks: &[u32],
-                off: usize,
-                fin: bool,
-                s: SamplingRequest,
-                cancel: &std::sync::atomic::AtomicBool,
-            ) -> Result<(), ServeError> {
-                self.inner.prefill_chunk(sid, ep, toks, off, fin, s, cancel)
-            }
-            fn decode_step(
-                &self,
-                sid: &str,
-                step: usize,
-                max_t: usize,
-                s: SamplingRequest,
-            ) -> Result<DecodeStepOutput, ServeError> {
-                self.inner.decode_step(sid, step, max_t, s)
+            fn decode_batch(&self, items: &[BatchDecodeItem]) -> Result<Vec<BatchDecodeResult>, ServeError> {
+                self.inner.decode_batch(items)
             }
         }
 
@@ -4152,14 +3754,10 @@ mod tests {
             discarded: Mutex<Vec<(String, usize)>>,
         }
         impl ServeBackend for FourBurstBackend {
-            fn model_name(&self) -> &str {
-                self.inner.model_name()
-            }
-            fn total_routed_expert_bytes(&self) -> Option<u64> {
-                self.inner.total_routed_expert_bytes()
-            }
-            fn default_speculative_draft_tokens(&self) -> usize {
-                4
+            fn descriptor(&self) -> BackendDescriptor {
+                let mut d = self.inner.descriptor();
+                d.default_speculative_draft_tokens = 4;
+                d
             }
             fn tokenize(&self, t: &str) -> Result<Vec<u32>, ServeError> {
                 self.inner.tokenize(t)
@@ -4167,65 +3765,50 @@ mod tests {
             fn detokenize(&self, id: u32) -> String {
                 self.inner.detokenize(id)
             }
-            fn resize_vmm_state(&self, s: &str, t: u64, f: bool) -> Result<u64, ServeError> {
-                self.inner.resize_vmm_state(s, t, f)
+            fn apply_vmm_op(&self, op: VmmBackendOp<'_>) -> Result<u64, ServeError> {
+                self.inner.apply_vmm_op(op)
             }
-            fn sync_state_capacity_scalar(&self, s: &str, a: u64) -> Result<(), ServeError> {
-                self.inner.sync_state_capacity_scalar(s, a)
+            fn transfer_session(&self, op: SessionTransferOp<'_>) -> Result<u64, ServeError> {
+                self.inner.transfer_session(op)
             }
-            fn schedule_dram_write_through(&self, sid: &str, k: u64, g: u64) -> Result<(), ServeError> {
-                self.inner.schedule_dram_write_through(sid, k, g)
+            fn prefill_chunk(&self, req: &PrefillChunkRequest<'_>) -> Result<(), ServeError> {
+                self.inner.prefill_chunk(req)
             }
-            fn demote_session_to_dram(&self, sid: &str, k: u64, g: u64, wt: bool) -> Result<(), ServeError> {
-                self.inner.demote_session_to_dram(sid, k, g, wt)
+            fn decode_batch(&self, items: &[BatchDecodeItem]) -> Result<Vec<BatchDecodeResult>, ServeError> {
+                Ok(items
+                    .iter()
+                    .map(|item| BatchDecodeResult {
+                        session_id: item.session_id.clone(),
+                        outputs: vec![
+                            DecodeStepOutput {
+                                token_id: 201,
+                                text: "keep1 ".into(),
+                                finish_reason: None,
+                                logprob: None,
+                            },
+                            DecodeStepOutput { token_id: 202, text: "HALT".into(), finish_reason: None, logprob: None },
+                            DecodeStepOutput {
+                                token_id: 203,
+                                text: "drop1".into(),
+                                finish_reason: None,
+                                logprob: None,
+                            },
+                            DecodeStepOutput {
+                                token_id: 204,
+                                text: "drop2".into(),
+                                finish_reason: None,
+                                logprob: None,
+                            },
+                        ],
+                        exec_meta: DecodeExecutionMeta::default(),
+                    })
+                    .collect())
             }
-            fn promote_session_to_vram(&self, sid: &str, k: u64, g: u64) -> Result<(), ServeError> {
-                self.inner.promote_session_to_vram(sid, k, g)
-            }
-            fn spill_session_to_nvme(&self, sid: &str, p: &std::path::Path, b: u64) -> Result<u64, ServeError> {
-                self.inner.spill_session_to_nvme(sid, p, b)
-            }
-            fn restore_session_from_nvme(&self, sid: &str, p: &std::path::Path, b: u64) -> Result<u64, ServeError> {
-                self.inner.restore_session_from_nvme(sid, p, b)
-            }
-            fn prefill_chunk(
-                &self,
-                sid: &str,
-                ep: &[u32],
-                toks: &[u32],
-                off: usize,
-                fin: bool,
-                s: SamplingRequest,
-                cancel: &std::sync::atomic::AtomicBool,
-            ) -> Result<(), ServeError> {
-                self.inner.prefill_chunk(sid, ep, toks, off, fin, s, cancel)
-            }
-            fn decode_step(
-                &self,
-                sid: &str,
-                step: usize,
-                max_t: usize,
-                s: SamplingRequest,
-            ) -> Result<DecodeStepOutput, ServeError> {
-                self.inner.decode_step(sid, step, max_t, s)
-            }
-            fn decode_step_batch(
-                &self,
-                _sid: &str,
-                _step: usize,
-                _max_t: usize,
-                _s: SamplingRequest,
-                _spec: usize,
-            ) -> Result<Vec<DecodeStepOutput>, ServeError> {
-                Ok(vec![
-                    DecodeStepOutput { token_id: 201, text: "keep1 ".into(), finish_reason: None, logprob: None },
-                    DecodeStepOutput { token_id: 202, text: "HALT".into(), finish_reason: None, logprob: None },
-                    DecodeStepOutput { token_id: 203, text: "drop1".into(), finish_reason: None, logprob: None },
-                    DecodeStepOutput { token_id: 204, text: "drop2".into(), finish_reason: None, logprob: None },
-                ])
-            }
-            fn on_generation_truncated(&self, session_id: &str, discarded_tokens: usize) {
-                self.discarded.lock().expect("discarded").push((session_id.to_string(), discarded_tokens));
+            fn session_control(&self, op: SessionControlOp<'_>) -> Result<(), ServeError> {
+                if let SessionControlOp::TruncateGeneration { session_id, discarded_tokens } = op {
+                    self.discarded.lock().expect("discarded").push((session_id.to_string(), discarded_tokens));
+                }
+                Ok(())
             }
         }
 
@@ -4475,14 +4058,8 @@ mod tests {
         }
 
         impl ServeBackend for SynchronizedMultiSlotBackend {
-            fn model_name(&self) -> &str {
-                self.inner.model_name()
-            }
-            fn total_routed_expert_bytes(&self) -> Option<u64> {
-                self.inner.total_routed_expert_bytes()
-            }
-            fn capabilities(&self) -> BackendCapabilities {
-                self.inner.capabilities()
+            fn descriptor(&self) -> BackendDescriptor {
+                self.inner.descriptor()
             }
             fn tokenize(&self, text: &str) -> Result<Vec<u32>, ServeError> {
                 self.inner.tokenize(text)
@@ -4490,87 +4067,28 @@ mod tests {
             fn detokenize(&self, token_id: u32) -> String {
                 self.inner.detokenize(token_id)
             }
-            fn resize_vmm_state(&self, s: &str, t: u64, f: bool) -> Result<u64, ServeError> {
-                self.inner.resize_vmm_state(s, t, f)
+            fn apply_vmm_op(&self, op: VmmBackendOp<'_>) -> Result<u64, ServeError> {
+                self.inner.apply_vmm_op(op)
             }
-            fn sync_state_capacity_scalar(&self, s: &str, a: u64) -> Result<(), ServeError> {
-                self.inner.sync_state_capacity_scalar(s, a)
+            fn transfer_session(&self, op: SessionTransferOp<'_>) -> Result<u64, ServeError> {
+                self.inner.transfer_session(op)
             }
-            fn schedule_dram_write_through(&self, sid: &str, k: u64, g: u64) -> Result<(), ServeError> {
-                self.inner.schedule_dram_write_through(sid, k, g)
-            }
-            fn demote_session_to_dram(&self, sid: &str, k: u64, g: u64, wt: bool) -> Result<(), ServeError> {
-                self.inner.demote_session_to_dram(sid, k, g, wt)
-            }
-            fn demote_session_to_dram_with_binding(
-                &self,
-                sid: &str,
-                k: u64,
-                g: u64,
-                wt: bool,
-                binding: Option<&kaze_edge_pool::SessionPhysicalBinding>,
-            ) -> Result<(), ServeError> {
-                self.inner.demote_session_to_dram_with_binding(sid, k, g, wt, binding)
-            }
-            fn promote_session_to_vram(&self, sid: &str, k: u64, g: u64) -> Result<(), ServeError> {
-                self.inner.promote_session_to_vram(sid, k, g)
-            }
-            fn promote_session_to_vram_with_binding(
-                &self,
-                sid: &str,
-                k: u64,
-                g: u64,
-                binding: Option<&kaze_edge_pool::SessionPhysicalBinding>,
-            ) -> Result<(), ServeError> {
-                self.inner.promote_session_to_vram_with_binding(sid, k, g, binding)
-            }
-            fn spill_session_to_nvme(&self, sid: &str, p: &std::path::Path, b: u64) -> Result<u64, ServeError> {
-                self.inner.spill_session_to_nvme(sid, p, b)
-            }
-            fn restore_session_from_nvme(&self, sid: &str, p: &std::path::Path, b: u64) -> Result<u64, ServeError> {
-                self.inner.restore_session_from_nvme(sid, p, b)
-            }
-            fn bind_session_physical(
-                &self,
-                sid: &str,
-                binding: &kaze_edge_pool::SessionPhysicalBinding,
-                cow_copies: &[(u32, u32)],
-            ) -> Result<(), ServeError> {
-                if matches!(sid, "b4_s1" | "b4_s2" | "b4_s3" | "b4_s4") {
-                    self.bound_core.lock().unwrap().insert(sid.to_string());
+            fn apply_physical_op(&self, op: PhysicalLayoutOp<'_>) -> Result<(), ServeError> {
+                if let PhysicalLayoutOp::BindSession { session_id, .. } = op {
+                    if matches!(session_id, "b4_s1" | "b4_s2" | "b4_s3" | "b4_s4") {
+                        self.bound_core.lock().unwrap().insert(session_id.to_string());
+                    }
                 }
-                self.inner.bind_session_physical(sid, binding, cow_copies)
+                self.inner.apply_physical_op(op)
             }
-            fn apply_kv_compaction(&self, moves: &[(u32, u32)]) -> Result<(), ServeError> {
-                self.inner.apply_kv_compaction(moves)
-            }
-            fn apply_slot_compaction(&self, moves: &[(String, u32, u32)]) -> Result<(), ServeError> {
-                self.inner.apply_slot_compaction(moves)
-            }
-            fn prefill_chunk(
-                &self,
-                sid: &str,
-                ep: &[u32],
-                toks: &[u32],
-                off: usize,
-                fin: bool,
-                s: SamplingRequest,
-                cancel: &std::sync::atomic::AtomicBool,
-            ) -> Result<(), ServeError> {
-                if sid == self.gate_session && !self.gated_once.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            fn prefill_chunk(&self, req: &PrefillChunkRequest<'_>) -> Result<(), ServeError> {
+                if req.session_id == self.gate_session
+                    && !self.gated_once.swap(true, std::sync::atomic::Ordering::AcqRel)
+                {
                     self.entered_prefill.wait();
                     self.release_prefill.wait();
                 }
-                self.inner.prefill_chunk(sid, ep, toks, off, fin, s, cancel)
-            }
-            fn decode_step(
-                &self,
-                sid: &str,
-                step: usize,
-                max_t: usize,
-                s: SamplingRequest,
-            ) -> Result<DecodeStepOutput, ServeError> {
-                self.inner.decode_step(sid, step, max_t, s)
+                self.inner.prefill_chunk(req)
             }
             fn decode_batch(&self, items: &[BatchDecodeItem]) -> Result<Vec<BatchDecodeResult>, ServeError> {
                 if items.len() < 4 && self.bound_core.lock().unwrap().len() < 4 {
@@ -4806,14 +4324,8 @@ mod tests {
         }
 
         impl ServeBackend for GateFirstPrefillBackend {
-            fn model_name(&self) -> &str {
-                self.inner.model_name()
-            }
-            fn total_routed_expert_bytes(&self) -> Option<u64> {
-                self.inner.total_routed_expert_bytes()
-            }
-            fn capabilities(&self) -> BackendCapabilities {
-                self.inner.capabilities()
+            fn descriptor(&self) -> BackendDescriptor {
+                self.inner.descriptor()
             }
             fn tokenize(&self, text: &str) -> Result<Vec<u32>, ServeError> {
                 self.inner.tokenize(text)
@@ -4821,78 +4333,21 @@ mod tests {
             fn detokenize(&self, id: u32) -> String {
                 self.inner.detokenize(id)
             }
-            fn resize_vmm_state(&self, s: &str, t: u64, f: bool) -> Result<u64, ServeError> {
-                self.inner.resize_vmm_state(s, t, f)
+            fn apply_vmm_op(&self, op: VmmBackendOp<'_>) -> Result<u64, ServeError> {
+                self.inner.apply_vmm_op(op)
             }
-            fn sync_state_capacity_scalar(&self, s: &str, a: u64) -> Result<(), ServeError> {
-                self.inner.sync_state_capacity_scalar(s, a)
+            fn transfer_session(&self, op: SessionTransferOp<'_>) -> Result<u64, ServeError> {
+                self.inner.transfer_session(op)
             }
-            fn schedule_dram_write_through(&self, sid: &str, k: u64, g: u64) -> Result<(), ServeError> {
-                self.inner.schedule_dram_write_through(sid, k, g)
+            fn apply_physical_op(&self, op: PhysicalLayoutOp<'_>) -> Result<(), ServeError> {
+                self.inner.apply_physical_op(op)
             }
-            fn demote_session_to_dram(&self, sid: &str, k: u64, g: u64, wt: bool) -> Result<(), ServeError> {
-                self.inner.demote_session_to_dram(sid, k, g, wt)
-            }
-            fn demote_session_to_dram_with_binding(
-                &self,
-                sid: &str,
-                k: u64,
-                g: u64,
-                wt: bool,
-                binding: Option<&kaze_edge_pool::SessionPhysicalBinding>,
-            ) -> Result<(), ServeError> {
-                self.inner.demote_session_to_dram_with_binding(sid, k, g, wt, binding)
-            }
-            fn promote_session_to_vram(&self, sid: &str, k: u64, g: u64) -> Result<(), ServeError> {
-                self.inner.promote_session_to_vram(sid, k, g)
-            }
-            fn promote_session_to_vram_with_binding(
-                &self,
-                sid: &str,
-                k: u64,
-                g: u64,
-                binding: Option<&kaze_edge_pool::SessionPhysicalBinding>,
-            ) -> Result<(), ServeError> {
-                self.inner.promote_session_to_vram_with_binding(sid, k, g, binding)
-            }
-            fn spill_session_to_nvme(&self, sid: &str, p: &std::path::Path, b: u64) -> Result<u64, ServeError> {
-                self.inner.spill_session_to_nvme(sid, p, b)
-            }
-            fn restore_session_from_nvme(&self, sid: &str, p: &std::path::Path, b: u64) -> Result<u64, ServeError> {
-                self.inner.restore_session_from_nvme(sid, p, b)
-            }
-            fn bind_session_physical(
-                &self,
-                sid: &str,
-                binding: &kaze_edge_pool::SessionPhysicalBinding,
-                cow_copies: &[(u32, u32)],
-            ) -> Result<(), ServeError> {
-                self.inner.bind_session_physical(sid, binding, cow_copies)
-            }
-            fn prefill_chunk(
-                &self,
-                sid: &str,
-                ep: &[u32],
-                toks: &[u32],
-                off: usize,
-                fin: bool,
-                s: SamplingRequest,
-                cancel: &std::sync::atomic::AtomicBool,
-            ) -> Result<(), ServeError> {
-                if sid == "short_sess" && !self.gated_once.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            fn prefill_chunk(&self, req: &PrefillChunkRequest<'_>) -> Result<(), ServeError> {
+                if req.session_id == "short_sess" && !self.gated_once.swap(true, std::sync::atomic::Ordering::AcqRel) {
                     self.entered.wait();
                     self.release.wait();
                 }
-                self.inner.prefill_chunk(sid, ep, toks, off, fin, s, cancel)
-            }
-            fn decode_step(
-                &self,
-                sid: &str,
-                step: usize,
-                max_t: usize,
-                s: SamplingRequest,
-            ) -> Result<DecodeStepOutput, ServeError> {
-                self.inner.decode_step(sid, step, max_t, s)
+                self.inner.prefill_chunk(req)
             }
             fn decode_batch(&self, items: &[BatchDecodeItem]) -> Result<Vec<BatchDecodeResult>, ServeError> {
                 self.inner.decode_batch(items)
@@ -5241,14 +4696,8 @@ mod tests {
         }
 
         impl ServeBackend for AsyncNvmePromoteBackend {
-            fn model_name(&self) -> &str {
-                self.inner.model_name()
-            }
-            fn total_routed_expert_bytes(&self) -> Option<u64> {
-                self.inner.total_routed_expert_bytes()
-            }
-            fn capabilities(&self) -> BackendCapabilities {
-                self.inner.capabilities()
+            fn descriptor(&self) -> BackendDescriptor {
+                self.inner.descriptor()
             }
             fn tokenize(&self, text: &str) -> Result<Vec<u32>, ServeError> {
                 self.inner.tokenize(text)
@@ -5256,169 +4705,109 @@ mod tests {
             fn detokenize(&self, id: u32) -> String {
                 self.inner.detokenize(id)
             }
-            fn resize_vmm_state(&self, s: &str, t: u64, f: bool) -> Result<u64, ServeError> {
-                self.inner.resize_vmm_state(s, t, f)
+            fn apply_vmm_op(&self, op: VmmBackendOp<'_>) -> Result<u64, ServeError> {
+                self.inner.apply_vmm_op(op)
             }
-            fn sync_state_capacity_scalar(&self, s: &str, a: u64) -> Result<(), ServeError> {
-                self.inner.sync_state_capacity_scalar(s, a)
-            }
-            fn schedule_dram_write_through(&self, sid: &str, k: u64, g: u64) -> Result<(), ServeError> {
-                self.inner.schedule_dram_write_through(sid, k, g)
-            }
-            fn demote_session_to_dram(&self, sid: &str, k: u64, g: u64, wt: bool) -> Result<(), ServeError> {
-                self.inner.demote_session_to_dram(sid, k, g, wt)
-            }
-            fn demote_session_to_dram_with_binding(
-                &self,
-                sid: &str,
-                k: u64,
-                g: u64,
-                wt: bool,
-                binding: Option<&kaze_edge_pool::SessionPhysicalBinding>,
-            ) -> Result<(), ServeError> {
-                if let Some(toks) = self.vram_tokens.lock().unwrap().remove(sid) {
-                    self.dram_tokens.lock().unwrap().insert(sid.to_string(), toks);
-                }
-                self.inner.demote_session_to_dram_with_binding(sid, k, g, wt, binding)
-            }
-            fn promote_session_to_vram(&self, sid: &str, k: u64, g: u64) -> Result<(), ServeError> {
-                self.inner.promote_session_to_vram(sid, k, g)
-            }
-            fn promote_session_to_vram_with_binding(
-                &self,
-                sid: &str,
-                k: u64,
-                g: u64,
-                binding: Option<&kaze_edge_pool::SessionPhysicalBinding>,
-            ) -> Result<(), ServeError> {
-                if let Some(toks) = self.dram_tokens.lock().unwrap().remove(sid) {
-                    self.vram_tokens.lock().unwrap().insert(sid.to_string(), toks);
-                }
-                self.inner.promote_session_to_vram_with_binding(sid, k, g, binding)
-            }
-            fn spill_session_to_nvme(&self, sid: &str, p: &std::path::Path, b: u64) -> Result<u64, ServeError> {
-                self.inner.spill_session_to_nvme(sid, p, b)
-            }
-            fn spill_session_to_nvme_with_binding(
-                &self,
-                sid: &str,
-                p: &std::path::Path,
-                b: u64,
-                binding: Option<&kaze_edge_pool::SessionPhysicalBinding>,
-            ) -> Result<u64, ServeError> {
-                let toks = self
-                    .dram_tokens
-                    .lock()
-                    .unwrap()
-                    .remove(sid)
-                    .or_else(|| self.vram_tokens.lock().unwrap().remove(sid));
-                if let Some(t) = toks {
-                    self.spilled_tokens.lock().unwrap().insert(sid.to_string(), t);
-                }
-                let res = self.inner.spill_session_to_nvme_with_binding(sid, p, b, binding);
-                if sid == "sess_b" {
-                    let (lock, cvar) = &*self.spilled_ready;
-                    *lock.lock().unwrap() = true;
-                    cvar.notify_all();
-                }
-                res
-            }
-            fn restore_session_from_nvme(&self, sid: &str, p: &std::path::Path, b: u64) -> Result<u64, ServeError> {
-                self.inner.restore_session_from_nvme(sid, p, b)
-            }
-            fn restore_session_from_nvme_with_binding(
-                &self,
-                sid: &str,
-                p: &std::path::Path,
-                b: u64,
-                binding: Option<&kaze_edge_pool::SessionPhysicalBinding>,
-            ) -> Result<u64, ServeError> {
-                // Move out of `spilled_tokens` while restore is in flight so a buggy premature
-                // `reusable_prefix_len` call BEFORE `IoCompletion::Promote` would see 0!
-                if let Some(t) = self.spilled_tokens.lock().unwrap().remove(sid) {
-                    self.restoring_tokens.lock().unwrap().insert(sid.to_string(), t);
-                }
-                if sid == "sess_b" {
-                    let (lock, cvar) = &*self.promote_gate;
-                    let mut st = lock.lock().unwrap();
-                    st.0 = true;
-                    cvar.notify_all();
-                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-                    while !st.1 {
-                        let rem = deadline.saturating_duration_since(std::time::Instant::now());
-                        if rem.is_zero() {
-                            break;
+            fn transfer_session(&self, op: SessionTransferOp<'_>) -> Result<u64, ServeError> {
+                match op {
+                    SessionTransferOp::DemoteToDram { session_id, .. } => {
+                        if let Some(toks) = self.vram_tokens.lock().unwrap().remove(session_id) {
+                            self.dram_tokens.lock().unwrap().insert(session_id.to_string(), toks);
                         }
-                        let (guard, timeout) = cvar.wait_timeout(st, rem).unwrap();
-                        st = guard;
-                        if timeout.timed_out() {
-                            break;
-                        }
+                        self.inner.transfer_session(op)
                     }
+                    SessionTransferOp::PromoteToVram { session_id, .. } => {
+                        if let Some(toks) = self.dram_tokens.lock().unwrap().remove(session_id) {
+                            self.vram_tokens.lock().unwrap().insert(session_id.to_string(), toks);
+                        }
+                        self.inner.transfer_session(op)
+                    }
+                    SessionTransferOp::SpillToNvme { session_id, .. } => {
+                        let toks = self
+                            .dram_tokens
+                            .lock()
+                            .unwrap()
+                            .remove(session_id)
+                            .or_else(|| self.vram_tokens.lock().unwrap().remove(session_id));
+                        if let Some(t) = toks {
+                            self.spilled_tokens.lock().unwrap().insert(session_id.to_string(), t);
+                        }
+                        let res = self.inner.transfer_session(op);
+                        if session_id == "sess_b" {
+                            let (lock, cvar) = &*self.spilled_ready;
+                            *lock.lock().unwrap() = true;
+                            cvar.notify_all();
+                        }
+                        res
+                    }
+                    SessionTransferOp::RestoreFromNvme { session_id, .. } => {
+                        if let Some(t) = self.spilled_tokens.lock().unwrap().remove(session_id) {
+                            self.restoring_tokens.lock().unwrap().insert(session_id.to_string(), t);
+                        }
+                        if session_id == "sess_b" {
+                            let (lock, cvar) = &*self.promote_gate;
+                            let mut st = lock.lock().unwrap();
+                            st.0 = true;
+                            cvar.notify_all();
+                            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                            while !st.1 {
+                                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                                if rem.is_zero() {
+                                    break;
+                                }
+                                let (guard, timeout) = cvar.wait_timeout(st, rem).unwrap();
+                                st = guard;
+                                if timeout.timed_out() {
+                                    break;
+                                }
+                            }
+                        }
+                        if self.fail_restore && session_id == "sess_b" {
+                            self.restoring_tokens.lock().unwrap().remove(session_id);
+                            return Err(ServeError::Io("simulated corrupt spill".into()));
+                        }
+                        if let Some(t) = self.restoring_tokens.lock().unwrap().remove(session_id) {
+                            self.dram_tokens.lock().unwrap().insert(session_id.to_string(), t);
+                        }
+                        self.inner.transfer_session(op)
+                    }
+                    SessionTransferOp::WriteThroughDram { .. } => self.inner.transfer_session(op),
                 }
-                if self.fail_restore && sid == "sess_b" {
-                    self.restoring_tokens.lock().unwrap().remove(sid);
-                    return Err(ServeError::Io("simulated corrupt spill".into()));
-                }
-                if let Some(t) = self.restoring_tokens.lock().unwrap().remove(sid) {
-                    self.dram_tokens.lock().unwrap().insert(sid.to_string(), t);
-                }
-                self.inner.restore_session_from_nvme_with_binding(sid, p, b, binding)
             }
-            fn release_session(&self, sid: &str) {
-                self.vram_tokens.lock().unwrap().remove(sid);
-                self.dram_tokens.lock().unwrap().remove(sid);
-                self.spilled_tokens.lock().unwrap().remove(sid);
-                self.restoring_tokens.lock().unwrap().remove(sid);
-                self.inner.release_session(sid);
+            fn session_control(&self, op: SessionControlOp<'_>) -> Result<(), ServeError> {
+                if let SessionControlOp::Release { session_id } = op {
+                    self.vram_tokens.lock().unwrap().remove(session_id);
+                    self.dram_tokens.lock().unwrap().remove(session_id);
+                    self.spilled_tokens.lock().unwrap().remove(session_id);
+                    self.restoring_tokens.lock().unwrap().remove(session_id);
+                }
+                self.inner.session_control(op)
             }
-            fn reusable_prefix_len(&self, sid: &str, prefix_tokens: &[u32]) -> usize {
+            fn query_prefix_reuse(&self, sid: &str, prefix_tokens: &[u32]) -> PrefixReuseInfo {
                 if let Some(t) = self.vram_tokens.lock().unwrap().get(sid) {
-                    return Self::lcp(t, prefix_tokens);
+                    return PrefixReuseInfo::full(Self::lcp(t, prefix_tokens));
                 }
                 if let Some(t) = self.dram_tokens.lock().unwrap().get(sid) {
-                    return Self::lcp(t, prefix_tokens);
+                    return PrefixReuseInfo::full(Self::lcp(t, prefix_tokens));
                 }
                 if let Some(t) = self.spilled_tokens.lock().unwrap().get(sid) {
-                    return Self::lcp(t, prefix_tokens);
+                    return PrefixReuseInfo::full(Self::lcp(t, prefix_tokens));
                 }
-                0
+                PrefixReuseInfo::full(0)
             }
-            fn bind_session_physical(
-                &self,
-                sid: &str,
-                binding: &kaze_edge_pool::SessionPhysicalBinding,
-                cow_copies: &[(u32, u32)],
-            ) -> Result<(), ServeError> {
-                self.inner.bind_session_physical(sid, binding, cow_copies)
+            fn apply_physical_op(&self, op: PhysicalLayoutOp<'_>) -> Result<(), ServeError> {
+                self.inner.apply_physical_op(op)
             }
-            fn prefill_chunk(
-                &self,
-                sid: &str,
-                ep: &[u32],
-                toks: &[u32],
-                off: usize,
-                fin: bool,
-                s: SamplingRequest,
-                cancel: &std::sync::atomic::AtomicBool,
-            ) -> Result<(), ServeError> {
-                self.prefill_offsets.lock().unwrap().push((sid.to_string(), off, toks.len()));
-                let mut full = ep.to_vec();
-                full.extend_from_slice(toks);
-                self.vram_tokens.lock().unwrap().insert(sid.to_string(), full);
-                self.inner.prefill_chunk(sid, ep, toks, off, fin, s, cancel)
-            }
-            fn decode_step(
-                &self,
-                sid: &str,
-                step: usize,
-                max_t: usize,
-                s: SamplingRequest,
-            ) -> Result<DecodeStepOutput, ServeError> {
-                if sid == "sess_a" {
-                    self.on_sess_a_decode();
-                }
-                self.inner.decode_step(sid, step, max_t, s)
+            fn prefill_chunk(&self, req: &PrefillChunkRequest<'_>) -> Result<(), ServeError> {
+                self.prefill_offsets.lock().unwrap().push((
+                    req.session_id.to_string(),
+                    req.token_offset,
+                    req.tokens.len(),
+                ));
+                let mut full = req.expected_prefix.to_vec();
+                full.extend_from_slice(req.tokens);
+                self.vram_tokens.lock().unwrap().insert(req.session_id.to_string(), full);
+                self.inner.prefill_chunk(req)
             }
             fn decode_batch(&self, items: &[BatchDecodeItem]) -> Result<Vec<BatchDecodeResult>, ServeError> {
                 if items.iter().any(|i| i.session_id == "sess_a") {
@@ -5766,14 +5155,8 @@ mod tests {
             inner: SimBackend,
         }
         impl ServeBackend for ColdOnlyMismatchBackend {
-            fn model_name(&self) -> &str {
-                self.inner.model_name()
-            }
-            fn total_routed_expert_bytes(&self) -> Option<u64> {
-                self.inner.total_routed_expert_bytes()
-            }
-            fn capabilities(&self) -> BackendCapabilities {
-                self.inner.capabilities()
+            fn descriptor(&self) -> BackendDescriptor {
+                self.inner.descriptor()
             }
             fn tokenize(&self, text: &str) -> Result<Vec<u32>, ServeError> {
                 self.inner.tokenize(text)
@@ -5781,53 +5164,20 @@ mod tests {
             fn detokenize(&self, token_id: u32) -> String {
                 self.inner.detokenize(token_id)
             }
-            fn resize_vmm_state(&self, s: &str, b: u64, t: bool) -> Result<u64, ServeError> {
-                self.inner.resize_vmm_state(s, b, t)
+            fn apply_vmm_op(&self, op: VmmBackendOp<'_>) -> Result<u64, ServeError> {
+                self.inner.apply_vmm_op(op)
             }
-            fn sync_state_capacity_scalar(&self, s: &str, b: u64) -> Result<(), ServeError> {
-                self.inner.sync_state_capacity_scalar(s, b)
+            fn transfer_session(&self, op: SessionTransferOp<'_>) -> Result<u64, ServeError> {
+                self.inner.transfer_session(op)
             }
-            fn schedule_dram_write_through(&self, sid: &str, k: u64, g: u64) -> Result<(), ServeError> {
-                self.inner.schedule_dram_write_through(sid, k, g)
+            fn query_prefix_reuse(&self, _sid: &str, prefix_tokens: &[u32]) -> PrefixReuseInfo {
+                PrefixReuseInfo { reusable_len: prefix_tokens.len().min(256), live_reusable_len: 0, cold_donor: None }
             }
-            fn demote_session_to_dram(&self, sid: &str, k: u64, g: u64, wt: bool) -> Result<(), ServeError> {
-                self.inner.demote_session_to_dram(sid, k, g, wt)
+            fn prefill_chunk(&self, req: &PrefillChunkRequest<'_>) -> Result<(), ServeError> {
+                self.inner.prefill_chunk(req)
             }
-            fn promote_session_to_vram(&self, sid: &str, k: u64, g: u64) -> Result<(), ServeError> {
-                self.inner.promote_session_to_vram(sid, k, g)
-            }
-            fn spill_session_to_nvme(&self, sid: &str, p: &std::path::Path, b: u64) -> Result<u64, ServeError> {
-                self.inner.spill_session_to_nvme(sid, p, b)
-            }
-            fn restore_session_from_nvme(&self, sid: &str, p: &std::path::Path, b: u64) -> Result<u64, ServeError> {
-                self.inner.restore_session_from_nvme(sid, p, b)
-            }
-            fn reusable_prefix_len(&self, _sid: &str, prefix_tokens: &[u32]) -> usize {
-                prefix_tokens.len().min(256)
-            }
-            fn live_reusable_prefix_len(&self, _sid: &str, _prefix_tokens: &[u32]) -> usize {
-                0
-            }
-            fn prefill_chunk(
-                &self,
-                sid: &str,
-                exp: &[u32],
-                toks: &[u32],
-                off: usize,
-                fin: bool,
-                s: SamplingRequest,
-                c: &std::sync::atomic::AtomicBool,
-            ) -> Result<(), ServeError> {
-                self.inner.prefill_chunk(sid, exp, toks, off, fin, s, c)
-            }
-            fn decode_step(
-                &self,
-                sid: &str,
-                step: usize,
-                max_t: usize,
-                s: SamplingRequest,
-            ) -> Result<DecodeStepOutput, ServeError> {
-                self.inner.decode_step(sid, step, max_t, s)
+            fn decode_batch(&self, items: &[BatchDecodeItem]) -> Result<Vec<BatchDecodeResult>, ServeError> {
+                self.inner.decode_batch(items)
             }
         }
 
@@ -5898,17 +5248,10 @@ mod tests {
         }
 
         impl ServeBackend for ShrinkOrderBackend {
-            fn model_name(&self) -> &str {
-                self.inner.model_name()
-            }
-            fn total_routed_expert_bytes(&self) -> Option<u64> {
-                self.inner.total_routed_expert_bytes()
-            }
-            fn capabilities(&self) -> BackendCapabilities {
-                self.inner.capabilities()
-            }
-            fn default_speculative_draft_tokens(&self) -> usize {
-                16
+            fn descriptor(&self) -> BackendDescriptor {
+                let mut d = self.inner.descriptor();
+                d.default_speculative_draft_tokens = 16;
+                d
             }
             fn tokenize(&self, text: &str) -> Result<Vec<u32>, ServeError> {
                 self.inner.tokenize(text)
@@ -5916,85 +5259,55 @@ mod tests {
             fn detokenize(&self, token_id: u32) -> String {
                 self.inner.detokenize(token_id)
             }
-            fn bind_session_physical(
-                &self,
-                session_id: &str,
-                binding: &kaze_edge_pool::SessionPhysicalBinding,
-                cow_copies: &[(u32, u32)],
-            ) -> Result<(), ServeError> {
-                self.bound_pages.lock().unwrap().insert(session_id.to_string(), binding.page_table.clone());
-                self.events.lock().unwrap().push(format!("bind:{session_id}:len={}", binding.page_table.len()));
-                self.inner.bind_session_physical(session_id, binding, cow_copies)
+            fn apply_physical_op(&self, op: PhysicalLayoutOp<'_>) -> Result<(), ServeError> {
+                if let PhysicalLayoutOp::BindSession { session_id, binding, .. } = op {
+                    self.bound_pages.lock().unwrap().insert(session_id.to_string(), binding.page_table.clone());
+                    self.events.lock().unwrap().push(format!("bind:{session_id}:len={}", binding.page_table.len()));
+                }
+                self.inner.apply_physical_op(op)
             }
-            fn resize_vmm_state(
-                &self,
-                state_name: &str,
-                target_bytes: u64,
-                shrink_tail_first: bool,
-            ) -> Result<u64, ServeError> {
-                if state_name == "kv_cache" && shrink_tail_first {
+            fn apply_vmm_op(&self, op: VmmBackendOp<'_>) -> Result<u64, ServeError> {
+                if let VmmBackendOp::ResizeState { state_name: "kv_cache", target_bytes, shrink_tail_first: true } = op
+                {
                     let surviving_pages = (target_bytes / (16 * 4096)) as u32;
                     for pages in self.bound_pages.lock().unwrap().values() {
                         if pages.iter().any(|&p| p >= surviving_pages) {
                             self.stale_page_seen_on_shrink.store(true, std::sync::atomic::Ordering::SeqCst);
                         }
                     }
-                    self.events.lock().unwrap().push(format!("shrink:{state_name}:pages={surviving_pages}"));
+                    self.events.lock().unwrap().push(format!("shrink:kv_cache:pages={surviving_pages}"));
                 }
-                self.inner.resize_vmm_state(state_name, target_bytes, shrink_tail_first)
+                self.inner.apply_vmm_op(op)
             }
-            fn sync_state_capacity_scalar(&self, state_name: &str, active_bytes: u64) -> Result<(), ServeError> {
-                self.inner.sync_state_capacity_scalar(state_name, active_bytes)
+            fn transfer_session(&self, op: SessionTransferOp<'_>) -> Result<u64, ServeError> {
+                self.inner.transfer_session(op)
             }
-            fn set_offload_policy(&self, frac_q16: u32, promote_min_k: u32) -> Result<(), ServeError> {
-                self.inner.set_offload_policy(frac_q16, promote_min_k)
+            fn prefill_chunk(&self, req: &PrefillChunkRequest<'_>) -> Result<(), ServeError> {
+                self.inner.prefill_chunk(req)
             }
-            fn schedule_dram_write_through(&self, sid: &str, k: u64, g: u64) -> Result<(), ServeError> {
-                self.inner.schedule_dram_write_through(sid, k, g)
-            }
-            fn demote_session_to_dram(&self, sid: &str, k: u64, g: u64, awt: bool) -> Result<(), ServeError> {
-                self.inner.demote_session_to_dram(sid, k, g, awt)
-            }
-            fn promote_session_to_vram(&self, sid: &str, k: u64, g: u64) -> Result<(), ServeError> {
-                self.inner.promote_session_to_vram(sid, k, g)
-            }
-            fn spill_session_to_nvme(&self, sid: &str, p: &std::path::Path, b: u64) -> Result<u64, ServeError> {
-                self.inner.spill_session_to_nvme(sid, p, b)
-            }
-            fn restore_session_from_nvme(&self, sid: &str, p: &std::path::Path, b: u64) -> Result<u64, ServeError> {
-                self.inner.restore_session_from_nvme(sid, p, b)
-            }
-            fn prefill_chunk(
-                &self,
-                sid: &str,
-                exp: &[u32],
-                toks: &[u32],
-                off: usize,
-                fin: bool,
-                s: SamplingRequest,
-                c: &std::sync::atomic::AtomicBool,
-            ) -> Result<(), ServeError> {
-                self.inner.prefill_chunk(sid, exp, toks, off, fin, s, c)
-            }
-            fn decode_step(
-                &self,
-                _sid: &str,
-                step: usize,
-                _max_t: usize,
-                _s: SamplingRequest,
-            ) -> Result<DecodeStepOutput, ServeError> {
-                // Stop immediately after emitting 2 tokens (prompt=510 + 2 = 512 tokens == 32 pages = 2 MiB,
-                // while spec lookahead=16 pushed active page_table to 33 pages = 4 MiB!).
-                if step >= 1 {
-                    Ok(DecodeStepOutput {
-                        token_id: 999,
-                        text: " done".into(),
-                        finish_reason: Some(kaze_edge_pool::FinishReason::Stop),
-                        logprob: None,
+            fn decode_batch(&self, items: &[BatchDecodeItem]) -> Result<Vec<BatchDecodeResult>, ServeError> {
+                Ok(items
+                    .iter()
+                    .map(|item| {
+                        // Stop immediately after emitting 2 tokens (prompt=510 + 2 = 512 tokens == 32 pages = 2 MiB,
+                        // while spec lookahead=16 pushed active page_table to 33 pages = 4 MiB!).
+                        let out = if item.step_idx >= 1 {
+                            DecodeStepOutput {
+                                token_id: 999,
+                                text: " done".into(),
+                                finish_reason: Some(kaze_edge_pool::FinishReason::Stop),
+                                logprob: None,
+                            }
+                        } else {
+                            DecodeStepOutput { token_id: 998, text: " ok".into(), finish_reason: None, logprob: None }
+                        };
+                        BatchDecodeResult {
+                            session_id: item.session_id.clone(),
+                            outputs: vec![out],
+                            exec_meta: DecodeExecutionMeta::default(),
+                        }
                     })
-                } else {
-                    Ok(DecodeStepOutput { token_id: 998, text: " ok".into(), finish_reason: None, logprob: None })
-                }
+                    .collect())
             }
         }
 
@@ -6086,14 +5399,8 @@ mod tests {
         }
 
         impl ServeBackend for AdoptShrinkBackend {
-            fn model_name(&self) -> &str {
-                self.inner.model_name()
-            }
-            fn total_routed_expert_bytes(&self) -> Option<u64> {
-                self.inner.total_routed_expert_bytes()
-            }
-            fn capabilities(&self) -> BackendCapabilities {
-                self.inner.capabilities()
+            fn descriptor(&self) -> BackendDescriptor {
+                self.inner.descriptor()
             }
             fn tokenize(&self, text: &str) -> Result<Vec<u32>, ServeError> {
                 // Deterministic token IDs `1..=N` for `[seq:N]` and `1..=P` + `9000..9000+S` for `[seq:P+S]`.
@@ -6113,38 +5420,29 @@ mod tests {
             fn detokenize(&self, token_id: u32) -> String {
                 self.inner.detokenize(token_id)
             }
-            fn reusable_prefix_len(&self, _session_id: &str, prefix_tokens: &[u32]) -> usize {
-                self.live_reusable_prefix_len(_session_id, prefix_tokens)
-            }
-            fn live_reusable_prefix_len(&self, _session_id: &str, prefix_tokens: &[u32]) -> usize {
+            fn query_prefix_reuse(&self, _session_id: &str, prefix_tokens: &[u32]) -> PrefixReuseInfo {
                 let guard = self.slot_prefix_tokens.lock().unwrap();
-                guard
+                let n = guard
                     .values()
                     .map(|stored| stored.iter().zip(prefix_tokens.iter()).take_while(|(a, b)| a == b).count())
                     .max()
-                    .unwrap_or(0)
+                    .unwrap_or(0);
+                PrefixReuseInfo::full(n)
             }
-            fn bind_session_physical(
-                &self,
-                session_id: &str,
-                binding: &kaze_edge_pool::SessionPhysicalBinding,
-                cow_copies: &[(u32, u32)],
-            ) -> Result<(), ServeError> {
-                let slot_id = binding.slot_id.unwrap_or(1);
-                self.slot_pages.lock().unwrap().insert(slot_id, binding.page_table.clone());
-                self.events
-                    .lock()
-                    .unwrap()
-                    .push(format!("bind:{session_id}:slot={slot_id}:len={}", binding.page_table.len()));
-                self.inner.bind_session_physical(session_id, binding, cow_copies)
+            fn apply_physical_op(&self, op: PhysicalLayoutOp<'_>) -> Result<(), ServeError> {
+                if let PhysicalLayoutOp::BindSession { session_id, binding, .. } = op {
+                    let slot_id = binding.slot_id.unwrap_or(1);
+                    self.slot_pages.lock().unwrap().insert(slot_id, binding.page_table.clone());
+                    self.events
+                        .lock()
+                        .unwrap()
+                        .push(format!("bind:{session_id}:slot={slot_id}:len={}", binding.page_table.len()));
+                }
+                self.inner.apply_physical_op(op)
             }
-            fn resize_vmm_state(
-                &self,
-                state_name: &str,
-                target_bytes: u64,
-                shrink_tail_first: bool,
-            ) -> Result<u64, ServeError> {
-                if state_name == "kv_cache" && shrink_tail_first {
+            fn apply_vmm_op(&self, op: VmmBackendOp<'_>) -> Result<u64, ServeError> {
+                if let VmmBackendOp::ResizeState { state_name: "kv_cache", target_bytes, shrink_tail_first: true } = op
+                {
                     let surviving_pages = (target_bytes / (16 * 4096)) as u32;
                     let mut pages_map = self.slot_pages.lock().unwrap();
                     let mut prefixes = self.slot_prefix_tokens.lock().unwrap();
@@ -6154,60 +5452,34 @@ mod tests {
                             prefixes.remove(&slot_id);
                         }
                     }
-                    self.events.lock().unwrap().push(format!("shrink:{state_name}:pages={surviving_pages}"));
+                    self.events.lock().unwrap().push(format!("shrink:kv_cache:pages={surviving_pages}"));
                 }
-                self.inner.resize_vmm_state(state_name, target_bytes, shrink_tail_first)
+                self.inner.apply_vmm_op(op)
             }
-            fn sync_state_capacity_scalar(&self, state_name: &str, active_bytes: u64) -> Result<(), ServeError> {
-                self.inner.sync_state_capacity_scalar(state_name, active_bytes)
+            fn transfer_session(&self, op: SessionTransferOp<'_>) -> Result<u64, ServeError> {
+                self.inner.transfer_session(op)
             }
-            fn set_offload_policy(&self, frac_q16: u32, promote_min_k: u32) -> Result<(), ServeError> {
-                self.inner.set_offload_policy(frac_q16, promote_min_k)
-            }
-            fn schedule_dram_write_through(&self, sid: &str, k: u64, g: u64) -> Result<(), ServeError> {
-                self.inner.schedule_dram_write_through(sid, k, g)
-            }
-            fn demote_session_to_dram(&self, sid: &str, k: u64, g: u64, awt: bool) -> Result<(), ServeError> {
-                self.inner.demote_session_to_dram(sid, k, g, awt)
-            }
-            fn promote_session_to_vram(&self, sid: &str, k: u64, g: u64) -> Result<(), ServeError> {
-                self.inner.promote_session_to_vram(sid, k, g)
-            }
-            fn spill_session_to_nvme(&self, sid: &str, p: &std::path::Path, b: u64) -> Result<u64, ServeError> {
-                self.inner.spill_session_to_nvme(sid, p, b)
-            }
-            fn restore_session_from_nvme(&self, sid: &str, p: &std::path::Path, b: u64) -> Result<u64, ServeError> {
-                self.inner.restore_session_from_nvme(sid, p, b)
-            }
-            fn prefill_chunk(
-                &self,
-                sid: &str,
-                exp: &[u32],
-                toks: &[u32],
-                off: usize,
-                fin: bool,
-                s: SamplingRequest,
-                c: &std::sync::atomic::AtomicBool,
-            ) -> Result<(), ServeError> {
-                let mut full = exp.to_vec();
-                full.extend_from_slice(toks);
+            fn prefill_chunk(&self, req: &PrefillChunkRequest<'_>) -> Result<(), ServeError> {
+                let mut full = req.expected_prefix.to_vec();
+                full.extend_from_slice(req.tokens);
                 self.slot_prefix_tokens.lock().unwrap().insert(1, full);
-                self.events.lock().unwrap().push(format!("prefill:{sid}:off={off}"));
-                self.inner.prefill_chunk(sid, exp, toks, off, fin, s, c)
+                self.events.lock().unwrap().push(format!("prefill:{}:off={}", req.session_id, req.token_offset));
+                self.inner.prefill_chunk(req)
             }
-            fn decode_step(
-                &self,
-                _sid: &str,
-                _step: usize,
-                _max_t: usize,
-                _s: SamplingRequest,
-            ) -> Result<DecodeStepOutput, ServeError> {
-                Ok(DecodeStepOutput {
-                    token_id: 7777,
-                    text: " ok".into(),
-                    finish_reason: Some(kaze_edge_pool::FinishReason::Stop),
-                    logprob: None,
-                })
+            fn decode_batch(&self, items: &[BatchDecodeItem]) -> Result<Vec<BatchDecodeResult>, ServeError> {
+                Ok(items
+                    .iter()
+                    .map(|item| BatchDecodeResult {
+                        session_id: item.session_id.clone(),
+                        outputs: vec![DecodeStepOutput {
+                            token_id: 7777,
+                            text: " ok".into(),
+                            finish_reason: Some(kaze_edge_pool::FinishReason::Stop),
+                            logprob: None,
+                        }],
+                        exec_meta: DecodeExecutionMeta::default(),
+                    })
+                    .collect())
             }
         }
 
@@ -6315,19 +5587,15 @@ mod tests {
         }
 
         impl ServeBackend for OrderingInspectBackend {
-            fn model_name(&self) -> &str {
-                self.inner.model_name()
-            }
-            fn total_routed_expert_bytes(&self) -> Option<u64> {
-                self.inner.total_routed_expert_bytes()
-            }
-            fn capabilities(&self) -> BackendCapabilities {
-                BackendCapabilities {
+            fn descriptor(&self) -> BackendDescriptor {
+                let mut d = self.inner.descriptor();
+                d.capabilities = BackendCapabilities {
                     max_resident_slots: 4,
                     supports_batched_decode: true,
                     supports_device_state_demote: true,
                     supports_vision: false,
-                }
+                };
+                d
             }
             fn tokenize(&self, text: &str) -> Result<Vec<u32>, ServeError> {
                 self.inner.tokenize(text)
@@ -6335,97 +5603,29 @@ mod tests {
             fn detokenize(&self, token_id: u32) -> String {
                 self.inner.detokenize(token_id)
             }
-            fn resize_vmm_state(
-                &self,
-                state_name: &str,
-                target_bytes: u64,
-                shrink_tail_first: bool,
-            ) -> Result<u64, ServeError> {
-                self.inner.resize_vmm_state(state_name, target_bytes, shrink_tail_first)
+            fn apply_vmm_op(&self, op: VmmBackendOp<'_>) -> Result<u64, ServeError> {
+                self.inner.apply_vmm_op(op)
             }
-            fn sync_state_capacity_scalar(&self, state_name: &str, active_bytes: u64) -> Result<(), ServeError> {
-                self.inner.sync_state_capacity_scalar(state_name, active_bytes)
+            fn transfer_session(&self, op: SessionTransferOp<'_>) -> Result<u64, ServeError> {
+                match op {
+                    SessionTransferOp::DemoteToDram { session_id, .. } => {
+                        self.events.lock().unwrap().push(format!("demote:{session_id}"));
+                    }
+                    SessionTransferOp::PromoteToVram { session_id, .. } => {
+                        self.events.lock().unwrap().push(format!("promote:{session_id}"));
+                    }
+                    _ => {}
+                }
+                self.inner.transfer_session(op)
             }
-            fn schedule_dram_write_through(
-                &self,
-                session_id: &str,
-                kv_bytes: u64,
-                gdn_bytes: u64,
-            ) -> Result<(), ServeError> {
-                self.inner.schedule_dram_write_through(session_id, kv_bytes, gdn_bytes)
+            fn apply_physical_op(&self, op: PhysicalLayoutOp<'_>) -> Result<(), ServeError> {
+                if let PhysicalLayoutOp::BindSession { session_id, cow_copies, .. } = op {
+                    self.events.lock().unwrap().push(format!("bind:{session_id}:cow={}", cow_copies.len()));
+                }
+                self.inner.apply_physical_op(op)
             }
-            fn demote_session_to_dram(
-                &self,
-                session_id: &str,
-                kv_bytes: u64,
-                gdn_bytes: u64,
-                already_written_through: bool,
-            ) -> Result<(), ServeError> {
-                self.events.lock().unwrap().push(format!("demote:{session_id}"));
-                self.inner.demote_session_to_dram(session_id, kv_bytes, gdn_bytes, already_written_through)
-            }
-            fn promote_session_to_vram(
-                &self,
-                session_id: &str,
-                kv_bytes: u64,
-                gdn_bytes: u64,
-            ) -> Result<(), ServeError> {
-                self.events.lock().unwrap().push(format!("promote:{session_id}"));
-                self.inner.promote_session_to_vram(session_id, kv_bytes, gdn_bytes)
-            }
-            fn spill_session_to_nvme(
-                &self,
-                session_id: &str,
-                path: &std::path::Path,
-                total_bytes: u64,
-            ) -> Result<u64, ServeError> {
-                self.inner.spill_session_to_nvme(session_id, path, total_bytes)
-            }
-            fn restore_session_from_nvme(
-                &self,
-                session_id: &str,
-                path: &std::path::Path,
-                total_bytes: u64,
-            ) -> Result<u64, ServeError> {
-                self.inner.restore_session_from_nvme(session_id, path, total_bytes)
-            }
-            fn bind_session_physical(
-                &self,
-                session_id: &str,
-                binding: &kaze_edge_pool::SessionPhysicalBinding,
-                cow_copies: &[(u32, u32)],
-            ) -> Result<(), ServeError> {
-                self.events.lock().unwrap().push(format!("bind:{session_id}:cow={}", cow_copies.len()));
-                self.inner.bind_session_physical(session_id, binding, cow_copies)
-            }
-            fn prefill_chunk(
-                &self,
-                session_id: &str,
-                expected_prefix: &[u32],
-                tokens: &[u32],
-                token_offset: usize,
-                is_final_chunk: bool,
-                sampling: SamplingRequest,
-                cancel: &std::sync::atomic::AtomicBool,
-            ) -> Result<(), ServeError> {
-                self.inner.prefill_chunk(
-                    session_id,
-                    expected_prefix,
-                    tokens,
-                    token_offset,
-                    is_final_chunk,
-                    sampling,
-                    cancel,
-                )
-            }
-            fn decode_step(
-                &self,
-                session_id: &str,
-                step_idx: usize,
-                max_tokens: usize,
-                sampling: SamplingRequest,
-            ) -> Result<DecodeStepOutput, ServeError> {
-                self.inner.decode_step(session_id, step_idx, max_tokens, sampling)
+            fn prefill_chunk(&self, req: &PrefillChunkRequest<'_>) -> Result<(), ServeError> {
+                self.inner.prefill_chunk(req)
             }
             fn decode_batch(&self, items: &[BatchDecodeItem]) -> Result<Vec<BatchDecodeResult>, ServeError> {
                 self.seen_batch_items.lock().unwrap().push(items.to_vec());
@@ -6548,11 +5748,10 @@ mod tests {
             base: SimBackend,
         }
         impl ServeBackend for SpecMetricsBackend {
-            fn model_name(&self) -> &str {
-                self.base.model_name()
-            }
-            fn total_routed_expert_bytes(&self) -> Option<u64> {
-                self.base.total_routed_expert_bytes()
+            fn descriptor(&self) -> BackendDescriptor {
+                let mut d = self.base.descriptor();
+                d.default_speculative_draft_tokens = 4;
+                d
             }
             fn tokenize(&self, text: &str) -> Result<Vec<u32>, ServeError> {
                 self.base.tokenize(text)
@@ -6560,89 +5759,14 @@ mod tests {
             fn detokenize(&self, token_id: u32) -> String {
                 self.base.detokenize(token_id)
             }
-            fn resize_vmm_state(
-                &self,
-                state_name: &str,
-                target_bytes: u64,
-                shrink_tail_first: bool,
-            ) -> Result<u64, ServeError> {
-                self.base.resize_vmm_state(state_name, target_bytes, shrink_tail_first)
+            fn apply_vmm_op(&self, op: VmmBackendOp<'_>) -> Result<u64, ServeError> {
+                self.base.apply_vmm_op(op)
             }
-            fn sync_state_capacity_scalar(&self, state_name: &str, active_bytes: u64) -> Result<(), ServeError> {
-                self.base.sync_state_capacity_scalar(state_name, active_bytes)
+            fn transfer_session(&self, op: SessionTransferOp<'_>) -> Result<u64, ServeError> {
+                self.base.transfer_session(op)
             }
-            fn schedule_dram_write_through(
-                &self,
-                session_id: &str,
-                kv_bytes: u64,
-                gdn_bytes: u64,
-            ) -> Result<(), ServeError> {
-                self.base.schedule_dram_write_through(session_id, kv_bytes, gdn_bytes)
-            }
-            fn demote_session_to_dram(
-                &self,
-                session_id: &str,
-                kv_bytes: u64,
-                gdn_bytes: u64,
-                already_written_through: bool,
-            ) -> Result<(), ServeError> {
-                self.base.demote_session_to_dram(session_id, kv_bytes, gdn_bytes, already_written_through)
-            }
-            fn promote_session_to_vram(
-                &self,
-                session_id: &str,
-                kv_bytes: u64,
-                gdn_bytes: u64,
-            ) -> Result<(), ServeError> {
-                self.base.promote_session_to_vram(session_id, kv_bytes, gdn_bytes)
-            }
-            fn spill_session_to_nvme(
-                &self,
-                session_id: &str,
-                path: &std::path::Path,
-                total_bytes: u64,
-            ) -> Result<u64, ServeError> {
-                self.base.spill_session_to_nvme(session_id, path, total_bytes)
-            }
-            fn restore_session_from_nvme(
-                &self,
-                session_id: &str,
-                path: &std::path::Path,
-                total_bytes: u64,
-            ) -> Result<u64, ServeError> {
-                self.base.restore_session_from_nvme(session_id, path, total_bytes)
-            }
-            fn prefill_chunk(
-                &self,
-                session_id: &str,
-                expected_prefix: &[u32],
-                tokens: &[u32],
-                token_offset: usize,
-                is_final_chunk: bool,
-                sampling: SamplingRequest,
-                cancel: &std::sync::atomic::AtomicBool,
-            ) -> Result<(), ServeError> {
-                self.base.prefill_chunk(
-                    session_id,
-                    expected_prefix,
-                    tokens,
-                    token_offset,
-                    is_final_chunk,
-                    sampling,
-                    cancel,
-                )
-            }
-            fn default_speculative_draft_tokens(&self) -> usize {
-                4
-            }
-            fn decode_step(
-                &self,
-                session_id: &str,
-                step_idx: usize,
-                max_tokens: usize,
-                sampling: SamplingRequest,
-            ) -> Result<DecodeStepOutput, ServeError> {
-                self.base.decode_step(session_id, step_idx, max_tokens, sampling)
+            fn prefill_chunk(&self, req: &PrefillChunkRequest<'_>) -> Result<(), ServeError> {
+                self.base.prefill_chunk(req)
             }
             fn decode_batch(&self, items: &[BatchDecodeItem]) -> Result<Vec<BatchDecodeResult>, ServeError> {
                 let mut out = Vec::with_capacity(items.len());

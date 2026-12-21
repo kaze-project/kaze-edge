@@ -5,7 +5,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::common::{round2, round3};
+use kaze_edge_runtime::{round2, round3};
 
 /// One prompt record parsed from `--prompts-jsonl`.
 #[derive(Debug, Clone)]

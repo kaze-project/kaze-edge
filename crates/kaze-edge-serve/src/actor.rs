@@ -17,7 +17,10 @@
 //! - Fail-closed VMM resync on any `execute_pool_actions` error via `query_vmm_active_bytes()`
 //!   + `state_capacity_actions()` + `set_offload_policy()`.
 
-use crate::backend::{BatchDecodeItem, DecodeStepOutput, MediaAttachment, SamplingRequest, ServeBackend, TokenLogprob};
+use crate::backend::{
+    BackendDescriptor, BatchDecodeItem, DecodeStepOutput, MediaAttachment, PhysicalLayoutOp, PrefillChunkRequest,
+    SamplingRequest, ServeBackend, SessionControlOp, SessionTransferOp, TokenLogprob, VmmBackendOp,
+};
 use crate::parsers::{
     longest_suffix_matching_prefix, parse_assistant_output_with_schemas, ParsedAssistantOutput, ToolParamSchemas,
 };
@@ -402,42 +405,50 @@ impl AsyncIoWorker {
                 while let Ok(job) = job_rx.recv() {
                     match job {
                         IoJob::WriteThrough { session_id, kv_bytes, gdn_bytes, binding } => {
-                            let result = backend.schedule_dram_write_through_with_binding(
-                                &session_id,
-                                kv_bytes,
-                                gdn_bytes,
-                                binding.as_ref(),
-                            );
+                            let result = backend
+                                .transfer_session(SessionTransferOp::WriteThroughDram {
+                                    session_id: &session_id,
+                                    kv_bytes,
+                                    gdn_bytes,
+                                    binding: binding.as_ref(),
+                                })
+                                .map(|_| ());
                             let _ = done_tx.send(IoCompletion::WriteThrough { session_id, result });
                         }
                         IoJob::SpillToNvme { session_id, path, total_bytes, binding } => {
-                            let result = backend.spill_session_to_nvme_with_binding(
-                                &session_id,
-                                Path::new(&path),
+                            let result = backend.transfer_session(SessionTransferOp::SpillToNvme {
+                                session_id: &session_id,
+                                path: Path::new(&path),
                                 total_bytes,
-                                binding.as_ref(),
-                            );
+                                binding: binding.as_ref(),
+                            });
                             let _ = done_tx.send(IoCompletion::Spill { session_id, result });
                         }
                         IoJob::PromoteFromNvme { session_id, path, total_bytes, binding, then_promote_dram } => {
                             let res = backend
-                                .restore_session_from_nvme_with_binding(
-                                    &session_id,
-                                    Path::new(&path),
+                                .transfer_session(SessionTransferOp::RestoreFromNvme {
+                                    session_id: &session_id,
+                                    path: Path::new(&path),
                                     total_bytes,
-                                    binding.as_ref(),
-                                )
+                                    binding: binding.as_ref(),
+                                })
                                 .and_then(|_| {
                                     if let Some((kv_bytes, gdn_bytes)) = then_promote_dram {
                                         if let Some(ref b) = binding {
-                                            backend.bind_session_physical(&session_id, b, &[])?;
+                                            backend.apply_physical_op(PhysicalLayoutOp::BindSession {
+                                                session_id: &session_id,
+                                                binding: b,
+                                                cow_copies: &[],
+                                            })?;
                                         }
-                                        backend.promote_session_to_vram_with_binding(
-                                            &session_id,
-                                            kv_bytes,
-                                            gdn_bytes,
-                                            binding.as_ref(),
-                                        )
+                                        backend
+                                            .transfer_session(SessionTransferOp::PromoteToVram {
+                                                session_id: &session_id,
+                                                kv_bytes,
+                                                gdn_bytes,
+                                                binding: binding.as_ref(),
+                                            })
+                                            .map(|_| ())
                                     } else {
                                         Ok(())
                                     }
@@ -445,7 +456,7 @@ impl AsyncIoWorker {
                             let _ = done_tx.send(IoCompletion::Promote { session_id, result: res });
                         }
                         IoJob::ReleaseSession { session_id } => {
-                            backend.release_session(&session_id);
+                            let _ = backend.session_control(SessionControlOp::Release { session_id: &session_id });
                             let _ = done_tx.send(IoCompletion::Release { session_id });
                         }
                     }
@@ -465,6 +476,7 @@ impl AsyncIoWorker {
 
 struct SchedulerActor {
     backend: Arc<dyn ServeBackend>,
+    desc: BackendDescriptor,
     pool: SessionPoolManager,
     gate: ConcurrencyGate,
     slicer: PrefillTimeSlicer,
@@ -508,7 +520,8 @@ pub fn spawn_scheduler_actor(
     cfg: &ServeConfig,
     backend: Arc<dyn ServeBackend>,
 ) -> Result<(SchedulerHandle, JoinHandle<()>), ServeError> {
-    let caps = backend.capabilities();
+    let desc = backend.descriptor();
+    let caps = desc.capabilities;
     let mut lifecycle_cfg = cfg.lifecycle_config.clone();
     lifecycle_cfg.supports_device_state_demote &= caps.supports_device_state_demote;
     if caps.max_resident_slots < usize::MAX {
@@ -531,13 +544,16 @@ pub fn spawn_scheduler_actor(
     }
     let gate = ConcurrencyGate::new(gate_cfg);
     let slicer = PrefillTimeSlicer::new(cfg.prefill_slicer_config);
-    let model_name = backend.model_name().to_string();
+    let model_name = desc.model_name.clone();
     let tick_interval = Duration::from_millis(cfg.tick_interval_ms.clamp(5, 1000));
     let stream_backpressure_timeout = Duration::from_millis(cfg.stream_backpressure_timeout_ms.max(20));
 
-    let total_experts = backend.total_routed_expert_bytes();
-    let initial_policy = pool.vmm().recommended_offload_policy(backend.base_frac_q16(), total_experts);
-    backend.set_offload_policy(initial_policy.frac_q16, initial_policy.promote_min_k)?;
+    let total_experts = desc.total_routed_expert_bytes;
+    let initial_policy = pool.vmm().recommended_offload_policy(desc.base_frac_q16, total_experts);
+    let _ = backend.apply_vmm_op(VmmBackendOp::SetOffloadPolicy {
+        frac_q16: initial_policy.frac_q16,
+        promote_min_k: initial_policy.promote_min_k,
+    })?;
 
     let shutdown_flag = Arc::new(AtomicBool::new(false));
     let active_prefill_cancel = Arc::new(Mutex::new(None));
@@ -546,6 +562,7 @@ pub fn spawn_scheduler_actor(
     let now = Instant::now();
     let mut actor = SchedulerActor {
         backend,
+        desc,
         pool,
         gate,
         slicer,
@@ -589,7 +606,7 @@ impl SchedulerActor {
     }
 
     fn effective_max_resident_slots(&self) -> usize {
-        effective_max_slots(self.pool.max_resident_slots(), self.backend.capabilities().max_resident_slots)
+        effective_max_slots(self.pool.max_resident_slots(), self.desc.capabilities.max_resident_slots)
     }
 
     fn active_resident_count(&self) -> usize {
@@ -603,25 +620,27 @@ impl SchedulerActor {
     fn flush_pending_compactions(&mut self) -> Result<(), ServeError> {
         let kv_moves = self.pool.take_kv_compaction_moves();
         if !kv_moves.is_empty() {
-            self.backend.apply_kv_compaction(&kv_moves)?;
+            self.backend.apply_physical_op(PhysicalLayoutOp::CompactKvPages { moves: &kv_moves })?;
         }
         let slot_moves = self.pool.take_slot_compaction_moves();
         if !slot_moves.is_empty() {
-            self.backend.apply_slot_compaction(&slot_moves)?;
+            self.backend.apply_physical_op(PhysicalLayoutOp::CompactRecurrentSlots { moves: &slot_moves })?;
         }
         Ok(())
     }
 
     fn live_expert_residency(&self) -> Option<f64> {
-        let total_experts = self.backend.total_routed_expert_bytes();
-        self.pool.vmm().expert_residency_ratio(total_experts)
+        self.pool.vmm().expert_residency_ratio(self.desc.total_routed_expert_bytes)
     }
 
     fn sync_offload_policy_if_changed(&mut self) -> Result<OffloadPolicy, ServeError> {
-        let total_experts = self.backend.total_routed_expert_bytes();
-        let policy = self.pool.vmm().recommended_offload_policy(self.backend.base_frac_q16(), total_experts);
+        let total_experts = self.desc.total_routed_expert_bytes;
+        let policy = self.pool.vmm().recommended_offload_policy(self.desc.base_frac_q16, total_experts);
         if policy != self.current_offload_policy {
-            self.backend.set_offload_policy(policy.frac_q16, policy.promote_min_k)?;
+            let _ = self.backend.apply_vmm_op(VmmBackendOp::SetOffloadPolicy {
+                frac_q16: policy.frac_q16,
+                promote_min_k: policy.promote_min_k,
+            })?;
             self.current_offload_policy = policy;
         }
         Ok(policy)
@@ -636,14 +655,25 @@ impl SchedulerActor {
         }
         for scalar_act in self.pool.vmm().state_capacity_actions() {
             if let VmmResizeAction::UpdateStateCapacityScalar { state_name, active_bytes } = scalar_act {
-                if self.backend.sync_state_capacity_scalar(&state_name, active_bytes).is_err() {
+                if self
+                    .backend
+                    .apply_vmm_op(VmmBackendOp::SyncStateCapacity { state_name: &state_name, active_bytes })
+                    .is_err()
+                {
                     self.stats.pool_action_errors += 1;
                 }
             }
         }
-        let total_experts = self.backend.total_routed_expert_bytes();
-        let policy = self.pool.vmm().recommended_offload_policy(self.backend.base_frac_q16(), total_experts);
-        if self.backend.set_offload_policy(policy.frac_q16, policy.promote_min_k).is_ok() {
+        let total_experts = self.desc.total_routed_expert_bytes;
+        let policy = self.pool.vmm().recommended_offload_policy(self.desc.base_frac_q16, total_experts);
+        if self
+            .backend
+            .apply_vmm_op(VmmBackendOp::SetOffloadPolicy {
+                frac_q16: policy.frac_q16,
+                promote_min_k: policy.promote_min_k,
+            })
+            .is_ok()
+        {
             self.current_offload_policy = policy;
         } else {
             self.stats.pool_action_errors += 1;
@@ -739,7 +769,8 @@ impl SchedulerActor {
                             if self.prefill_reqs.contains_key(&session_id) {
                                 let _ = self.pool.downgrade_session_prefix(&session_id, &[], now);
                                 self.abort_prefill_with_error(&session_id, msg, now);
-                                self.backend.release_session(&session_id);
+                                let _ =
+                                    self.backend.session_control(SessionControlOp::Release { session_id: &session_id });
                             } else if self.decode_reqs.contains_key(&session_id) {
                                 self.abort_decode_with_error(&session_id, msg, now);
                             } else {
@@ -747,7 +778,8 @@ impl SchedulerActor {
                                 if let Ok(acts) = self.pool.abort_prefill_session(&session_id, now) {
                                     self.finish_and_run_pool_actions(&session_id, &acts);
                                 }
-                                self.backend.release_session(&session_id);
+                                let _ =
+                                    self.backend.session_control(SessionControlOp::Release { session_id: &session_id });
                             }
                         }
                     }
@@ -773,24 +805,31 @@ impl SchedulerActor {
             return;
         }
         if is_cancelled {
-            self.backend.clear_pending_prefix_hint(session_id);
+            let _ = self.backend.session_control(SessionControlOp::ClearPendingPrefixHint { session_id });
             self.cancel_prefill_session(session_id, now);
             return;
         }
-        self.backend.clear_pending_prefix_hint(session_id);
+        let _ = self.backend.session_control(SessionControlOp::ClearPendingPrefixHint { session_id });
 
         // Re-verify LIVE physical VRAM residency NOW that async `PromoteFromNvme` (+ `PromoteFromDram`) completed.
         if cached_tokens > 0 {
             let post_physical = {
                 let req = &self.prefill_reqs[session_id];
-                self.backend.live_reusable_prefix_len(session_id, &req.tokens[..cached_tokens]).min(cached_tokens)
+                self.backend
+                    .query_prefix_reuse(session_id, &req.tokens[..cached_tokens])
+                    .live_reusable_len
+                    .min(cached_tokens)
             };
             if post_physical < cached_tokens {
                 let keys_to_keep = self.prefill_reqs[session_id].prefix_keys[..post_physical].to_vec();
                 let _ = self.pool.downgrade_session_prefix(session_id, &keys_to_keep, now);
                 cached_tokens = post_physical;
                 if let Some(updated_binding) = self.pool.session_binding(session_id) {
-                    if let Err(e) = self.backend.bind_session_physical(session_id, &updated_binding, &[]) {
+                    if let Err(e) = self.backend.apply_physical_op(PhysicalLayoutOp::BindSession {
+                        session_id,
+                        binding: &updated_binding,
+                        cow_copies: &[],
+                    }) {
                         self.abort_prefill_with_error(session_id, e.to_string(), now);
                         return;
                     }
@@ -1037,9 +1076,9 @@ impl SchedulerActor {
         if let Some(req) = self.prefill_reqs.remove(sid) {
             self.clear_pinned_if_matches(sid);
             self.sessions_awaiting_promote.remove(sid);
-            self.backend.clear_pending_prefix_hint(sid);
+            let _ = self.backend.session_control(SessionControlOp::ClearPendingPrefixHint { session_id: sid });
             self.slicer.cancel_prefill(sid);
-            self.backend.abort_prefill(sid);
+            let _ = self.backend.session_control(SessionControlOp::AbortPrefill { session_id: sid });
             self.stats.requests_cancelled += 1;
             if req.awaiting_promote {
                 let _ = self.pool.downgrade_session_prefix(sid, &[], now);
@@ -1062,9 +1101,9 @@ impl SchedulerActor {
         if let Some(mut req) = self.prefill_reqs.remove(sid) {
             self.clear_pinned_if_matches(sid);
             self.sessions_awaiting_promote.remove(sid);
-            self.backend.clear_pending_prefix_hint(sid);
+            let _ = self.backend.session_control(SessionControlOp::ClearPendingPrefixHint { session_id: sid });
             self.slicer.cancel_prefill(sid);
-            self.backend.abort_prefill(sid);
+            let _ = self.backend.session_control(SessionControlOp::AbortPrefill { session_id: sid });
             let _ = enqueue_stream_event(
                 &mut req.pending_events,
                 &mut req.backpressure_since,
@@ -1082,9 +1121,9 @@ impl SchedulerActor {
         if let Some(req) = self.prefill_reqs.remove(sid) {
             self.clear_pinned_if_matches(sid);
             self.sessions_awaiting_promote.remove(sid);
-            self.backend.clear_pending_prefix_hint(sid);
+            let _ = self.backend.session_control(SessionControlOp::ClearPendingPrefixHint { session_id: sid });
             self.slicer.cancel_prefill(sid);
-            self.backend.abort_prefill(sid);
+            let _ = self.backend.session_control(SessionControlOp::AbortPrefill { session_id: sid });
             self.stats.requests_cancelled += 1;
             req.backpressure_timed_out.store(true, Ordering::Release);
             let _ = req.stream_tx.try_send(StreamEvent::Error("stream backpressure timeout".into()));
@@ -1155,7 +1194,11 @@ impl SchedulerActor {
     fn finish_and_run_pool_actions(&mut self, sid: &str, acts: &[PoolAction]) {
         if let Some(binding) = self.pool.session_binding(sid) {
             if binding.slot_id.is_some() || !binding.page_table.is_empty() {
-                let _ = self.backend.bind_session_physical(sid, &binding, &[]);
+                let _ = self.backend.apply_physical_op(PhysicalLayoutOp::BindSession {
+                    session_id: sid,
+                    binding: &binding,
+                    cow_copies: &[],
+                });
             }
         }
         self.run_pool_actions_checked(acts);
@@ -1275,8 +1318,7 @@ impl SchedulerActor {
         }
 
         let policy = self.sync_offload_policy_if_changed()?;
-        let total_experts = self.backend.total_routed_expert_bytes();
-        let residency = self.pool.vmm().expert_residency_ratio(total_experts);
+        let residency = self.pool.vmm().expert_residency_ratio(self.desc.total_routed_expert_bytes);
 
         Ok(VramControlResponse {
             reserve_mib,
@@ -1323,7 +1365,7 @@ impl SchedulerActor {
         };
 
         let mut headroom = desired.min(lookahead_cap);
-        if let Some(max_ctx) = self.backend.max_context_tokens() {
+        if let Some(max_ctx) = self.desc.max_context_tokens {
             headroom = headroom.min(max_ctx.saturating_sub(prompt_tokens));
         }
         headroom
@@ -1349,7 +1391,7 @@ impl SchedulerActor {
             return Err(ServeError::Http("max_tokens must be >= 1".into()));
         }
 
-        let vision_supported = self.backend.capabilities().supports_vision || self.backend.supports_vision();
+        let vision_supported = self.desc.capabilities.supports_vision;
         if !cmd.media_attachments.is_empty() && !vision_supported {
             return Err(ServeError::Http("multimodal media attachments are not supported by active backend".into()));
         }
@@ -1378,8 +1420,8 @@ impl SchedulerActor {
                     tokens.iter().copied().map(PrefixKey::text).collect()
                 } else {
                     let ph_toks = self
-                        .backend
-                        .chat_config()
+                        .desc
+                        .chat_config
                         .media_placeholder_token
                         .as_deref()
                         .filter(|s| !s.is_empty())
@@ -1390,7 +1432,7 @@ impl SchedulerActor {
             }
         };
 
-        let clamped_max_tokens = match (cmd.max_tokens, self.backend.max_context_tokens()) {
+        let clamped_max_tokens = match (cmd.max_tokens, self.desc.max_context_tokens) {
             (_, Some(max_ctx)) if tokens.len() >= max_ctx => {
                 return Err(ServeError::Http(format!(
                     "prompt length {} exceeds or fills model max_context {}",
@@ -1407,7 +1449,7 @@ impl SchedulerActor {
             (None, None) => MAX_TOKENS_LIMIT,
         };
 
-        let default_spec = self.backend.default_speculative_draft_tokens().max(1);
+        let default_spec = self.desc.default_speculative_draft_tokens.max(1);
         let eff_spec_draft = if cmd.speculative_draft_tokens <= 1 || default_spec <= 1 { 1 } else { default_spec };
 
         let arrival_seq = self.next_arrival_seq;
@@ -1510,22 +1552,19 @@ impl SchedulerActor {
 
         if !req.media_attachments.is_empty() {
             let vis = self.backend.encode_vision(&req.session_id, &req.media_attachments)?;
-            self.backend.set_session_positions_3d(&req.session_id, vis.positions_3d)?;
+            self.backend.session_control(SessionControlOp::SetPositions3d {
+                session_id: &req.session_id,
+                positions_3d: vis.positions_3d,
+            })?;
         }
 
-        // Query physical residency BEFORE pool activation so `token_count`, `pending_prefill_tokens`,
-        // and incremental commits match physical device state from Chunk 0. When a cold donor
-        // (e.g. NVMe `<think>` checkpoint) beats live VRAM residency, pass its session_id so the
-        // pool promotes the exact donor carrying that checkpoint.
+        // Query physical residency BEFORE pool activation in ONE call so `token_count`,
+        // `pending_prefill_tokens`, and incremental commits match physical device state from Chunk 0.
         let (pre_physical, preferred_cold_donor) = if max_prefix_cap > 0 {
-            let slice = &req.tokens[..max_prefix_cap];
-            let total = self.backend.reusable_prefix_len(&req.session_id, slice).min(max_prefix_cap);
-            let live = self.backend.live_reusable_prefix_len(&req.session_id, slice).min(max_prefix_cap);
-            let donor = if total > live {
-                self.backend.preferred_cold_prefix_donor(&req.session_id, &req.tokens[..total])
-            } else {
-                None
-            };
+            let info = self.backend.query_prefix_reuse(&req.session_id, &req.tokens[..max_prefix_cap]);
+            let total = info.reusable_len.min(max_prefix_cap);
+            let live = info.live_reusable_len.min(max_prefix_cap);
+            let donor = if total > live { info.cold_donor } else { None };
             (total, donor)
         } else {
             (0, None)
@@ -1544,14 +1583,18 @@ impl SchedulerActor {
 
         let hint_len = act.prefix_match.matched_tokens.min(max_prefix_cap);
         if hint_len > 0 {
-            self.backend.set_pending_prefix_hint(&req.session_id, &req.tokens[..hint_len]);
+            let _ = self.backend.session_control(SessionControlOp::SetPendingPrefixHint {
+                session_id: &req.session_id,
+                prefix_tokens: &req.tokens[..hint_len],
+            });
         }
         let mut activation_bound = false;
         if let Err(e) = self.execute_pool_actions_with_resync_and_bind(
             &act.actions,
             Some((&req.session_id, &act.binding, &act.cow_copies, &mut activation_bound)),
         ) {
-            self.backend.clear_pending_prefix_hint(&req.session_id);
+            let _ =
+                self.backend.session_control(SessionControlOp::ClearPendingPrefixHint { session_id: &req.session_id });
             self.sessions_awaiting_promote.remove(&req.session_id);
             if let Ok(rollback_acts) = self.pool.abort_prefill_session(&req.session_id, now) {
                 self.run_pool_actions_checked(&rollback_acts);
@@ -1561,18 +1604,20 @@ impl SchedulerActor {
 
         let awaiting_promote = self.sessions_awaiting_promote.contains(&req.session_id);
         if !awaiting_promote {
-            self.backend.clear_pending_prefix_hint(&req.session_id);
+            let _ =
+                self.backend.session_control(SessionControlOp::ClearPendingPrefixHint { session_id: &req.session_id });
         }
 
         // Re-verify LIVE physical VRAM residency AFTER pool actions so `cached_tokens` never
         // over-reports an unpromoted cold snapshot or a VMM-shrink-invalidated slot.
-        // When async `PromoteFromNvme` is in flight, defer this check until `IoCompletion::Promote`
-        // finishes so `cached_tokens` is never prematurely downgraded to 0.
         let mut cached_tokens = act.prefix_match.matched_tokens.min(max_prefix_cap);
         let mut downgraded_prefix = false;
         if cached_tokens > 0 && !awaiting_promote {
-            let post_physical =
-                self.backend.live_reusable_prefix_len(&req.session_id, &req.tokens[..cached_tokens]).min(cached_tokens);
+            let post_physical = self
+                .backend
+                .query_prefix_reuse(&req.session_id, &req.tokens[..cached_tokens])
+                .live_reusable_len
+                .min(cached_tokens);
             if post_physical < cached_tokens {
                 let _ = self.pool.downgrade_session_prefix(&req.session_id, &req.prefix_keys[..post_physical], now);
                 cached_tokens = post_physical;
@@ -1583,8 +1628,14 @@ impl SchedulerActor {
         if !activation_bound || downgraded_prefix {
             let final_binding = self.pool.session_binding(&req.session_id).unwrap_or(act.binding);
             let cow_slice: &[(u32, u32)] = if activation_bound { &[] } else { &act.cow_copies };
-            if let Err(e) = self.backend.bind_session_physical(&req.session_id, &final_binding, cow_slice) {
-                self.backend.clear_pending_prefix_hint(&req.session_id);
+            if let Err(e) = self.backend.apply_physical_op(PhysicalLayoutOp::BindSession {
+                session_id: &req.session_id,
+                binding: &final_binding,
+                cow_copies: cow_slice,
+            }) {
+                let _ = self
+                    .backend
+                    .session_control(SessionControlOp::ClearPendingPrefixHint { session_id: &req.session_id });
                 self.sessions_awaiting_promote.remove(&req.session_id);
                 if awaiting_promote {
                     let _ = self.pool.downgrade_session_prefix(&req.session_id, &[], now);
@@ -1784,15 +1835,15 @@ impl SchedulerActor {
         let chunk_t0 = Instant::now();
         let res = {
             let req = &self.prefill_reqs[&chunk.session_id];
-            self.backend.prefill_chunk(
-                &chunk.session_id,
-                &req.tokens[..abs_start],
-                &req.tokens[abs_start..abs_end],
-                abs_start,
-                chunk.is_final_chunk,
-                req.sampling,
-                &req.cancel,
-            )
+            self.backend.prefill_chunk(&PrefillChunkRequest {
+                session_id: &chunk.session_id,
+                expected_prefix: &req.tokens[..abs_start],
+                tokens: &req.tokens[abs_start..abs_end],
+                token_offset: abs_start,
+                is_final_chunk: chunk.is_final_chunk,
+                sampling: req.sampling,
+                cancel: &req.cancel,
+            })
         };
         if let Ok(mut guard) = self.active_prefill_cancel.lock() {
             *guard = None;
@@ -1823,7 +1874,8 @@ impl SchedulerActor {
             if let Some(mut finished_pf) = self.prefill_reqs.remove(&chunk.session_id) {
                 if finished_pf.cancel.load(Ordering::Relaxed) || finished_pf.stream_tx.is_closed() {
                     self.clear_pinned_if_matches(&chunk.session_id);
-                    self.backend.abort_prefill(&chunk.session_id);
+                    let _ =
+                        self.backend.session_control(SessionControlOp::AbortPrefill { session_id: &chunk.session_id });
                     self.stats.requests_cancelled += 1;
                     if let Ok(acts) = self.pool.abort_prefill_session(&chunk.session_id, now) {
                         self.finish_and_run_pool_actions(&chunk.session_id, &acts);
@@ -1869,7 +1921,7 @@ impl SchedulerActor {
                     };
                     let mut needed = r.tokens.len().saturating_add(step_lookahead);
                     // Never request KV capacity past `max_context`.
-                    if let Some(max_ctx) = self.backend.max_context_tokens() {
+                    if let Some(max_ctx) = self.desc.max_context_tokens {
                         needed = needed.min(max_ctx);
                     }
                     needed
@@ -1911,7 +1963,11 @@ impl SchedulerActor {
                                     }
                                 }
                             }
-                            if let Err(e) = self.backend.bind_session_physical(&sid, &nb, &cow_copies) {
+                            if let Err(e) = self.backend.apply_physical_op(PhysicalLayoutOp::BindSession {
+                                session_id: &sid,
+                                binding: &nb,
+                                cow_copies: &cow_copies,
+                            }) {
                                 self.abort_decode_with_error(&sid, e.to_string(), now);
                                 continue;
                             }
@@ -1930,7 +1986,7 @@ impl SchedulerActor {
             return;
         }
 
-        let use_batched = ready_sessions.len() > 1 && self.backend.capabilities().supports_batched_decode;
+        let use_batched = ready_sessions.len() > 1 && self.desc.capabilities.supports_batched_decode;
         if use_batched {
             let mut batch_items = Vec::with_capacity(ready_sessions.len());
             for sid in &ready_sessions {
@@ -2140,14 +2196,16 @@ impl SchedulerActor {
             if consumed < total_emitted {
                 // Pass exact `discarded_tokens = total_emitted - consumed`!
                 let discarded_tokens = total_emitted.saturating_sub(consumed);
-                self.backend.on_generation_truncated(sid, discarded_tokens);
+                let _ = self
+                    .backend
+                    .session_control(SessionControlOp::TruncateGeneration { session_id: sid, discarded_tokens });
             }
             let mut done_req = self.decode_reqs.remove(sid).expect("req exists");
             self.clear_pinned_if_matches(sid);
             self.sessions_awaiting_promote.remove(sid);
 
             // Single-pass parse for tool-call finish-reason derivation & non-streaming.
-            let mut effective_chat_cfg = self.backend.chat_config();
+            let mut effective_chat_cfg = self.desc.chat_config.clone();
             if done_req.suppress_tool_parsing {
                 effective_chat_cfg.tool_parser = Some(ToolParser::None);
             }
@@ -2243,16 +2301,18 @@ impl SchedulerActor {
                             if kv_state_name.as_deref() == Some(state_name.as_str()) {
                                 let kv_moves = self.pool.take_kv_compaction_moves();
                                 if !kv_moves.is_empty() {
-                                    self.backend.apply_kv_compaction(&kv_moves)?;
+                                    self.backend
+                                        .apply_physical_op(PhysicalLayoutOp::CompactKvPages { moves: &kv_moves })?;
                                 }
-                                // Sync a newly activated/adopted session's trimmed `page_table`
-                                // BEFORE `ShrinkState` calls `invalidate_kv_pages_above`, so freed
-                                // `<think>` / donor tail pages never wipe live slot checkpoints!
                                 if let Some((psid, pbind, pcow, bound_flag)) = pending_bind.as_mut() {
                                     if !**bound_flag {
                                         let cur_bind =
                                             self.pool.session_binding(psid).unwrap_or_else(|| (*pbind).clone());
-                                        self.backend.bind_session_physical(psid, &cur_bind, pcow)?;
+                                        self.backend.apply_physical_op(PhysicalLayoutOp::BindSession {
+                                            session_id: psid,
+                                            binding: &cur_bind,
+                                            cow_copies: pcow,
+                                        })?;
                                         **bound_flag = true;
                                     }
                                 }
@@ -2260,11 +2320,16 @@ impl SchedulerActor {
                             if gdn_state_name.as_deref() == Some(state_name.as_str()) {
                                 let slot_moves = self.pool.take_slot_compaction_moves();
                                 if !slot_moves.is_empty() {
-                                    self.backend.apply_slot_compaction(&slot_moves)?;
+                                    self.backend.apply_physical_op(PhysicalLayoutOp::CompactRecurrentSlots {
+                                        moves: &slot_moves,
+                                    })?;
                                 }
                             }
-                            let actual =
-                                self.backend.resize_vmm_state(state_name, *target_bytes, *shrink_tail_first)?;
+                            let actual = self.backend.apply_vmm_op(VmmBackendOp::ResizeState {
+                                state_name,
+                                target_bytes: *target_bytes,
+                                shrink_tail_first: *shrink_tail_first,
+                            })?;
                             if actual > *target_bytes {
                                 return Err(ServeError::Backend(format!(
                                     "VMM shrink for state `{state_name}` clamped above target: requested <= {target_bytes} B, actual {actual} B"
@@ -2275,7 +2340,11 @@ impl SchedulerActor {
                             }
                         }
                         VmmResizeAction::GrowState { state_name, target_bytes, .. } => {
-                            let actual = self.backend.resize_vmm_state(state_name, *target_bytes, false)?;
+                            let actual = self.backend.apply_vmm_op(VmmBackendOp::ResizeState {
+                                state_name,
+                                target_bytes: *target_bytes,
+                                shrink_tail_first: false,
+                            })?;
                             if actual < *target_bytes {
                                 return Err(ServeError::Backend(format!(
                                     "VMM grow for state `{state_name}` clamped below target: requested >= {target_bytes} B, actual {actual} B"
@@ -2286,7 +2355,10 @@ impl SchedulerActor {
                             }
                         }
                         VmmResizeAction::UpdateStateCapacityScalar { state_name, active_bytes } => {
-                            self.backend.sync_state_capacity_scalar(state_name, *active_bytes)?;
+                            let _ = self.backend.apply_vmm_op(VmmBackendOp::SyncStateCapacity {
+                                state_name,
+                                active_bytes: *active_bytes,
+                            })?;
                         }
                     }
                 }
@@ -2303,12 +2375,12 @@ impl SchedulerActor {
                             },
                         )?;
                     } else {
-                        self.backend.schedule_dram_write_through_with_binding(
+                        let _ = self.backend.transfer_session(SessionTransferOp::WriteThroughDram {
                             session_id,
-                            *kv_bytes,
-                            *gdn_bytes,
-                            binding.as_ref(),
-                        )?;
+                            kv_bytes: *kv_bytes,
+                            gdn_bytes: *gdn_bytes,
+                            binding: binding.as_ref(),
+                        })?;
                         let _ = self.pool.on_write_through_complete(session_id);
                     }
                 }
@@ -2318,13 +2390,13 @@ impl SchedulerActor {
                     if let Some(ref b) = binding {
                         batch_released_bindings.insert(session_id.clone(), b.clone());
                     }
-                    self.backend.demote_session_to_dram_with_binding(
+                    let _ = self.backend.transfer_session(SessionTransferOp::DemoteToDram {
                         session_id,
-                        *kv_bytes,
-                        *gdn_bytes,
-                        *already_written_through,
-                        binding.as_ref(),
-                    )?;
+                        kv_bytes: *kv_bytes,
+                        gdn_bytes: *gdn_bytes,
+                        already_written_through: *already_written_through,
+                        binding: binding.as_ref(),
+                    })?;
                 }
                 PoolAction::SpillToNvme { session_id, path, total_bytes, .. } => {
                     self.stats.nvme_spills += 1;
@@ -2343,22 +2415,24 @@ impl SchedulerActor {
                             },
                         )?;
                     } else {
-                        self.backend.spill_session_to_nvme_with_binding(
+                        let _ = self.backend.transfer_session(SessionTransferOp::SpillToNvme {
                             session_id,
-                            Path::new(path),
-                            *total_bytes,
-                            binding.as_ref(),
-                        )?;
+                            path: Path::new(path),
+                            total_bytes: *total_bytes,
+                            binding: binding.as_ref(),
+                        })?;
                     }
                 }
                 PoolAction::PromoteFromNvme { session_id, path, total_bytes } => {
                     self.stats.nvme_restores += 1;
-                    // Establish physical slot/page binding BEFORE dispatching async NVMe promote
-                    // so the scheduler thread never races `bind_session_physical` with the I/O worker.
                     if let Some((psid, pbind, pcow, bound_flag)) = pending_bind.as_mut() {
                         if !**bound_flag && *psid == session_id.as_str() {
                             let cur_bind = self.pool.session_binding(psid).unwrap_or_else(|| (*pbind).clone());
-                            self.backend.bind_session_physical(psid, &cur_bind, pcow)?;
+                            self.backend.apply_physical_op(PhysicalLayoutOp::BindSession {
+                                session_id: psid,
+                                binding: &cur_bind,
+                                cow_copies: pcow,
+                            })?;
                             **bound_flag = true;
                         }
                     }
@@ -2386,12 +2460,12 @@ impl SchedulerActor {
                         )?;
                         self.sessions_awaiting_promote.insert(session_id.clone());
                     } else {
-                        self.backend.restore_session_from_nvme_with_binding(
+                        let _ = self.backend.transfer_session(SessionTransferOp::RestoreFromNvme {
                             session_id,
-                            Path::new(path),
-                            *total_bytes,
-                            binding.as_ref(),
-                        )?;
+                            path: Path::new(path),
+                            total_bytes: *total_bytes,
+                            binding: binding.as_ref(),
+                        })?;
                     }
                 }
                 PoolAction::PromoteFromDram { session_id, kv_bytes, gdn_bytes } => {
@@ -2401,29 +2475,37 @@ impl SchedulerActor {
                     if let Some((psid, pbind, pcow, bound_flag)) = pending_bind.as_mut() {
                         if !**bound_flag && *psid == session_id.as_str() {
                             let cur_bind = binding.clone().unwrap_or_else(|| (*pbind).clone());
-                            self.backend.bind_session_physical(psid, &cur_bind, pcow)?;
+                            self.backend.apply_physical_op(PhysicalLayoutOp::BindSession {
+                                session_id: psid,
+                                binding: &cur_bind,
+                                cow_copies: pcow,
+                            })?;
                             **bound_flag = true;
                             already_bound = true;
                         }
                     }
                     if !already_bound {
                         if let Some(ref b) = binding {
-                            self.backend.bind_session_physical(session_id, b, &[])?;
+                            self.backend.apply_physical_op(PhysicalLayoutOp::BindSession {
+                                session_id,
+                                binding: b,
+                                cow_copies: &[],
+                            })?;
                         }
                     }
-                    self.backend.promote_session_to_vram_with_binding(
+                    let _ = self.backend.transfer_session(SessionTransferOp::PromoteToVram {
                         session_id,
-                        *kv_bytes,
-                        *gdn_bytes,
-                        binding.as_ref(),
-                    )?;
+                        kv_bytes: *kv_bytes,
+                        gdn_bytes: *gdn_bytes,
+                        binding: binding.as_ref(),
+                    })?;
                 }
                 PoolAction::DropColdSession { session_id, .. } => {
                     if self.pending_io_counts.contains_key(session_id) {
                         let _ =
                             self.dispatch_io_job(session_id, IoJob::ReleaseSession { session_id: session_id.clone() });
                     } else {
-                        self.backend.release_session(session_id);
+                        let _ = self.backend.session_control(SessionControlOp::Release { session_id });
                     }
                 }
                 PoolAction::EvictRadixComponent { .. } => {}
@@ -2456,7 +2538,7 @@ impl SchedulerActor {
 
         let awaiting_prefill = self.prefill_reqs.values().filter(|r| r.awaiting_promote).count();
         PoolStatusResponse {
-            model: self.backend.model_name().to_string(),
+            model: self.desc.model_name.clone(),
             vram_vmm: VmmStatusSnapshot {
                 total_bytes: self.pool.vmm().effective_total_bytes(),
                 kv_mapped_bytes: self.pool.vmm().kv_mapped_bytes(),
@@ -2500,7 +2582,7 @@ fn find_earliest_stop_match<'a>(buf: &str, stops: &'a [String]) -> Option<(usize
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::{DecodeStepOutput, SimBackend};
+    use crate::backend::{BatchDecodeResult, SimBackend};
     use std::sync::Barrier;
 
     struct BlockingPrefillBackend {
@@ -2510,11 +2592,8 @@ mod tests {
     }
 
     impl ServeBackend for BlockingPrefillBackend {
-        fn model_name(&self) -> &str {
-            self.inner.model_name()
-        }
-        fn total_routed_expert_bytes(&self) -> Option<u64> {
-            self.inner.total_routed_expert_bytes()
+        fn descriptor(&self) -> BackendDescriptor {
+            self.inner.descriptor()
         }
         fn tokenize(&self, text: &str) -> Result<Vec<u32>, ServeError> {
             self.inner.tokenize(text)
@@ -2522,78 +2601,19 @@ mod tests {
         fn detokenize(&self, token_id: u32) -> String {
             self.inner.detokenize(token_id)
         }
-        fn resize_vmm_state(
-            &self,
-            state_name: &str,
-            target_bytes: u64,
-            shrink_tail_first: bool,
-        ) -> Result<u64, ServeError> {
-            self.inner.resize_vmm_state(state_name, target_bytes, shrink_tail_first)
+        fn apply_vmm_op(&self, op: VmmBackendOp<'_>) -> Result<u64, ServeError> {
+            self.inner.apply_vmm_op(op)
         }
-        fn sync_state_capacity_scalar(&self, state_name: &str, active_bytes: u64) -> Result<(), ServeError> {
-            self.inner.sync_state_capacity_scalar(state_name, active_bytes)
+        fn transfer_session(&self, op: SessionTransferOp<'_>) -> Result<u64, ServeError> {
+            self.inner.transfer_session(op)
         }
-        fn schedule_dram_write_through(
-            &self,
-            session_id: &str,
-            kv_bytes: u64,
-            gdn_bytes: u64,
-        ) -> Result<(), ServeError> {
-            self.inner.schedule_dram_write_through(session_id, kv_bytes, gdn_bytes)
-        }
-        fn demote_session_to_dram(
-            &self,
-            session_id: &str,
-            kv_bytes: u64,
-            gdn_bytes: u64,
-            already_written_through: bool,
-        ) -> Result<(), ServeError> {
-            self.inner.demote_session_to_dram(session_id, kv_bytes, gdn_bytes, already_written_through)
-        }
-        fn promote_session_to_vram(&self, session_id: &str, kv_bytes: u64, gdn_bytes: u64) -> Result<(), ServeError> {
-            self.inner.promote_session_to_vram(session_id, kv_bytes, gdn_bytes)
-        }
-        fn spill_session_to_nvme(&self, session_id: &str, path: &Path, total_bytes: u64) -> Result<u64, ServeError> {
-            self.inner.spill_session_to_nvme(session_id, path, total_bytes)
-        }
-        fn restore_session_from_nvme(
-            &self,
-            session_id: &str,
-            path: &Path,
-            total_bytes: u64,
-        ) -> Result<u64, ServeError> {
-            self.inner.restore_session_from_nvme(session_id, path, total_bytes)
-        }
-        fn prefill_chunk(
-            &self,
-            session_id: &str,
-            expected_prefix: &[u32],
-            tokens: &[u32],
-            token_offset: usize,
-            is_final_chunk: bool,
-            sampling: SamplingRequest,
-            cancel: &AtomicBool,
-        ) -> Result<(), ServeError> {
+        fn prefill_chunk(&self, req: &PrefillChunkRequest<'_>) -> Result<(), ServeError> {
             self.entered_prefill.wait();
             self.release_prefill.wait();
-            self.inner.prefill_chunk(
-                session_id,
-                expected_prefix,
-                tokens,
-                token_offset,
-                is_final_chunk,
-                sampling,
-                cancel,
-            )
+            self.inner.prefill_chunk(req)
         }
-        fn decode_step(
-            &self,
-            session_id: &str,
-            step_idx: usize,
-            max_tokens: usize,
-            sampling: SamplingRequest,
-        ) -> Result<DecodeStepOutput, ServeError> {
-            self.inner.decode_step(session_id, step_idx, max_tokens, sampling)
+        fn decode_batch(&self, items: &[BatchDecodeItem]) -> Result<Vec<BatchDecodeResult>, ServeError> {
+            self.inner.decode_batch(items)
         }
     }
 

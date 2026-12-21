@@ -8,7 +8,25 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use clap::ValueEnum;
+use kaze_edge_mem::PinMode;
 use serde::Deserialize;
+
+/// CLI pinning mode selector for `host_pinned` arenas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliPinMode {
+    PinAfterFill,
+    NaiveHostAlloc,
+}
+
+impl CliPinMode {
+    pub fn to_mem_pin_mode(self) -> PinMode {
+        match self {
+            Self::PinAfterFill => PinMode::PinAfterFill,
+            Self::NaiveHostAlloc => PinMode::NaiveHostAlloc,
+        }
+    }
+}
 
 /// Filename searched upward from the current working directory when `--config` is omitted.
 pub const CONFIG_FILENAME: &str = "kaze-edge.toml";

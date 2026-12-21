@@ -19,15 +19,15 @@ use kaze_edge_test::{
     TestError, LOGITS_RECORDING_META_FILE,
 };
 
-use crate::common::{
+use kaze_edge_runtime::{
     build_engine, build_step_vars_for_program, dtype_elems_for_bytes, encode_prompt_tokens,
     ensure_paged_backings_pinned_if_overflow, find_decode_program, find_logits_buffer, find_prefill_program,
     format_json_output, is_variable_token_program, kv_page_tokens, load_tokenizer_and_chat, load_verified_manifest,
     manifest_vocab_size, max_context_limit, max_total_tokens, populate_step_fills, program_tokens_per_seq,
-    read_logits_last_row, read_logits_last_row_into, run_standalone_spill_cost_check, CliPinMode, EngineLoadOpts,
-    HistoryTail, StepFillPlan,
+    read_logits_last_row, read_logits_last_row_into, run_standalone_spill_cost_check, EngineLoadOpts, HistoryTail,
+    StepFillPlan,
 };
-use crate::sampler::{sample_logits, Rng, SamplingParams};
+use kaze_edge_runtime::{sample_logits, Rng, SamplingParams};
 
 /// Stages test step inputs via `populate_step_fills` after ensuring any lazily pinned
 /// `PinStrategy::PinAfterFill` `PagedTokens` host `backing_arena` is materialized when
@@ -488,7 +488,7 @@ pub fn run_span(opts: TestSpanOpts) -> Result<i32, String> {
         kew_cache_dir: opts.kew_cache.as_deref(),
         numa_node_override: None,
         cpu_threads_override: None,
-        pin_mode: CliPinMode::PinAfterFill,
+        pin_mode: kaze_edge_mem::PinMode::PinAfterFill,
         pre_evict_cache: false,
     })?;
     eng_a.run_derive_programs(tel_a.derive_already_completed).map_err(|e| e.to_string())?;
@@ -524,7 +524,7 @@ pub fn run_span(opts: TestSpanOpts) -> Result<i32, String> {
         fixed_k
     };
     let base_tokens = match opts.tokens.as_deref() {
-        Some(csv) => crate::common::parse_i64_csv(csv)?,
+        Some(csv) => kaze_edge_runtime::parse_i64_csv(csv)?,
         None => synthetic_test_tokens(default_tok_count, vocab_a),
     };
     if base_tokens.is_empty() {
@@ -588,7 +588,7 @@ pub fn run_span(opts: TestSpanOpts) -> Result<i32, String> {
             kew_cache_dir: opts.kew_cache.as_deref(),
             numa_node_override: None,
             cpu_threads_override: None,
-            pin_mode: CliPinMode::PinAfterFill,
+            pin_mode: kaze_edge_mem::PinMode::PinAfterFill,
             pre_evict_cache: false,
         })?;
         eng_b.run_derive_programs(tel_b.derive_already_completed).map_err(|e| e.to_string())?;
@@ -625,7 +625,7 @@ pub fn run_logits_record(opts: TestLogitsRecordOpts) -> Result<i32, String> {
         false,
     )?;
     let forced_decode = match opts.decode_tokens.as_deref() {
-        Some(csv) => crate::common::parse_i64_csv(csv)?,
+        Some(csv) => kaze_edge_runtime::parse_i64_csv(csv)?,
         None => Vec::new(),
     };
 
@@ -644,7 +644,7 @@ pub fn run_logits_record(opts: TestLogitsRecordOpts) -> Result<i32, String> {
         kew_cache_dir: opts.kew_cache.as_deref(),
         numa_node_override: None,
         cpu_threads_override: None,
-        pin_mode: CliPinMode::PinAfterFill,
+        pin_mode: kaze_edge_mem::PinMode::PinAfterFill,
         pre_evict_cache: false,
     })?;
     engine.run_derive_programs(load_tel.derive_already_completed).map_err(|e| format!("derive failed: {e}"))?;
@@ -707,7 +707,7 @@ pub fn run_logits_check(opts: TestLogitsCheckOpts) -> Result<i32, String> {
         kew_cache_dir: opts.kew_cache.as_deref(),
         numa_node_override: None,
         cpu_threads_override: None,
-        pin_mode: CliPinMode::PinAfterFill,
+        pin_mode: kaze_edge_mem::PinMode::PinAfterFill,
         pre_evict_cache: false,
     })?;
     engine.run_derive_programs(load_tel.derive_already_completed).map_err(|e| format!("derive failed: {e}"))?;
@@ -791,7 +791,7 @@ pub fn run_invariants(opts: TestInvariantsOpts) -> Result<i32, String> {
         kew_cache_dir: opts.kew_cache.as_deref(),
         numa_node_override: None,
         cpu_threads_override: None,
-        pin_mode: CliPinMode::PinAfterFill,
+        pin_mode: kaze_edge_mem::PinMode::PinAfterFill,
         pre_evict_cache: false,
     })?;
     engine.run_derive_programs(load_tel.derive_already_completed).map_err(|e| format!("derive failed: {e}"))?;
@@ -808,7 +808,7 @@ pub fn run_invariants(opts: TestInvariantsOpts) -> Result<i32, String> {
     let max_ctx = max_context_limit(&manifest, protocol.as_ref());
     let default_len = default_invariant_prompt_len(page_tokens, max_ctx);
     let prompt_tokens = match opts.tokens.as_deref() {
-        Some(csv) => crate::common::parse_i64_csv(csv)?,
+        Some(csv) => kaze_edge_runtime::parse_i64_csv(csv)?,
         None => synthetic_test_tokens(default_len, vocab),
     };
     if prompt_tokens.is_empty() {
@@ -1088,7 +1088,7 @@ pub fn run_invariants(opts: TestInvariantsOpts) -> Result<i32, String> {
                     kew_cache_dir: opts.kew_cache.as_deref(),
                     numa_node_override: None,
                     cpu_threads_override: None,
-                    pin_mode: CliPinMode::PinAfterFill,
+                    pin_mode: kaze_edge_mem::PinMode::PinAfterFill,
                     pre_evict_cache: false,
                 })?;
                 let second_overflowed = !tel2.overflowed_buffers.is_empty();
@@ -1273,11 +1273,11 @@ fn resolve_logits_check_inputs(
     if ref_dir.join(LOGITS_RECORDING_META_FILE).is_file() {
         let rec = read_logits_recording(ref_dir).map_err(|e| e.to_string())?;
         let prompt = match tokens_csv {
-            Some(csv) => crate::common::parse_i64_csv(csv)?,
+            Some(csv) => kaze_edge_runtime::parse_i64_csv(csv)?,
             None => rec.meta.prompt_tokens,
         };
         let teacher = match decode_tokens_csv {
-            Some(csv) => crate::common::parse_i64_csv(csv)?,
+            Some(csv) => kaze_edge_runtime::parse_i64_csv(csv)?,
             None => rec.meta.teacher_tokens,
         };
         let n_decode = rec.meta.steps.iter().filter(|s| s.name.starts_with("step_")).count();
@@ -1309,10 +1309,10 @@ fn resolve_logits_check_inputs(
         }
     }
     if let Some(csv) = tokens_csv {
-        prompt = crate::common::parse_i64_csv(csv)?;
+        prompt = kaze_edge_runtime::parse_i64_csv(csv)?;
     }
     if let Some(csv) = decode_tokens_csv {
-        teacher = crate::common::parse_i64_csv(csv)?;
+        teacher = kaze_edge_runtime::parse_i64_csv(csv)?;
     }
     if prompt.is_empty() {
         return Err(format!("could not determine prompt tokens from `{}` — pass `--tokens <CSV>`", ref_dir.display()));

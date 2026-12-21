@@ -5,14 +5,15 @@ use std::path::PathBuf;
 use kaze_edge_manifest::Fill;
 use kaze_edge_test::{write_dump_index, write_tensor_dump, DumpIndex};
 
-use crate::common::{
+use crate::config::CliPinMode;
+use kaze_edge_runtime::{
     build_engine, build_step_vars_for_program, dtype_elems_for_bytes, dump_outputs_for_step, encode_prompt_tokens,
     find_auxiliary_draft_program, find_decode_program, find_fill_buffer, find_logits_buffer, find_prefill_program,
     is_variable_token_program, load_tokenizer_and_chat, max_context_limit, max_total_tokens, parse_after_hooks,
     parse_i64_csv, program_tokens_per_seq, program_writes_buffer, read_int_buffer, read_logits_last_row_into,
-    run_program_with_after_hooks, CliPinMode, EngineLoadOpts, HistoryTail, StepFillPlan,
+    run_program_with_after_hooks, EngineLoadOpts, HistoryTail, StepFillPlan,
 };
-use crate::sampler::{sample_logits_with_scratch, Rng, SamplerScratch, SamplingContext, SamplingParams};
+use kaze_edge_runtime::{sample_logits_with_scratch, Rng, SamplerScratch, SamplingContext, SamplingParams};
 
 pub struct DumpOpts {
     pub manifest: PathBuf,
@@ -95,7 +96,7 @@ pub fn run(opts: DumpOpts) -> Result<(), String> {
         kew_cache_dir: opts.kew_cache.as_deref(),
         numa_node_override: opts.numa_node,
         cpu_threads_override: opts.cpu_threads,
-        pin_mode: opts.pin_mode,
+        pin_mode: opts.pin_mode.to_mem_pin_mode(),
         pre_evict_cache: opts.pre_evict_cache,
     })?;
     engine.set_force_eager(true);

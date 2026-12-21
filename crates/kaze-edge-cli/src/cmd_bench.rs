@@ -10,15 +10,16 @@ use kaze_edge_manifest::{sha256_file, CalibRole, Manifest, Protocol, VarRole};
 use kaze_edge_serve::EdgeTokenizer;
 use kaze_edge_test::{compute_median, compute_percentile};
 
-use crate::common::{
+use crate::config::CliPinMode;
+use kaze_edge_runtime::{
     build_engine_from_verified, build_step_vars_for_program, calib_name_for_role, encode_prompt_tokens,
     find_auxiliary_draft_program, find_decode_program, find_device_output_tokens_buffer, find_logits_buffer,
     find_prefill_program, find_spec_decode_program, find_spec_decode_programs, kv_page_tokens, load_tokenizer_and_chat,
     load_verified_manifest, manifest_vocab_size, max_context_limit, max_total_tokens, program_tokens_per_seq,
     read_int_buffer, read_logits_last_row_into, read_proc_rss_hwm_mib, round2, round3, run_engine_spill_cost_check,
-    CliPinMode, ElasticCliVmmController, EngineLoadOpts, HistoryTail, LoadTelemetry, SpecDecodeStep, StepFillPlan,
+    ElasticCliVmmController, EngineLoadOpts, HistoryTail, LoadTelemetry, SpecDecodeStep, StepFillPlan,
 };
-use crate::sampler::{sample_logits_with_scratch, Rng, SamplerScratch, SamplingContext, SamplingParams};
+use kaze_edge_runtime::{sample_logits_with_scratch, Rng, SamplerScratch, SamplingContext, SamplingParams};
 
 #[derive(Clone)]
 pub struct BenchOpts {
@@ -208,7 +209,7 @@ fn init_bench_engine(opts: &BenchOpts, side: BenchSide<'_>) -> Result<(Engine, L
             kew_cache_dir: side.kew_cache,
             numa_node_override: opts.numa_node,
             cpu_threads_override: opts.cpu_threads,
-            pin_mode: opts.pin_mode,
+            pin_mode: opts.pin_mode.to_mem_pin_mode(),
             pre_evict_cache: opts.pre_evict_cache,
         },
     )?;

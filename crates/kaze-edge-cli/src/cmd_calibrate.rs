@@ -6,7 +6,7 @@ use std::path::Path;
 use kaze_edge_exec::calibrate_machine;
 use kaze_edge_manifest::MachineConfig;
 
-use crate::common::format_json_output;
+use kaze_edge_runtime::format_json_output;
 
 /// Builds the JSON summary emitted by `kaze-edge calibrate`.
 pub(crate) fn build_calibrate_summary(cfg: &MachineConfig, out_path: &Path) -> serde_json::Value {

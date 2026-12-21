@@ -13,10 +13,7 @@ mod cmd_run;
 mod cmd_serve;
 mod cmd_test;
 mod cmd_verify;
-mod common;
 mod config;
-mod sampler;
-mod serve_backend;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -31,9 +28,8 @@ use cmd_run::RunOpts;
 use cmd_serve::ServeOpts;
 use cmd_test::{TestInvariantsOpts, TestLogitsCheckOpts, TestLogitsRecordOpts, TestSpanOpts};
 use cmd_verify::VerifyOpts;
-use common::CliPinMode;
-use config::{default_nvme_dir, LoadedConfig, TargetConfig};
-use sampler::SamplingParams;
+use config::{default_nvme_dir, CliPinMode, LoadedConfig, TargetConfig};
+use kaze_edge_runtime::SamplingParams;
 
 #[derive(Debug, Parser)]
 #[command(name = "kaze-edge", version, about = "Pure-Rust single-machine edge inference runtime (VRAM ⇄ DRAM ⇄ NVMe)")]
@@ -1127,8 +1123,8 @@ fn dispatch_test(sub: TestCommand, target_cfg: &TargetConfig) -> Result<i32, Str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::common::format_json_output;
     use crate::config::WorkspaceConfig;
+    use kaze_edge_runtime::format_json_output;
     use std::path::Path;
 
     #[test]
