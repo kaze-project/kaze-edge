@@ -184,7 +184,21 @@ impl LoadedCpuSo {
         }
 
         // Canonicalize so the path contains a directory separator and never searches LD_LIBRARY_PATH by basename.
-        let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        Self::open_verified(name, &path, actual_sha)
+    }
+
+    /// Loads an already SHA-256-verified `cpu_cabi` `.so` directly from `path` (used by
+    /// offline `verify --check-abi` across both primary `source` and every `arch_sources` entry).
+    pub fn load_verified_path(name: &str, path: &Path) -> Result<Self, ExecError> {
+        let bytes = std::fs::read(path).map_err(|e| {
+            ExecError::Module(format!("module `{name}`: failed to read cpu_cabi .so `{}`: {e}", path.display()))
+        })?;
+        let actual_sha = sha256_hex(&bytes);
+        Self::open_verified(name, path, actual_sha)
+    }
+
+    fn open_verified(name: &str, path: &Path, actual_sha: String) -> Result<Self, ExecError> {
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let lib = DynLib::open(&canonical).map_err(|e| ExecError::Module(format!("module `{name}`: {e}")))?;
 
         // Mandatory Fail-Closed ABI version check: kaze_edge_cpu_abi_version() == KAZE_EDGE_CPU_ABI_VERSION.

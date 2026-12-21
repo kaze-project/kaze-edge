@@ -667,6 +667,25 @@ pub enum DType {
 }
 
 impl DType {
+    /// Complete ordered list of all supported tensor element dtypes.
+    pub const ALL: &'static [DType] = &[
+        DType::Bf16,
+        DType::F16,
+        DType::F32,
+        DType::Fp8E4m3,
+        DType::Fp8E5m2,
+        DType::Fp8E8m0,
+        DType::Fp4E2m1,
+        DType::I4,
+        DType::U4,
+        DType::I8,
+        DType::U8,
+        DType::I32,
+        DType::U32,
+        DType::I64,
+        DType::U64,
+    ];
+
     /// Element width in bits (`4` for packed 4-bit dtypes, `8 * byte_width` for byte-addressed dtypes).
     pub const fn bits(self) -> u64 {
         match self {
@@ -934,6 +953,66 @@ pub enum Fill {
 }
 
 impl Fill {
+    /// Complete ordered list of all serving-protocol buffer fill roles.
+    pub const ALL: &'static [Fill] = &[
+        Fill::InputTokens,
+        Fill::Position,
+        Fill::Valid,
+        Fill::Slot,
+        Fill::SeqLen,
+        Fill::CuSeqlens,
+        Fill::Temperature,
+        Fill::TopK,
+        Fill::TopP,
+        Fill::MinP,
+        Fill::Seed,
+        Fill::OutputTokens,
+        Fill::AcceptedCount,
+        Fill::Logits,
+        Fill::StateCapacity,
+        Fill::OffloadPolicy,
+        Fill::NgramIds,
+        Fill::CacheSlotOwner,
+        Fill::PageTable,
+        Fill::LineTable,
+        Fill::TokenToSeq,
+        Fill::MediaPixels,
+        Fill::MediaGrid,
+        Fill::MediaEmbeds,
+        Fill::MediaMask,
+    ];
+
+    /// Canonical snake_case JSON representation of this fill role.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Fill::InputTokens => "input_tokens",
+            Fill::Position => "position",
+            Fill::Valid => "valid",
+            Fill::Slot => "slot",
+            Fill::SeqLen => "seq_len",
+            Fill::CuSeqlens => "cu_seqlens",
+            Fill::Temperature => "temperature",
+            Fill::TopK => "top_k",
+            Fill::TopP => "top_p",
+            Fill::MinP => "min_p",
+            Fill::Seed => "seed",
+            Fill::OutputTokens => "output_tokens",
+            Fill::AcceptedCount => "accepted_count",
+            Fill::Logits => "logits",
+            Fill::StateCapacity => "state_capacity",
+            Fill::OffloadPolicy => "offload_policy",
+            Fill::NgramIds => "ngram_ids",
+            Fill::CacheSlotOwner => "cache_slot_owner",
+            Fill::PageTable => "page_table",
+            Fill::LineTable => "line_table",
+            Fill::TokenToSeq => "token_to_seq",
+            Fill::MediaPixels => "media_pixels",
+            Fill::MediaGrid => "media_grid",
+            Fill::MediaEmbeds => "media_embeds",
+            Fill::MediaMask => "media_mask",
+        }
+    }
+
     /// Returns true if this fill role is an output written by a program.
     pub const fn is_output(self) -> bool {
         matches!(self, Fill::OutputTokens | Fill::AcceptedCount | Fill::Logits)
@@ -990,36 +1069,6 @@ impl Fill {
             Fill::MediaPixels => &[DType::Bf16, DType::F16, DType::F32, DType::U8, DType::Fp8E4m3, DType::Fp8E5m2],
             Fill::MediaEmbeds => &[DType::Bf16, DType::F16, DType::F32, DType::Fp8E4m3, DType::Fp8E5m2],
             _ => &[DType::I32, DType::I64],
-        }
-    }
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Fill::InputTokens => "input_tokens",
-            Fill::Position => "position",
-            Fill::Valid => "valid",
-            Fill::Slot => "slot",
-            Fill::SeqLen => "seq_len",
-            Fill::CuSeqlens => "cu_seqlens",
-            Fill::Temperature => "temperature",
-            Fill::TopK => "top_k",
-            Fill::TopP => "top_p",
-            Fill::MinP => "min_p",
-            Fill::Seed => "seed",
-            Fill::OutputTokens => "output_tokens",
-            Fill::AcceptedCount => "accepted_count",
-            Fill::Logits => "logits",
-            Fill::StateCapacity => "state_capacity",
-            Fill::OffloadPolicy => "offload_policy",
-            Fill::NgramIds => "ngram_ids",
-            Fill::CacheSlotOwner => "cache_slot_owner",
-            Fill::PageTable => "page_table",
-            Fill::LineTable => "line_table",
-            Fill::TokenToSeq => "token_to_seq",
-            Fill::MediaPixels => "media_pixels",
-            Fill::MediaGrid => "media_grid",
-            Fill::MediaEmbeds => "media_embeds",
-            Fill::MediaMask => "media_mask",
         }
     }
 }

@@ -556,13 +556,50 @@ pub fn load_named_tensor_f64(
     Ok(None)
 }
 
+/// Thresholds for the v1 `test logits check` gate (every specified threshold is enforced fail-closed).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LogitsGateThresholds {
+    pub cos_threshold: f64,
+    pub kl_threshold: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub median_kl_threshold: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_regret_1: Option<u32>,
+}
+
+impl LogitsGateThresholds {
+    pub const fn new(cos_threshold: f64, kl_threshold: f64) -> Self {
+        Self { cos_threshold, kl_threshold, median_kl_threshold: None, max_regret_1: None }
+    }
+}
+
+/// Canonical v1 `logits` summary object emitted by `kaze-edge test logits check --json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LogitsGateSummary {
+    pub mean_kl: f64,
+    pub median_kl: f64,
+    pub p99_kl: f64,
+    pub max_kl: f64,
+    pub flips: u64,
+    pub regret_gt_1: u64,
+    pub max_regret: f64,
+    pub noise_floor: f64,
+}
+
 /// End-to-end logits KL, tail-regret, and cosine gate report (`kaze-edge test logits`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct E2eLogitsGateReport {
+    pub pass: bool,
+    pub reason: String,
+    pub logits: LogitsGateSummary,
     pub ref_dir: String,
     pub cand_dir: String,
     pub cos_threshold: f64,
     pub kl_threshold: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub median_kl_threshold: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_regret_1: Option<u32>,
     pub steps_compared: usize,
     pub min_cosine_sim: f64,
     pub max_kl_sym: f64,
@@ -580,7 +617,6 @@ pub struct E2eLogitsGateReport {
     pub max_regret_20: f64,
     pub missing_in_cand: Vec<String>,
     pub per_step: BTreeMap<String, LogitsMetrics>,
-    pub pass: bool,
 }
 
 fn max_propagating_nan(a: f64, b: f64) -> f64 {
@@ -594,17 +630,18 @@ fn max_propagating_nan(a: f64, b: f64) -> f64 {
 fn build_e2e_logits_gate_report(
     ref_dir: String,
     cand_dir: String,
-    cos_threshold: f64,
-    kl_threshold: f64,
+    thresholds: LogitsGateThresholds,
     per_step: BTreeMap<String, LogitsMetrics>,
     missing_in_cand: Vec<String>,
 ) -> E2eLogitsGateReport {
     let mut min_cos = 1.0f64;
     let mut max_kl_sym = 0.0f64;
+    let mut sum_kl_sym = 0.0f64;
     let mut max_kl_fwd = 0.0f64;
     let mut top1_matches = 0usize;
     let mut min_top5 = usize::MAX;
     let mut max_top1_regret = 0.0f64;
+    let mut regret_gt_1 = 0u64;
     let mut confident_flips_05 = 0usize;
     let mut confident_flips_10 = 0usize;
     let mut confident_flips_20 = 0usize;
@@ -620,10 +657,13 @@ fn build_e2e_logits_gate_report(
             min_cos = f64::NAN;
         }
         max_kl_sym = max_propagating_nan(max_kl_sym, m.kl_symmetric);
+        sum_kl_sym += m.kl_symmetric;
         max_kl_fwd = max_propagating_nan(max_kl_fwd, m.kl_forward);
         kl_syms.push(m.kl_symmetric);
         if m.top1_match {
             top1_matches += 1;
+        } else if !m.top1_regret.is_finite() || m.top1_regret >= 1.0 {
+            regret_gt_1 += 1;
         }
         min_top5 = min_top5.min(m.top5_overlap);
         max_top1_regret = max_propagating_nan(max_top1_regret, m.top1_regret);
@@ -651,24 +691,75 @@ fn build_e2e_logits_gate_report(
     if min_top5 == usize::MAX {
         min_top5 = 0;
     }
+    let steps_compared = per_step.len();
+    let mean_kl = if steps_compared > 0 { sum_kl_sym / (steps_compared as f64) } else { 0.0 };
     let median_kl_sym = compute_median(&kl_syms);
     let p95_kl_sym = compute_percentile(&kl_syms, 0.95);
-    let steps_compared = per_step.len();
+    let p99_kl_sym = compute_percentile(&kl_syms, 0.99);
+    let flips = steps_compared.saturating_sub(top1_matches) as u64;
     let any_nonfinite_issue =
         per_step.values().any(|m| m.nan_only_one_side > 0 || m.nan_both_sides > 0 || m.inf_mismatch > 0);
-    let pass = missing_in_cand.is_empty()
-        && steps_compared > 0
-        && !any_nonfinite_issue
-        && min_cos.is_finite()
-        && min_cos >= cos_threshold
-        && max_kl_sym.is_finite()
-        && max_kl_sym <= kl_threshold;
+
+    let mut fail_reasons = Vec::new();
+    if !thresholds.cos_threshold.is_finite()
+        || !thresholds.kl_threshold.is_finite()
+        || thresholds.kl_threshold < 0.0
+        || thresholds.median_kl_threshold.is_some_and(|t| !t.is_finite() || t < 0.0)
+    {
+        fail_reasons.push("non-finite or negative threshold".to_string());
+    }
+    if !missing_in_cand.is_empty() {
+        fail_reasons.push(format!("missing candidate step(s): {}", missing_in_cand.join(", ")));
+    }
+    if steps_compared == 0 {
+        fail_reasons.push("no logits steps compared".to_string());
+    }
+    if any_nonfinite_issue {
+        fail_reasons.push("non-finite (NaN/Inf) logits detected".to_string());
+    }
+    if !min_cos.is_finite() || min_cos < thresholds.cos_threshold {
+        fail_reasons.push(format!("min_cosine_sim={min_cos} < cos_threshold={}", thresholds.cos_threshold));
+    }
+    if !max_kl_sym.is_finite() || max_kl_sym > thresholds.kl_threshold {
+        fail_reasons.push(format!("max_kl={max_kl_sym} > kl_threshold={}", thresholds.kl_threshold));
+    }
+    if !mean_kl.is_finite() || !median_kl_sym.is_finite() || !p99_kl_sym.is_finite() || !max_top1_regret.is_finite() {
+        fail_reasons.push("non-finite aggregate logits metric".to_string());
+    }
+    if let Some(med_lim) = thresholds.median_kl_threshold {
+        if !median_kl_sym.is_finite() || median_kl_sym > med_lim {
+            fail_reasons.push(format!("median_kl={median_kl_sym} > median_kl_threshold={med_lim}"));
+        }
+    }
+    if let Some(max_r1) = thresholds.max_regret_1 {
+        if regret_gt_1 > u64::from(max_r1) {
+            fail_reasons.push(format!("regret_gt_1={regret_gt_1} > max_regret_1={max_r1}"));
+        }
+    }
+
+    let pass = fail_reasons.is_empty();
+    let reason = if pass { "ok".to_string() } else { fail_reasons.join("; ") };
+    let logits = LogitsGateSummary {
+        mean_kl,
+        median_kl: median_kl_sym,
+        p99_kl: p99_kl_sym,
+        max_kl: max_kl_sym,
+        flips,
+        regret_gt_1,
+        max_regret: max_top1_regret,
+        noise_floor: 0.0,
+    };
 
     E2eLogitsGateReport {
+        pass,
+        reason,
+        logits,
         ref_dir,
         cand_dir,
-        cos_threshold,
-        kl_threshold,
+        cos_threshold: thresholds.cos_threshold,
+        kl_threshold: thresholds.kl_threshold,
+        median_kl_threshold: thresholds.median_kl_threshold,
+        max_regret_1: thresholds.max_regret_1,
         steps_compared,
         min_cosine_sim: min_cos,
         max_kl_sym,
@@ -686,7 +777,6 @@ fn build_e2e_logits_gate_report(
         max_regret_20,
         missing_in_cand,
         per_step,
-        pass,
     }
 }
 
@@ -718,8 +808,7 @@ fn compare_recording_with<F>(
     ref_rec: &LogitsRecording,
     ref_label: String,
     cand_label: String,
-    cos_threshold: f64,
-    kl_threshold: f64,
+    thresholds: LogitsGateThresholds,
     mut get_cand: F,
 ) -> Result<E2eLogitsGateReport, TestError>
 where
@@ -753,14 +842,13 @@ where
         per_step.insert(key.clone(), compare_logits_f64(&ref_vals, &cand_vals));
     }
 
-    Ok(build_e2e_logits_gate_report(ref_label, cand_label, cos_threshold, kl_threshold, per_step, missing))
+    Ok(build_e2e_logits_gate_report(ref_label, cand_label, thresholds, per_step, missing))
 }
 
 fn evaluate_e2e_logits_against<F>(
     ref_dir: &Path,
     cand_label: String,
-    cos_threshold: f64,
-    kl_threshold: f64,
+    thresholds: LogitsGateThresholds,
     mut load_cand: F,
 ) -> Result<E2eLogitsGateReport, TestError>
 where
@@ -768,14 +856,7 @@ where
 {
     if ref_dir.join(LOGITS_RECORDING_META_FILE).is_file() {
         let recording = read_logits_recording(ref_dir)?;
-        return compare_recording_with(
-            &recording,
-            ref_dir.display().to_string(),
-            cand_label,
-            cos_threshold,
-            kl_threshold,
-            load_cand,
-        );
+        return compare_recording_with(&recording, ref_dir.display().to_string(), cand_label, thresholds, load_cand);
     }
 
     // Discover all logits keys in ref_dir (`prefill_last_logits` + `step_0_logits`, `step_1_logits`, ...).
@@ -829,14 +910,26 @@ where
         per_step.insert(key.clone(), compare_logits_f64(&ref_vals, &cand_vals));
     }
 
-    Ok(build_e2e_logits_gate_report(
-        ref_dir.display().to_string(),
-        cand_label,
-        cos_threshold,
-        kl_threshold,
-        per_step,
-        missing,
-    ))
+    Ok(build_e2e_logits_gate_report(ref_dir.display().to_string(), cand_label, thresholds, per_step, missing))
+}
+
+/// Compares all logits files between a reference directory and a candidate directory using full
+/// [`LogitsGateThresholds`] (`cos_threshold`, `kl_threshold`, optional `median_kl_threshold`,
+/// optional `max_regret_1`).
+pub fn evaluate_e2e_logits_gate_with_thresholds(
+    ref_dir: &Path,
+    cand_dir: &Path,
+    thresholds: LogitsGateThresholds,
+) -> Result<E2eLogitsGateReport, TestError> {
+    if cand_dir.join(LOGITS_RECORDING_META_FILE).is_file() {
+        let cand_rec = read_logits_recording(cand_dir)?;
+        return evaluate_e2e_logits_against(ref_dir, cand_dir.display().to_string(), thresholds, |name, _| {
+            decode_recording_step_checked(&cand_rec, name)
+        });
+    }
+    evaluate_e2e_logits_against(ref_dir, cand_dir.display().to_string(), thresholds, |name, expected_len| {
+        load_named_tensor_f64(cand_dir, name, Some(expected_len))
+    })
 }
 
 /// Compares all logits files (`prefill_last_logits`, `step_{0..N}_logits`, or a frozen
@@ -849,23 +942,19 @@ pub fn evaluate_e2e_logits_gate(
     cos_threshold: f64,
     kl_threshold: f64,
 ) -> Result<E2eLogitsGateReport, TestError> {
-    if cand_dir.join(LOGITS_RECORDING_META_FILE).is_file() {
-        let cand_rec = read_logits_recording(cand_dir)?;
-        return evaluate_e2e_logits_against(
-            ref_dir,
-            cand_dir.display().to_string(),
-            cos_threshold,
-            kl_threshold,
-            |name, _| decode_recording_step_checked(&cand_rec, name),
-        );
-    }
-    evaluate_e2e_logits_against(
-        ref_dir,
-        cand_dir.display().to_string(),
-        cos_threshold,
-        kl_threshold,
-        |name, expected_len| load_named_tensor_f64(cand_dir, name, Some(expected_len)),
-    )
+    evaluate_e2e_logits_gate_with_thresholds(ref_dir, cand_dir, LogitsGateThresholds::new(cos_threshold, kl_threshold))
+}
+
+/// Compares a reference directory directly against an in-memory candidate [`LogitsRecording`]
+/// using full [`LogitsGateThresholds`].
+pub fn evaluate_e2e_logits_gate_in_memory_with_thresholds(
+    ref_dir: &Path,
+    cand: &LogitsRecording,
+    thresholds: LogitsGateThresholds,
+) -> Result<E2eLogitsGateReport, TestError> {
+    evaluate_e2e_logits_against(ref_dir, format!("recording:{}", cand.meta.model), thresholds, |name, _| {
+        decode_recording_step_checked(cand, name)
+    })
 }
 
 /// Compares a reference directory (`.npy`, `.bin`, `metadata.json`, or `recording.json`)
@@ -877,12 +966,25 @@ pub fn evaluate_e2e_logits_gate_in_memory(
     cos_threshold: f64,
     kl_threshold: f64,
 ) -> Result<E2eLogitsGateReport, TestError> {
-    evaluate_e2e_logits_against(
+    evaluate_e2e_logits_gate_in_memory_with_thresholds(
         ref_dir,
-        format!("recording:{}", cand.meta.model),
-        cos_threshold,
-        kl_threshold,
-        |name, _| decode_recording_step_checked(cand, name),
+        cand,
+        LogitsGateThresholds::new(cos_threshold, kl_threshold),
+    )
+}
+
+/// Compares two in-memory [`LogitsRecording`]s directly without disk I/O using full [`LogitsGateThresholds`].
+pub fn evaluate_e2e_logits_recordings_with_thresholds(
+    ref_rec: &LogitsRecording,
+    cand_rec: &LogitsRecording,
+    thresholds: LogitsGateThresholds,
+) -> Result<E2eLogitsGateReport, TestError> {
+    compare_recording_with(
+        ref_rec,
+        format!("recording:{}", ref_rec.meta.model),
+        format!("recording:{}", cand_rec.meta.model),
+        thresholds,
+        |name, _| decode_recording_step_checked(cand_rec, name),
     )
 }
 
@@ -894,13 +996,10 @@ pub fn evaluate_e2e_logits_recordings(
     cos_threshold: f64,
     kl_threshold: f64,
 ) -> Result<E2eLogitsGateReport, TestError> {
-    compare_recording_with(
+    evaluate_e2e_logits_recordings_with_thresholds(
         ref_rec,
-        format!("recording:{}", ref_rec.meta.model),
-        format!("recording:{}", cand_rec.meta.model),
-        cos_threshold,
-        kl_threshold,
-        |name, _| decode_recording_step_checked(cand_rec, name),
+        cand_rec,
+        LogitsGateThresholds::new(cos_threshold, kl_threshold),
     )
 }
 
@@ -1176,6 +1275,21 @@ pub fn read_logits_recording(dir: &Path) -> Result<LogitsRecording, TestError> {
     Ok(LogitsRecording { meta, step_bytes })
 }
 
+/// Checks in-memory candidate logits against a frozen [`LogitsRecording`] using full [`LogitsGateThresholds`].
+pub fn check_logits_recording_with_thresholds(
+    recording: &LogitsRecording,
+    cand_logits: &BTreeMap<String, Vec<f64>>,
+    thresholds: LogitsGateThresholds,
+) -> Result<E2eLogitsGateReport, TestError> {
+    compare_recording_with(
+        recording,
+        format!("recording:{}", recording.meta.model),
+        "candidate".to_string(),
+        thresholds,
+        |key, _| Ok(cand_logits.get(key).cloned()),
+    )
+}
+
 /// Checks in-memory candidate logits against a frozen [`LogitsRecording`], producing a full
 /// [`E2eLogitsGateReport`] with median/P95 KL, tail regret, and margin-stratified confident flips.
 pub fn check_logits_recording(
@@ -1184,12 +1298,9 @@ pub fn check_logits_recording(
     cos_threshold: f64,
     kl_threshold: f64,
 ) -> Result<E2eLogitsGateReport, TestError> {
-    compare_recording_with(
+    check_logits_recording_with_thresholds(
         recording,
-        format!("recording:{}", recording.meta.model),
-        "candidate".to_string(),
-        cos_threshold,
-        kl_threshold,
-        |key, _| Ok(cand_logits.get(key).cloned()),
+        cand_logits,
+        LogitsGateThresholds::new(cos_threshold, kl_threshold),
     )
 }

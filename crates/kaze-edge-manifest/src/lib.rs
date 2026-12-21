@@ -4,6 +4,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod contract;
+pub mod cubin_abi;
 pub mod expr;
 pub mod kew;
 pub mod layout;
@@ -12,6 +14,15 @@ pub mod protocol;
 pub mod sha256;
 pub mod types;
 pub mod verify;
+
+pub use contract::{
+    render_contract_markdown, HardConstraints, RuntimeContract, BYTE_POOL_MIN_BYTES, CONTROL_PLANE_VERSION,
+    CPU_ABI_VERSION, CPU_CTX_BYTES, PACK_DEFAULT_WIDTH_BYTES,
+};
+pub use cubin_abi::{
+    has_elf64_section_table, parse_cubin_abi_bytes, verify_cubin_module_abi, CubinAbiInfo, CubinKernelAbi,
+    CubinKernelParam, EIATTR_KPARAM_INFO, EIATTR_PARAM_CBANK,
+};
 
 pub use expr::{ConstValue, Dim, EvalEnv, EvalError, Expr};
 pub use kew::{
@@ -36,10 +47,12 @@ pub use sha256::{sha256_file, sha256_hex, Sha256};
 pub use types::*;
 pub use verify::{
     arena_matches_constraint, is_known_extern, parse_arena_tier_name, parse_memop, resolve_arena_tier,
-    validate_relative_artifact_path, verify_artifacts, verify_artifacts_with_context, verify_artifacts_with_options,
-    ArtifactCheckOptions, MemOpInfo, ModuleAbiHook, KNOWN_EXTERN_OPS,
+    validate_relative_artifact_path, verify_artifacts, verify_artifacts_detailed, verify_artifacts_with_context,
+    verify_artifacts_with_options, ArtifactCheckOptions, MemOpInfo, ModuleAbiHook, KNOWN_EXTERN_OPS,
 };
 
+use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::fmt;
 use std::path::Path;
 use thiserror::Error;
@@ -58,10 +71,10 @@ pub enum ManifestError {
 }
 
 /// Diagnostic emitted by [`verify`] or [`verify_artifacts`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifyDiagnostic {
     /// Static verification rule identifier (e.g. `"E01_UNUSED_DECL"`, `"E03_FALSE_SHARING"`).
-    pub code: &'static str,
+    pub code: Cow<'static, str>,
     /// Path into the manifest where the error occurred (e.g. `"programs.decode.calls[6]"`).
     pub location: String,
     /// Human-readable actionable diagnostic message.
@@ -74,23 +87,54 @@ impl fmt::Display for VerifyDiagnostic {
     }
 }
 
-/// Collection of all Fail-Closed static verification errors reported together.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
+/// Structured binary ABI mismatch emitted by offline `.cubin` `.nv.info.<entry>` or `cpu_cabi` `.so` checks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AbiMismatch {
+    pub op: String,
+    pub param_idx: usize,
+    pub manifest_bytes: u32,
+    pub binary_bytes: u32,
+    pub offset: u32,
+}
+
+/// Collection of all Fail-Closed static verification errors, warnings, and ABI mismatches reported together.
+#[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
 pub struct VerifyReport {
     pub errors: Vec<VerifyDiagnostic>,
+    #[serde(default)]
+    pub warnings: Vec<VerifyDiagnostic>,
+    #[serde(default)]
+    pub abi_mismatches: Vec<AbiMismatch>,
 }
 
 impl VerifyReport {
     pub fn new() -> Self {
-        Self { errors: Vec::new() }
+        Self { errors: Vec::new(), warnings: Vec::new(), abi_mismatches: Vec::new() }
     }
 
     pub fn push(&mut self, code: &'static str, location: impl Into<String>, message: impl Into<String>) {
-        self.errors.push(VerifyDiagnostic { code, location: location.into(), message: message.into() });
+        self.errors.push(VerifyDiagnostic {
+            code: Cow::Borrowed(code),
+            location: location.into(),
+            message: message.into(),
+        });
     }
 
+    pub fn push_warning(&mut self, code: &'static str, location: impl Into<String>, message: impl Into<String>) {
+        self.warnings.push(VerifyDiagnostic {
+            code: Cow::Borrowed(code),
+            location: location.into(),
+            message: message.into(),
+        });
+    }
+
+    pub fn push_abi_mismatch(&mut self, mismatch: AbiMismatch) {
+        self.abi_mismatches.push(mismatch);
+    }
+
+    /// Returns `true` when there are zero errors and zero ABI mismatches (warnings do not fail).
     pub fn is_empty(&self) -> bool {
-        self.errors.is_empty()
+        self.errors.is_empty() && self.abi_mismatches.is_empty()
     }
 
     pub fn has_code(&self, code: &str) -> bool {
@@ -5199,5 +5243,23 @@ bandwidth_gbps = 28.5
         assert_eq!(mach, MachineConfig::from_toml_str(&rt).expect("reparse multi-GPU machine.toml"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn contract_doc_golden_matches_rust_contract() {
+        let generated = render_contract_markdown();
+        let golden = include_str!("../../../docs/CONTRACT.md");
+        assert_eq!(
+            golden, generated,
+            "docs/CONTRACT.md drifted from RuntimeContract::current(); regenerate from render_contract_markdown()"
+        );
+        let c = RuntimeContract::current();
+        assert_eq!(c.runtime, "kaze-edge");
+        assert_eq!(c.control_plane_version, 1);
+        assert_eq!(c.schema_version, "edge-1");
+        assert_eq!(c.cpu_abi_version, 1);
+        assert_eq!(c.cpu_ctx_bytes, 112);
+        assert_eq!(c.hard_constraints.pack_default_width_bytes, 4);
+        assert_eq!(c.hard_constraints.byte_pool_min_bytes, 67_108_864);
     }
 }

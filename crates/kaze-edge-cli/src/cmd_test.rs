@@ -8,24 +8,26 @@ use std::path::{Path, PathBuf};
 
 use kaze_edge_exec::{sha256_hex, Engine, ExecError, ExecMemory};
 use kaze_edge_manifest::{
-    resolve_buffer_bytes, Arena, Call, ConstValue, EvalEnv, GraphMode, Manifest, Protocol, StateSpec, VarRole,
+    program_written_buffers, resolve_buffer_bytes, Arena, Call, ConstValue, EvalEnv, GraphMode, LogitsLayout, Manifest,
+    Protocol, StateSpec, VarRole,
 };
 use kaze_edge_test::{
-    capture_span_reference_with_setup, check_eager_vs_graph_sequence_invariance, check_forced_lru_eviction_invariance,
-    check_prefill_chunk_invariance, check_ram_budget_overflow_invariance, check_spill_cost_admissibility_invariant,
-    check_vmm_resize_invariance, compare_dump_dirs, diff_manifests, evaluate_e2e_logits_gate,
-    evaluate_e2e_logits_gate_in_memory, read_logits_recording, replay_span_candidate, write_logits_recording,
-    BufferAccess, InvariantResult, InvariantStatus, InvariantsReport, LogitsRecording, ReplayTarget, SpanReplayConfig,
-    TestError, LOGITS_RECORDING_META_FILE,
+    capture_span_reference_with_setup, check_batch_isolation_invariance, check_eager_vs_graph_sequence_invariance,
+    check_forced_lru_eviction_invariance, check_prefill_chunk_invariance, check_program_equivalence_invariance,
+    check_ram_budget_overflow_invariance, check_spill_cost_admissibility_invariant, check_vmm_resize_invariance,
+    compare_dump_dirs, diff_manifests, evaluate_e2e_logits_gate_in_memory_with_thresholds,
+    evaluate_e2e_logits_gate_with_thresholds, read_logits_recording, replay_span_candidate, write_logits_recording,
+    BufferAccess, InvariantResult, InvariantStatus, InvariantsReport, LogitsGateThresholds, LogitsRecording,
+    ReplayTarget, SpanReplayConfig, TestError, LOGITS_RECORDING_META_FILE,
 };
 
 use kaze_edge_runtime::{
     build_engine, build_step_vars_for_program, dtype_elems_for_bytes, encode_prompt_tokens,
     ensure_paged_backings_pinned_if_overflow, find_decode_program, find_logits_buffer, find_prefill_program,
-    format_json_output, is_variable_token_program, kv_page_tokens, load_tokenizer_and_chat, load_verified_manifest,
-    manifest_vocab_size, max_context_limit, max_total_tokens, populate_step_fills, program_tokens_per_seq,
-    read_logits_last_row, read_logits_last_row_into, run_standalone_spill_cost_check, EngineLoadOpts, HistoryTail,
-    StepFillPlan,
+    find_spec_decode_program, format_json_output, is_variable_token_program, kv_page_tokens, load_tokenizer_and_chat,
+    load_verified_manifest, manifest_vocab_size, max_context_limit, max_total_tokens, populate_step_fills,
+    populate_step_fills_batched, program_tokens_per_seq, read_logits_last_row, read_logits_last_row_into,
+    read_logits_rows_into, run_standalone_spill_cost_check, EngineLoadOpts, HistoryTail, StepFillPlan,
 };
 use kaze_edge_runtime::{sample_logits, Rng, SamplingParams};
 
@@ -233,8 +235,12 @@ pub struct TestLogitsRecordOpts {
     pub tokens: Option<String>,
     pub decode_tokens: Option<String>,
     pub prompt: Option<String>,
+    pub questions: Option<PathBuf>,
+    pub capacity: Option<u64>,
+    pub logits_buffer: Option<String>,
     pub steps: usize,
     pub out: PathBuf,
+    pub json: bool,
 }
 
 pub struct TestLogitsCheckOpts {
@@ -252,8 +258,14 @@ pub struct TestLogitsCheckOpts {
     pub tokens: Option<String>,
     pub decode_tokens: Option<String>,
     pub steps: Option<usize>,
+    pub max_prompts: Option<usize>,
+    pub rows: Option<usize>,
+    pub capacity: Option<u64>,
+    pub logits_buffer: Option<String>,
     pub cos_threshold: f64,
     pub kl_threshold: f64,
+    pub median_kl_threshold: Option<f64>,
+    pub max_regret_1: Option<u32>,
     pub compare_all_tensors: bool,
     pub json: bool,
 }
@@ -287,13 +299,26 @@ fn synthetic_test_tokens(count: usize, vocab_size: usize) -> Vec<i64> {
     (0..count).map(|i| ((i * 13 + 1) % vocab) as i64).collect()
 }
 
-/// Computes the default invariant prompt length (`>= 2 * page_tokens + 7`, crossing at least two
-/// KV page boundaries while staying within `max_context`).
+/// Computes the default invariant prompt length (`>= 2 * max(page_tokens, 16) + 7`, guaranteeing
+/// chunk size `C >= max(page_size, 16)` across at least two KV page boundaries while staying
+/// within `max_context`).
 fn default_invariant_prompt_len(page_tokens: usize, max_context: Option<usize>) -> usize {
-    let target = page_tokens.max(1).saturating_mul(2).saturating_add(7).max(8);
+    let min_chunk = page_tokens.max(16);
+    let target = min_chunk.saturating_mul(2).saturating_add(7);
     match max_context {
         Some(mc) => target.min(mc.max(1)),
         None => target,
+    }
+}
+
+/// Computes the multi-chunk prefill split size `C` for `I1_chunk_invariance`, ensuring
+/// `C >= max(page_size, 16)` whenever `single_chunk > max(page_size, 16)`.
+fn select_invariant_chunk_size(single_chunk: usize, page_tokens: usize) -> usize {
+    let min_chunk = page_tokens.max(16);
+    if single_chunk > min_chunk {
+        (single_chunk / 2).max(min_chunk).min(single_chunk - 1)
+    } else {
+        (single_chunk / 2).max(1)
     }
 }
 
@@ -454,7 +479,27 @@ pub fn run_span(opts: TestSpanOpts) -> Result<i32, String> {
         let total_spans: usize = diff.programs.iter().map(|p| p.spans.len()).sum();
         let has_inconclusive =
             diff.frontier_mismatch || !diff.global_diffs.is_empty() || !diff.program_diffs.is_empty();
+        let verdict = if has_inconclusive { "inconclusive" } else { "pass" };
+        let flat_spans: Vec<serde_json::Value> = diff
+            .programs
+            .iter()
+            .flat_map(|p| {
+                p.spans.iter().map(move |s| {
+                    serde_json::json!({
+                        "program": p.program,
+                        "a_range": [s.a_start, s.a_end],
+                        "b_range": [s.b_start, s.b_end],
+                        "a_ops": s.a_ops,
+                        "b_ops": s.b_ops,
+                        "frontier_match": s.frontier_match,
+                    })
+                })
+            })
+            .collect();
         let out = serde_json::json!({
+            "pass": !has_inconclusive,
+            "verdict": verdict,
+            "spans": flat_spans,
             "mode": "static_span_diff",
             "ref": opts.reference.display().to_string(),
             "cand": opts.cand.display().to_string(),
@@ -609,21 +654,100 @@ pub fn run_span(opts: TestSpanOpts) -> Result<i32, String> {
     Ok(code)
 }
 
+/// Optional sidecar file storing per-question prompts/teacher tokens for multi-prompt `test logits`.
+const LOGITS_QUESTIONS_META_FILE: &str = "questions.json";
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct QuestionRecordEntry {
+    prefix: String,
+    prompt_tokens: Vec<i64>,
+    teacher_tokens: Vec<i64>,
+    steps: usize,
+}
+
+fn load_questions_prompts(
+    path: &Path,
+    tokenizer: Option<&kaze_edge_serve::EdgeTokenizer>,
+    chat_renderer: Option<&kaze_edge_serve::ChatRenderer>,
+) -> Result<Vec<Vec<i64>>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("read questions `{}`: {e}", path.display()))?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(format!("questions file `{}` is empty", path.display()));
+    }
+    let parse_item = |val: &serde_json::Value| -> Result<Vec<i64>, String> {
+        if let Some(s) = val.as_str() {
+            return encode_prompt_tokens(tokenizer, chat_renderer, None, Some(s), false, None, false);
+        }
+        if let Some(arr) = val.get("tokens").and_then(|v| v.as_array()) {
+            let toks: Vec<i64> = arr.iter().filter_map(|x| x.as_i64()).collect();
+            if !toks.is_empty() {
+                return Ok(toks);
+            }
+        }
+        if let Some(p) =
+            val.get("prompt").or_else(|| val.get("text")).or_else(|| val.get("question")).and_then(|v| v.as_str())
+        {
+            return encode_prompt_tokens(tokenizer, chat_renderer, None, Some(p), false, None, false);
+        }
+        Err(format!(
+            "unsupported question entry in `{}` (expected string or object with `prompt`/`text`/`tokens`)",
+            path.display()
+        ))
+    };
+
+    if trimmed.starts_with('[') {
+        let arr: Vec<serde_json::Value> = serde_json::from_str(trimmed)
+            .map_err(|e| format!("parse questions JSON array `{}`: {e}", path.display()))?;
+        let mut out = Vec::with_capacity(arr.len());
+        for item in &arr {
+            out.push(parse_item(item)?);
+        }
+        if out.is_empty() {
+            return Err(format!("questions file `{}` contains an empty JSON array", path.display()));
+        }
+        return Ok(out);
+    }
+
+    let mut out = Vec::new();
+    for line in trimmed.lines() {
+        let l = line.trim();
+        if l.is_empty() {
+            continue;
+        }
+        if l.starts_with('{') || l.starts_with('"') {
+            let val: serde_json::Value = serde_json::from_str(l)
+                .map_err(|e| format!("parse JSONL question line in `{}`: {e}", path.display()))?;
+            out.push(parse_item(&val)?);
+        } else {
+            out.push(encode_prompt_tokens(tokenizer, chat_renderer, None, Some(l), false, None, false)?);
+        }
+    }
+    if out.is_empty() {
+        return Err(format!("questions file `{}` produced no prompts", path.display()));
+    }
+    Ok(out)
+}
+
 pub fn run_logits_record(opts: TestLogitsRecordOpts) -> Result<i32, String> {
     let manifest_bytes =
         std::fs::read(&opts.manifest).map_err(|e| format!("read manifest `{}`: {e}", opts.manifest.display()))?;
     let manifest_sha256 = sha256_hex(&manifest_bytes);
 
     let (tokenizer, chat_renderer) = load_tokenizer_and_chat(opts.tokenizer.as_deref(), opts.weights.as_deref())?;
-    let prompt_tokens = encode_prompt_tokens(
-        tokenizer.as_deref(),
-        chat_renderer.as_deref(),
-        opts.tokens.as_deref(),
-        opts.prompt.as_deref(),
-        false,
-        None,
-        false,
-    )?;
+    let prompt_list: Vec<Vec<i64>> = if let Some(ref qpath) = opts.questions {
+        load_questions_prompts(qpath, tokenizer.as_deref(), chat_renderer.as_deref())?
+    } else {
+        vec![encode_prompt_tokens(
+            tokenizer.as_deref(),
+            chat_renderer.as_deref(),
+            opts.tokens.as_deref(),
+            opts.prompt.as_deref(),
+            false,
+            None,
+            false,
+        )?]
+    };
     let forced_decode = match opts.decode_tokens.as_deref() {
         Some(csv) => kaze_edge_runtime::parse_i64_csv(csv)?,
         None => Vec::new(),
@@ -637,7 +761,7 @@ pub fn run_logits_record(opts: TestLogitsRecordOpts) -> Result<i32, String> {
         ram_budget: opts.ram_budget.as_deref(),
         nvme_dir: &opts.nvme_dir,
         expert_cache_mib: None,
-        kv_resident: None,
+        kv_resident: opts.capacity,
         kv_backing_pages: None,
         weights_dir: opts.weights.as_deref(),
         draft_weights_dir: opts.draft_weights.as_deref(),
@@ -650,17 +774,87 @@ pub fn run_logits_record(opts: TestLogitsRecordOpts) -> Result<i32, String> {
     engine.run_derive_programs(load_tel.derive_already_completed).map_err(|e| format!("derive failed: {e}"))?;
     engine.run_init_programs().map_err(|e| format!("init failed: {e}"))?;
 
-    let (recording, summary_json) =
-        capture_logits_recording(&mut engine, Some(manifest_sha256), &prompt_tokens, &forced_decode, opts.steps)?;
-    write_logits_recording(&opts.out, &recording).map_err(|e| e.to_string())?;
+    let (recording, mut out, questions_meta) = if prompt_list.len() == 1 {
+        let (rec, summary) = capture_logits_recording(
+            &mut engine,
+            Some(manifest_sha256),
+            &prompt_list[0],
+            &forced_decode,
+            opts.steps,
+            opts.logits_buffer.as_deref(),
+        )?;
+        (rec, summary, None)
+    } else {
+        let mut all_step_bytes = BTreeMap::new();
+        let mut q_entries = Vec::with_capacity(prompt_list.len());
+        let mut vocab_size = 0usize;
+        let mut dtype = kaze_edge_manifest::DType::F32;
+        for (qi, ptoks) in prompt_list.iter().enumerate() {
+            engine.reset_sequence_state(false).map_err(|e| format!("reset before question {qi} failed: {e}"))?;
+            let (rec_i, _) = capture_logits_recording(
+                &mut engine,
+                None,
+                ptoks,
+                &forced_decode,
+                opts.steps,
+                opts.logits_buffer.as_deref(),
+            )?;
+            vocab_size = rec_i.meta.vocab_size;
+            dtype = rec_i.meta.dtype;
+            let prefix = format!("q{qi}_");
+            for (k, v) in rec_i.step_bytes {
+                all_step_bytes.insert(format!("{prefix}{k}"), v);
+            }
+            q_entries.push(QuestionRecordEntry {
+                prefix,
+                prompt_tokens: ptoks.clone(),
+                teacher_tokens: rec_i.meta.teacher_tokens,
+                steps: opts.steps,
+            });
+        }
+        let rec = LogitsRecording::new(
+            engine.manifest().model.clone(),
+            Some(manifest_sha256),
+            prompt_list[0].clone(),
+            q_entries.first().map_or_else(Vec::new, |q| q.teacher_tokens.clone()),
+            vocab_size,
+            dtype,
+            all_step_bytes,
+        )
+        .map_err(|e| e.to_string())?;
+        let summary = serde_json::json!({
+            "pass": true,
+            "status": "ok",
+            "model": engine.manifest().model,
+            "vocab_size": vocab_size,
+            "dtype": dtype.to_string(),
+            "prompts_recorded": q_entries.len(),
+            "steps_recorded": rec.meta.steps.len(),
+        });
+        (rec, summary, Some(q_entries))
+    };
 
-    let mut out = summary_json;
+    write_logits_recording(&opts.out, &recording).map_err(|e| e.to_string())?;
+    if let Some(q_entries) = questions_meta {
+        let qpath = opts.out.join(LOGITS_QUESTIONS_META_FILE);
+        let qtext = serde_json::to_string_pretty(&q_entries).map_err(|e| e.to_string())?;
+        std::fs::write(&qpath, qtext).map_err(|e| format!("write `{}`: {e}", qpath.display()))?;
+    }
+
+    out["pass"] = serde_json::json!(true);
     out["out"] = serde_json::json!(opts.out.display().to_string());
-    println!("{}", serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?);
+    println!("{}", format_json_output(&out, opts.json)?);
     Ok(0)
 }
 
 pub fn run_logits_check(opts: TestLogitsCheckOpts) -> Result<i32, String> {
+    let thresholds = LogitsGateThresholds {
+        cos_threshold: opts.cos_threshold,
+        kl_threshold: opts.kl_threshold,
+        median_kl_threshold: opts.median_kl_threshold,
+        max_regret_1: opts.max_regret_1,
+    };
+
     if opts.compare_all_tensors {
         let cand_dir = opts
             .cand_dir
@@ -673,14 +867,14 @@ pub fn run_logits_check(opts: TestLogitsCheckOpts) -> Result<i32, String> {
     }
 
     if let Some(ref cand_dir) = opts.cand_dir {
-        let rep = evaluate_e2e_logits_gate(&opts.ref_dir, cand_dir, opts.cos_threshold, opts.kl_threshold)
-            .map_err(|e| e.to_string())?;
+        let rep =
+            evaluate_e2e_logits_gate_with_thresholds(&opts.ref_dir, cand_dir, thresholds).map_err(|e| e.to_string())?;
         let pass = rep.pass;
         println!("{}", format_json_output(&rep, opts.json)?);
         return Ok(if pass { 0 } else { 1 });
     }
 
-    // Live execution check against `--ref-dir` (oracle `.npy`/`.bin` or `LogitsRecording`).
+    // Live execution check against `--ref` (oracle `.npy`/`.bin` or `LogitsRecording`).
     let manifest_path = opts.manifest.as_deref().ok_or_else(|| {
         "provide either `--cand-dir <DIR>` or `--manifest <PATH> --kernels <DIR>` for live logits check".to_string()
     })?;
@@ -688,9 +882,6 @@ pub fn run_logits_check(opts: TestLogitsCheckOpts) -> Result<i32, String> {
         .kernels
         .as_deref()
         .ok_or_else(|| "`--kernels <DIR>` is required for live `test logits check`".to_string())?;
-
-    let (prompt_tokens, teacher_tokens, steps) =
-        resolve_logits_check_inputs(&opts.ref_dir, opts.tokens.as_deref(), opts.decode_tokens.as_deref(), opts.steps)?;
 
     let (mut engine, load_tel) = build_engine(&EngineLoadOpts {
         manifest_path,
@@ -700,7 +891,7 @@ pub fn run_logits_check(opts: TestLogitsCheckOpts) -> Result<i32, String> {
         ram_budget: opts.ram_budget.as_deref(),
         nvme_dir: &opts.nvme_dir,
         expert_cache_mib: None,
-        kv_resident: None,
+        kv_resident: opts.capacity,
         kv_backing_pages: None,
         weights_dir: opts.weights.as_deref(),
         draft_weights_dir: opts.draft_weights.as_deref(),
@@ -713,9 +904,104 @@ pub fn run_logits_check(opts: TestLogitsCheckOpts) -> Result<i32, String> {
     engine.run_derive_programs(load_tel.derive_already_completed).map_err(|e| format!("derive failed: {e}"))?;
     engine.run_init_programs().map_err(|e| format!("init failed: {e}"))?;
 
-    let (recording, _) = capture_logits_recording(&mut engine, None, &prompt_tokens, &teacher_tokens, steps)?;
-    let rep = evaluate_e2e_logits_gate_in_memory(&opts.ref_dir, &recording, opts.cos_threshold, opts.kl_threshold)
+    let q_meta_path = opts.ref_dir.join(LOGITS_QUESTIONS_META_FILE);
+    let rep = if q_meta_path.is_file() {
+        let qtext =
+            std::fs::read_to_string(&q_meta_path).map_err(|e| format!("read `{}`: {e}", q_meta_path.display()))?;
+        let mut q_entries: Vec<QuestionRecordEntry> =
+            serde_json::from_str(&qtext).map_err(|e| format!("parse `{}`: {e}", q_meta_path.display()))?;
+        if let Some(max_p) = opts.max_prompts {
+            q_entries.truncate(max_p.max(1));
+        }
+        let full_ref = read_logits_recording(&opts.ref_dir).map_err(|e| e.to_string())?;
+        let mut sub_ref_bytes = BTreeMap::new();
+        let mut cand_bytes = BTreeMap::new();
+        let mut vocab_size = full_ref.meta.vocab_size;
+        let mut dtype = full_ref.meta.dtype;
+        for (qi, qe) in q_entries.iter().enumerate() {
+            engine.reset_sequence_state(false).map_err(|e| format!("reset before question {qi} failed: {e}"))?;
+            let eff_steps = opts.steps.unwrap_or(qe.steps);
+            let eff_steps = opts.rows.map_or(eff_steps, |r| eff_steps.min(r));
+            let (rec_i, _) = capture_logits_recording(
+                &mut engine,
+                None,
+                &qe.prompt_tokens,
+                &qe.teacher_tokens,
+                eff_steps,
+                opts.logits_buffer.as_deref(),
+            )?;
+            vocab_size = rec_i.meta.vocab_size;
+            dtype = rec_i.meta.dtype;
+            for (k, v) in rec_i.step_bytes {
+                let full_key = format!("{}{k}", qe.prefix);
+                if let Some(ref_raw) = full_ref.step_bytes.get(&full_key) {
+                    sub_ref_bytes.insert(full_key.clone(), ref_raw.clone());
+                    cand_bytes.insert(full_key, v);
+                }
+            }
+        }
+        let sub_ref = LogitsRecording::new(
+            full_ref.meta.model.clone(),
+            full_ref.meta.manifest_sha256.clone(),
+            full_ref.meta.prompt_tokens.clone(),
+            full_ref.meta.teacher_tokens.clone(),
+            full_ref.meta.vocab_size,
+            full_ref.meta.dtype,
+            sub_ref_bytes,
+        )
         .map_err(|e| e.to_string())?;
+        let cand_rec = LogitsRecording::new(
+            engine.manifest().model.clone(),
+            None,
+            full_ref.meta.prompt_tokens,
+            full_ref.meta.teacher_tokens,
+            vocab_size,
+            dtype,
+            cand_bytes,
+        )
+        .map_err(|e| e.to_string())?;
+        kaze_edge_test::evaluate_e2e_logits_recordings_with_thresholds(&sub_ref, &cand_rec, thresholds)
+            .map_err(|e| e.to_string())?
+    } else {
+        let (prompt_tokens, teacher_tokens, raw_steps) = resolve_logits_check_inputs(
+            &opts.ref_dir,
+            opts.tokens.as_deref(),
+            opts.decode_tokens.as_deref(),
+            opts.steps,
+        )?;
+        let steps = opts.rows.map_or(raw_steps, |r| raw_steps.min(r));
+        let (recording, _) = capture_logits_recording(
+            &mut engine,
+            None,
+            &prompt_tokens,
+            &teacher_tokens,
+            steps,
+            opts.logits_buffer.as_deref(),
+        )?;
+        if opts.rows.is_some() && opts.ref_dir.join(LOGITS_RECORDING_META_FILE).is_file() {
+            let full_ref = read_logits_recording(&opts.ref_dir).map_err(|e| e.to_string())?;
+            let sub_ref_bytes: BTreeMap<String, Vec<u8>> = recording
+                .step_bytes
+                .keys()
+                .filter_map(|k| full_ref.step_bytes.get(k).map(|v| (k.clone(), v.clone())))
+                .collect();
+            let sub_ref = LogitsRecording::new(
+                full_ref.meta.model,
+                full_ref.meta.manifest_sha256,
+                full_ref.meta.prompt_tokens,
+                full_ref.meta.teacher_tokens,
+                full_ref.meta.vocab_size,
+                full_ref.meta.dtype,
+                sub_ref_bytes,
+            )
+            .map_err(|e| e.to_string())?;
+            kaze_edge_test::evaluate_e2e_logits_recordings_with_thresholds(&sub_ref, &recording, thresholds)
+                .map_err(|e| e.to_string())?
+        } else {
+            evaluate_e2e_logits_gate_in_memory_with_thresholds(&opts.ref_dir, &recording, thresholds)
+                .map_err(|e| e.to_string())?
+        }
+    };
 
     let pass = rep.pass;
     println!("{}", format_json_output(&rep, opts.json)?);
@@ -735,7 +1021,7 @@ pub fn run_invariants(opts: TestInvariantsOpts) -> Result<i32, String> {
                 let ok =
                     v["exact_match"].as_bool().unwrap_or(false) && v["zero_double_buffer"].as_bool().unwrap_or(false);
                 report.push(InvariantResult {
-                    name: "spill_cost_odirect_roundtrip".to_string(),
+                    id: "spill_cost_odirect_roundtrip".to_string(),
                     status: if ok { InvariantStatus::Pass } else { InvariantStatus::Fail },
                     detail: v.to_string(),
                     logits_metrics: None,
@@ -743,7 +1029,7 @@ pub fn run_invariants(opts: TestInvariantsOpts) -> Result<i32, String> {
                 });
             }
             Err(e) => report.push(InvariantResult {
-                name: "spill_cost_odirect_roundtrip".to_string(),
+                id: "spill_cost_odirect_roundtrip".to_string(),
                 status: InvariantStatus::Fail,
                 detail: e,
                 logits_metrics: None,
@@ -753,19 +1039,21 @@ pub fn run_invariants(opts: TestInvariantsOpts) -> Result<i32, String> {
     }
 
     // 3. Live GPU model invariants when `--manifest` and `--kernels` are supplied.
-    // Emit explicit `Skipped` entries for any skipped GPU checks so exit_code() returns 2
+    // Emit explicit `Skipped` (`"skip"`) entries for canonical GPU invariants so exit_code() returns 2
     // instead of masking skipped GPU checks behind pure-CPU `spill_cost_admissibility`.
     let (Some(manifest_path), Some(kernels_dir)) = (opts.manifest.as_deref(), opts.kernels.as_deref()) else {
         let reason = "skipped: requires both `--manifest` and `--kernels`";
-        report.push(InvariantResult::skipped("eager_vs_graph", reason));
         if opts.check_chunk_prefill {
-            report.push(InvariantResult::skipped("prefill_chunk_invariance", reason));
+            report.push(InvariantResult::skipped("I1_chunk_invariance", reason));
+        }
+        report.push(InvariantResult::skipped("I2_program_equivalence", reason));
+        report.push(InvariantResult::skipped("I3_graph_equivalence", reason));
+        report.push(InvariantResult::skipped("I4_batch_isolation", reason));
+        if opts.check_vmm_resize != Some(false) {
+            report.push(InvariantResult::skipped("I5_vmm_elasticity", reason));
         }
         if opts.check_lru_eviction {
             report.push(InvariantResult::skipped("forced_lru_eviction_invariance", reason));
-        }
-        if opts.check_vmm_resize != Some(false) {
-            report.push(InvariantResult::skipped("vmm_resize_invariance", reason));
         }
         if opts.check_ram_budget_overflow {
             report.push(InvariantResult::skipped("ram_budget_overflow_invariance", reason));
@@ -801,6 +1089,7 @@ pub fn run_invariants(opts: TestInvariantsOpts) -> Result<i32, String> {
     let protocol = engine.protocol().cloned();
     let prefill_prog = find_prefill_program(&manifest, protocol.as_ref());
     let decode_prog = find_decode_program(&manifest, protocol.as_ref());
+    let spec_prog = find_spec_decode_program(&manifest, protocol.as_ref());
     let logits_buf = find_logits_buffer(&manifest, protocol.as_ref());
 
     let vocab = manifest_vocab_size(&manifest, protocol.as_ref(), &engine.resolved_calib).unwrap_or(1024);
@@ -815,7 +1104,119 @@ pub fn run_invariants(opts: TestInvariantsOpts) -> Result<i32, String> {
         return Err("`--tokens` produced an empty token sequence".to_string());
     }
 
-    // 3a. Multi-step + multi-bucket Eager == CUDA Graph sequence invariance.
+    // I1: Single-chunk == multi-chunk prefill invariance with chunk size `C >= max(page_size, 16)`.
+    if opts.check_chunk_prefill {
+        if let (Some(ref pprog), Some(ref lbuf)) = (&prefill_prog, &logits_buf) {
+            if prompt_tokens.len() >= 2 {
+                let dtype = manifest.buffers[lbuf].dtype;
+                let max_chunk = max_total_tokens(&manifest, protocol.as_ref()).unwrap_or(prompt_tokens.len());
+                let single_chunk = prompt_tokens.len().min(max_chunk).max(1);
+                let single = run_prefill_chunks(
+                    &mut engine,
+                    &manifest,
+                    protocol.as_ref(),
+                    pprog,
+                    lbuf,
+                    &prompt_tokens,
+                    single_chunk,
+                    true,
+                )?;
+                let chunk_c = select_invariant_chunk_size(single_chunk, page_tokens);
+                let multi = run_prefill_chunks(
+                    &mut engine,
+                    &manifest,
+                    protocol.as_ref(),
+                    pprog,
+                    lbuf,
+                    &prompt_tokens,
+                    chunk_c,
+                    true,
+                )?;
+                report.push(check_prefill_chunk_invariance(dtype, &single, &multi, opts.cos_tol, opts.kl_tol));
+            } else {
+                report.push(InvariantResult::skipped(
+                    "I1_chunk_invariance",
+                    "requires at least 2 prompt tokens to compare single-chunk vs multi-chunk prefill",
+                ));
+            }
+        } else {
+            report.push(InvariantResult::not_applicable(
+                "I1_chunk_invariance",
+                "manifest lacks a prefill program or `fill: \"logits\"` buffer",
+            ));
+        }
+    }
+
+    // I2: Program equivalence (`prefill == decode`, plus `decode == spec_decode` when `spec_decode` writes logits).
+    if let (Some(ref dprog), Some(ref lbuf)) = (&decode_prog, &logits_buf) {
+        let dtype = manifest.buffers[lbuf].dtype;
+        let mut owned_pairs: Vec<(&'static str, Vec<u8>, Vec<u8>)> = Vec::new();
+        if let Some(ref pprog) = prefill_prog {
+            let eq_len = prompt_tokens.len().min(8).min(max_ctx.unwrap_or(usize::MAX)).max(1);
+            let eq_toks = &prompt_tokens[..eq_len];
+            let pf_logits =
+                run_prefill_chunks(&mut engine, &manifest, protocol.as_ref(), pprog, lbuf, eq_toks, eq_len, false)?;
+            let dec_logits = run_multi_step_sequence_logits(
+                &mut engine,
+                &manifest,
+                protocol.as_ref(),
+                None,
+                dprog,
+                lbuf,
+                eq_toks,
+                false,
+            )?;
+            owned_pairs.push(("prefill==decode", pf_logits, dec_logits));
+        }
+        if let Some(ref sprog) = spec_prog {
+            let spec_writes_logits = program_written_buffers(&manifest, sprog, false).contains(lbuf);
+            let spec_k = program_tokens_per_seq(&manifest, sprog);
+            if spec_writes_logits && spec_k >= 2 && max_ctx.is_none_or(|mc| mc >= spec_k + 2) {
+                let prime_len = 2usize;
+                let total = prime_len + spec_k;
+                let seq: Vec<i64> = (0..total).map(|i| prompt_tokens[i % prompt_tokens.len()]).collect();
+                let dec_logits = run_multi_step_sequence_logits(
+                    &mut engine,
+                    &manifest,
+                    protocol.as_ref(),
+                    prefill_prog.as_deref(),
+                    dprog,
+                    lbuf,
+                    &seq,
+                    false,
+                )?;
+                let spec_logits = run_spec_decode_after_prefix(
+                    &mut engine,
+                    &manifest,
+                    protocol.as_ref(),
+                    prefill_prog.as_deref(),
+                    dprog,
+                    sprog,
+                    lbuf,
+                    &seq[..prime_len],
+                    &seq[prime_len..],
+                )?;
+                owned_pairs.push(("decode==spec_decode", dec_logits, spec_logits));
+            }
+        }
+        if owned_pairs.is_empty() {
+            report.push(InvariantResult::not_applicable(
+                "I2_program_equivalence",
+                "manifest has only one logits-producing step program (no prefill==decode or decode==spec_decode pair)",
+            ));
+        } else {
+            let pair_refs: Vec<(&str, &[u8], &[u8])> =
+                owned_pairs.iter().map(|(lbl, a, b)| (*lbl, a.as_slice(), b.as_slice())).collect();
+            report.push(check_program_equivalence_invariance(dtype, &pair_refs, opts.cos_tol, opts.kl_tol));
+        }
+    } else {
+        report.push(InvariantResult::not_applicable(
+            "I2_program_equivalence",
+            "manifest lacks a decode program or `fill: \"logits\"` buffer",
+        ));
+    }
+
+    // I3: Multi-step + multi-bucket Eager == CUDA Graph sequence equivalence.
     if let (Some(ref dprog), Some(ref lbuf)) = (&decode_prog, &logits_buf) {
         let dtype = manifest.buffers[lbuf].dtype;
         let n_steps = prompt_tokens.len().min(4).min(max_ctx.unwrap_or(usize::MAX)).max(2);
@@ -850,52 +1251,88 @@ pub fn run_invariants(opts: TestInvariantsOpts) -> Result<i32, String> {
         report.push(res);
     } else {
         report.push(InvariantResult::skipped(
-            "eager_vs_graph",
+            "I3_graph_equivalence",
             "manifest lacks a decode program or `fill: \"logits\"` buffer",
         ));
     }
 
-    // 3b. Single-chunk == multi-chunk prefill invariance (crossing >= 2 KV page boundaries by default).
-    if opts.check_chunk_prefill {
-        if let (Some(ref pprog), Some(ref lbuf)) = (&prefill_prog, &logits_buf) {
-            if prompt_tokens.len() >= 2 {
-                let dtype = manifest.buffers[lbuf].dtype;
-                let max_chunk = max_total_tokens(&manifest, protocol.as_ref()).unwrap_or(prompt_tokens.len());
-                let single_chunk = prompt_tokens.len().min(max_chunk).max(1);
-                let single = run_prefill_chunks(
-                    &mut engine,
+    // I4: Batch isolation (`B = 2` batched decode matches two independent `B = 1` decodes per slot).
+    if let (Some(ref dprog), Some(ref lbuf)) = (&decode_prog, &logits_buf) {
+        let max_seqs = protocol
+            .as_ref()
+            .and_then(|p| p.decode.as_ref().map(|d| d.max_seqs))
+            .or_else(|| manifest.programs.get(dprog).and_then(|p| p.step.as_ref()).map(|s| s.max_seqs))
+            .unwrap_or(1);
+        let logits_layout = protocol.as_ref().and_then(|p| p.logits_layout).unwrap_or(LogitsLayout::SingleRow);
+        if max_seqs >= 2 && logits_layout != LogitsLayout::SingleRow {
+            let dtype = manifest.buffers[lbuf].dtype;
+            let seq_a = [prompt_tokens[0], prompt_tokens[1 % prompt_tokens.len()]];
+            let seq_b = [
+                (prompt_tokens[0] + 7).rem_euclid(vocab.max(2) as i64),
+                (prompt_tokens[1 % prompt_tokens.len()] + 11).rem_euclid(vocab.max(2) as i64),
+            ];
+            let solo_a = run_multi_step_sequence_logits(
+                &mut engine,
+                &manifest,
+                protocol.as_ref(),
+                None,
+                dprog,
+                lbuf,
+                &seq_a,
+                false,
+            )?;
+            let solo_b = run_multi_step_sequence_logits(
+                &mut engine,
+                &manifest,
+                protocol.as_ref(),
+                None,
+                dprog,
+                lbuf,
+                &seq_b,
+                false,
+            )?;
+
+            engine.reset_sequence_state(false).map_err(|e| e.to_string())?;
+            for step in 0..2usize {
+                let pos = step as i32;
+                let sl = pos + 1;
+                let vars = build_step_vars_for_program(&manifest, protocol.as_ref(), Some(dprog), 2, 2, sl as u64);
+                ensure_paged_backings_pinned_if_overflow(&mut engine, Some((sl as u64) * 2), None)?;
+                populate_step_fills_batched(
                     &manifest,
                     protocol.as_ref(),
-                    pprog,
-                    lbuf,
-                    &prompt_tokens,
-                    single_chunk,
-                    true,
+                    engine.memory_mut(),
+                    &[seq_a[step], seq_b[step]],
+                    &[pos, pos],
+                    sl,
+                    2,
+                    1,
+                    &seq_a[..=step],
+                    SamplingParams::default(),
                 )?;
-                let half = (single_chunk / 2).max(1);
-                let multi = run_prefill_chunks(
-                    &mut engine,
-                    &manifest,
-                    protocol.as_ref(),
-                    pprog,
-                    lbuf,
-                    &prompt_tokens,
-                    half,
-                    true,
-                )?;
-                report.push(check_prefill_chunk_invariance(dtype, &single, &multi, opts.cos_tol, opts.kl_tol));
-            } else {
-                report.push(InvariantResult::skipped(
-                    "prefill_chunk_invariance",
-                    "requires at least 2 prompt tokens to compare single-chunk vs multi-chunk prefill",
-                ));
+                engine
+                    .run_program(dprog, &vars)
+                    .map_err(|e| format!("batch isolation decode step {step} failed: {e}"))?;
             }
+            let mut batch_rows = vec![Vec::new(), Vec::new()];
+            read_logits_rows_into(&manifest, &engine, lbuf, logits_layout, &[0, 1], &mut batch_rows)?;
+            report.push(check_batch_isolation_invariance(
+                dtype,
+                &[("slot0", &solo_a, &batch_rows[0]), ("slot1", &solo_b, &batch_rows[1])],
+                opts.cos_tol,
+                opts.kl_tol,
+            ));
         } else {
-            report.push(InvariantResult::skipped(
-                "prefill_chunk_invariance",
-                "manifest lacks a prefill program or `fill: \"logits\"` buffer",
+            report.push(InvariantResult::not_applicable(
+                "I4_batch_isolation",
+                format!("not applicable: decode max_seqs={max_seqs}, logits_layout={logits_layout:?} (requires B >= 2 with per-sequence logits)"),
             ));
         }
+    } else {
+        report.push(InvariantResult::not_applicable(
+            "I4_batch_isolation",
+            "manifest lacks a decode program or `fill: \"logits\"` buffer",
+        ));
     }
 
     // 3c. Multi-step forced LRU eviction invariance (warm populated cache vs completely wiped cache).
@@ -1006,23 +1443,23 @@ pub fn run_invariants(opts: TestInvariantsOpts) -> Result<i32, String> {
                 report.push(res);
             } else if explicitly_requested {
                 report.push(InvariantResult::skipped(
-                    "vmm_resize_invariance",
+                    "I5_vmm_elasticity",
                     "manifest declares no elastic `vram_vmm` `byte_pool` state to shrink/regrow",
                 ));
             } else {
                 report.push(InvariantResult::not_applicable(
-                    "vmm_resize_invariance",
+                    "I5_vmm_elasticity",
                     "not applicable: dense model manifest declares no elastic `vram_vmm` `byte_pool` state",
                 ));
             }
         } else if explicitly_requested {
             report.push(InvariantResult::skipped(
-                "vmm_resize_invariance",
+                "I5_vmm_elasticity",
                 "manifest lacks a decode program or `fill: \"logits\"` buffer",
             ));
         } else {
             report.push(InvariantResult::not_applicable(
-                "vmm_resize_invariance",
+                "I5_vmm_elasticity",
                 "not applicable: manifest lacks a decode program or `fill: \"logits\"` buffer",
             ));
         }
@@ -1264,6 +1701,78 @@ fn run_multi_step_sequence_logits(
     read_logits_last_row(manifest, engine, logits_buf, 1)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_spec_decode_after_prefix(
+    engine: &mut Engine,
+    manifest: &Manifest,
+    protocol: Option<&Protocol>,
+    prefill_prog: Option<&str>,
+    decode_prog: &str,
+    spec_prog: &str,
+    logits_buf: &str,
+    prefix: &[i64],
+    spec_tokens: &[i64],
+) -> Result<Vec<u8>, String> {
+    engine.reset_sequence_state(false).map_err(|e| e.to_string())?;
+    let mut history: Vec<i64> = Vec::with_capacity(prefix.len() + spec_tokens.len());
+    if !prefix.is_empty() {
+        if let Some(pprog) = prefill_prog {
+            let positions: Vec<i32> = (0..prefix.len()).map(|p| p as i32).collect();
+            let seq_len = prefix.len() as i32;
+            let vars =
+                build_step_vars_for_program(manifest, protocol, Some(pprog), prefix.len() as u64, 1, seq_len as u64);
+            history.extend_from_slice(prefix);
+            stage_test_step_fills(
+                engine,
+                manifest,
+                protocol,
+                prefix,
+                &positions,
+                seq_len,
+                &history,
+                SamplingParams::default(),
+            )?;
+            engine.run_program(pprog, &vars).map_err(|e| format!("spec equiv prefill `{pprog}` failed: {e}"))?;
+        } else {
+            for (i, &tok) in prefix.iter().enumerate() {
+                let pos = i as i32;
+                history.push(tok);
+                let sl = history.len() as i32;
+                let vars = build_step_vars_for_program(manifest, protocol, Some(decode_prog), 1, 1, sl as u64);
+                stage_test_step_fills(
+                    engine,
+                    manifest,
+                    protocol,
+                    &[tok],
+                    &[pos],
+                    sl,
+                    &history,
+                    SamplingParams::default(),
+                )?;
+                engine.run_program(decode_prog, &vars).map_err(|e| format!("spec equiv prefix decode failed: {e}"))?;
+            }
+        }
+    }
+    let base_pos = history.len();
+    let positions: Vec<i32> = (base_pos..base_pos + spec_tokens.len()).map(|p| p as i32).collect();
+    history.extend_from_slice(spec_tokens);
+    let seq_len = (base_pos + 1) as i32;
+    let max_ctx = history.len() as u64;
+    let vars = build_step_vars_for_program(manifest, protocol, Some(spec_prog), spec_tokens.len() as u64, 1, max_ctx);
+    stage_test_step_fills(
+        engine,
+        manifest,
+        protocol,
+        spec_tokens,
+        &positions,
+        seq_len,
+        &history,
+        SamplingParams::default(),
+    )?;
+    engine.run_program(spec_prog, &vars).map_err(|e| format!("spec equiv `{spec_prog}` failed: {e}"))?;
+    read_logits_last_row(manifest, engine, logits_buf, spec_tokens.len())
+}
+
 fn resolve_logits_check_inputs(
     ref_dir: &Path,
     tokens_csv: Option<&str>,
@@ -1333,13 +1842,22 @@ fn capture_logits_recording(
     prompt_tokens: &[i64],
     forced_decode: &[i64],
     steps: usize,
+    logits_buffer_override: Option<&str>,
 ) -> Result<(LogitsRecording, serde_json::Value), String> {
     let manifest = engine.manifest().clone();
     let protocol = engine.protocol().cloned();
     let prefill_prog = find_prefill_program(&manifest, protocol.as_ref());
     let decode_prog = find_decode_program(&manifest, protocol.as_ref());
-    let logits_buf = find_logits_buffer(&manifest, protocol.as_ref())
-        .ok_or_else(|| "manifest has no logits output buffer (`fill: \"logits\"`)".to_string())?;
+    let logits_buf = match logits_buffer_override {
+        Some(name) => {
+            if !manifest.buffers.contains_key(name) {
+                return Err(format!("`--logits-buffer` `{name}` not found in manifest buffers"));
+            }
+            name.to_string()
+        }
+        None => find_logits_buffer(&manifest, protocol.as_ref())
+            .ok_or_else(|| "manifest has no logits output buffer (`fill: \"logits\"`)".to_string())?,
+    };
     let dtype = manifest.buffers[&logits_buf].dtype;
 
     let mut fill_plan = StepFillPlan::new(&manifest, protocol.as_ref(), engine.memory());
@@ -1566,9 +2084,13 @@ mod tests {
 
     #[test]
     fn invariant_prompt_len_crosses_two_kv_page_boundaries_and_span_primes_decode() {
+        assert_eq!(default_invariant_prompt_len(1, Some(4096)), 39);
         assert_eq!(default_invariant_prompt_len(16, Some(4096)), 39);
         assert_eq!(default_invariant_prompt_len(64, Some(4096)), 135);
         assert_eq!(default_invariant_prompt_len(64, Some(100)), 100);
+        assert!(select_invariant_chunk_size(39, 16) >= 16);
+        assert!(select_invariant_chunk_size(39, 1) >= 16);
+        assert!(select_invariant_chunk_size(135, 64) >= 64);
 
         // Decode span priming splits `[10, 20, 30, 40, 50]` -> prime `[10, 20, 30, 40]`, decode `[50]` at pos=4, seq_len=5.
         let (prime, stage, pos, sl, hist) =
@@ -1640,8 +2162,12 @@ mod tests {
                 LogitsRecording::new("test-subbyte".to_string(), None, vec![1, 2], vec![3], vocab_size, dt, step_bytes)
                     .expect("build sub-byte LogitsRecording");
             write_logits_recording(&sub_dir, &rec).expect("write sub-byte recording");
-            let gate = evaluate_e2e_logits_gate_in_memory(&sub_dir, &rec, 0.999, 1e-4)
-                .expect("evaluate identical sub-byte recording");
+            let gate = evaluate_e2e_logits_gate_in_memory_with_thresholds(
+                &sub_dir,
+                &rec,
+                LogitsGateThresholds::new(0.999, 1e-4),
+            )
+            .expect("evaluate identical sub-byte recording");
             assert!(gate.pass, "identical sub-byte recording must pass logits gate for {dt}");
         }
 

@@ -43,6 +43,7 @@ pub enum InvariantStatus {
     Pass,
     Fail,
     /// Check could not execute even though it was requested or required (yields exit 2).
+    #[serde(rename = "skip", alias = "skipped")]
     Skipped,
     /// Check does not apply to this model architecture (e.g. dense model without `BytePool`);
     /// yields exit 0 as long as at least one check passes and no check fails or is skipped.
@@ -52,7 +53,8 @@ pub enum InvariantStatus {
 /// Detailed result of one reference-free mathematical invariant check.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InvariantResult {
-    pub name: String,
+    #[serde(alias = "name")]
+    pub id: String,
     pub status: InvariantStatus,
     pub detail: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -63,9 +65,9 @@ pub struct InvariantResult {
 
 impl InvariantResult {
     /// Constructs a [`InvariantStatus::Skipped`] result (yields exit code `2`).
-    pub fn skipped(name: impl Into<String>, detail: impl Into<String>) -> Self {
+    pub fn skipped(id: impl Into<String>, detail: impl Into<String>) -> Self {
         Self {
-            name: name.into(),
+            id: id.into(),
             status: InvariantStatus::Skipped,
             detail: detail.into(),
             logits_metrics: None,
@@ -74,9 +76,9 @@ impl InvariantResult {
     }
 
     /// Constructs a [`InvariantStatus::NotApplicable`] result (yields exit code `0` when paired with passing checks).
-    pub fn not_applicable(name: impl Into<String>, detail: impl Into<String>) -> Self {
+    pub fn not_applicable(id: impl Into<String>, detail: impl Into<String>) -> Self {
         Self {
-            name: name.into(),
+            id: id.into(),
             status: InvariantStatus::NotApplicable,
             detail: detail.into(),
             logits_metrics: None,
@@ -88,13 +90,14 @@ impl InvariantResult {
 /// Aggregated report across all executed reference-free invariant checks.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct InvariantsReport {
-    pub results: Vec<InvariantResult>,
+    pub pass: bool,
+    #[serde(alias = "results")]
+    pub invariants: Vec<InvariantResult>,
     pub passed: usize,
     pub failed: usize,
     pub skipped: usize,
     #[serde(default)]
     pub not_applicable: usize,
-    pub pass: bool,
 }
 
 impl InvariantsReport {
@@ -115,7 +118,7 @@ impl InvariantsReport {
             InvariantStatus::Skipped => self.skipped += 1,
             InvariantStatus::NotApplicable => self.not_applicable += 1,
         }
-        self.results.push(result);
+        self.invariants.push(result);
         self.pass = self.failed == 0 && self.skipped == 0 && self.passed > 0;
     }
 
@@ -134,7 +137,7 @@ impl InvariantsReport {
 }
 
 fn evaluate_logits_pair(
-    name: &str,
+    id: &str,
     dtype: DType,
     ref_bytes: &[u8],
     cand_bytes: &[u8],
@@ -147,7 +150,7 @@ fn evaluate_logits_pair(
         || checked_elems_from_bytes(dtype, ref_bytes.len()).is_none()
     {
         return InvariantResult {
-            name: name.to_string(),
+            id: id.to_string(),
             status: InvariantStatus::Fail,
             detail: format!(
                 "invalid or mismatched logits byte length: ref={} B, cand={} B, dtype={dtype}",
@@ -180,7 +183,7 @@ fn evaluate_logits_pair(
     );
 
     InvariantResult {
-        name: name.to_string(),
+        id: id.to_string(),
         status: if ok { InvariantStatus::Pass } else { InvariantStatus::Fail },
         detail,
         logits_metrics: Some(lm),
@@ -264,7 +267,7 @@ pub fn check_eager_vs_graph_invariance<T: ReplayTarget + ?Sized>(
         .ok_or_else(|| TestError::Invalid(format!("unknown program `{program}`")))?
         .graph;
     if !prog_graph {
-        return Ok(InvariantResult::skipped("eager_vs_graph", format!("program `{program}` has graph=false")));
+        return Ok(InvariantResult::skipped("I3_graph_equivalence", format!("program `{program}` has graph=false")));
     }
 
     let (live_bytes, row_bytes) = live_and_last_row_bytes(target, output_buf, dtype, vars)?;
@@ -310,8 +313,8 @@ pub fn check_eager_vs_graph_invariance<T: ReplayTarget + ?Sized>(
     target.set_force_eager(prev_force_eager);
 
     let (eager_out, graph1_out, graph2_out, ran_eager, captures_delta, launches_delta, host_func_delta) = run_result?;
-    let cmp_launch1 = evaluate_logits_pair("eager_vs_graph", dtype, &eager_out, &graph1_out, cos_tol, kl_tol);
-    let cmp_replay = evaluate_logits_pair("eager_vs_graph", dtype, &eager_out, &graph2_out, cos_tol, kl_tol);
+    let cmp_launch1 = evaluate_logits_pair("I3_graph_equivalence", dtype, &eager_out, &graph1_out, cos_tol, kl_tol);
+    let cmp_replay = evaluate_logits_pair("I3_graph_equivalence", dtype, &eager_out, &graph2_out, cos_tol, kl_tol);
 
     let mut res = if cmp_replay.status == InvariantStatus::Fail {
         cmp_replay
@@ -366,7 +369,7 @@ pub fn check_eager_vs_graph_sequence_invariance<T: ReplayTarget + ?Sized>(
         .ok_or_else(|| TestError::Invalid(format!("unknown program `{program}`")))?
         .graph;
     if !prog_graph {
-        return Ok(InvariantResult::skipped("eager_vs_graph", format!("program `{program}` has graph=false")));
+        return Ok(InvariantResult::skipped("I3_graph_equivalence", format!("program `{program}` has graph=false")));
     }
 
     let prev_force_eager = target.force_eager();
@@ -413,7 +416,7 @@ pub fn check_eager_vs_graph_sequence_invariance<T: ReplayTarget + ?Sized>(
 
     let mut chosen: Option<(usize, InvariantResult)> = None;
     for (sidx, (eb, gb)) in eager_outs.iter().zip(&graph_outs).enumerate() {
-        let cmp = evaluate_logits_pair("eager_vs_graph", dtype, eb, gb, cos_tol, kl_tol);
+        let cmp = evaluate_logits_pair("I3_graph_equivalence", dtype, eb, gb, cos_tol, kl_tol);
         let replace = match &chosen {
             None => true,
             Some((_, prev)) => match (prev.status, cmp.status) {
@@ -453,7 +456,7 @@ pub fn check_eager_vs_graph_sequence_invariance<T: ReplayTarget + ?Sized>(
     Ok(res)
 }
 
-/// Verifies single-chunk vs multi-chunk prefill logits invariance.
+/// Verifies single-chunk vs multi-chunk prefill logits invariance (`I1_chunk_invariance`).
 pub fn check_prefill_chunk_invariance(
     dtype: DType,
     single_chunk_logits: &[u8],
@@ -461,7 +464,81 @@ pub fn check_prefill_chunk_invariance(
     cos_tol: f64,
     kl_tol: f64,
 ) -> InvariantResult {
-    evaluate_logits_pair("prefill_chunk_invariance", dtype, single_chunk_logits, multi_chunk_logits, cos_tol, kl_tol)
+    evaluate_logits_pair("I1_chunk_invariance", dtype, single_chunk_logits, multi_chunk_logits, cos_tol, kl_tol)
+}
+
+/// Verifies program equivalence (`I2_program_equivalence`: e.g. `prefill == decode`,
+/// `decode == spec_decode`) across one or more `(label, ref_logits, cand_logits)` pairs.
+pub fn check_program_equivalence_invariance(
+    dtype: DType,
+    pairs: &[(&str, &[u8], &[u8])],
+    cos_tol: f64,
+    kl_tol: f64,
+) -> InvariantResult {
+    if pairs.is_empty() {
+        return InvariantResult::not_applicable("I2_program_equivalence", "no comparable program pairs present");
+    }
+    let mut worst: Option<InvariantResult> = None;
+    let mut parts = Vec::with_capacity(pairs.len());
+    for &(label, ref_b, cand_b) in pairs {
+        let cmp = evaluate_logits_pair("I2_program_equivalence", dtype, ref_b, cand_b, cos_tol, kl_tol);
+        parts.push(format!("{label}: [{}]", cmp.detail));
+        let replace = match &worst {
+            None => true,
+            Some(prev) => match (prev.status, cmp.status) {
+                (InvariantStatus::Pass, InvariantStatus::Fail) => true,
+                (InvariantStatus::Fail, InvariantStatus::Pass) => false,
+                _ => {
+                    let p_kl = prev.logits_metrics.as_ref().map_or(0.0, |m| m.kl_symmetric);
+                    let c_kl = cmp.logits_metrics.as_ref().map_or(0.0, |m| m.kl_symmetric);
+                    c_kl > p_kl
+                }
+            },
+        };
+        if replace {
+            worst = Some(cmp);
+        }
+    }
+    let mut out = worst.expect("pairs non-empty");
+    out.detail = parts.join("; ");
+    out
+}
+
+/// Verifies batch isolation (`I4_batch_isolation`: batched `B >= 2` output matches independent `B = 1`
+/// sequences for every slot in the batch).
+pub fn check_batch_isolation_invariance(
+    dtype: DType,
+    slot_pairs: &[(&str, &[u8], &[u8])],
+    cos_tol: f64,
+    kl_tol: f64,
+) -> InvariantResult {
+    if slot_pairs.is_empty() {
+        return InvariantResult::not_applicable("I4_batch_isolation", "batch isolation requires max_seqs >= 2");
+    }
+    let mut worst: Option<InvariantResult> = None;
+    let mut parts = Vec::with_capacity(slot_pairs.len());
+    for &(label, solo_b, batch_b) in slot_pairs {
+        let cmp = evaluate_logits_pair("I4_batch_isolation", dtype, solo_b, batch_b, cos_tol, kl_tol);
+        parts.push(format!("{label}: [{}]", cmp.detail));
+        let replace = match &worst {
+            None => true,
+            Some(prev) => match (prev.status, cmp.status) {
+                (InvariantStatus::Pass, InvariantStatus::Fail) => true,
+                (InvariantStatus::Fail, InvariantStatus::Pass) => false,
+                _ => {
+                    let p_kl = prev.logits_metrics.as_ref().map_or(0.0, |m| m.kl_symmetric);
+                    let c_kl = cmp.logits_metrics.as_ref().map_or(0.0, |m| m.kl_symmetric);
+                    c_kl > p_kl
+                }
+            },
+        };
+        if replace {
+            worst = Some(cmp);
+        }
+    }
+    let mut out = worst.expect("slot_pairs non-empty");
+    out.detail = parts.join("; ");
+    out
 }
 
 /// Verifies logits invariance across forced LRU expert cache eviction (warm vs cold cache).
@@ -475,7 +552,7 @@ pub fn check_forced_lru_eviction_invariance(
     evaluate_logits_pair("forced_lru_eviction_invariance", dtype, warm_logits, cold_evicted_logits, cos_tol, kl_tol)
 }
 
-/// Verifies CUDA VMM elastic state resize invariance:
+/// Verifies CUDA VMM elastic state resize invariance (`I5_vmm_elasticity`):
 /// 1. Physical active bytes strictly shrink (`shrunk_active < orig_active`) and regrow cleanly.
 /// 2. `base_dev_ptr` stays identical across shrink to `shrink_bytes` and regrow to original capacity.
 /// 3. Model logits stay numerically invariant across both the shrunk and regrown runs.
@@ -490,7 +567,7 @@ pub fn check_vmm_resize_invariance<T: ReplayTarget + ?Sized>(
 ) -> Result<InvariantResult, TestError> {
     let Some((orig_base, orig_active)) = target.state_info(state_name) else {
         return Ok(InvariantResult {
-            name: "vmm_resize_invariance".to_string(),
+            id: "I5_vmm_elasticity".to_string(),
             status: InvariantStatus::Skipped,
             detail: format!("state `{state_name}` not present in target"),
             logits_metrics: None,
@@ -499,7 +576,7 @@ pub fn check_vmm_resize_invariance<T: ReplayTarget + ?Sized>(
     };
     if orig_base == 0 {
         return Ok(InvariantResult {
-            name: "vmm_resize_invariance".to_string(),
+            id: "I5_vmm_elasticity".to_string(),
             status: InvariantStatus::Skipped,
             detail: format!("state `{state_name}` has no mapped device base pointer"),
             logits_metrics: None,
@@ -508,7 +585,7 @@ pub fn check_vmm_resize_invariance<T: ReplayTarget + ?Sized>(
     }
     if shrink_bytes >= orig_active {
         return Ok(InvariantResult::skipped(
-            "vmm_resize_invariance",
+            "I5_vmm_elasticity",
             format!(
                 "state `{state_name}` cannot shrink: shrink_bytes ({shrink_bytes}) >= orig_active ({orig_active}); ensure active state capacity strictly exceeds `min_bytes` (by at least one VMM chunk) to test VMM unmap/remap"
             ),
@@ -545,9 +622,9 @@ pub fn check_vmm_resize_invariance<T: ReplayTarget + ?Sized>(
     let regrown_ok = regrown_active == orig_active;
     let ptr_invariant = shrunk_base == orig_base && regrown_base == orig_base;
     let cmp_shrink =
-        evaluate_logits_pair("vmm_resize_invariance", dtype, &baseline_logits, &shrunk_logits, cos_tol, kl_tol);
+        evaluate_logits_pair("I5_vmm_elasticity", dtype, &baseline_logits, &shrunk_logits, cos_tol, kl_tol);
     let cmp_regrow =
-        evaluate_logits_pair("vmm_resize_invariance", dtype, &baseline_logits, &regrown_logits, cos_tol, kl_tol);
+        evaluate_logits_pair("I5_vmm_elasticity", dtype, &baseline_logits, &regrown_logits, cos_tol, kl_tol);
 
     // Report the worse numerical comparison so any regression on shrink OR regrow surfaces cleanly.
     let chosen = match (cmp_shrink.status, cmp_regrow.status) {
@@ -576,7 +653,7 @@ pub fn check_vmm_resize_invariance<T: ReplayTarget + ?Sized>(
     );
 
     Ok(InvariantResult {
-        name: "vmm_resize_invariance".to_string(),
+        id: "I5_vmm_elasticity".to_string(),
         status: if all_ok { InvariantStatus::Pass } else { InvariantStatus::Fail },
         detail,
         logits_metrics: chosen.logits_metrics.clone(),
@@ -633,7 +710,7 @@ pub fn check_spill_cost_admissibility_invariant() -> InvariantResult {
 
     if failures.is_empty() {
         InvariantResult {
-            name: "spill_cost_admissibility".to_string(),
+            id: "spill_cost_admissibility".to_string(),
             status: InvariantStatus::Pass,
             detail: format!("all {} SpillCost boundary cases passed", cases.len()),
             logits_metrics: None,
@@ -641,7 +718,7 @@ pub fn check_spill_cost_admissibility_invariant() -> InvariantResult {
         }
     } else {
         InvariantResult {
-            name: "spill_cost_admissibility".to_string(),
+            id: "spill_cost_admissibility".to_string(),
             status: InvariantStatus::Fail,
             detail: format!("SpillCost boundary failures: {}", failures.join("; ")),
             logits_metrics: None,

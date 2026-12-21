@@ -14,10 +14,11 @@ use crate::config::CliPinMode;
 use kaze_edge_runtime::{
     build_engine_from_verified, build_step_vars_for_program, calib_name_for_role, encode_prompt_tokens,
     find_auxiliary_draft_program, find_decode_program, find_device_output_tokens_buffer, find_logits_buffer,
-    find_prefill_program, find_spec_decode_program, find_spec_decode_programs, kv_page_tokens, load_tokenizer_and_chat,
-    load_verified_manifest, manifest_vocab_size, max_context_limit, max_total_tokens, program_tokens_per_seq,
-    read_int_buffer, read_logits_last_row_into, read_proc_rss_hwm_mib, round2, round3, run_engine_spill_cost_check,
-    ElasticCliVmmController, EngineLoadOpts, HistoryTail, LoadTelemetry, SpecDecodeStep, StepFillPlan,
+    find_prefill_program, find_spec_decode_program, find_spec_decode_programs, format_json_output, kv_page_tokens,
+    load_tokenizer_and_chat, load_verified_manifest, manifest_vocab_size, max_context_limit, max_total_tokens,
+    program_tokens_per_seq, read_int_buffer, read_logits_last_row_into, read_proc_rss_hwm_mib, round2, round3,
+    run_engine_spill_cost_check, ElasticCliVmmController, EngineLoadOpts, HistoryTail, LoadTelemetry, SpecDecodeStep,
+    StepFillPlan,
 };
 use kaze_edge_runtime::{sample_logits_with_scratch, Rng, SamplerScratch, SamplingContext, SamplingParams};
 
@@ -59,6 +60,11 @@ pub struct BenchOpts {
     pub compare_workload: Option<PathBuf>,
     pub no_prewarm: bool,
     pub abba_rounds: usize,
+    pub screen_first: bool,
+    pub screen_min_delta_pct: f64,
+    pub fail_on_dropped: bool,
+    pub watchdog_secs: Option<u64>,
+    pub json: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -107,6 +113,59 @@ struct ScenarioRun {
     vmm_expert_mib: f64,
     /// Active Q0.16 offload policy `frac_q16` in effect for this scenario.
     offload_frac_q16: u32,
+    /// Whether this scenario's `context` or `seqs` was clamped below the workload declaration.
+    clamped_or_dropped: bool,
+}
+
+/// Checks whether `scenarios` are ordered monotonically non-decreasing in `context * seqs`.
+/// Returns `Some((idx, prev_name, prev_footprint, cur_name, cur_footprint))` on the first inversion.
+fn find_non_monotonic_scenario_pair(scenarios: &[toml::Value]) -> Option<(usize, String, u64, String, u64)> {
+    let mut prev: Option<(String, u64)> = None;
+    for (idx, sc) in scenarios.iter().enumerate() {
+        let name = sc.get("name").and_then(|v| v.as_str()).unwrap_or("unnamed").to_string();
+        let fp = scenario_declared_context(sc).saturating_mul(scenario_declared_seqs(sc));
+        if let Some((ref pname, pfp)) = prev {
+            if fp < pfp {
+                return Some((idx, pname.clone(), pfp, name, fp));
+            }
+        }
+        prev = Some((name, fp));
+    }
+    None
+}
+
+/// Computes palindromic half-pair sign agreement across completed ABBA passes
+/// (`(A0, B0)`, `(B1, A1)`, ...). Returns `true` iff at least 2 complete `(ref, cand)` pairs
+/// exist and EVERY pair has the same strict sign (`cand > ref` or `cand < ref`).
+fn compute_consistent_pairs(pass_scores: &[(&str, f64)]) -> bool {
+    let mut diffs = Vec::new();
+    for pair in pass_scores.chunks_exact(2) {
+        let (l0, s0) = pair[0];
+        let (l1, s1) = pair[1];
+        let diff = match (l0, l1) {
+            ("ref", "cand") => s1 - s0,
+            ("cand", "ref") => s0 - s1,
+            _ => return false,
+        };
+        if !diff.is_finite() {
+            return false;
+        }
+        diffs.push(diff);
+    }
+    if diffs.len() < 2 {
+        return false;
+    }
+    diffs.iter().all(|&d| d > 0.0) || diffs.iter().all(|&d| d < 0.0)
+}
+
+fn check_watchdog(start: std::time::Instant, watchdog_secs: Option<u64>, context: &str) -> Result<(), String> {
+    if let Some(limit) = watchdog_secs {
+        let elapsed = start.elapsed().as_secs();
+        if elapsed >= limit {
+            return Err(format!("bench watchdog expired after {elapsed}s (limit {limit}s) during {context}"));
+        }
+    }
+    Ok(())
 }
 
 fn load_and_validate_workload(path: &Path) -> Result<Vec<toml::Value>, String> {
@@ -138,10 +197,17 @@ fn load_and_validate_workload(path: &Path) -> Result<Vec<toml::Value>, String> {
             ));
         }
     }
+    if let Some((idx, prev_name, prev_fp, cur_name, cur_fp)) = find_non_monotonic_scenario_pair(scenarios) {
+        eprintln!(
+            "warning: workload `{}` is not monotonically non-decreasing in `context * seqs` at scenario #{idx} (`{prev_name}`={prev_fp} -> `{cur_name}`={cur_fp}); mid-pass VMM/expert-cache churn may distort measurements",
+            path.display()
+        );
+    }
     Ok(scenarios.clone())
 }
 
 pub fn run(opts: BenchOpts) -> Result<(), String> {
+    let bench_start = std::time::Instant::now();
     let scenarios = load_and_validate_workload(&opts.workload)?;
 
     if let Some(ref cand_manifest) = opts.compare {
@@ -149,9 +215,14 @@ pub fn run(opts: BenchOpts) -> Result<(), String> {
             Some(cw) => Some(load_and_validate_workload(cw)?),
             None => None,
         };
-        let report =
-            run_compare_abba(&opts, &scenarios, cand_manifest, cand_scenarios.as_deref().unwrap_or(&scenarios))?;
-        return emit_report(opts.out.as_deref(), &report);
+        let report = run_compare_abba(
+            &opts,
+            bench_start,
+            &scenarios,
+            cand_manifest,
+            cand_scenarios.as_deref().unwrap_or(&scenarios),
+        )?;
+        return emit_report(opts.out.as_deref(), &report, opts.json);
     }
 
     let side = BenchSide {
@@ -163,12 +234,12 @@ pub fn run(opts: BenchOpts) -> Result<(), String> {
         ram_budget: opts.ram_budget.as_deref(),
         scenarios: &scenarios,
     };
-    let report = run_single_manifest(&opts, side)?;
-    emit_report(opts.out.as_deref(), &report)
+    let report = run_single_manifest(&opts, bench_start, side)?;
+    emit_report(opts.out.as_deref(), &report, opts.json)
 }
 
-fn emit_report(out_path: Option<&Path>, report: &serde_json::Value) -> Result<(), String> {
-    let text = serde_json::to_string_pretty(report).map_err(|e| e.to_string())?;
+fn emit_report(out_path: Option<&Path>, report: &serde_json::Value, compact_json: bool) -> Result<(), String> {
+    let text = format_json_output(report, compact_json)?;
     if let Some(path) = out_path {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -356,8 +427,11 @@ fn plan_prefill_window(rows: u64, context: u64, max_context_var: Option<u64>) ->
 
 /// Runs symmetrically prewarmed palindromic ABBA comparison (`rounds * [A, B, B, A]`), safely
 /// dropping each engine between passes so full multi-layer models never exceed single-GPU VRAM.
+/// Supports `--screen-first` Round-1 early stop (reusing passes 0 & 1 seamlessly on pass),
+/// palindromic pair sign agreement (`consistent_pairs`), `--fail-on-dropped`, and `--watchdog-secs`.
 fn run_compare_abba(
     opts: &BenchOpts,
+    bench_start: std::time::Instant,
     ref_scenarios: &[toml::Value],
     cand_manifest: &Path,
     cand_scenarios: &[toml::Value],
@@ -395,10 +469,13 @@ fn run_compare_abba(
     let mut ref_model = String::new();
     let mut cand_model = String::new();
     let mut pass_summaries = Vec::new();
+    let mut pass_scores: Vec<(&'static str, f64)> = Vec::new();
+    let mut screen_rejected = false;
 
     for (idx, &(side_label, side)) in schedule.iter().enumerate() {
+        check_watchdog(bench_start, opts.watchdog_secs, &format!("ABBA pass {idx} ({side_label})"))?;
         let (model_name, sc_runs, weighted_score, load_tel) =
-            measure_manifest_scenarios(opts, side, do_prewarm, min_warmup)?;
+            measure_manifest_scenarios(opts, bench_start, side, do_prewarm, min_warmup)?;
         if side_label == "ref" {
             ref_model = model_name.clone();
             ref_load_tels.push(load_tel);
@@ -412,12 +489,25 @@ fn run_compare_abba(
                 cand_runs.entry(sr.name.clone()).or_default().push(sr.clone());
             }
         }
+        pass_scores.push((side_label, weighted_score));
         pass_summaries.push(serde_json::json!({
             "pass": idx,
             "side": side_label,
             "model": model_name,
             "weighted_score": round3(weighted_score),
         }));
+
+        // Round-1 early screen after [A0, B0]: stop early when delta_pct < screen_min_delta_pct,
+        // otherwise seamlessly reuse [A0, B0] and continue with [B1, A1, ...].
+        if opts.screen_first && idx == 1 {
+            let ref0 = pass_scores[0].1;
+            let cand0 = pass_scores[1].1;
+            let r1_delta_pct = if ref0 > 0.0 { ((cand0 / ref0) - 1.0) * 100.0 } else { f64::NEG_INFINITY };
+            if !r1_delta_pct.is_finite() || r1_delta_pct < opts.screen_min_delta_pct {
+                screen_rejected = true;
+                break;
+            }
+        }
     }
 
     let mut comparisons = Vec::new();
@@ -549,14 +639,53 @@ fn run_compare_abba(
     let ref_score = if weight_total > 0.0 { (ref_log_sum / weight_total).exp() } else { 0.0 };
     let cand_score = if weight_total > 0.0 { (cand_log_sum / weight_total).exp() } else { 0.0 };
     let overall_speedup = if ref_score > 0.0 { cand_score / ref_score } else { 0.0 };
+    let delta_pct = round2((overall_speedup - 1.0) * 100.0);
+    let consistent_pairs = !screen_rejected && compute_consistent_pairs(&pass_scores);
     let ref_load_ms = compute_median(&ref_load_tels.iter().map(|t| t.total_ms).collect::<Vec<_>>());
     let cand_load_ms = compute_median(&cand_load_tels.iter().map(|t| t.total_ms).collect::<Vec<_>>());
+    let ref_vram_static_mib = compute_median(&ref_load_tels.iter().map(|t| t.vram_static_mib).collect::<Vec<_>>());
+    let cand_vram_static_mib = compute_median(&cand_load_tels.iter().map(|t| t.vram_static_mib).collect::<Vec<_>>());
+    let ref_rss_mib = compute_median(&ref_load_tels.iter().map(|t| t.rss_mib).collect::<Vec<_>>());
+    let cand_rss_mib = compute_median(&cand_load_tels.iter().map(|t| t.rss_mib).collect::<Vec<_>>());
+
+    let summarize_side = |runs_map: &BTreeMap<String, Vec<ScenarioRun>>,
+                          weighted: f64,
+                          vram_static_mib: f64,
+                          rss_mib: f64,
+                          load_ms: f64| {
+        let mut eff_ctx = 0u64;
+        let mut eff_seqs = 0u64;
+        let mut dropped = 0u64;
+        for list in runs_map.values() {
+            if let Some(first) = list.first() {
+                eff_ctx = eff_ctx.max(first.context);
+                eff_seqs = eff_seqs.max(first.seqs);
+                if list.iter().any(|s| s.clamped_or_dropped) {
+                    dropped += 1;
+                }
+            }
+        }
+        serde_json::json!({
+            "weighted": round3(weighted),
+            "effective_context": eff_ctx,
+            "effective_seqs": eff_seqs,
+            "dropped": dropped,
+            "vram_static_mib": round2(vram_static_mib),
+            "rss_mib": round2(rss_mib),
+            "load_ms": round2(load_ms),
+        })
+    };
 
     Ok(serde_json::json!({
         "status": "ok",
         "mode": "abba_compare",
+        "screen_rejected": screen_rejected,
+        "consistent_pairs": consistent_pairs,
+        "delta_pct": delta_pct,
+        "ref": summarize_side(&ref_runs, ref_score, ref_vram_static_mib, ref_rss_mib, ref_load_ms),
+        "cand": summarize_side(&cand_runs, cand_score, cand_vram_static_mib, cand_rss_mib, cand_load_ms),
         "abba_rounds": rounds,
-        "abba_passes": schedule.len(),
+        "abba_passes": pass_summaries.len(),
         "ref_manifest": opts.manifest.display().to_string(),
         "cand_manifest": cand_manifest.display().to_string(),
         "ref_model": ref_model,
@@ -568,7 +697,7 @@ fn run_compare_abba(
         "ref_weighted_score": round3(ref_score),
         "cand_weighted_score": round3(cand_score),
         "overall_speedup": round3(overall_speedup),
-        "overall_delta_pct": round2((overall_speedup - 1.0) * 100.0),
+        "overall_delta_pct": delta_pct,
         "passes": pass_summaries,
         "scenarios": comparisons,
     }))
@@ -603,14 +732,18 @@ fn aggregate_load_stats(samples: &[LoadTelemetry]) -> serde_json::Value {
     })
 }
 
-fn run_single_manifest(opts: &BenchOpts, side: BenchSide<'_>) -> Result<serde_json::Value, String> {
+fn run_single_manifest(
+    opts: &BenchOpts,
+    bench_start: std::time::Instant,
+    side: BenchSide<'_>,
+) -> Result<serde_json::Value, String> {
     let (mut engine, load_tel) = init_bench_engine(opts, side)?;
     let manifest = engine.manifest().clone();
     let mut vmm_ctrl =
         ElasticCliVmmController::try_from_engine(&engine, opts.kv_resident.is_some(), opts.preserve_expert_cache);
 
     let (sc_runs, weighted_score) =
-        execute_scenarios(&mut engine, &mut vmm_ctrl, opts, side.weights, side.scenarios, 0)?;
+        execute_scenarios(&mut engine, &mut vmm_ctrl, opts, bench_start, side.weights, side.scenarios, 0)?;
 
     let spill_json = if opts.test_spill_cost {
         Some(run_engine_spill_cost_check(&manifest, &mut engine, &opts.nvme_dir)?)
@@ -722,6 +855,7 @@ fn run_single_manifest(opts: &BenchOpts, side: BenchSide<'_>) -> Result<serde_js
 
 fn measure_manifest_scenarios(
     opts: &BenchOpts,
+    bench_start: std::time::Instant,
     side: BenchSide<'_>,
     do_prewarm: bool,
     min_warmup: usize,
@@ -753,12 +887,14 @@ fn measure_manifest_scenarios(
                 compare_workload: None,
                 no_prewarm: true,
                 abba_rounds: 1,
+                screen_first: false,
                 ..opts.clone()
             };
             let _ = execute_scenarios(
                 &mut engine,
                 &mut vmm_ctrl,
                 &prewarm_opts,
+                bench_start,
                 side.weights,
                 std::slice::from_ref(&prewarm_sc),
                 0,
@@ -769,7 +905,8 @@ fn measure_manifest_scenarios(
         }
     }
     let model = engine.manifest().model.clone();
-    let (runs, score) = execute_scenarios(&mut engine, &mut vmm_ctrl, opts, side.weights, side.scenarios, min_warmup)?;
+    let (runs, score) =
+        execute_scenarios(&mut engine, &mut vmm_ctrl, opts, bench_start, side.weights, side.scenarios, min_warmup)?;
     // Sample live instantaneous `VmRSS` BEFORE dropping `engine` so ABBA side-by-side host RSS is
     // isolated per side (unlike monotonic process-wide `VmHWM`).
     let (rss_live_mib, hwm_live_mib) = read_proc_rss_hwm_mib();
@@ -939,6 +1076,7 @@ fn execute_scenarios(
     engine: &mut Engine,
     vmm_ctrl: &mut Option<ElasticCliVmmController>,
     opts: &BenchOpts,
+    bench_start: std::time::Instant,
     side_weights: Option<&Path>,
     scenarios: &[toml::Value],
     min_warmup: usize,
@@ -973,14 +1111,14 @@ fn execute_scenarios(
     let mut weight_total = 0.0f64;
 
     for (sc_idx, sc) in scenarios.iter().enumerate() {
+        let name = sc.get("name").and_then(|v| v.as_str()).unwrap_or("unnamed");
+        check_watchdog(bench_start, opts.watchdog_secs, &format!("scenario `{name}`"))?;
         if sc_idx > 0 {
             engine
                 .reset_sequence_state(true)
                 .map_err(|e| format!("reset_sequence_state before scenario #{sc_idx} failed: {e}"))?;
             fill_plan.invalidate_cache();
         }
-
-        let name = sc.get("name").and_then(|v| v.as_str()).unwrap_or("unnamed");
         let phase = sc.get("phase").and_then(|v| v.as_str()).ok_or_else(|| {
             format!("bench scenario `{name}` missing required `phase` (expected `prefill`, `decode`, or `spec_decode`)")
         })?;
@@ -1014,13 +1152,15 @@ fn execute_scenarios(
         let default_rows =
             if phase == "spec_decode" { program_tokens_per_seq(&manifest, &prog_name) as u64 } else { 1 };
         let rows = requested_rows_opt.unwrap_or(default_rows);
-        let seqs = scenario_declared_seqs(sc).min(max_seqs_var);
+        let declared_seqs = scenario_declared_seqs(sc);
+        let seqs = declared_seqs.min(max_seqs_var);
         let context = if phase == "prefill" {
             sc.get("context").and_then(|v| v.as_integer()).map(|c| c.max(rows as i64) as u64).unwrap_or(rows)
         } else {
             opts.context_override
                 .unwrap_or_else(|| sc.get("context").and_then(|v| v.as_integer()).unwrap_or(16).max(1) as u64)
         };
+        let declared_context = context;
         let weight = scenario_weight(sc);
         let sc_warmup = sc
             .get("warmup")
@@ -1467,6 +1607,13 @@ fn execute_scenarios(
             (eff_rows_per_seq, total_rows, eff_ctx)
         };
 
+        let clamped_or_dropped = effective_context < declared_context || seqs < declared_seqs;
+        if opts.fail_on_dropped && clamped_or_dropped {
+            return Err(format!(
+                "`--fail-on-dropped` rejected clamped scenario `{name}`: declared context={declared_context}, seqs={declared_seqs}; effective context={effective_context}, seqs={seqs}"
+            ));
+        }
+
         let st_after = engine.stats().clone();
         let median_us = compute_median(&latencies_us);
         let p95_us = compute_percentile(&latencies_us, 0.95);
@@ -1512,6 +1659,7 @@ fn execute_scenarios(
             vmm_kv_mib,
             vmm_expert_mib,
             offload_frac_q16,
+            clamped_or_dropped,
         });
     }
 
@@ -1633,6 +1781,11 @@ mod tests {
             compare_workload: None,
             abba_rounds: 1,
             no_prewarm: false,
+            screen_first: false,
+            screen_min_delta_pct: 0.0,
+            fail_on_dropped: false,
+            watchdog_secs: None,
+            json: false,
         }
     }
 
@@ -1958,5 +2111,59 @@ mod tests {
         assert_eq!(agg["host_file_mmap_mib"].as_f64(), Some(28672.0));
         assert_eq!(agg["rss_mib"].as_f64(), Some(4200.0));
         assert_eq!(agg["hwm_mib"].as_f64(), Some(45000.0));
+    }
+
+    #[test]
+    fn consistent_pairs_and_non_monotonic_workload_detection_work_accurately() {
+        // Consistent positive speedup across both palindromic pairs (A0, B0) and (B1, A1).
+        assert!(compute_consistent_pairs(&[("ref", 100.0), ("cand", 110.0), ("cand", 108.0), ("ref", 99.0)]));
+        // Consistent regression across both pairs is also sign-consistent.
+        assert!(compute_consistent_pairs(&[("ref", 100.0), ("cand", 90.0), ("cand", 91.0), ("ref", 101.0)]));
+        // Thermal-drift flip: B0 > A0, B1 < A1 -> inconsistent!
+        assert!(!compute_consistent_pairs(&[("ref", 100.0), ("cand", 105.0), ("cand", 95.0), ("ref", 100.0)]));
+        // Single screen-only half-pair -> not confirmed across palindromic pair.
+        assert!(!compute_consistent_pairs(&[("ref", 100.0), ("cand", 110.0)]));
+        // Non-finite fails closed.
+        assert!(!compute_consistent_pairs(&[("ref", 100.0), ("cand", f64::NAN), ("cand", 110.0), ("ref", 100.0)]));
+
+        let parse = |s: &str| -> Vec<toml::Value> {
+            toml::from_str::<toml::Value>(s).unwrap()["scenarios"].as_array().unwrap().clone()
+        };
+        let mono = parse(
+            r#"
+            [[scenarios]]
+            name = "s1"
+            phase = "decode"
+            context = 1024
+            seqs = 1
+            [[scenarios]]
+            name = "s2"
+            phase = "decode"
+            context = 2048
+            seqs = 2
+            "#,
+        );
+        assert!(find_non_monotonic_scenario_pair(&mono).is_none());
+
+        let non_mono = parse(
+            r#"
+            [[scenarios]]
+            name = "big"
+            phase = "decode"
+            context = 4096
+            seqs = 2
+            [[scenarios]]
+            name = "small"
+            phase = "decode"
+            context = 1024
+            seqs = 1
+            "#,
+        );
+        let inv = find_non_monotonic_scenario_pair(&non_mono).expect("must detect non-monotonic drop");
+        assert_eq!(inv.0, 1);
+        assert_eq!(inv.1, "big");
+        assert_eq!(inv.2, 8192);
+        assert_eq!(inv.3, "small");
+        assert_eq!(inv.4, 1024);
     }
 }

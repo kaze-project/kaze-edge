@@ -29,17 +29,20 @@ pub use diff::{
     SpanDiff,
 };
 pub use dump::{
-    check_logits_recording, compare_dump_dirs, evaluate_e2e_logits_gate, evaluate_e2e_logits_gate_in_memory,
-    evaluate_e2e_logits_recordings, load_named_tensor_f64, load_npy_to_f64, read_dump_index, read_logits_recording,
-    write_dump_index, write_logits_recording, write_tensor_dump, DirCompareReport, DumpIndex, E2eLogitsGateReport,
-    LogitsRecording, LogitsRecordingMeta, LogitsRecordingStepMeta, TensorDumpEntry, LOGITS_RECORDING_META_FILE,
-    LOGITS_RECORDING_VERSION,
+    check_logits_recording, check_logits_recording_with_thresholds, compare_dump_dirs, evaluate_e2e_logits_gate,
+    evaluate_e2e_logits_gate_in_memory, evaluate_e2e_logits_gate_in_memory_with_thresholds,
+    evaluate_e2e_logits_gate_with_thresholds, evaluate_e2e_logits_recordings,
+    evaluate_e2e_logits_recordings_with_thresholds, load_named_tensor_f64, load_npy_to_f64, read_dump_index,
+    read_logits_recording, write_dump_index, write_logits_recording, write_tensor_dump, DirCompareReport, DumpIndex,
+    E2eLogitsGateReport, LogitsGateSummary, LogitsGateThresholds, LogitsRecording, LogitsRecordingMeta,
+    LogitsRecordingStepMeta, TensorDumpEntry, LOGITS_RECORDING_META_FILE, LOGITS_RECORDING_VERSION,
 };
 pub use invariants::{
-    check_eager_vs_graph_invariance, check_eager_vs_graph_sequence_invariance, check_forced_lru_eviction_invariance,
-    check_prefill_chunk_invariance, check_ram_budget_overflow_invariance, check_spill_cost_admissibility_invariant,
-    check_vmm_resize_invariance, InvariantResult, InvariantStatus, InvariantTolerances, InvariantsReport,
-    DEFAULT_INVARIANT_COS_TOL, DEFAULT_INVARIANT_KL_TOL,
+    check_batch_isolation_invariance, check_eager_vs_graph_invariance, check_eager_vs_graph_sequence_invariance,
+    check_forced_lru_eviction_invariance, check_prefill_chunk_invariance, check_program_equivalence_invariance,
+    check_ram_budget_overflow_invariance, check_spill_cost_admissibility_invariant, check_vmm_resize_invariance,
+    InvariantResult, InvariantStatus, InvariantTolerances, InvariantsReport, DEFAULT_INVARIANT_COS_TOL,
+    DEFAULT_INVARIANT_KL_TOL,
 };
 pub use span_replay::{
     aggregate_verdicts, capture_span_reference, capture_span_reference_with_setup, evaluate_span_output,
@@ -749,7 +752,7 @@ mod tests {
         assert_eq!(rep_fail.exit_code(), 1);
 
         let rep_skipped = InvariantsReport::from_results(vec![InvariantResult {
-            name: "skipped_check".into(),
+            id: "skipped_check".into(),
             status: InvariantStatus::Skipped,
             detail: "not applicable".into(),
             logits_metrics: None,
@@ -762,7 +765,7 @@ mod tests {
         let rep_mixed_skip = InvariantsReport::from_results(vec![
             check_spill_cost_admissibility_invariant(),
             InvariantResult {
-                name: "eager_vs_graph".into(),
+                id: "I3_graph_equivalence".into(),
                 status: InvariantStatus::Skipped,
                 detail: "program has graph=false".into(),
                 logits_metrics: None,
@@ -3477,7 +3480,7 @@ mod tests {
         let rep_fail_na = InvariantsReport::from_results(vec![
             na_vmm,
             InvariantResult {
-                name: "eager_vs_graph".into(),
+                id: "I3_graph_equivalence".into(),
                 status: InvariantStatus::Fail,
                 detail: "mismatch".into(),
                 logits_metrics: None,
@@ -4452,7 +4455,103 @@ mod tests {
             "inactive when branch with arch_sources diff must be Inconclusive"
         );
         let rep_inactive = cap_inactive.finish_without_candidate().unwrap();
+        assert!(!rep_inactive.pass);
         assert_eq!(rep_inactive.verdict, SpanReplayVerdict::Inconclusive);
         assert!(rep_inactive.spans[0].reason.contains("unexercised `when`"));
+    }
+
+    #[test]
+    fn v1_control_plane_json_schemas_for_invariants_span_and_logits_gate() {
+        // 1. InvariantsReport emits `"invariants"` key, canonical IDs, and `"skip"` (never `"skipped"`).
+        let ref_b = f32_bytes(&[4.0, 1.0, 0.0, -1.0]);
+        let same_b = f32_bytes(&[4.0, 1.0, 0.0, -1.0]);
+        let i1 = check_prefill_chunk_invariance(DType::F32, &ref_b, &same_b, 0.9999, 1e-4);
+        let i2 =
+            check_program_equivalence_invariance(DType::F32, &[("prefill_vs_decode", &ref_b, &same_b)], 0.9999, 1e-4);
+        let i4 = check_batch_isolation_invariance(DType::F32, &[("slot0", &ref_b, &same_b)], 0.9999, 1e-4);
+        let skip = InvariantResult::skipped("I3_graph_equivalence", "graph=false");
+        let na = InvariantResult::not_applicable("I5_vmm_elasticity", "dense model");
+        let rep = InvariantsReport::from_results(vec![i1, i2, skip, i4, na]);
+        let v = serde_json::to_value(&rep).unwrap();
+        assert_eq!(v["pass"], serde_json::json!(false));
+        assert!(v.get("results").is_none(), "must emit `invariants`, not `results`");
+        let invs = v["invariants"].as_array().unwrap();
+        assert_eq!(invs[0]["id"], "I1_chunk_invariance");
+        assert_eq!(invs[0]["status"], "pass");
+        assert_eq!(invs[1]["id"], "I2_program_equivalence");
+        assert_eq!(invs[2]["id"], "I3_graph_equivalence");
+        assert_eq!(invs[2]["status"], "skip");
+        assert_eq!(invs[3]["id"], "I4_batch_isolation");
+        assert_eq!(invs[4]["id"], "I5_vmm_elasticity");
+        assert_eq!(invs[4]["status"], "not_applicable");
+
+        // 2. E2eLogitsGateReport enforces `median_kl_threshold`, `max_regret_1`, and NaN fail-closed.
+        let mut ref_steps = BTreeMap::new();
+        ref_steps.insert("prefill_last_logits".into(), vec![5.0, 2.0, 0.0, -1.0]);
+        ref_steps.insert("step_0_logits".into(), vec![5.0, 2.0, 0.0, -1.0]);
+        let rec = LogitsRecording::from_f64_steps("m", None, vec![1], vec![0], 4, &ref_steps).unwrap();
+
+        let mut cand_ok = BTreeMap::new();
+        cand_ok.insert("prefill_last_logits".into(), vec![4.98, 2.01, 0.0, -1.0]);
+        cand_ok.insert("step_0_logits".into(), vec![4.99, 2.0, 0.0, -1.0]);
+        let r_ok = check_logits_recording_with_thresholds(
+            &rec,
+            &cand_ok,
+            LogitsGateThresholds {
+                cos_threshold: 0.99,
+                kl_threshold: 0.05,
+                median_kl_threshold: Some(0.01),
+                max_regret_1: Some(0),
+            },
+        )
+        .unwrap();
+        assert!(r_ok.pass, "expected pass: {r_ok:?}");
+        assert_eq!(r_ok.reason, "ok");
+        assert_eq!(r_ok.logits.flips, 0);
+        assert_eq!(r_ok.logits.regret_gt_1, 0);
+        let rv = serde_json::to_value(&r_ok).unwrap();
+        assert!(rv["logits"]["mean_kl"].is_f64());
+        assert!(rv["logits"]["median_kl"].is_f64());
+        assert!(rv["logits"]["p99_kl"].is_f64());
+        assert!(rv["logits"]["max_kl"].is_f64());
+        assert_eq!(rv["logits"]["flips"], 0);
+        assert_eq!(rv["logits"]["regret_gt_1"], 0);
+        assert!(rv["logits"]["max_regret"].is_f64());
+        assert_eq!(rv["logits"]["noise_floor"], 0.0);
+
+        // Regret >= 1.0 flip rejected by `max_regret_1 = Some(0)` even with generous cos/kl thresholds.
+        let mut cand_flip = BTreeMap::new();
+        cand_flip.insert("prefill_last_logits".into(), vec![5.0, 2.0, 0.0, -1.0]);
+        cand_flip.insert("step_0_logits".into(), vec![1.5, 4.0, 0.0, -1.0]); // flip with regret = 3.0 >= 1.0
+        let r_flip = check_logits_recording_with_thresholds(
+            &rec,
+            &cand_flip,
+            LogitsGateThresholds {
+                cos_threshold: 0.0,
+                kl_threshold: 100.0,
+                median_kl_threshold: Some(100.0),
+                max_regret_1: Some(0),
+            },
+        )
+        .unwrap();
+        assert!(!r_flip.pass);
+        assert_eq!(r_flip.logits.flips, 1);
+        assert_eq!(r_flip.logits.regret_gt_1, 1);
+        assert!(r_flip.reason.contains("regret_gt_1"), "reason={}", r_flip.reason);
+
+        // NaN threshold fails closed.
+        let r_nan = check_logits_recording_with_thresholds(
+            &rec,
+            &cand_ok,
+            LogitsGateThresholds {
+                cos_threshold: 0.99,
+                kl_threshold: f64::NAN,
+                median_kl_threshold: None,
+                max_regret_1: None,
+            },
+        )
+        .unwrap();
+        assert!(!r_nan.pass);
+        assert!(r_nan.reason.contains("non-finite"), "reason={}", r_nan.reason);
     }
 }

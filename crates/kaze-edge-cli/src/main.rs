@@ -219,12 +219,21 @@ impl CommonEngineArgs {
 #[derive(Debug, Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Command {
+    /// Print the machine-readable v1 runtime contract (`control_plane_version = 1`).
+    Contract {
+        /// Emit compact single-line JSON (default output is pretty-printed JSON).
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
     /// Run pure-CPU Fail-Closed static verification (Rules 1–8) and `Protocol` projection.
     Verify {
         /// Path to manifest.json (`schema_version: "edge-1"`); optional if set in `kaze-edge.toml`.
         manifest: Option<PathBuf>,
         #[command(flatten)]
         artifacts: ArtifactPathsArgs,
+        /// Strictly verify offline `.cubin` ELF `.nv.info.<entry>` and `cpu_cabi` `.so` ABI signatures (including all `arch_sources`).
+        #[arg(long, default_value_t = false)]
+        check_abi: bool,
         /// Skip fail-closed serving `Protocol` validation even on manifests declaring `step` programs.
         #[arg(long, default_value_t = false)]
         no_protocol: bool,
@@ -372,6 +381,21 @@ enum Command {
         /// Number of palindromic ABBA blocks when `--compare` is set (default 1 -> A,B,B,A; 2 -> A,B,B,A,A,B,B,A).
         #[arg(long, default_value_t = 1)]
         abba_rounds: usize,
+        /// Run Round 1 half-pair [A0, B0] as a fast screen before completing ABBA (reuses [A0, B0] on pass).
+        #[arg(long, default_value_t = false)]
+        screen_first: bool,
+        /// Minimum Round-1 delta_pct required to pass `--screen-first` (default 0.0).
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        screen_min_delta_pct: f64,
+        /// Fail closed if any scenario is skipped or silently clamped on `context` or `seqs`.
+        #[arg(long, default_value_t = false)]
+        fail_on_dropped: bool,
+        /// Optional hard wall-clock timeout in seconds for the benchmark run.
+        #[arg(long)]
+        watchdog_secs: Option<u64>,
+        /// Emit compact single-line JSON (default output is pretty-printed JSON).
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
     /// Execute a manifest against compiled kernels and weights.
     Run {
@@ -550,15 +574,27 @@ enum TestLogitsCommand {
         decode_tokens: Option<String>,
         #[arg(long)]
         prompt: Option<String>,
+        /// Optional path to prompt/question suite (JSON array, JSONL, or line-delimited prompts).
+        #[arg(long)]
+        questions: Option<PathBuf>,
+        /// Optional KV resident capacity override (pages) for recording.
+        #[arg(long)]
+        capacity: Option<u64>,
+        /// Optional explicit logits buffer name overriding `fill: "logits"`.
+        #[arg(long)]
+        logits_buffer: Option<String>,
         #[arg(long, default_value_t = 8)]
         steps: usize,
         #[arg(long)]
         out: PathBuf,
+        /// Emit compact single-line JSON (default output is pretty-printed JSON).
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
     /// Verify candidate logits directory (or live manifest execution) against a reference directory.
     Check {
         /// Reference oracle / recording directory (accepts `.npy`, `.bin`, or `recording.json`).
-        #[arg(long)]
+        #[arg(long = "ref", alias = "ref-dir")]
         ref_dir: PathBuf,
         /// Optional pre-dumped candidate directory (omit to run `--manifest` live).
         #[arg(long)]
@@ -571,11 +607,30 @@ enum TestLogitsCommand {
         decode_tokens: Option<String>,
         #[arg(long)]
         steps: Option<usize>,
+        /// Optional cap on number of prompts checked in a multi-prompt recording.
+        #[arg(long)]
+        max_prompts: Option<usize>,
+        /// Optional cap on compared decode rows/steps per prompt.
+        #[arg(long)]
+        rows: Option<usize>,
+        /// Optional KV resident capacity override (pages) for live check.
+        #[arg(long)]
+        capacity: Option<u64>,
+        /// Optional explicit logits buffer name overriding `fill: "logits"`.
+        #[arg(long)]
+        logits_buffer: Option<String>,
         #[arg(long, default_value_t = 0.985)]
         cos_threshold: f64,
-        #[arg(long, default_value_t = 0.05)]
+        /// Maximum allowed symmetric KL divergence (nats).
+        #[arg(long = "kl", alias = "kl-threshold", default_value_t = 0.05)]
         kl_threshold: f64,
-        /// Compare all dumped tensors in `--ref-dir/metadata.json` against `--cand-dir`.
+        /// Optional maximum allowed median symmetric KL divergence (nats).
+        #[arg(long)]
+        median_kl: Option<f64>,
+        /// Optional maximum allowed count of argmax flips with `top1_regret >= 1.0` nat.
+        #[arg(long = "max-regret-1")]
+        max_regret_1: Option<u32>,
+        /// Compare all dumped tensors in `--ref/metadata.json` against `--cand-dir`.
         #[arg(long, default_value_t = false)]
         compare_all_tensors: bool,
         /// Emit compact single-line JSON (default output is pretty-printed JSON).
@@ -614,7 +669,12 @@ fn dispatch(cli: Cli) -> Result<i32, String> {
     };
 
     match cli.command {
-        Command::Verify { manifest, artifacts, no_protocol, json } => {
+        Command::Contract { json } => {
+            let contract = kaze_edge_manifest::RuntimeContract::current();
+            println!("{}", kaze_edge_runtime::format_json_output(&contract, json)?);
+            Ok(0)
+        }
+        Command::Verify { manifest, artifacts, check_abi, no_protocol, json } => {
             let manifest_path = require_path(manifest, target_cfg.manifest.clone(), "<manifest>")?;
             let resolved = artifacts.resolve(&target_cfg);
             cmd_verify::run(VerifyOpts {
@@ -624,10 +684,10 @@ fn dispatch(cli: Cli) -> Result<i32, String> {
                 weights: resolved.weights.as_deref(),
                 draft_weights: resolved.draft_weights.as_deref(),
                 kew_cache: resolved.kew_cache.as_deref(),
+                check_abi,
                 no_protocol,
                 json,
-            })?;
-            Ok(0)
+            })
         }
         Command::Calibrate { gpu, nvme_dir, out, json } => {
             let nvme = nvme_dir.or(target_cfg.nvme_dir);
@@ -747,6 +807,11 @@ fn dispatch(cli: Cli) -> Result<i32, String> {
             compare_workload,
             no_prewarm,
             abba_rounds,
+            screen_first,
+            screen_min_delta_pct,
+            fail_on_dropped,
+            watchdog_secs,
+            json,
         } => {
             let cli_weights = engine.paths.base.artifacts.weights.clone();
             let cli_ram_budget = engine.paths.base.ram_budget.clone();
@@ -841,6 +906,11 @@ fn dispatch(cli: Cli) -> Result<i32, String> {
                 compare_workload: eff_compare_workload,
                 no_prewarm,
                 abba_rounds,
+                screen_first,
+                screen_min_delta_pct,
+                fail_on_dropped,
+                watchdog_secs,
+                json,
             })?;
             Ok(0)
         }
@@ -1026,7 +1096,19 @@ fn dispatch_test(sub: TestCommand, target_cfg: &TargetConfig) -> Result<i32, Str
             })
         }
         TestCommand::Logits { sub } => match sub {
-            TestLogitsCommand::Record { paths, tokenizer, tokens, decode_tokens, prompt, steps, out } => {
+            TestLogitsCommand::Record {
+                paths,
+                tokenizer,
+                tokens,
+                decode_tokens,
+                prompt,
+                questions,
+                capacity,
+                logits_buffer,
+                steps,
+                out,
+                json,
+            } => {
                 let req = paths.resolve_required(target_cfg)?;
                 cmd_test::run_logits_record(TestLogitsRecordOpts {
                     manifest: req.manifest,
@@ -1042,8 +1124,12 @@ fn dispatch_test(sub: TestCommand, target_cfg: &TargetConfig) -> Result<i32, Str
                     tokens,
                     decode_tokens,
                     prompt,
+                    questions,
+                    capacity,
+                    logits_buffer,
                     steps,
                     out,
+                    json,
                 })
             }
             TestLogitsCommand::Check {
@@ -1053,8 +1139,14 @@ fn dispatch_test(sub: TestCommand, target_cfg: &TargetConfig) -> Result<i32, Str
                 tokens,
                 decode_tokens,
                 steps,
+                max_prompts,
+                rows,
+                capacity,
+                logits_buffer,
                 cos_threshold,
                 kl_threshold,
+                median_kl,
+                max_regret_1,
                 compare_all_tensors,
                 json,
             } => {
@@ -1074,8 +1166,14 @@ fn dispatch_test(sub: TestCommand, target_cfg: &TargetConfig) -> Result<i32, Str
                     tokens,
                     decode_tokens,
                     steps,
+                    max_prompts,
+                    rows,
+                    capacity,
+                    logits_buffer,
                     cos_threshold,
                     kl_threshold,
+                    median_kl_threshold: median_kl,
+                    max_regret_1,
                     compare_all_tensors,
                     json,
                 })
@@ -1387,6 +1485,149 @@ ram_budget = "48G"
                 assert!(json);
             }
             _ => panic!("expected Calibrate"),
+        }
+
+        // Verify v1 6-verb control plane flags (`contract`, `verify --check-abi`, `test logits`, `bench`).
+        let ctr = Cli::try_parse_from(["kaze-edge", "contract", "--json"]).expect("parse contract");
+        assert!(matches!(ctr.command, Command::Contract { json: true }));
+
+        let vabi = Cli::try_parse_from(["kaze-edge", "verify", "m.json", "--kernels", "k", "--check-abi", "--json"])
+            .expect("parse verify --check-abi");
+        assert!(matches!(vabi.command, Command::Verify { check_abi: true, json: true, .. }));
+
+        let lrec = Cli::try_parse_from([
+            "kaze-edge",
+            "test",
+            "logits",
+            "record",
+            "--manifest",
+            "m.json",
+            "--kernels",
+            "k",
+            "--gpu",
+            "0",
+            "--out",
+            "out_dir",
+            "--questions",
+            "q.jsonl",
+            "--capacity",
+            "64",
+            "--logits-buffer",
+            "lm_logits",
+            "--json",
+        ])
+        .expect("parse test logits record");
+        match lrec.command {
+            Command::Test {
+                sub:
+                    TestCommand::Logits { sub: TestLogitsCommand::Record { questions, capacity, logits_buffer, json, .. } },
+            } => {
+                assert_eq!(questions.as_deref(), Some(Path::new("q.jsonl")));
+                assert_eq!(capacity, Some(64));
+                assert_eq!(logits_buffer.as_deref(), Some("lm_logits"));
+                assert!(json);
+            }
+            _ => panic!("expected Test::Logits::Record"),
+        }
+
+        let lchk = Cli::try_parse_from([
+            "kaze-edge",
+            "test",
+            "logits",
+            "check",
+            "--ref",
+            "ref_dir",
+            "--max-prompts",
+            "4",
+            "--kl",
+            "0.03",
+            "--median-kl",
+            "0.01",
+            "--max-regret-1",
+            "2",
+            "--rows",
+            "8",
+            "--capacity",
+            "128",
+            "--logits-buffer",
+            "lm_logits",
+            "--json",
+        ])
+        .expect("parse test logits check v1 flags");
+        match lchk.command {
+            Command::Test {
+                sub:
+                    TestCommand::Logits {
+                        sub:
+                            TestLogitsCommand::Check {
+                                ref_dir,
+                                max_prompts,
+                                kl_threshold,
+                                median_kl,
+                                max_regret_1,
+                                rows,
+                                capacity,
+                                logits_buffer,
+                                json,
+                                ..
+                            },
+                    },
+            } => {
+                assert_eq!(ref_dir, Path::new("ref_dir"));
+                assert_eq!(max_prompts, Some(4));
+                assert!((kl_threshold - 0.03).abs() < 1e-12);
+                assert_eq!(median_kl, Some(0.01));
+                assert_eq!(max_regret_1, Some(2));
+                assert_eq!(rows, Some(8));
+                assert_eq!(capacity, Some(128));
+                assert_eq!(logits_buffer.as_deref(), Some("lm_logits"));
+                assert!(json);
+            }
+            _ => panic!("expected Test::Logits::Check"),
+        }
+
+        let bench_v1 = Cli::try_parse_from([
+            "kaze-edge",
+            "bench",
+            "--manifest",
+            "a.json",
+            "--kernels",
+            "ka",
+            "--compare",
+            "b.json",
+            "--compare-kernels",
+            "kb",
+            "--workload",
+            "wl.toml",
+            "--abba-rounds",
+            "2",
+            "--screen-first",
+            "--screen-min-delta-pct",
+            "-1.5",
+            "--fail-on-dropped",
+            "--watchdog-secs",
+            "600",
+            "--json",
+        ])
+        .expect("parse bench v1 flags");
+        match bench_v1.command {
+            Command::Bench {
+                abba_rounds,
+                screen_first,
+                screen_min_delta_pct,
+                fail_on_dropped,
+                watchdog_secs,
+                json,
+                ..
+            } => {
+                assert_eq!(abba_rounds, 2);
+                assert!(screen_first);
+                assert!((screen_min_delta_pct + 1.5).abs() < 1e-12);
+                assert!(fail_on_dropped);
+                assert_eq!(watchdog_secs, Some(600));
+                assert!(json);
+            }
+            _ => panic!("expected Bench"),
         }
     }
 }

@@ -6967,6 +6967,9 @@ pub struct ArtifactCheckOptions<'a> {
     /// Optional SHA-256 hex digest of the manifest JSON to cross-check against `.kew` `manifest_sha256`.
     pub manifest_sha256: Option<&'a str>,
     pub module_abi_hook: Option<&'a ModuleAbiHook<'a>>,
+    /// When `true`, strictly enforce offline ELF64 `.cubin` `.nv.info.<entry>` ABI verification
+    /// across both `source` and every `arch_sources` entry.
+    pub check_abi: bool,
 }
 
 /// Rule 8: Verifies compiled module artifacts (existence, SHA-256, ELF magic) and
@@ -6994,12 +6997,27 @@ pub fn verify_artifacts_with_context(
     opts: &ArtifactCheckOptions<'_>,
     kew_ctx: &KewFingerprintContext<'_>,
 ) -> Result<(), VerifyReport> {
+    let report = verify_artifacts_detailed(verified, opts, kew_ctx);
+    if report.is_empty() {
+        Ok(())
+    } else {
+        Err(report)
+    }
+}
+
+/// Detailed Rule 8 artifact verifier returning the complete [`VerifyReport`] (including
+/// non-fatal `warnings` and structured `abi_mismatches`) on both pass and fail.
+pub fn verify_artifacts_detailed(
+    verified: &Verified,
+    opts: &ArtifactCheckOptions<'_>,
+    kew_ctx: &KewFingerprintContext<'_>,
+) -> VerifyReport {
     let manifest = verified.manifest();
     let mut report = VerifyReport::new();
 
-    // 1. Modules: existence, relative path safety, SHA-256, ELF magic, optional ABI hook
+    // 1. Modules: existence, relative path safety, SHA-256, ELF magic, offline cubin `.nv.info` ABI, optional ABI hook
     if let Some(kdir) = opts.kernels_dir {
-        verify_modules_dir(manifest, kdir, opts.module_abi_hook, &mut report);
+        verify_modules_dir(manifest, kdir, opts.module_abi_hook, opts.check_abi, &mut report);
     }
 
     // 2. Optional selective or full `.kew` cache directory
@@ -7076,11 +7094,7 @@ pub fn verify_artifacts_with_context(
         );
     }
 
-    if report.is_empty() {
-        Ok(())
-    } else {
-        Err(report)
-    }
+    report
 }
 
 fn verify_single_module_file(
@@ -7144,20 +7158,32 @@ fn verify_modules_dir(
     manifest: &Manifest,
     kdir: &Path,
     module_abi_hook: Option<&ModuleAbiHook<'_>>,
+    check_abi: bool,
     report: &mut VerifyReport,
 ) {
+    let run_checks = |mname: &str, mspec: &ModuleSpec, path: &Path, loc: &str, report: &mut VerifyReport| {
+        if mspec.target == ModuleTarget::Cubin {
+            crate::cubin_abi::verify_cubin_module_abi(manifest, mname, path, loc, check_abi, report);
+        }
+        if let Some(hook) = module_abi_hook {
+            if let Err(msg) = hook(mname, mspec, path) {
+                report.push("E08_MODULE_ABI", loc, msg);
+            }
+        }
+    };
+
     for (mname, mspec) in &manifest.modules {
         let loc = format!("modules.{mname}");
         if let Some(path) = verify_single_module_file(kdir, mspec.target, &mspec.source, &mspec.sha256, &loc, report) {
-            if let Some(hook) = module_abi_hook {
-                if let Err(msg) = hook(mname, mspec, &path) {
-                    report.push("E08_MODULE_ABI", &loc, msg);
-                }
-            }
+            run_checks(mname, mspec, &path, &loc, report);
         }
         for (arch, arch_src) in &mspec.arch_sources {
             let aloc = format!("{loc}.arch_sources.{arch}");
-            let _ = verify_single_module_file(kdir, mspec.target, &arch_src.source, &arch_src.sha256, &aloc, report);
+            if let Some(path) =
+                verify_single_module_file(kdir, mspec.target, &arch_src.source, &arch_src.sha256, &aloc, report)
+            {
+                run_checks(mname, mspec, &path, &aloc, report);
+            }
         }
     }
 }

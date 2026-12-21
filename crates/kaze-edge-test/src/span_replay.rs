@@ -110,6 +110,7 @@ pub struct SpanReplayItem {
 /// Complete span-by-span replay report across all differing spans of one shared program.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SpanReplayReport {
+    pub pass: bool,
     pub ref_model: String,
     pub cand_model: String,
     pub program: String,
@@ -281,6 +282,7 @@ impl CapturedSpanReference {
             verdict = verdict.combine(SpanReplayVerdict::Inconclusive);
         }
         Some(SpanReplayReport {
+            pass: verdict == SpanReplayVerdict::Pass,
             ref_model: self.ref_model.clone(),
             cand_model: self.cand_model.clone(),
             program: self.cfg.program.clone(),
@@ -1306,6 +1308,7 @@ pub fn replay_span_candidate<B: ReplayTarget + ?Sized>(
         verdict = verdict.combine(SpanReplayVerdict::Inconclusive);
     }
     Ok(SpanReplayReport {
+        pass: verdict == SpanReplayVerdict::Pass,
         ref_model: captured.ref_model.clone(),
         cand_model: captured.cand_model.clone(),
         program: captured.cfg.program.clone(),
