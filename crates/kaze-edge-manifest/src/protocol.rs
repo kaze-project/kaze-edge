@@ -902,6 +902,8 @@ fn project_states(
                 spill_policy,
             } => {
                 let max_bytes_resolved = max_bytes.as_ref().and_then(|e| e.eval(eval_env).ok());
+                let (min_bytes_resolved, initial_bytes_resolved) =
+                    if is_transient && arena_tier == ArenaTier::VramVmm { (0, 0) } else { (*min_bytes, *min_bytes) };
                 StateInfo {
                     name: sname.clone(),
                     kind,
@@ -921,8 +923,8 @@ fn project_states(
                     max_seqs_resolved: None,
                     min_bytes: Some(*min_bytes),
                     max_bytes_resolved,
-                    min_bytes_resolved: *min_bytes,
-                    initial_bytes_resolved: *min_bytes,
+                    min_bytes_resolved,
+                    initial_bytes_resolved,
                     max_reserved_bytes_resolved: max_bytes_resolved,
                     shrink_tail_first: *shrink_tail_first,
                     backing_arena: backing_arena.clone(),
@@ -935,10 +937,18 @@ fn project_states(
         state_infos.insert(sname.clone(), info);
     }
     let is_elastic = |st: &StateSpec| matches!(m.arenas.get(st.arena()), Some(Arena::VramVmm { .. }));
+    let is_non_transient = |n: &&String| !transient_vmm_states.contains(n.as_str());
     let pick_primary = |names: &[String]| -> Option<String> {
         names
             .iter()
-            .find(|n| m.states.get(*n).is_some_and(is_elastic))
+            .find(|n| is_non_transient(n) && m.states.get(*n).is_some_and(is_elastic))
+            .or_else(|| {
+                names
+                    .iter()
+                    .find(|n| is_non_transient(n) && m.states.get(*n).is_some_and(|s| s.backing_arena().is_some()))
+            })
+            .or_else(|| names.iter().find(is_non_transient))
+            .or_else(|| names.iter().find(|n| m.states.get(*n).is_some_and(is_elastic)))
             .or_else(|| names.iter().find(|n| m.states.get(*n).is_some_and(|s| s.backing_arena().is_some())))
             .or_else(|| names.first())
             .cloned()
@@ -947,6 +957,7 @@ fn project_states(
         .iter()
         .max_by_key(|n| {
             let st = m.states.get(*n);
+            let non_transient_rank: u8 = u8::from(is_non_transient(n));
             let tier_rank: u8 = match st {
                 Some(s) if is_elastic(s) => 2,
                 Some(s) if s.backing_arena().is_some() => 1,
@@ -956,7 +967,7 @@ fn project_states(
                 Some(StateSpec::PagedTokens { bytes_per_token, .. }) => *bytes_per_token,
                 _ => 0,
             };
-            (tier_rank, bpt, std::cmp::Reverse((*n).as_str()))
+            (non_transient_rank, tier_rank, bpt, std::cmp::Reverse((*n).as_str()))
         })
         .cloned();
     let per_seq_state = pick_primary(&per_seq_states);

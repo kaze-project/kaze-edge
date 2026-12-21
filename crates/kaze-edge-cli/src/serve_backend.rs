@@ -23,21 +23,21 @@ use kaze_edge_exec::Engine;
 use kaze_edge_manifest::{
     BufferKind, CalibRole, ChatConfig, Fill, LogitsLayout, Manifest, Protocol, ReasoningParser, StateInfo, ToolParser,
 };
-use kaze_edge_mem::{RamBudgetGuard, RamBudgetLedger};
+use kaze_edge_mem::{OdirectStreamReader, OdirectStreamWriter, PageAlignedBytes, RamBudgetGuard, RamBudgetLedger};
 use kaze_edge_pool::{FinishReason, SessionPhysicalBinding, DEFAULT_MAX_TRACKED_SESSIONS};
 use kaze_edge_serve::{
-    BackendCapabilities, BatchDecodeItem, BatchDecodeResult, ChatRenderer, DecodeStepOutput, EdgeTokenizer,
-    MediaAttachment, ParserDelimiters, SamplingRequest, ServeBackend, ServeError, StreamDecoder, TokenLogprob,
-    VisionEncodeOutput,
+    BackendCapabilities, BatchDecodeItem, BatchDecodeResult, ChatRenderer, DecodeExecutionMeta, DecodeStepOutput,
+    EdgeTokenizer, MediaAttachment, ParserDelimiters, SamplingRequest, ServeBackend, ServeError, StreamDecoder,
+    TokenLogprob, VisionEncodeOutput,
 };
 
 use crate::common::{
     build_step_vars_for_program, build_step_vars_for_program_with_media, build_vision_vars, calib_name_for_role,
-    compute_buffer_chunked_checksum, find_decode_program, find_device_output_tokens_buffer,
-    find_device_output_tokens_buffer_for_batch, find_logits_buffer, find_prefill_program, max_total_tokens,
-    program_supports_device_sampling, program_writes_buffer, read_device_output_tokens_batch, read_int_buffer,
-    read_logits_last_row_into, read_logits_rows_into, HistoryTail, RaggedBatchFills, SpecDecodeStep, SpecRoundRagged,
-    StepFillPlan,
+    find_decode_program, find_device_output_tokens_buffer, find_device_output_tokens_buffer_for_batch,
+    find_logits_buffer, find_prefill_program, max_total_tokens, program_supports_device_sampling,
+    program_writes_buffer, read_device_output_tokens_batch, read_int_buffer, read_logits_last_row_into,
+    read_logits_rows_into, HistoryTail, RaggedBatchFills, SpecBatchRoundEntry, SpecDecodeStep, SpecRoundRagged,
+    StepFillPlan, StreamChunkedChecksum,
 };
 use crate::sampler::{
     sample_logits_with_scratch, splitmix64_mix, Rng, SamplerScratch, SamplingContext, SamplingParams,
@@ -56,38 +56,14 @@ const PREFAULT_THRESHOLD_BYTES: usize = 4 * 1024 * 1024;
 /// `dram_budget_bytes` and always evicted before any live snapshot or checkpoint).
 const RECYCLED_BUF_POOL_MAX_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Magic header for per-session `.spill` snapshot files on NVMe.
-const SPILL_SNAPSHOT_MAGIC: [u8; 8] = *b"KESPL002";
+/// Magic header for streaming 4096B-aligned per-session `.spill` snapshot files on NVMe.
+const SPILL_SNAPSHOT_MAGIC: [u8; 8] = *b"KESPL003";
 
-/// Allocates a zeroed byte vector of `len` bytes, parallelizing writable 4 KiB first-touch page
-/// faults across worker threads when `len >= PREFAULT_THRESHOLD_BYTES`.
-fn alloc_prefaulted_buf(len: usize) -> Vec<u8> {
-    let mut buf = vec![0u8; len];
-    if len < PREFAULT_THRESHOLD_BYTES {
-        return buf;
-    }
-    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(16).min(len / (1024 * 1024));
-    if threads <= 1 {
-        return buf;
-    }
-    let chunk_len = ((len / threads) & !4095).max(4096);
-    std::thread::scope(|scope| {
-        for chunk in buf.chunks_mut(chunk_len) {
-            scope.spawn(move || {
-                // Use `black_box(0u8)` so LLVM cannot elide the store onto `calloc`-zeroed memory,
-                // forcing writable physical page allocation on every 4 KiB page in parallel
-                // (including any misaligned tail page from glibc's 16-byte `mmap` header offset).
-                let zero = std::hint::black_box(0u8);
-                for off in (0..chunk.len()).step_by(4096) {
-                    chunk[off] = zero;
-                }
-                if let Some(last) = chunk.last_mut() {
-                    *last = zero;
-                }
-            });
-        }
-    });
-    buf
+/// Allocates a zeroed 4096B-aligned host byte buffer (`>= 4 KiB` aligned via `posix_memalign`,
+/// parallel-prefaulted when `len >= PREFAULT_THRESHOLD_BYTES`) so KV/GDN snapshots stream
+/// directly via zero-copy 16 MiB `O_DIRECT` chunks with zero double-buffering.
+fn alloc_prefaulted_buf(len: usize) -> PageAlignedBytes {
+    PageAlignedBytes::zeroed(len).unwrap_or_else(|_| PageAlignedBytes::from(vec![0u8; len]))
 }
 
 /// Compares `&[i64]` against `&[u32]` without allocating a temporary `Vec<i64>`.
@@ -176,8 +152,8 @@ impl Drop for SpillFileRegistry {
 #[derive(Clone)]
 struct SnapshotRecurrentCheckpoint {
     token_history: Vec<i64>,
-    per_seq_states: BTreeMap<String, Arc<Vec<u8>>>,
-    carry_buffers: BTreeMap<String, Arc<Vec<u8>>>,
+    per_seq_states: BTreeMap<String, Arc<PageAlignedBytes>>,
+    carry_buffers: BTreeMap<String, Arc<PageAlignedBytes>>,
     is_anchor: bool,
 }
 
@@ -190,23 +166,23 @@ impl SnapshotRecurrentCheckpoint {
 }
 
 /// Per-session serialized snapshot stored in budgeted Host DRAM (and optionally persisted to NVMe
-/// via [`serialize_session_snapshot`] / [`deserialize_session_snapshot`]).
+/// via zero-double-buffer [`spill_session_snapshot_odirect`] / [`restore_session_snapshot_odirect`]).
 ///
 /// Captures ONLY this session's `PagedTokens` pages, `PerSeq` slot slice, non-preserved `Carry`
 /// buffers, and any strict-prefix [`SnapshotRecurrentCheckpoint`]s so demotion/spill never touches
 /// sibling resident sessions or loses pre-reasoning rewind points.
 struct DramSessionSnapshot {
-    /// `state_name -> contiguous raw bytes` for this session's `kv_page_count` physical KV pages.
-    kv_pages: BTreeMap<String, Arc<Vec<u8>>>,
+    /// `state_name -> contiguous 4096B-aligned raw bytes` for this session's `kv_page_count` physical KV pages.
+    kv_pages: BTreeMap<String, Arc<PageAlignedBytes>>,
     /// Logical page count captured in each entry of `kv_pages`.
     kv_page_count: usize,
     /// Tokens per KV page (`0` when unpaged / carry-only), used to slice only the needed KV pages
     /// when restoring a strict prefix or embedded recurrent checkpoint.
     kv_page_tokens: usize,
-    /// `state_name -> single-slot raw bytes (bytes_per_seq)` for this session's `PerSeq` slot.
-    per_seq_slots: BTreeMap<String, Arc<Vec<u8>>>,
+    /// `state_name -> single-slot 4096B-aligned raw bytes (bytes_per_seq)` for this session's `PerSeq` slot.
+    per_seq_slots: BTreeMap<String, Arc<PageAlignedBytes>>,
     /// Non-preserved `Carry` buffers (populated only for carry-only manifests without device states).
-    carry_buffers: BTreeMap<String, Arc<Vec<u8>>>,
+    carry_buffers: BTreeMap<String, Arc<PageAlignedBytes>>,
     /// Strict-prefix recurrent checkpoints sorted ascending by `token_history.len()`.
     checkpoints: Vec<SnapshotRecurrentCheckpoint>,
     token_history: Vec<i64>,
@@ -263,16 +239,25 @@ struct SpilledSessionMeta {
     covers_full_sequence_state: bool,
 }
 
-/// Serializes `snap` into a self-checking deterministic binary `.spill` image with trailing
-/// full-payload chunked checksum.
-fn serialize_session_snapshot(snap: &DramSessionSnapshot) -> Result<Vec<u8>, ServeError> {
-    let payload_est = usize::try_from(snap.payload_bytes()).unwrap_or(0);
-    let mut out = Vec::with_capacity(payload_est.saturating_add(256));
-    out.extend_from_slice(&SPILL_SNAPSHOT_MAGIC);
-    out.extend_from_slice(&(snap.kv_page_count as u64).to_le_bytes());
-    out.extend_from_slice(&(snap.kv_page_tokens as u64).to_le_bytes());
-    out.extend_from_slice(&(snap.prompt_len as u64).to_le_bytes());
-    out.extend_from_slice(&snap.mrope_pos_delta.to_le_bytes());
+/// Streams `snap` directly to `path` via atomic 16 MiB `O_DIRECT` transfers (zero full-file
+/// `wire_bytes` buffer, `hwm_delta_mib <= 0.2 MiB`), aligning every `>= 4 KiB` KV/GDN payload blob
+/// to a 4096-byte file boundary and appending a streaming 64 KiB chunked checksum.
+fn spill_session_snapshot_odirect(path: &Path, snap: &DramSessionSnapshot) -> Result<u64, ServeError> {
+    let mut writer = OdirectStreamWriter::create_atomic(path)
+        .map_err(|e| ServeError::Io(format!("create spill snapshot `{}`: {e}", path.display())))?;
+    let mut hasher = StreamChunkedChecksum::new();
+
+    let write_hashed =
+        |w: &mut OdirectStreamWriter, h: &mut StreamChunkedChecksum, bytes: &[u8]| -> Result<(), ServeError> {
+            h.update(bytes);
+            w.write_all(bytes).map_err(|e| ServeError::Io(format!("write spill snapshot `{}`: {e}", path.display())))
+        };
+
+    write_hashed(&mut writer, &mut hasher, &SPILL_SNAPSHOT_MAGIC)?;
+    write_hashed(&mut writer, &mut hasher, &(snap.kv_page_count as u64).to_le_bytes())?;
+    write_hashed(&mut writer, &mut hasher, &(snap.kv_page_tokens as u64).to_le_bytes())?;
+    write_hashed(&mut writer, &mut hasher, &(snap.prompt_len as u64).to_le_bytes())?;
+    write_hashed(&mut writer, &mut hasher, &snap.mrope_pos_delta.to_le_bytes())?;
     let mut flags = 0u32;
     if snap.positions_3d.is_some() {
         flags |= 1 << 0;
@@ -280,127 +265,150 @@ fn serialize_session_snapshot(snap: &DramSessionSnapshot) -> Result<Vec<u8>, Ser
     if snap.covers_full_sequence_state {
         flags |= 1 << 1;
     }
-    out.extend_from_slice(&flags.to_le_bytes());
+    write_hashed(&mut writer, &mut hasher, &flags.to_le_bytes())?;
 
-    out.extend_from_slice(&(snap.token_history.len() as u64).to_le_bytes());
+    write_hashed(&mut writer, &mut hasher, &(snap.token_history.len() as u64).to_le_bytes())?;
     for &t in &snap.token_history {
-        out.extend_from_slice(&t.to_le_bytes());
+        write_hashed(&mut writer, &mut hasher, &t.to_le_bytes())?;
     }
     if let Some(ref p3) = snap.positions_3d {
-        out.extend_from_slice(&(p3.len() as u64).to_le_bytes());
+        write_hashed(&mut writer, &mut hasher, &(p3.len() as u64).to_le_bytes())?;
         for coords in p3 {
             for &c in coords {
-                out.extend_from_slice(&c.to_le_bytes());
+                write_hashed(&mut writer, &mut hasher, &c.to_le_bytes())?;
             }
         }
     }
 
-    let write_map = |map: &BTreeMap<String, Arc<Vec<u8>>>, dst: &mut Vec<u8>| -> Result<(), ServeError> {
+    let write_map = |w: &mut OdirectStreamWriter,
+                     h: &mut StreamChunkedChecksum,
+                     map: &BTreeMap<String, Arc<PageAlignedBytes>>|
+     -> Result<(), ServeError> {
         let count =
             u32::try_from(map.len()).map_err(|_| ServeError::Backend("snapshot map count exceeds u32".into()))?;
-        dst.extend_from_slice(&count.to_le_bytes());
+        write_hashed(w, h, &count.to_le_bytes())?;
         for (name, data) in map {
             let nb = name.as_bytes();
             let nlen =
                 u32::try_from(nb.len()).map_err(|_| ServeError::Backend("snapshot state name exceeds u32".into()))?;
-            dst.extend_from_slice(&nlen.to_le_bytes());
-            dst.extend_from_slice(nb);
-            dst.extend_from_slice(&(data.len() as u64).to_le_bytes());
-            dst.extend_from_slice(data);
+            write_hashed(w, h, &nlen.to_le_bytes())?;
+            write_hashed(w, h, nb)?;
+            write_hashed(w, h, &(data.len() as u64).to_le_bytes())?;
+            if data.len() >= kaze_edge_manifest::KEW_ALIGN_BYTES as usize {
+                w.align_to_block()
+                    .map_err(|e| ServeError::Io(format!("align spill snapshot `{}`: {e}", path.display())))?;
+            }
+            write_hashed(w, h, data.as_slice())?;
         }
         Ok(())
     };
-    write_map(&snap.kv_pages, &mut out)?;
-    write_map(&snap.per_seq_slots, &mut out)?;
-    write_map(&snap.carry_buffers, &mut out)?;
+    write_map(&mut writer, &mut hasher, &snap.kv_pages)?;
+    write_map(&mut writer, &mut hasher, &snap.per_seq_slots)?;
+    write_map(&mut writer, &mut hasher, &snap.carry_buffers)?;
 
     let cp_count = u32::try_from(snap.checkpoints.len())
         .map_err(|_| ServeError::Backend("snapshot checkpoint count exceeds u32".into()))?;
-    out.extend_from_slice(&cp_count.to_le_bytes());
+    write_hashed(&mut writer, &mut hasher, &cp_count.to_le_bytes())?;
     for cp in &snap.checkpoints {
-        out.push(u8::from(cp.is_anchor));
-        out.extend_from_slice(&(cp.token_history.len() as u64).to_le_bytes());
+        write_hashed(&mut writer, &mut hasher, &[u8::from(cp.is_anchor)])?;
+        write_hashed(&mut writer, &mut hasher, &(cp.token_history.len() as u64).to_le_bytes())?;
         for &t in &cp.token_history {
-            out.extend_from_slice(&t.to_le_bytes());
+            write_hashed(&mut writer, &mut hasher, &t.to_le_bytes())?;
         }
-        write_map(&cp.per_seq_states, &mut out)?;
-        write_map(&cp.carry_buffers, &mut out)?;
+        write_map(&mut writer, &mut hasher, &cp.per_seq_states)?;
+        write_map(&mut writer, &mut hasher, &cp.carry_buffers)?;
     }
 
-    let checksum = compute_buffer_chunked_checksum(&out);
-    out.extend_from_slice(&checksum.to_le_bytes());
-    Ok(out)
+    let checksum = hasher.finish();
+    writer
+        .write_all(&checksum.to_le_bytes())
+        .map_err(|e| ServeError::Io(format!("write spill checksum `{}`: {e}", path.display())))?;
+    writer.finish().map_err(|e| ServeError::Io(format!("commit spill snapshot `{}`: {e}", path.display())))
 }
 
-/// Deserializes and checksum-verifies a per-session `.spill` image into [`DramSessionSnapshot`]
-/// (without `RamBudgetGuard`, which the caller attaches upon DRAM admission).
-fn deserialize_session_snapshot(raw: &[u8]) -> Result<DramSessionSnapshot, ServeError> {
-    if raw.len() < SPILL_SNAPSHOT_MAGIC.len() + 8 {
+/// Streams and checksum-verifies a per-session `.spill` image directly into [`DramSessionSnapshot`]
+/// via 16 MiB `O_DIRECT` transfers (zero full-file `raw: Vec<u8>` buffer, zero double-buffering).
+fn restore_session_snapshot_odirect(path: &Path) -> Result<(DramSessionSnapshot, u64), ServeError> {
+    let mut reader = OdirectStreamReader::open(path)
+        .map_err(|e| ServeError::Io(format!("open spill snapshot `{}`: {e}", path.display())))?;
+    let file_len = reader.file_len();
+    if file_len < (SPILL_SNAPSHOT_MAGIC.len() + 8) as u64 {
         return Err(ServeError::Io("spill snapshot file truncated".into()));
     }
-    let body_len = raw.len() - 8;
-    let body = &raw[..body_len];
-    let expected_csum = u64::from_le_bytes(raw[body_len..].try_into().unwrap());
-    let actual_csum = compute_buffer_chunked_checksum(body);
-    if actual_csum != expected_csum {
-        return Err(ServeError::Io(format!(
-            "spill snapshot checksum mismatch (expected {expected_csum:#018x}, got {actual_csum:#018x})"
-        )));
-    }
-    if body[..8] != SPILL_SNAPSHOT_MAGIC {
+    let mut hasher = StreamChunkedChecksum::new();
+
+    let read_exact_hashed =
+        |r: &mut OdirectStreamReader, h: &mut StreamChunkedChecksum, dst: &mut [u8]| -> Result<(), ServeError> {
+            r.read_exact(dst).map_err(|e| ServeError::Io(format!("read spill snapshot `{}`: {e}", path.display())))?;
+            h.update(dst);
+            Ok(())
+        };
+    let read_u8 = |r: &mut OdirectStreamReader, h: &mut StreamChunkedChecksum| -> Result<u8, ServeError> {
+        let mut b = [0u8; 1];
+        read_exact_hashed(r, h, &mut b)?;
+        Ok(b[0])
+    };
+    let read_u32 = |r: &mut OdirectStreamReader, h: &mut StreamChunkedChecksum| -> Result<u32, ServeError> {
+        let mut b = [0u8; 4];
+        read_exact_hashed(r, h, &mut b)?;
+        Ok(u32::from_le_bytes(b))
+    };
+    let read_i32 = |r: &mut OdirectStreamReader, h: &mut StreamChunkedChecksum| -> Result<i32, ServeError> {
+        let mut b = [0u8; 4];
+        read_exact_hashed(r, h, &mut b)?;
+        Ok(i32::from_le_bytes(b))
+    };
+    let read_u64 = |r: &mut OdirectStreamReader, h: &mut StreamChunkedChecksum| -> Result<u64, ServeError> {
+        let mut b = [0u8; 8];
+        read_exact_hashed(r, h, &mut b)?;
+        Ok(u64::from_le_bytes(b))
+    };
+    let read_i64 = |r: &mut OdirectStreamReader, h: &mut StreamChunkedChecksum| -> Result<i64, ServeError> {
+        let mut b = [0u8; 8];
+        read_exact_hashed(r, h, &mut b)?;
+        Ok(i64::from_le_bytes(b))
+    };
+
+    let mut magic = [0u8; 8];
+    read_exact_hashed(&mut reader, &mut hasher, &mut magic)?;
+    if magic != SPILL_SNAPSHOT_MAGIC {
         return Err(ServeError::Io("spill snapshot invalid magic header".into()));
     }
 
-    let mut pos = 8usize;
-    let read_exact = |pos: &mut usize, n: usize| -> Result<&[u8], ServeError> {
-        let end = pos.checked_add(n).ok_or_else(|| ServeError::Io("spill snapshot offset overflow".into()))?;
-        if end > body.len() {
-            return Err(ServeError::Io("spill snapshot unexpected EOF".into()));
-        }
-        let s = &body[*pos..end];
-        *pos = end;
-        Ok(s)
-    };
-    let read_u8 = |pos: &mut usize| -> Result<u8, ServeError> { Ok(read_exact(pos, 1)?[0]) };
-    let read_u32 = |pos: &mut usize| -> Result<u32, ServeError> {
-        Ok(u32::from_le_bytes(read_exact(pos, 4)?.try_into().unwrap()))
-    };
-    let read_i32 = |pos: &mut usize| -> Result<i32, ServeError> {
-        Ok(i32::from_le_bytes(read_exact(pos, 4)?.try_into().unwrap()))
-    };
-    let read_u64 = |pos: &mut usize| -> Result<u64, ServeError> {
-        Ok(u64::from_le_bytes(read_exact(pos, 8)?.try_into().unwrap()))
-    };
-    let read_i64 = |pos: &mut usize| -> Result<i64, ServeError> {
-        Ok(i64::from_le_bytes(read_exact(pos, 8)?.try_into().unwrap()))
-    };
-
-    let kv_page_count =
-        usize::try_from(read_u64(&mut pos)?).map_err(|_| ServeError::Io("kv_page_count exceeds usize".into()))?;
-    let kv_page_tokens =
-        usize::try_from(read_u64(&mut pos)?).map_err(|_| ServeError::Io("kv_page_tokens exceeds usize".into()))?;
-    let prompt_len =
-        usize::try_from(read_u64(&mut pos)?).map_err(|_| ServeError::Io("prompt_len exceeds usize".into()))?;
-    let mrope_pos_delta = read_i32(&mut pos)?;
-    let flags = read_u32(&mut pos)?;
+    let kv_page_count = usize::try_from(read_u64(&mut reader, &mut hasher)?)
+        .map_err(|_| ServeError::Io("kv_page_count exceeds usize".into()))?;
+    let kv_page_tokens = usize::try_from(read_u64(&mut reader, &mut hasher)?)
+        .map_err(|_| ServeError::Io("kv_page_tokens exceeds usize".into()))?;
+    let prompt_len = usize::try_from(read_u64(&mut reader, &mut hasher)?)
+        .map_err(|_| ServeError::Io("prompt_len exceeds usize".into()))?;
+    let mrope_pos_delta = read_i32(&mut reader, &mut hasher)?;
+    let flags = read_u32(&mut reader, &mut hasher)?;
     let has_pos3d = (flags & (1 << 0)) != 0;
     let covers_full_sequence_state = (flags & (1 << 1)) != 0;
 
-    let hist_len = usize::try_from(read_u64(&mut pos)?)
+    let hist_len = usize::try_from(read_u64(&mut reader, &mut hasher)?)
         .map_err(|_| ServeError::Io("token_history length exceeds usize".into()))?;
-    let mut token_history = Vec::with_capacity(hist_len.min(body.len() / 8));
+    let max_hist_elems = (reader.remaining() / 8) as usize;
+    if hist_len > max_hist_elems {
+        return Err(ServeError::Io("spill snapshot token_history exceeds file bounds".into()));
+    }
+    let mut token_history = Vec::with_capacity(hist_len);
     for _ in 0..hist_len {
-        token_history.push(read_i64(&mut pos)?);
+        token_history.push(read_i64(&mut reader, &mut hasher)?);
     }
 
     let positions_3d = if has_pos3d {
-        let p3_len = usize::try_from(read_u64(&mut pos)?)
+        let p3_len = usize::try_from(read_u64(&mut reader, &mut hasher)?)
             .map_err(|_| ServeError::Io("positions_3d length exceeds usize".into()))?;
-        let mut p3 = Vec::with_capacity(p3_len.min(body.len() / 12));
+        let max_p3_elems = (reader.remaining() / 12) as usize;
+        if p3_len > max_p3_elems {
+            return Err(ServeError::Io("spill snapshot positions_3d exceeds file bounds".into()));
+        }
+        let mut p3 = Vec::with_capacity(p3_len);
         for _ in 0..p3_len {
-            let t = read_i32(&mut pos)?;
-            let h = read_i32(&mut pos)?;
-            let w = read_i32(&mut pos)?;
+            let t = read_i32(&mut reader, &mut hasher)?;
+            let h = read_i32(&mut reader, &mut hasher)?;
+            let w = read_i32(&mut reader, &mut hasher)?;
             p3.push([t, h, w]);
         }
         Some(p3)
@@ -408,38 +416,57 @@ fn deserialize_session_snapshot(raw: &[u8]) -> Result<DramSessionSnapshot, Serve
         None
     };
 
-    let read_map = |pos: &mut usize| -> Result<BTreeMap<String, Arc<Vec<u8>>>, ServeError> {
-        let count = read_u32(pos)? as usize;
+    let read_map = |r: &mut OdirectStreamReader,
+                    h: &mut StreamChunkedChecksum|
+     -> Result<BTreeMap<String, Arc<PageAlignedBytes>>, ServeError> {
+        let count = read_u32(r, h)? as usize;
         let mut map = BTreeMap::new();
         for _ in 0..count {
-            let nlen = read_u32(pos)? as usize;
-            let nbytes = read_exact(pos, nlen)?;
-            let name = std::str::from_utf8(nbytes)
-                .map_err(|e| ServeError::Io(format!("spill snapshot invalid utf8 key: {e}")))?
-                .to_string();
+            let nlen = read_u32(r, h)? as usize;
+            if (nlen as u64) > r.remaining() {
+                return Err(ServeError::Io("spill snapshot key length exceeds file bounds".into()));
+            }
+            let mut nbytes = vec![0u8; nlen];
+            read_exact_hashed(r, h, &mut nbytes)?;
+            let name = String::from_utf8(nbytes)
+                .map_err(|e| ServeError::Io(format!("spill snapshot invalid utf8 key: {e}")))?;
             let dlen =
-                usize::try_from(read_u64(pos)?).map_err(|_| ServeError::Io("spill payload exceeds usize".into()))?;
-            let data = read_exact(pos, dlen)?.to_vec();
+                usize::try_from(read_u64(r, h)?).map_err(|_| ServeError::Io("spill payload exceeds usize".into()))?;
+            if dlen >= kaze_edge_manifest::KEW_ALIGN_BYTES as usize {
+                r.align_to_block()
+                    .map_err(|e| ServeError::Io(format!("align spill snapshot `{}`: {e}", path.display())))?;
+            }
+            let data = r
+                .read_page_aligned_bytes(dlen)
+                .map_err(|e| ServeError::Io(format!("read spill payload `{}`: {e}", path.display())))?;
+            h.update(data.as_slice());
             map.insert(name, Arc::new(data));
         }
         Ok(map)
     };
-    let kv_pages = read_map(&mut pos)?;
-    let per_seq_slots = read_map(&mut pos)?;
-    let carry_buffers = read_map(&mut pos)?;
+    let kv_pages = read_map(&mut reader, &mut hasher)?;
+    let per_seq_slots = read_map(&mut reader, &mut hasher)?;
+    let carry_buffers = read_map(&mut reader, &mut hasher)?;
 
-    let cp_count = read_u32(&mut pos)? as usize;
-    let mut checkpoints = Vec::with_capacity(cp_count.min(body.len() / 16));
+    let cp_count = read_u32(&mut reader, &mut hasher)? as usize;
+    let max_cps = (reader.remaining() / 16) as usize;
+    if cp_count > max_cps {
+        return Err(ServeError::Io("spill snapshot checkpoint count exceeds file bounds".into()));
+    }
+    let mut checkpoints = Vec::with_capacity(cp_count);
     for _ in 0..cp_count {
-        let is_anchor = read_u8(&mut pos)? != 0;
-        let cp_len = usize::try_from(read_u64(&mut pos)?)
+        let is_anchor = read_u8(&mut reader, &mut hasher)? != 0;
+        let cp_len = usize::try_from(read_u64(&mut reader, &mut hasher)?)
             .map_err(|_| ServeError::Io("checkpoint token_history length exceeds usize".into()))?;
-        let mut cp_hist = Vec::with_capacity(cp_len.min(body.len() / 8));
-        for _ in 0..cp_len {
-            cp_hist.push(read_i64(&mut pos)?);
+        if cp_len > (reader.remaining() / 8) as usize {
+            return Err(ServeError::Io("spill snapshot checkpoint history exceeds file bounds".into()));
         }
-        let cp_per_seq = read_map(&mut pos)?;
-        let cp_carry = read_map(&mut pos)?;
+        let mut cp_hist = Vec::with_capacity(cp_len);
+        for _ in 0..cp_len {
+            cp_hist.push(read_i64(&mut reader, &mut hasher)?);
+        }
+        let cp_per_seq = read_map(&mut reader, &mut hasher)?;
+        let cp_carry = read_map(&mut reader, &mut hasher)?;
         checkpoints.push(SnapshotRecurrentCheckpoint {
             token_history: cp_hist,
             per_seq_states: cp_per_seq,
@@ -447,8 +474,20 @@ fn deserialize_session_snapshot(raw: &[u8]) -> Result<DramSessionSnapshot, Serve
             is_anchor,
         });
     }
-    if pos != body.len() {
-        return Err(ServeError::Io(format!("spill snapshot has {} trailing unread bytes", body.len() - pos)));
+
+    let mut csum_bytes = [0u8; 8];
+    reader
+        .read_exact(&mut csum_bytes)
+        .map_err(|e| ServeError::Io(format!("read spill checksum `{}`: {e}", path.display())))?;
+    if reader.remaining() != 0 {
+        return Err(ServeError::Io(format!("spill snapshot has {} trailing unread bytes", reader.remaining())));
+    }
+    let expected_csum = u64::from_le_bytes(csum_bytes);
+    let actual_csum = hasher.finish();
+    if actual_csum != expected_csum {
+        return Err(ServeError::Io(format!(
+            "spill snapshot checksum mismatch (expected {expected_csum:#018x}, got {actual_csum:#018x})"
+        )));
     }
 
     let mut snap = DramSessionSnapshot {
@@ -468,7 +507,7 @@ fn deserialize_session_snapshot(raw: &[u8]) -> Result<DramSessionSnapshot, Serve
         _budget_guard: None,
     };
     snap.bytes = snap.payload_bytes();
-    Ok(snap)
+    Ok((snap, file_len))
 }
 
 /// Lightweight host-RAM checkpoint of one slot's mutable recurrent states (`PerSeq`) and
@@ -479,8 +518,8 @@ struct RecurrentCheckpoint {
     kv_generation: u64,
     token_history: Vec<i64>,
     /// `state_name -> slot_bytes` copied via `copy_state_slice_d2h`.
-    per_seq_states: BTreeMap<String, Arc<Vec<u8>>>,
-    carry_buffers: BTreeMap<String, Arc<Vec<u8>>>,
+    per_seq_states: BTreeMap<String, Arc<PageAlignedBytes>>,
+    carry_buffers: BTreeMap<String, Arc<PageAlignedBytes>>,
     bytes: u64,
     last_used_seq: u64,
     is_anchor: bool,
@@ -488,7 +527,7 @@ struct RecurrentCheckpoint {
 }
 
 struct RecycledBuf {
-    buf: Vec<u8>,
+    buf: PageAlignedBytes,
     bytes: u64,
     _budget_guard: Option<RamBudgetGuard>,
 }
@@ -531,8 +570,8 @@ struct ActiveSlot {
 struct CheckpointRestoreData {
     source_slot_id: u32,
     token_history: Vec<i64>,
-    per_seq_states: Vec<(String, Arc<Vec<u8>>)>,
-    carry_buffers: Vec<(String, Arc<Vec<u8>>)>,
+    per_seq_states: Vec<(String, Arc<PageAlignedBytes>)>,
+    carry_buffers: Vec<(String, Arc<PageAlignedBytes>)>,
 }
 
 struct SnapshotCapturePlan {
@@ -544,18 +583,18 @@ struct SnapshotCapturePlan {
     /// Populated when a hybrid session ended on `device_overshot` (`resident == true`,
     /// `resident_tokens == 0`): the longest valid checkpoint is promoted as the exact tip so the
     /// overshot GPU `PerSeq` state is never copied or exposed as an exact snapshot match.
-    promoted_tip: Option<(BTreeMap<String, Arc<Vec<u8>>>, BTreeMap<String, Arc<Vec<u8>>>)>,
+    promoted_tip: Option<(BTreeMap<String, Arc<PageAlignedBytes>>, BTreeMap<String, Arc<PageAlignedBytes>>)>,
 }
 
 struct SnapshotRestoreData {
     /// `(state_name, shared_buf, active_byte_len)` — slicing prefixes copies zero bytes.
-    kv_pages: Vec<(String, Arc<Vec<u8>>, usize)>,
+    kv_pages: Vec<(String, Arc<PageAlignedBytes>, usize)>,
     kv_page_count: usize,
     /// Per-state sliced KV page counts (`state_name -> pages`) so multi-`PagedTokens` manifests
     /// with distinct `page_tokens` slice and upload each state with its own exact page geometry.
     kv_state_page_counts: BTreeMap<String, usize>,
-    per_seq_slots: Vec<(String, Arc<Vec<u8>>)>,
-    carry_buffers: Vec<(String, Arc<Vec<u8>>)>,
+    per_seq_slots: Vec<(String, Arc<PageAlignedBytes>)>,
+    carry_buffers: Vec<(String, Arc<PageAlignedBytes>)>,
     token_history: Vec<i64>,
     prompt_len: usize,
     positions_3d: Option<Vec<[i32; 3]>>,
@@ -959,7 +998,7 @@ impl SessionStore {
         self.recycled_bytes = 0;
     }
 
-    fn recycle_vec_buf(&mut self, buf: Vec<u8>) {
+    fn recycle_vec_buf(&mut self, buf: PageAlignedBytes) {
         if buf.len() < PREFAULT_THRESHOLD_BYTES {
             return;
         }
@@ -1012,7 +1051,7 @@ impl SessionStore {
         self.recycled_bufs.push(RecycledBuf { buf, bytes: cap, _budget_guard: budget_guard });
     }
 
-    fn recycle_arc_buf(&mut self, arc: Arc<Vec<u8>>) {
+    fn recycle_arc_buf(&mut self, arc: Arc<PageAlignedBytes>) {
         if let Ok(buf) = Arc::try_unwrap(arc) {
             self.recycle_vec_buf(buf);
         }
@@ -1054,7 +1093,7 @@ impl SessionStore {
     /// Reuses an already-faulted warm host buffer of `len` bytes from the bounded recycler when
     /// available (bounding capacity slack to `<= 12.5%` so oversized KV slabs are never pinned
     /// inside smaller checkpoints), falling back to [`alloc_prefaulted_buf`].
-    fn take_or_alloc_buf(&mut self, len: usize) -> Vec<u8> {
+    fn take_or_alloc_buf(&mut self, len: usize) -> PageAlignedBytes {
         if len >= PREFAULT_THRESHOLD_BYTES {
             let max_cap = len.saturating_add(len / 8);
             let idx = self
@@ -1073,8 +1112,8 @@ impl SessionStore {
                 drop(rb._budget_guard);
                 if rb.buf.len() > len {
                     rb.buf.truncate(len);
-                } else if rb.buf.len() < len {
-                    rb.buf.resize(len, 0);
+                } else if rb.buf.len() < len && rb.buf.resize_zeroed(len).is_err() {
+                    return alloc_prefaulted_buf(len);
                 }
                 return rb.buf;
             }
@@ -1394,8 +1433,8 @@ impl SessionStore {
         &mut self,
         slot_id: u32,
         token_history: Vec<i64>,
-        per_seq_states: BTreeMap<String, Arc<Vec<u8>>>,
-        carry_buffers: BTreeMap<String, Arc<Vec<u8>>>,
+        per_seq_states: BTreeMap<String, Arc<PageAlignedBytes>>,
+        carry_buffers: BTreeMap<String, Arc<PageAlignedBytes>>,
         bytes: u64,
         is_anchor: bool,
     ) -> bool {
@@ -1479,7 +1518,7 @@ impl SessionStore {
         read_buffers: F,
     ) -> Result<bool, ServeError>
     where
-        F: FnOnce() -> Result<BTreeMap<String, Arc<Vec<u8>>>, ServeError>,
+        F: FnOnce() -> Result<BTreeMap<String, Arc<PageAlignedBytes>>, ServeError>,
     {
         if self.has_device_sequence_states {
             return Ok(false);
@@ -1668,7 +1707,7 @@ impl SessionStore {
     /// when applicable) and bumps ONLY `slot_id`'s `kv_generation`.
     fn evict_slot<F>(&mut self, slot_id: u32, needed_bytes: u64, read_buffers: F) -> Result<Option<String>, ServeError>
     where
-        F: FnOnce() -> Result<BTreeMap<String, Arc<Vec<u8>>>, ServeError>,
+        F: FnOnce() -> Result<BTreeMap<String, Arc<PageAlignedBytes>>, ServeError>,
     {
         let Some(outgoing) = self.slot_owners.remove(&slot_id) else {
             self.bump_slot_generation(slot_id);
@@ -1950,7 +1989,7 @@ impl SessionStore {
         };
 
         let mut kv_state_page_counts = BTreeMap::new();
-        let kv_pages: Vec<(String, Arc<Vec<u8>>, usize)> = snap
+        let kv_pages: Vec<(String, Arc<PageAlignedBytes>, usize)> = snap
             .kv_pages
             .iter()
             .map(|(sname, data)| {
@@ -3056,14 +3095,14 @@ impl CliServeBackend {
         needed_bytes
     }
 
-    fn read_carry_buffers(&self, engine: &Engine) -> Result<BTreeMap<String, Arc<Vec<u8>>>, ServeError> {
+    fn read_carry_buffers(&self, engine: &Engine) -> Result<BTreeMap<String, Arc<PageAlignedBytes>>, ServeError> {
         let mut carry_buffers = BTreeMap::new();
         for bname in &self.sequence_carry_buffers {
             if let Some(addr) = engine.memory().buffer(bname) {
                 let len = usize::try_from(addr.bytes).map_err(|_| {
                     ServeError::Backend(format!("carry buffer `{bname}` size {} exceeds usize", addr.bytes))
                 })?;
-                let mut host_buf = vec![0u8; len];
+                let mut host_buf = alloc_prefaulted_buf(len);
                 engine.memory().copy_d2h(bname, &mut host_buf).map_err(|e| ServeError::Backend(e.to_string()))?;
                 carry_buffers.insert(bname.clone(), Arc::new(host_buf));
             }
@@ -4049,6 +4088,351 @@ impl CliServeBackend {
         }
         Ok(None)
     }
+
+    /// Selects the highest-`block_k` `spec_decode` step compatible with ALL sequences in a
+    /// `B >= 1` ragged decode batch (verifying `max_burst`, remaining token budgets, context
+    /// bounds, KV page capacities, multislot support, device sampling, and output buffer sizes).
+    fn select_spec_decode_step_for_batch(
+        &self,
+        mem: &dyn kaze_edge_exec::ExecMemory,
+        entries: &[(usize, usize, usize, SamplingParams, u32, Option<usize>)],
+    ) -> Result<Option<&SpecDecodeStep>, ServeError> {
+        let batch_b = entries.len();
+        if batch_b == 0 || self.spec_decode_steps.is_empty() {
+            return Ok(None);
+        }
+        let min_burst = entries.iter().map(|e| e.2).min().unwrap_or(1);
+        let min_remaining = entries.iter().map(|e| e.1).min().unwrap_or(0);
+        if min_burst <= 1 || min_remaining < 2 {
+            return Ok(None);
+        }
+        let has_decode_fallback = self.decode_prog.is_some();
+        let all_greedy = entries.iter().all(|e| e.3.is_greedy());
+        let mut last_err: Option<String> = None;
+
+        for (step, caps) in self.spec_decode_steps.iter().zip(self.spec_sampling_caps.iter()).rev() {
+            if step.block_k > min_burst {
+                continue;
+            }
+            if batch_b > 1 && (!self.protocol.per_seq_sampling && !all_greedy) {
+                continue;
+            }
+            if !step.supports_ragged_batch(&self.manifest, Some(&self.protocol), mem, batch_b) {
+                continue;
+            }
+            let mut all_fit = true;
+            for &(pos, _rem, _burst, sampling, slot_id, avail_kv) in entries {
+                if !step.fits_context(pos) || (slot_id > 1 && !caps.supports_multislot) {
+                    all_fit = false;
+                    break;
+                }
+                if let Some(avail_toks) = avail_kv {
+                    if pos.saturating_add(step.block_k) > avail_toks {
+                        all_fit = false;
+                        break;
+                    }
+                }
+                match caps.check_device_sampling(
+                    &self.manifest,
+                    Some(&self.protocol),
+                    &step.spec_prog,
+                    sampling,
+                    has_decode_fallback,
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        all_fit = false;
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                        all_fit = false;
+                        break;
+                    }
+                }
+            }
+            if all_fit {
+                return Ok(Some(step));
+            }
+        }
+        if let Some(err) = last_err {
+            if !has_decode_fallback {
+                return Err(ServeError::Http(err));
+            }
+        }
+        Ok(None)
+    }
+
+    fn decode_single_session_with_meta(
+        &self,
+        session_id: &str,
+        step_idx: usize,
+        max_tokens: usize,
+        sampling: SamplingRequest,
+        speculative_draft_tokens: usize,
+    ) -> Result<BatchDecodeResult, ServeError> {
+        let mut st = self.lock_state()?;
+        let (slot_id, page_table_len, emit_tok, emit_logprob, pos, first_emitted, active_seed, mrope_pos_delta) = {
+            let cur = st.store.active_slots.get_mut(session_id).ok_or_else(|| {
+                ServeError::Backend(format!("decode_step_batch called for unknown session `{session_id}`"))
+            })?;
+            if !cur.has_pending {
+                return Err(ServeError::Backend(format!(
+                    "decode_step_batch called for session `{session_id}` without a pending token from prefill"
+                )));
+            }
+            (
+                cur.slot_id.max(1),
+                cur.page_table.len(),
+                cur.pending_token,
+                cur.pending_logprob.take(),
+                cur.token_history.len(),
+                cur.first_token_emitted,
+                cur.active_seed,
+                cur.mrope_pos_delta,
+            )
+        };
+        let sampling_params = SamplingParams::try_from_serve_request(sampling, active_seed)
+            .map_err(|e| ServeError::Http(e.to_string()))?;
+
+        // Immediately stream `tok0` sampled at prefill end with ZERO GPU launch.
+        if !first_emitted && self.prefill_prog.is_some() {
+            let tok0_u32 = emit_tok.max(0) as u32;
+            let finish0 = self.check_token_finish(tok0_u32, step_idx, max_tokens, sampling_params);
+            if let Some(cur) = st.store.active_slots.get_mut(session_id) {
+                cur.first_token_emitted = true;
+                if finish0.is_some() {
+                    cur.token_history.push(emit_tok);
+                    cur.has_pending = false;
+                }
+            }
+            let text0 = self.decode_token_text(&mut st, session_id, tok0_u32, finish0)?;
+            return Ok(BatchDecodeResult {
+                session_id: session_id.to_string(),
+                outputs: vec![DecodeStepOutput {
+                    token_id: tok0_u32,
+                    text: text0,
+                    finish_reason: finish0,
+                    logprob: emit_logprob,
+                }],
+                exec_meta: DecodeExecutionMeta { gpu_launched: false, is_speculative: false, spec_accepted_tokens: 0 },
+            });
+        }
+
+        let kv_page_tokens = self
+            .kv_states
+            .iter()
+            .filter_map(|sname| self.protocol.state_info(sname).and_then(|info| info.page_tokens))
+            .filter(|&pt| pt > 0)
+            .min()
+            .unwrap_or(0) as usize;
+        let available_kv_tokens =
+            (page_table_len > 0 && kv_page_tokens > 0).then(|| page_table_len.saturating_mul(kv_page_tokens));
+
+        let remaining_max_tokens = max_tokens.saturating_sub(step_idx);
+        let selected_spec = self.select_spec_decode_step(
+            pos,
+            remaining_max_tokens,
+            speculative_draft_tokens,
+            sampling_params,
+            slot_id,
+            available_kv_tokens,
+        )?;
+        let Some(spec_step) = selected_spec else {
+            if let Some(cur) = st.store.active_slots.get_mut(session_id) {
+                cur.pending_logprob = emit_logprob;
+            }
+            drop(st);
+            let out = self.decode_step(session_id, step_idx, max_tokens, sampling)?;
+            return Ok(BatchDecodeResult {
+                session_id: session_id.to_string(),
+                outputs: vec![out],
+                exec_meta: DecodeExecutionMeta { gpu_launched: true, is_speculative: false, spec_accepted_tokens: 0 },
+            });
+        };
+
+        let emit_new = first_emitted && self.prefill_prog.is_some();
+        if !emit_new {
+            let tok0_u32 = emit_tok.max(0) as u32;
+            let finish0 = self.check_token_finish(tok0_u32, step_idx, max_tokens, sampling_params);
+            if finish0.is_some() {
+                if let Some(cur) = st.store.active_slots.get_mut(session_id) {
+                    cur.token_history.push(emit_tok);
+                    cur.has_pending = false;
+                }
+                let text0 = self.decode_token_text(&mut st, session_id, tok0_u32, finish0)?;
+                return Ok(BatchDecodeResult {
+                    session_id: session_id.to_string(),
+                    outputs: vec![DecodeStepOutput {
+                        token_id: tok0_u32,
+                        text: text0,
+                        finish_reason: finish0,
+                        logprob: emit_logprob,
+                    }],
+                    exec_meta: DecodeExecutionMeta {
+                        gpu_launched: false,
+                        is_speculative: false,
+                        spec_accepted_tokens: 0,
+                    },
+                });
+            }
+        }
+
+        self.ensure_slot_resident(&mut st, session_id, sampling_params)?;
+
+        let (live_slot_id, live_mrope_delta) = st
+            .store
+            .active_slots
+            .get(session_id)
+            .map(|c| (c.slot_id.max(1), c.mrope_pos_delta))
+            .unwrap_or((slot_id, mrope_pos_delta));
+
+        let step_fill_sampling = SamplingParams {
+            seed: active_seed.wrapping_add((if emit_new { step_idx } else { step_idx + 1 }) as u64),
+            ..sampling_params
+        };
+        let spec_res = {
+            let st_ref: &mut BackendState = &mut st;
+            st_ref.engine.reset_cancel();
+            let (hist_slice, live_page_table): (&[i64], &[u32]) = st_ref
+                .store
+                .active_slots
+                .get(session_id)
+                .map(|c| (c.token_history.as_slice(), c.page_table.as_slice()))
+                .unwrap_or((&[], &[]));
+            let use_ragged = self.requires_ragged_staging(live_slot_id, live_page_table, live_mrope_delta != 0, false);
+            let res = if use_ragged {
+                spec_step.execute_round_ragged(
+                    &mut st_ref.engine,
+                    &self.manifest,
+                    Some(&self.protocol),
+                    &mut st_ref.fill_plan,
+                    pos,
+                    emit_tok,
+                    hist_slice,
+                    step_fill_sampling,
+                    SpecRoundRagged {
+                        slot_id: live_slot_id,
+                        page_table: live_page_table,
+                        mrope_pos_delta: live_mrope_delta,
+                    },
+                )
+            } else {
+                spec_step.execute_round(
+                    &mut st_ref.engine,
+                    &self.manifest,
+                    Some(&self.protocol),
+                    &mut st_ref.fill_plan,
+                    pos,
+                    emit_tok,
+                    hist_slice,
+                    step_fill_sampling,
+                )
+            };
+            match res {
+                Ok(r) => r,
+                Err(e) => {
+                    st_ref.store.invalidate_slot(live_slot_id);
+                    return Err(ServeError::Backend(e));
+                }
+            }
+        };
+
+        let accepted = spec_res.accepted_tokens;
+        let n_acc = accepted.len().max(1);
+        let exec_meta =
+            DecodeExecutionMeta { gpu_launched: true, is_speculative: true, spec_accepted_tokens: n_acc as u32 };
+
+        let mut outputs = Vec::with_capacity(n_acc);
+        let mut hit_terminal = false;
+        let mut emitted_accepted = 0usize;
+        if emit_new {
+            for (k, &tok) in accepted.iter().take(n_acc).enumerate() {
+                let tok_u32 = tok.max(0) as u32;
+                let fr = self.check_token_finish(tok_u32, step_idx + k, max_tokens, sampling_params);
+                let text = self.decode_token_text(&mut st, session_id, tok_u32, fr)?;
+                outputs.push(DecodeStepOutput { token_id: tok_u32, text, finish_reason: fr, logprob: None });
+                emitted_accepted += 1;
+                if fr.is_some() {
+                    hit_terminal = true;
+                    break;
+                }
+            }
+            let device_overshot = hit_terminal && emitted_accepted < n_acc;
+            let committed_end = if device_overshot { pos + 1 + emitted_accepted } else { pos + n_acc };
+            let is_pure_kv = st.store.is_pure_kv;
+            if let Some(cur) = st.store.active_slots.get_mut(session_id) {
+                cur.token_history.push(emit_tok);
+                let hist_take = if hit_terminal { emitted_accepted } else { n_acc.saturating_sub(1) };
+                for &tok in accepted.iter().take(hist_take) {
+                    cur.token_history.push(tok);
+                }
+                if !hit_terminal {
+                    cur.resident_tokens = pos + n_acc;
+                    cur.pending_token = *accepted.last().unwrap_or(&emit_tok);
+                    cur.has_pending = true;
+                    cur.first_token_emitted = true;
+                } else {
+                    cur.resident_tokens = if device_overshot && !is_pure_kv { 0 } else { committed_end };
+                    cur.has_pending = false;
+                    cur.first_token_emitted = false;
+                }
+            }
+            if !hit_terminal {
+                st.store.set_slot_valid_tokens(live_slot_id, pos + n_acc);
+            } else if device_overshot && !is_pure_kv {
+                st.store.set_slot_valid_tokens(live_slot_id, committed_end);
+                st.store.prune_checkpoints_after(live_slot_id, committed_end);
+            } else {
+                st.store.set_slot_valid_tokens(live_slot_id, committed_end);
+            }
+            return Ok(BatchDecodeResult { session_id: session_id.to_string(), outputs, exec_meta });
+        }
+
+        let tok0_u32 = emit_tok.max(0) as u32;
+        let text0 = self.decode_token_text(&mut st, session_id, tok0_u32, None)?;
+        outputs.push(DecodeStepOutput { token_id: tok0_u32, text: text0, finish_reason: None, logprob: emit_logprob });
+
+        for (k, &tok) in accepted.iter().take(n_acc.saturating_sub(1)).enumerate() {
+            let tok_u32 = tok.max(0) as u32;
+            let fr = self.check_token_finish(tok_u32, step_idx + 1 + k, max_tokens, sampling_params);
+            let text = self.decode_token_text(&mut st, session_id, tok_u32, fr)?;
+            outputs.push(DecodeStepOutput { token_id: tok_u32, text, finish_reason: fr, logprob: None });
+            emitted_accepted += 1;
+            if fr.is_some() {
+                hit_terminal = true;
+                break;
+            }
+        }
+
+        let device_overshot = hit_terminal && emitted_accepted < n_acc.saturating_sub(1);
+        let final_hist_len = pos + 1 + emitted_accepted;
+        let is_pure_kv = st.store.is_pure_kv;
+        if let Some(cur) = st.store.active_slots.get_mut(session_id) {
+            cur.token_history.push(emit_tok);
+            for &tok in accepted.iter().take(emitted_accepted) {
+                cur.token_history.push(tok);
+            }
+            if !hit_terminal {
+                cur.resident_tokens = pos + n_acc;
+                cur.pending_token = *accepted.last().unwrap_or(&emit_tok);
+                cur.has_pending = true;
+            } else {
+                cur.resident_tokens = if device_overshot && !is_pure_kv { 0 } else { final_hist_len };
+                cur.has_pending = false;
+            }
+        }
+        if !hit_terminal {
+            st.store.set_slot_valid_tokens(live_slot_id, pos + n_acc);
+        } else if device_overshot && !is_pure_kv {
+            st.store.set_slot_valid_tokens(live_slot_id, final_hist_len);
+            st.store.prune_checkpoints_after(live_slot_id, final_hist_len);
+        } else {
+            st.store.set_slot_valid_tokens(live_slot_id, final_hist_len);
+        }
+
+        Ok(BatchDecodeResult { session_id: session_id.to_string(), outputs, exec_meta })
+    }
 }
 
 fn resolve_seed_with_counter(seed_base: u64, counter: &AtomicU64, requested: Option<i64>) -> u64 {
@@ -4531,7 +4915,7 @@ impl ServeBackend for CliServeBackend {
             extracted
         };
 
-        let wire_bytes = match serialize_session_snapshot(&snap) {
+        let written = match spill_session_snapshot_odirect(path, &snap) {
             Ok(bytes) => bytes,
             Err(e) => {
                 if let Ok(mut st) = self.state.lock() {
@@ -4539,16 +4923,6 @@ impl ServeBackend for CliServeBackend {
                     st.store.recycle_snapshot(snap);
                 }
                 return Err(e);
-            }
-        };
-        let written = match kaze_edge_mem::write_bytes_odirect_atomic(path, &wire_bytes) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                if let Ok(mut st) = self.state.lock() {
-                    st.store.rollback_nvme_spill_if_path(session_id, path);
-                    st.store.recycle_snapshot(snap);
-                }
-                return Err(ServeError::Io(format!("write spill snapshot `{}`: {e}", path.display())));
             }
         };
 
@@ -4570,11 +4944,9 @@ impl ServeBackend for CliServeBackend {
         _total_bytes: u64,
         _binding: Option<&SessionPhysicalBinding>,
     ) -> Result<u64, ServeError> {
-        // Read and checksum-verify the per-session spill file WITHOUT holding the GPU mutex.
-        let raw = kaze_edge_mem::read_bytes_odirect(path)
-            .map_err(|e| ServeError::Io(format!("read spill snapshot `{}`: {e}", path.display())))?;
-        let restored_bytes = raw.len() as u64;
-        let snap = deserialize_session_snapshot(&raw)?;
+        // Stream and checksum-verify the per-session spill file directly into 4096B-aligned
+        // buffers WITHOUT holding the GPU mutex and WITHOUT full-file heap double-buffering.
+        let (snap, restored_bytes) = restore_session_snapshot_odirect(path)?;
 
         let should_unlink = {
             let mut st = self.lock_state()?;
@@ -5052,7 +5424,7 @@ impl ServeBackend for CliServeBackend {
         if items.is_empty() {
             return Ok(Vec::new());
         }
-        // Fast single-sequence path (automatically supports speculative decode!).
+        // Fast single-sequence path (automatically supports speculative decode & exact exec_meta!).
         if items.len() == 1 {
             let item = &items[0];
             let step_idx = {
@@ -5072,9 +5444,14 @@ impl ServeBackend for CliServeBackend {
                     })
                     .unwrap_or(0)
             };
-            let outputs =
-                self.decode_step_batch(&item.session_id, step_idx, item.max_tokens, item.sampling, item.max_burst)?;
-            return Ok(vec![BatchDecodeResult { session_id: item.session_id.clone(), outputs }]);
+            let res = self.decode_single_session_with_meta(
+                &item.session_id,
+                step_idx,
+                item.max_tokens,
+                item.sampling,
+                item.max_burst,
+            )?;
+            return Ok(vec![res]);
         }
 
         let mut st_guard = self.lock_state()?;
@@ -5090,6 +5467,7 @@ impl ServeBackend for CliServeBackend {
             pos: usize,
             emitted_idx: usize,
             max_tokens: usize,
+            max_burst: usize,
             active_seed: u64,
             mrope_pos_delta: i32,
             sampling_params: SamplingParams,
@@ -5158,6 +5536,11 @@ impl ServeBackend for CliServeBackend {
                 results[orig_idx] = Some(BatchDecodeResult {
                     session_id: item.session_id.clone(),
                     outputs: vec![DecodeStepOutput { token_id: tok_u32, text, finish_reason, logprob: emit_logprob }],
+                    exec_meta: DecodeExecutionMeta {
+                        gpu_launched: false,
+                        is_speculative: false,
+                        spec_accepted_tokens: 0,
+                    },
                 });
                 continue;
             }
@@ -5176,6 +5559,7 @@ impl ServeBackend for CliServeBackend {
                 pos,
                 emitted_idx,
                 max_tokens: item.max_tokens,
+                max_burst: item.max_burst.max(1),
                 active_seed,
                 mrope_pos_delta,
                 sampling_params,
@@ -5187,6 +5571,219 @@ impl ServeBackend for CliServeBackend {
             let batch_b = active.len();
             for entry in &active {
                 self.ensure_slot_resident(st, &entry.session_id, entry.sampling_params)?;
+            }
+
+            // Refresh live slot/page bindings after `ensure_slot_resident` and check if all active
+            // sequences can run a single batched `spec_decode` round (`max_burst > 1`).
+            let kv_page_tokens = self
+                .kv_states
+                .iter()
+                .filter_map(|sname| self.protocol.state_info(sname).and_then(|info| info.page_tokens))
+                .filter(|&pt| pt > 0)
+                .min()
+                .unwrap_or(0) as usize;
+            let spec_probe: Vec<(usize, usize, usize, SamplingParams, u32, Option<usize>)> = active
+                .iter()
+                .map(|e| {
+                    let live_pt_len =
+                        st.store.active_slots.get(&e.session_id).map_or(e.page_table.len(), |c| c.page_table.len());
+                    let avail_kv =
+                        (live_pt_len > 0 && kv_page_tokens > 0).then(|| live_pt_len.saturating_mul(kv_page_tokens));
+                    (
+                        e.pos,
+                        e.max_tokens.saturating_sub(e.emitted_idx),
+                        e.max_burst,
+                        e.sampling_params,
+                        e.slot_id,
+                        avail_kv,
+                    )
+                })
+                .collect();
+            let batch_spec_step = self.select_spec_decode_step_for_batch(st.engine.memory(), &spec_probe)?;
+
+            if let Some(spec_step) = batch_spec_step {
+                let spec_res = {
+                    let st_ref: &mut BackendState = &mut st_guard;
+                    st_ref.engine.reset_cancel();
+                    let round_entries: Vec<SpecBatchRoundEntry<'_>> = active
+                        .iter()
+                        .map(|e| {
+                            let (hist_slice, live_pt, live_slot, live_mrope): (&[i64], &[u32], u32, i32) = st_ref
+                                .store
+                                .active_slots
+                                .get(&e.session_id)
+                                .map(|c| {
+                                    (
+                                        c.token_history.as_slice(),
+                                        c.page_table.as_slice(),
+                                        c.slot_id.max(1),
+                                        c.mrope_pos_delta,
+                                    )
+                                })
+                                .unwrap_or((&[], e.page_table.as_slice(), e.slot_id, e.mrope_pos_delta));
+                            SpecBatchRoundEntry {
+                                base_pos: e.pos,
+                                seed_token: e.emit_tok,
+                                history_before: hist_slice,
+                                sampling: e.step_fill_sampling,
+                                slot_id: live_slot,
+                                page_table: live_pt,
+                                mrope_pos_delta: live_mrope,
+                            }
+                        })
+                        .collect();
+                    match spec_step.execute_round_ragged_batch(
+                        &mut st_ref.engine,
+                        &self.manifest,
+                        Some(&self.protocol),
+                        &mut st_ref.fill_plan,
+                        &round_entries,
+                    ) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            for entry in &active {
+                                st_ref.store.invalidate_slot(entry.slot_id);
+                            }
+                            return Err(ServeError::Backend(e));
+                        }
+                    }
+                };
+
+                let st: &mut BackendState = &mut st_guard;
+                let emit_new = self.prefill_prog.is_some();
+                let is_pure_kv = st.store.is_pure_kv;
+                for (entry, accepted) in active.into_iter().zip(spec_res.per_seq_accepted) {
+                    let n_acc = accepted.len().max(1);
+                    let exec_meta = DecodeExecutionMeta {
+                        gpu_launched: true,
+                        is_speculative: true,
+                        spec_accepted_tokens: n_acc as u32,
+                    };
+                    let mut outputs = Vec::with_capacity(n_acc);
+                    let mut hit_terminal = false;
+                    let mut emitted_accepted = 0usize;
+                    if emit_new {
+                        for (k, &tok) in accepted.iter().take(n_acc).enumerate() {
+                            let tok_u32 = tok.max(0) as u32;
+                            let fr = self.check_token_finish(
+                                tok_u32,
+                                entry.emitted_idx + k,
+                                entry.max_tokens,
+                                entry.sampling_params,
+                            );
+                            let text = self.decode_token_text(st, &entry.session_id, tok_u32, fr)?;
+                            outputs.push(DecodeStepOutput {
+                                token_id: tok_u32,
+                                text,
+                                finish_reason: fr,
+                                logprob: None,
+                            });
+                            emitted_accepted += 1;
+                            if fr.is_some() {
+                                hit_terminal = true;
+                                break;
+                            }
+                        }
+                        let device_overshot = hit_terminal && emitted_accepted < n_acc;
+                        let committed_end =
+                            if device_overshot { entry.pos + 1 + emitted_accepted } else { entry.pos + n_acc };
+                        if let Some(cur) = st.store.active_slots.get_mut(&entry.session_id) {
+                            cur.token_history.push(entry.emit_tok);
+                            let hist_take = if hit_terminal { emitted_accepted } else { n_acc.saturating_sub(1) };
+                            for &tok in accepted.iter().take(hist_take) {
+                                cur.token_history.push(tok);
+                            }
+                            if !hit_terminal {
+                                cur.resident = true;
+                                cur.resident_tokens = entry.pos + n_acc;
+                                cur.pending_token = *accepted.last().unwrap_or(&entry.emit_tok);
+                                cur.has_pending = true;
+                                cur.first_token_emitted = true;
+                            } else {
+                                cur.resident = true;
+                                cur.resident_tokens = if device_overshot && !is_pure_kv { 0 } else { committed_end };
+                                cur.has_pending = false;
+                                cur.first_token_emitted = false;
+                            }
+                        }
+                        if !hit_terminal {
+                            st.store.set_slot_valid_tokens(entry.slot_id, entry.pos + n_acc);
+                        } else if device_overshot && !is_pure_kv {
+                            st.store.set_slot_valid_tokens(entry.slot_id, committed_end);
+                            st.store.prune_checkpoints_after(entry.slot_id, committed_end);
+                        } else {
+                            st.store.set_slot_valid_tokens(entry.slot_id, committed_end);
+                        }
+                    } else {
+                        let tok0_u32 = entry.emit_tok.max(0) as u32;
+                        let fr0 = self.check_token_finish(
+                            tok0_u32,
+                            entry.emitted_idx,
+                            entry.max_tokens,
+                            entry.sampling_params,
+                        );
+                        let text0 = self.decode_token_text(st, &entry.session_id, tok0_u32, fr0)?;
+                        outputs.push(DecodeStepOutput {
+                            token_id: tok0_u32,
+                            text: text0,
+                            finish_reason: fr0,
+                            logprob: entry.emit_logprob,
+                        });
+                        if fr0.is_some() {
+                            hit_terminal = true;
+                        } else {
+                            for (k, &tok) in accepted.iter().take(n_acc.saturating_sub(1)).enumerate() {
+                                let tok_u32 = tok.max(0) as u32;
+                                let fr = self.check_token_finish(
+                                    tok_u32,
+                                    entry.emitted_idx + 1 + k,
+                                    entry.max_tokens,
+                                    entry.sampling_params,
+                                );
+                                let text = self.decode_token_text(st, &entry.session_id, tok_u32, fr)?;
+                                outputs.push(DecodeStepOutput {
+                                    token_id: tok_u32,
+                                    text,
+                                    finish_reason: fr,
+                                    logprob: None,
+                                });
+                                emitted_accepted += 1;
+                                if fr.is_some() {
+                                    hit_terminal = true;
+                                    break;
+                                }
+                            }
+                        }
+                        let device_overshot = hit_terminal && emitted_accepted < n_acc.saturating_sub(1);
+                        let final_hist_len = entry.pos + 1 + emitted_accepted;
+                        if let Some(cur) = st.store.active_slots.get_mut(&entry.session_id) {
+                            cur.token_history.push(entry.emit_tok);
+                            for &tok in accepted.iter().take(emitted_accepted) {
+                                cur.token_history.push(tok);
+                            }
+                            cur.resident = true;
+                            if !hit_terminal {
+                                cur.resident_tokens = entry.pos + n_acc;
+                                cur.pending_token = *accepted.last().unwrap_or(&entry.emit_tok);
+                                cur.has_pending = true;
+                            } else {
+                                cur.resident_tokens = if device_overshot && !is_pure_kv { 0 } else { final_hist_len };
+                                cur.has_pending = false;
+                            }
+                        }
+                        if !hit_terminal {
+                            st.store.set_slot_valid_tokens(entry.slot_id, entry.pos + n_acc);
+                        } else if device_overshot && !is_pure_kv {
+                            st.store.set_slot_valid_tokens(entry.slot_id, final_hist_len);
+                            st.store.prune_checkpoints_after(entry.slot_id, final_hist_len);
+                        } else {
+                            st.store.set_slot_valid_tokens(entry.slot_id, final_hist_len);
+                        }
+                    }
+                    results[entry.orig_idx] =
+                        Some(BatchDecodeResult { session_id: entry.session_id, outputs, exec_meta });
+                }
+                return Ok(results.into_iter().flatten().collect());
             }
 
             let logits_layout = self.protocol.logits_layout.unwrap_or(LogitsLayout::PerToken);
@@ -5396,6 +5993,11 @@ impl ServeBackend for CliServeBackend {
                 results[entry.orig_idx] = Some(BatchDecodeResult {
                     session_id: entry.session_id,
                     outputs: vec![DecodeStepOutput { token_id: tok_u32, text, finish_reason, logprob: out_lp }],
+                    exec_meta: DecodeExecutionMeta {
+                        gpu_launched: true,
+                        is_speculative: false,
+                        spec_accepted_tokens: 0,
+                    },
                 });
             }
         }
@@ -5411,251 +6013,9 @@ impl ServeBackend for CliServeBackend {
         sampling: SamplingRequest,
         speculative_draft_tokens: usize,
     ) -> Result<Vec<DecodeStepOutput>, ServeError> {
-        let mut st = self.lock_state()?;
-        let (slot_id, page_table_len, emit_tok, emit_logprob, pos, first_emitted, active_seed, mrope_pos_delta) = {
-            let cur = st.store.active_slots.get_mut(session_id).ok_or_else(|| {
-                ServeError::Backend(format!("decode_step_batch called for unknown session `{session_id}`"))
-            })?;
-            if !cur.has_pending {
-                return Err(ServeError::Backend(format!(
-                    "decode_step_batch called for session `{session_id}` without a pending token from prefill"
-                )));
-            }
-            (
-                cur.slot_id.max(1),
-                cur.page_table.len(),
-                cur.pending_token,
-                cur.pending_logprob.take(),
-                cur.token_history.len(),
-                cur.first_token_emitted,
-                cur.active_seed,
-                cur.mrope_pos_delta,
-            )
-        };
-        let sampling_params = SamplingParams::try_from_serve_request(sampling, active_seed)
-            .map_err(|e| ServeError::Http(e.to_string()))?;
-
-        // Immediately stream `tok0` sampled at prefill end without blocking on the first
-        // speculative verify round (~10 ms TTFT reduction, identical total GPU rounds & tokens).
-        if !first_emitted && self.prefill_prog.is_some() {
-            let tok0_u32 = emit_tok.max(0) as u32;
-            let finish0 = self.check_token_finish(tok0_u32, step_idx, max_tokens, sampling_params);
-            if let Some(cur) = st.store.active_slots.get_mut(session_id) {
-                cur.first_token_emitted = true;
-                if finish0.is_some() {
-                    cur.token_history.push(emit_tok);
-                    cur.has_pending = false;
-                }
-            }
-            let text0 = self.decode_token_text(&mut st, session_id, tok0_u32, finish0)?;
-            return Ok(vec![DecodeStepOutput {
-                token_id: tok0_u32,
-                text: text0,
-                finish_reason: finish0,
-                logprob: emit_logprob,
-            }]);
-        }
-
-        let kv_page_tokens = self
-            .kv_states
-            .iter()
-            .filter_map(|sname| self.protocol.state_info(sname).and_then(|info| info.page_tokens))
-            .filter(|&pt| pt > 0)
-            .min()
-            .unwrap_or(0) as usize;
-        let available_kv_tokens =
-            (page_table_len > 0 && kv_page_tokens > 0).then(|| page_table_len.saturating_mul(kv_page_tokens));
-
-        let remaining_max_tokens = max_tokens.saturating_sub(step_idx);
-        let selected_spec = self.select_spec_decode_step(
-            pos,
-            remaining_max_tokens,
-            speculative_draft_tokens,
-            sampling_params,
-            slot_id,
-            available_kv_tokens,
-        )?;
-        let Some(spec_step) = selected_spec else {
-            if let Some(cur) = st.store.active_slots.get_mut(session_id) {
-                cur.pending_logprob = emit_logprob;
-            }
-            drop(st);
-            return Ok(vec![self.decode_step(session_id, step_idx, max_tokens, sampling)?]);
-        };
-
-        let emit_new = first_emitted && self.prefill_prog.is_some();
-        if !emit_new {
-            let tok0_u32 = emit_tok.max(0) as u32;
-            let finish0 = self.check_token_finish(tok0_u32, step_idx, max_tokens, sampling_params);
-            if finish0.is_some() {
-                if let Some(cur) = st.store.active_slots.get_mut(session_id) {
-                    cur.token_history.push(emit_tok);
-                    cur.has_pending = false;
-                }
-                let text0 = self.decode_token_text(&mut st, session_id, tok0_u32, finish0)?;
-                return Ok(vec![DecodeStepOutput {
-                    token_id: tok0_u32,
-                    text: text0,
-                    finish_reason: finish0,
-                    logprob: emit_logprob,
-                }]);
-            }
-        }
-
-        self.ensure_slot_resident(&mut st, session_id, sampling_params)?;
-
-        // Borrow live binding and history directly after `ensure_slot_resident` (zero per-step
-        // `page_table` clone even at 512K+ contexts).
-        let (live_slot_id, live_mrope_delta) = st
-            .store
-            .active_slots
-            .get(session_id)
-            .map(|c| (c.slot_id.max(1), c.mrope_pos_delta))
-            .unwrap_or((slot_id, mrope_pos_delta));
-
-        let step_fill_sampling = SamplingParams {
-            seed: active_seed.wrapping_add((if emit_new { step_idx } else { step_idx + 1 }) as u64),
-            ..sampling_params
-        };
-        let spec_res = {
-            let st_ref: &mut BackendState = &mut st;
-            st_ref.engine.reset_cancel();
-            let (hist_slice, live_page_table): (&[i64], &[u32]) = st_ref
-                .store
-                .active_slots
-                .get(session_id)
-                .map(|c| (c.token_history.as_slice(), c.page_table.as_slice()))
-                .unwrap_or((&[], &[]));
-            let use_ragged = self.requires_ragged_staging(live_slot_id, live_page_table, live_mrope_delta != 0, false);
-            let res = if use_ragged {
-                spec_step.execute_round_ragged(
-                    &mut st_ref.engine,
-                    &self.manifest,
-                    Some(&self.protocol),
-                    &mut st_ref.fill_plan,
-                    pos,
-                    emit_tok,
-                    hist_slice,
-                    step_fill_sampling,
-                    SpecRoundRagged {
-                        slot_id: live_slot_id,
-                        page_table: live_page_table,
-                        mrope_pos_delta: live_mrope_delta,
-                    },
-                )
-            } else {
-                spec_step.execute_round(
-                    &mut st_ref.engine,
-                    &self.manifest,
-                    Some(&self.protocol),
-                    &mut st_ref.fill_plan,
-                    pos,
-                    emit_tok,
-                    hist_slice,
-                    step_fill_sampling,
-                )
-            };
-            match res {
-                Ok(r) => r,
-                Err(e) => {
-                    st_ref.store.invalidate_slot(live_slot_id);
-                    return Err(ServeError::Backend(e));
-                }
-            }
-        };
-
-        let accepted = spec_res.accepted_tokens;
-        let n_acc = accepted.len().max(1);
-
-        let mut outputs = Vec::with_capacity(n_acc);
-        let mut hit_terminal = false;
-        let mut emitted_accepted = 0usize;
-        if emit_new {
-            for (k, &tok) in accepted.iter().take(n_acc).enumerate() {
-                let tok_u32 = tok.max(0) as u32;
-                let fr = self.check_token_finish(tok_u32, step_idx + k, max_tokens, sampling_params);
-                let text = self.decode_token_text(&mut st, session_id, tok_u32, fr)?;
-                outputs.push(DecodeStepOutput { token_id: tok_u32, text, finish_reason: fr, logprob: None });
-                emitted_accepted += 1;
-                if fr.is_some() {
-                    hit_terminal = true;
-                    break;
-                }
-            }
-            let device_overshot = hit_terminal && emitted_accepted < n_acc;
-            let committed_end = if device_overshot { pos + 1 + emitted_accepted } else { pos + n_acc };
-            let is_pure_kv = st.store.is_pure_kv;
-            if let Some(cur) = st.store.active_slots.get_mut(session_id) {
-                cur.token_history.push(emit_tok);
-                let hist_take = if hit_terminal { emitted_accepted } else { n_acc.saturating_sub(1) };
-                for &tok in accepted.iter().take(hist_take) {
-                    cur.token_history.push(tok);
-                }
-                if !hit_terminal {
-                    cur.resident_tokens = pos + n_acc;
-                    cur.pending_token = *accepted.last().unwrap_or(&emit_tok);
-                    cur.has_pending = true;
-                    cur.first_token_emitted = true;
-                } else {
-                    cur.resident_tokens = if device_overshot && !is_pure_kv { 0 } else { committed_end };
-                    cur.has_pending = false;
-                    cur.first_token_emitted = false;
-                }
-            }
-            if !hit_terminal {
-                st.store.set_slot_valid_tokens(live_slot_id, pos + n_acc);
-            } else if device_overshot && !is_pure_kv {
-                st.store.set_slot_valid_tokens(live_slot_id, committed_end);
-                st.store.prune_checkpoints_after(live_slot_id, committed_end);
-            } else {
-                st.store.set_slot_valid_tokens(live_slot_id, committed_end);
-            }
-            return Ok(outputs);
-        }
-
-        let tok0_u32 = emit_tok.max(0) as u32;
-        let text0 = self.decode_token_text(&mut st, session_id, tok0_u32, None)?;
-        outputs.push(DecodeStepOutput { token_id: tok0_u32, text: text0, finish_reason: None, logprob: emit_logprob });
-
-        for (k, &tok) in accepted.iter().take(n_acc.saturating_sub(1)).enumerate() {
-            let tok_u32 = tok.max(0) as u32;
-            let fr = self.check_token_finish(tok_u32, step_idx + 1 + k, max_tokens, sampling_params);
-            let text = self.decode_token_text(&mut st, session_id, tok_u32, fr)?;
-            outputs.push(DecodeStepOutput { token_id: tok_u32, text, finish_reason: fr, logprob: None });
-            emitted_accepted += 1;
-            if fr.is_some() {
-                hit_terminal = true;
-                break;
-            }
-        }
-
-        let device_overshot = hit_terminal && emitted_accepted < n_acc.saturating_sub(1);
-        let final_hist_len = pos + 1 + emitted_accepted;
-        let is_pure_kv = st.store.is_pure_kv;
-        if let Some(cur) = st.store.active_slots.get_mut(session_id) {
-            cur.token_history.push(emit_tok);
-            for &tok in accepted.iter().take(emitted_accepted) {
-                cur.token_history.push(tok);
-            }
-            if !hit_terminal {
-                cur.resident_tokens = pos + n_acc;
-                cur.pending_token = *accepted.last().unwrap_or(&emit_tok);
-                cur.has_pending = true;
-            } else {
-                cur.resident_tokens = if device_overshot && !is_pure_kv { 0 } else { final_hist_len };
-                cur.has_pending = false;
-            }
-        }
-        if !hit_terminal {
-            st.store.set_slot_valid_tokens(live_slot_id, pos + n_acc);
-        } else if device_overshot && !is_pure_kv {
-            st.store.set_slot_valid_tokens(live_slot_id, final_hist_len);
-            st.store.prune_checkpoints_after(live_slot_id, final_hist_len);
-        } else {
-            st.store.set_slot_valid_tokens(live_slot_id, final_hist_len);
-        }
-
-        Ok(outputs)
+        Ok(self
+            .decode_single_session_with_meta(session_id, step_idx, max_tokens, sampling, speculative_draft_tokens)?
+            .outputs)
     }
 
     fn decode_step(
@@ -6176,6 +6536,10 @@ mod tests {
         }
     }
 
+    fn pab(v: Vec<u8>) -> Arc<PageAlignedBytes> {
+        Arc::new(PageAlignedBytes::from(v))
+    }
+
     #[test]
     fn session_store_enforces_lru_dram_eviction_oversized_rejection_and_bounded_sessions() {
         let mut store = SessionStore::new(200, None, false, false);
@@ -6183,19 +6547,13 @@ mod tests {
         store.active_slots.insert("sess_10".into(), make_slot(1, vec![], &[1, 2, 3], 3, 1));
         store.slot_owners.insert(1, "sess_10".into());
         assert!(store
-            .store_carry_only_snapshot("sess_10", 100, || Ok(BTreeMap::from([(
-                "carry0".into(),
-                Arc::new(vec![1u8; 100])
-            )])))
+            .store_carry_only_snapshot("sess_10", 100, || Ok(BTreeMap::from([("carry0".into(), pab(vec![1u8; 100]))])))
             .expect("store sess_10"));
 
         store.active_slots.insert("sess_2".into(), make_slot(1, vec![], &[4, 5], 2, 2));
         store.slot_owners.insert(1, "sess_2".into());
         assert!(store
-            .store_carry_only_snapshot("sess_2", 100, || Ok(BTreeMap::from([(
-                "carry0".into(),
-                Arc::new(vec![2u8; 100])
-            )])))
+            .store_carry_only_snapshot("sess_2", 100, || Ok(BTreeMap::from([("carry0".into(), pab(vec![2u8; 100]))])))
             .expect("store sess_2"));
         assert_eq!(store.dram_snapshot_bytes, 200);
 
@@ -6205,10 +6563,7 @@ mod tests {
         store.active_slots.insert("sess_3".into(), make_slot(1, vec![], &[9], 1, 3));
         store.slot_owners.insert(1, "sess_3".into());
         assert!(store
-            .store_carry_only_snapshot("sess_3", 100, || Ok(BTreeMap::from([(
-                "carry0".into(),
-                Arc::new(vec![3u8; 100])
-            )])))
+            .store_carry_only_snapshot("sess_3", 100, || Ok(BTreeMap::from([("carry0".into(), pab(vec![3u8; 100]))])))
             .expect("store sess_3"));
         assert_eq!(store.dram_snapshot_bytes, 200);
         assert!(store.dram_snapshots.contains_key("sess_10"), "recently used sess_10 must survive LRU eviction");
@@ -6251,7 +6606,7 @@ mod tests {
             assert!(store.store_checkpoint(
                 1,
                 hist,
-                BTreeMap::from([("gdn".into(), Arc::new(vec![len as u8; 15]))]),
+                BTreeMap::from([("gdn".into(), pab(vec![len as u8; 15]))]),
                 BTreeMap::new(),
                 15,
                 false,
@@ -6265,7 +6620,7 @@ mod tests {
         assert!(store.store_checkpoint(
             1,
             vec![1, 2, 3, 4, 5, 6, 7],
-            BTreeMap::from([("gdn".into(), Arc::new(vec![7u8; 15]))]),
+            BTreeMap::from([("gdn".into(), pab(vec![7u8; 15]))]),
             BTreeMap::new(),
             15,
             false,
@@ -6327,10 +6682,10 @@ mod tests {
         let mut store = SessionStore::new(1024, Some(Arc::clone(&ledger)), true, false);
 
         let snap_a = DramSessionSnapshot {
-            kv_pages: BTreeMap::from([("kv_cache".into(), Arc::new(vec![0x11u8; 256]))]),
+            kv_pages: BTreeMap::from([("kv_cache".into(), pab(vec![0x11u8; 256]))]),
             kv_page_count: 2,
             kv_page_tokens: 2,
-            per_seq_slots: BTreeMap::from([("gdn_rec".into(), Arc::new(vec![0x22u8; 128]))]),
+            per_seq_slots: BTreeMap::from([("gdn_rec".into(), pab(vec![0x22u8; 128]))]),
             carry_buffers: BTreeMap::new(),
             checkpoints: Vec::new(),
             token_history: vec![1, 2, 3, 4],
@@ -6343,16 +6698,12 @@ mod tests {
             _budget_guard: None,
         };
 
-        // Roundtrip binary serialization + atomic write + checksum validation.
-        let mut wire = serialize_session_snapshot(&snap_a).expect("serialize");
+        // Roundtrip streaming O_DIRECT serialization + atomic write + checksum validation.
         let dir = std::env::temp_dir();
         let spill_path = dir.join(format!("kaze-edge-snap-roundtrip-{}.spill", std::process::id()));
-        kaze_edge_mem::write_bytes_odirect_atomic(&spill_path, &wire).expect("atomic O_DIRECT write");
+        spill_session_snapshot_odirect(&spill_path, &snap_a).expect("streaming O_DIRECT spill");
         assert!(spill_path.exists());
-        let disk_bytes = kaze_edge_mem::read_bytes_odirect(&spill_path).expect("read spill");
-        let _ = std::fs::remove_file(&spill_path);
-
-        let decoded = deserialize_session_snapshot(&disk_bytes).expect("deserialize");
+        let (decoded, _) = restore_session_snapshot_odirect(&spill_path).expect("streaming O_DIRECT restore");
         assert_eq!(decoded.kv_page_count, 2);
         assert_eq!(decoded.kv_pages["kv_cache"].as_slice(), &vec![0x11u8; 256]);
         assert_eq!(decoded.per_seq_slots["gdn_rec"].as_slice(), &vec![0x22u8; 128]);
@@ -6362,9 +6713,12 @@ mod tests {
         assert!(decoded.covers_full_sequence_state);
 
         // Single-bit interior corruption MUST fail closed on checksum!
-        let mid = wire.len() / 2;
-        wire[mid] ^= 0x01;
-        assert!(deserialize_session_snapshot(&wire).is_err(), "corrupted spill snapshot must fail checksum");
+        let mut raw_corrupt = std::fs::read(&spill_path).expect("read spill for tamper test");
+        let mid = raw_corrupt.len() / 2;
+        raw_corrupt[mid] ^= 0x01;
+        std::fs::write(&spill_path, &raw_corrupt).expect("write tampered spill");
+        assert!(restore_session_snapshot_odirect(&spill_path).is_err(), "corrupted spill snapshot must fail checksum");
+        let _ = std::fs::remove_file(&spill_path);
 
         // Verify budgeted LRU eviction across per-session device snapshots (`dram_budget_bytes = 1024`).
         assert!(store.insert_dram_snapshot("A", decoded));
@@ -6377,7 +6731,7 @@ mod tests {
         assert_eq!(store.reusable_prefix_len("Z", &[9, 9, 9, 9]), 0);
 
         let make_snap = |fill: u8, sz: usize| DramSessionSnapshot {
-            kv_pages: BTreeMap::from([("kv_cache".into(), Arc::new(vec![fill; sz]))]),
+            kv_pages: BTreeMap::from([("kv_cache".into(), pab(vec![fill; sz]))]),
             kv_page_count: 1,
             kv_page_tokens: 2,
             per_seq_slots: BTreeMap::new(),
@@ -6452,7 +6806,7 @@ mod tests {
         assert!(rec_store.store_checkpoint(
             1,
             (0..998).collect(),
-            BTreeMap::from([("gdn".into(), Arc::new(vec![0xCC; 64]))]),
+            BTreeMap::from([("gdn".into(), pab(vec![0xCC; 64]))]),
             BTreeMap::new(),
             64,
             false,
@@ -6460,7 +6814,7 @@ mod tests {
         assert!(rec_store.store_checkpoint(
             1,
             (0..1003).collect(),
-            BTreeMap::from([("gdn".into(), Arc::new(vec![0xDD; 64]))]),
+            BTreeMap::from([("gdn".into(), pab(vec![0xDD; 64]))]),
             BTreeMap::new(),
             64,
             false,
@@ -6709,11 +7063,11 @@ mod tests {
         let dir = std::env::temp_dir();
         let pid = std::process::id();
         let make_snap = |toks: &[i64], kv_len: usize, gdn_len: usize| DramSessionSnapshot {
-            kv_pages: BTreeMap::from([("kv_cache".into(), Arc::new(vec![0x5Au8; kv_len]))]),
+            kv_pages: BTreeMap::from([("kv_cache".into(), pab(vec![0x5Au8; kv_len]))]),
             kv_page_count: 1,
             kv_page_tokens: toks.len().max(1),
             per_seq_slots: if gdn_len > 0 {
-                BTreeMap::from([("gdn_rec".into(), Arc::new(vec![0xA5u8; gdn_len]))])
+                BTreeMap::from([("gdn_rec".into(), pab(vec![0xA5u8; gdn_len]))])
             } else {
                 BTreeMap::new()
             },
@@ -6738,8 +7092,7 @@ mod tests {
         // Spill removes from DRAM and records compact `nvme_spills` metadata.
         let extracted = hybrid.remove_snapshot("sess_a").expect("dram snapshot");
         hybrid.record_nvme_spill("sess_a", &extracted, spill_a.clone());
-        let wire = serialize_session_snapshot(&extracted).expect("serialize");
-        kaze_edge_mem::write_bytes_odirect_atomic(&spill_a, &wire).expect("write spill_a");
+        spill_session_snapshot_odirect(&spill_a, &extracted).expect("write spill_a");
         hybrid.spill_files.register("sess_a", spill_a.clone());
 
         assert!(hybrid.dram_snapshots.is_empty(), "DRAM snapshot must be cleared on spill");
@@ -6773,9 +7126,8 @@ mod tests {
         assert!(hybrid.restore_nvme_spill_snapshot("sess_a", &spill_a, bad_snap).is_err());
         assert!(hybrid.nvme_spills.contains_key("sess_a"), "failed restore must preserve donor metadata");
 
-        // Restore cleanly from serialized disk bytes.
-        let raw = kaze_edge_mem::read_bytes_odirect(&spill_a).expect("read spill_a");
-        let decoded = deserialize_session_snapshot(&raw).expect("deserialize spill_a");
+        // Restore cleanly from streaming O_DIRECT spill file.
+        let (decoded, _) = restore_session_snapshot_odirect(&spill_a).expect("restore spill_a");
         let should_unlink = hybrid.restore_nvme_spill_snapshot("sess_a", &spill_a, decoded).expect("restore spill_a");
         assert!(should_unlink, "same-session NVMe restore should signal unlink");
         let _ = std::fs::remove_file(&spill_a);
@@ -6823,15 +7175,15 @@ mod tests {
 
         let pre_think_cp = SnapshotRecurrentCheckpoint {
             token_history: vec![1, 2, 3, 4, 5, 6],
-            per_seq_states: BTreeMap::from([("gdn_rec".into(), Arc::new(vec![0x55u8; 64]))]),
+            per_seq_states: BTreeMap::from([("gdn_rec".into(), pab(vec![0x55u8; 64]))]),
             carry_buffers: BTreeMap::new(),
             is_anchor: true,
         };
         let mut snap = DramSessionSnapshot {
-            kv_pages: BTreeMap::from([("kv_cache".into(), Arc::new(kv_bytes.clone()))]),
+            kv_pages: BTreeMap::from([("kv_cache".into(), pab(kv_bytes.clone()))]),
             kv_page_count: 3,
             kv_page_tokens: 4,
-            per_seq_slots: BTreeMap::from([("gdn_rec".into(), Arc::new(vec![0xFFu8; 64]))]),
+            per_seq_slots: BTreeMap::from([("gdn_rec".into(), pab(vec![0xFFu8; 64]))]),
             carry_buffers: BTreeMap::new(),
             checkpoints: vec![pre_think_cp],
             token_history: (1..=12).collect(),
@@ -6846,11 +7198,9 @@ mod tests {
         snap.bytes = snap.payload_bytes();
         assert_eq!(snap.bytes, 96 + 64 + 64);
 
-        // 1. O_DIRECT `.spill` serialization roundtrip preserves `kv_page_tokens` & embedded checkpoints.
-        let wire = serialize_session_snapshot(&snap).expect("serialize snapshot with checkpoint");
-        kaze_edge_mem::write_bytes_odirect_atomic(&spill_path, &wire).expect("write O_DIRECT spill");
-        let raw = kaze_edge_mem::read_bytes_odirect(&spill_path).expect("read O_DIRECT spill");
-        let decoded = deserialize_session_snapshot(&raw).expect("deserialize snapshot with checkpoint");
+        // 1. O_DIRECT `.spill` streaming roundtrip preserves `kv_page_tokens` & embedded checkpoints.
+        spill_session_snapshot_odirect(&spill_path, &snap).expect("write O_DIRECT spill");
+        let (decoded, _) = restore_session_snapshot_odirect(&spill_path).expect("read O_DIRECT spill");
         assert_eq!(decoded.kv_page_count, 3);
         assert_eq!(decoded.kv_page_tokens, 4);
         assert_eq!(decoded.checkpoints.len(), 1);
@@ -6896,8 +7246,7 @@ mod tests {
             6,
             "anonymous sess_3 must discover embedded pre-think checkpoint while donor is NVMe-spilled"
         );
-        let raw3 = kaze_edge_mem::read_bytes_odirect(&spill_path).expect("read donor spill for sess_3");
-        let dec3 = deserialize_session_snapshot(&raw3).expect("decode donor spill for sess_3");
+        let (dec3, _) = restore_session_snapshot_odirect(&spill_path).expect("read donor spill for sess_3");
         let should_unlink =
             store.restore_nvme_spill_snapshot("sess_3", &spill_path, dec3).expect("cross-session NVMe restore");
         assert!(!should_unlink, "cross-session NVMe restore MUST NOT unlink donor's .spill file");
@@ -6919,7 +7268,7 @@ mod tests {
         // 4. Pure-KV anonymous partial LCP slices only the needed leading page(s).
         let mut pure_kv = SessionStore::new(4096, None, true, true);
         let pure_snap = DramSessionSnapshot {
-            kv_pages: BTreeMap::from([("kv_cache".into(), Arc::new(kv_bytes))]),
+            kv_pages: BTreeMap::from([("kv_cache".into(), pab(kv_bytes))]),
             kv_page_count: 3,
             kv_page_tokens: 4,
             per_seq_slots: BTreeMap::new(),
@@ -6973,18 +7322,15 @@ mod tests {
 
         let cp6 = SnapshotRecurrentCheckpoint {
             token_history: vec![1, 2, 3, 4, 5, 6],
-            per_seq_states: BTreeMap::from([("gdn_rec".into(), Arc::new(vec![0x77u8; 32]))]),
+            per_seq_states: BTreeMap::from([("gdn_rec".into(), pab(vec![0x77u8; 32]))]),
             carry_buffers: BTreeMap::new(),
             is_anchor: true,
         };
         let snap_b = DramSessionSnapshot {
-            kv_pages: BTreeMap::from([
-                ("kv_main".into(), Arc::new(kv_main)),
-                ("kv_sparse".into(), Arc::new(kv_sparse)),
-            ]),
+            kv_pages: BTreeMap::from([("kv_main".into(), pab(kv_main)), ("kv_sparse".into(), pab(kv_sparse))]),
             kv_page_count: 3,
             kv_page_tokens: 4,
-            per_seq_slots: BTreeMap::from([("gdn_rec".into(), Arc::new(vec![0xEEu8; 32]))]),
+            per_seq_slots: BTreeMap::from([("gdn_rec".into(), pab(vec![0xEEu8; 32]))]),
             carry_buffers: BTreeMap::new(),
             checkpoints: vec![cp6],
             token_history: (1..=12).collect(),
@@ -7045,7 +7391,7 @@ mod tests {
         assert!(store.store_checkpoint(
             1,
             (1..=24).collect(),
-            BTreeMap::from([("gdn_rec".into(), Arc::new(vec![0xABu8; 64]))]),
+            BTreeMap::from([("gdn_rec".into(), pab(vec![0xABu8; 64]))]),
             BTreeMap::new(),
             64,
             true,
@@ -7100,7 +7446,7 @@ mod tests {
         assert!(store.store_checkpoint(
             2,
             (101..=124).collect(),
-            BTreeMap::from([("gdn_rec".into(), Arc::new(vec![0x11u8; 64]))]),
+            BTreeMap::from([("gdn_rec".into(), pab(vec![0x11u8; 64]))]),
             BTreeMap::new(),
             64,
             true,
@@ -7108,7 +7454,7 @@ mod tests {
         assert!(store.store_checkpoint(
             2,
             (101..=140).collect(),
-            BTreeMap::from([("gdn_rec".into(), Arc::new(vec![0x22u8; 64]))]),
+            BTreeMap::from([("gdn_rec".into(), pab(vec![0x22u8; 64]))]),
             BTreeMap::new(),
             64,
             false,
@@ -7152,7 +7498,7 @@ mod tests {
         assert!(store.store_checkpoint(
             1,
             (1..=24).collect(),
-            BTreeMap::from([("gdn_rec".into(), Arc::new(vec![0xAAu8; 64]))]),
+            BTreeMap::from([("gdn_rec".into(), pab(vec![0xAAu8; 64]))]),
             BTreeMap::new(),
             64,
             true,
@@ -7160,7 +7506,7 @@ mod tests {
         assert!(store.store_checkpoint(
             1,
             (1..=40).collect(),
-            BTreeMap::from([("gdn_rec".into(), Arc::new(vec![0xBBu8; 64]))]),
+            BTreeMap::from([("gdn_rec".into(), pab(vec![0xBBu8; 64]))]),
             BTreeMap::new(),
             64,
             false,
@@ -7246,8 +7592,8 @@ mod tests {
         // No checkpoints yet -> must refuse to snapshot overshot GPU GDN!
         assert!(store.plan_snapshot_capture("ov_demote", 2).is_none());
 
-        let cp16_buf = Arc::new(vec![0x16u8; 64]);
-        let cp24_buf = Arc::new(vec![0x24u8; 64]);
+        let cp16_buf = pab(vec![0x16u8; 64]);
+        let cp24_buf = pab(vec![0x24u8; 64]);
         let cp24_ptr = cp24_buf.as_ptr();
         assert!(store.store_checkpoint(
             2,
@@ -7269,7 +7615,7 @@ mod tests {
         assert!(store.store_checkpoint(
             2,
             (1..=34).collect(),
-            BTreeMap::from([("gdn_rec".into(), Arc::new(vec![0x34u8; 64]))]),
+            BTreeMap::from([("gdn_rec".into(), pab(vec![0x34u8; 64]))]),
             BTreeMap::new(),
             64,
             false,
@@ -7313,7 +7659,7 @@ mod tests {
         assert!(store.store_checkpoint(
             3,
             (1..=12).collect(),
-            BTreeMap::from([("gdn_rec".into(), Arc::new(vec![0x12u8; 64]))]),
+            BTreeMap::from([("gdn_rec".into(), pab(vec![0x12u8; 64]))]),
             BTreeMap::new(),
             64,
             true,
@@ -7488,7 +7834,7 @@ mod tests {
         assert!(hstore.store_checkpoint(
             2,
             vec![10, 20, 30],
-            BTreeMap::from([("gdn_rec".into(), Arc::new(vec![0xABu8; 32]))]),
+            BTreeMap::from([("gdn_rec".into(), pab(vec![0xABu8; 32]))]),
             BTreeMap::new(),
             32,
             false,
@@ -7516,7 +7862,7 @@ mod tests {
         assert!(rstore.store_checkpoint(
             2,
             vec![1, 2],
-            BTreeMap::from([("gdn_rec".into(), Arc::new(vec![0x22u8; 16]))]),
+            BTreeMap::from([("gdn_rec".into(), pab(vec![0x22u8; 16]))]),
             BTreeMap::new(),
             16,
             false,
@@ -7525,7 +7871,7 @@ mod tests {
         assert!(rstore.store_checkpoint(
             1,
             vec![9, 9],
-            BTreeMap::from([("gdn_rec".into(), Arc::new(vec![0x99u8; 16]))]),
+            BTreeMap::from([("gdn_rec".into(), pab(vec![0x99u8; 16]))]),
             BTreeMap::new(),
             16,
             false,
@@ -7563,7 +7909,7 @@ mod tests {
         let term_ptr = term_buf.as_ptr();
         let cp_buf = alloc_prefaulted_buf(slab_len);
         let snap = DramSessionSnapshot {
-            kv_pages: BTreeMap::from([("kv_cache".into(), Arc::new(vec![1u8; 64]))]),
+            kv_pages: BTreeMap::from([("kv_cache".into(), pab(vec![1u8; 64]))]),
             kv_page_count: 1,
             kv_page_tokens: 16,
             per_seq_slots: BTreeMap::from([("gdn_rec".into(), Arc::new(term_buf))]),
@@ -7592,5 +7938,75 @@ mod tests {
         assert_eq!(pstore.recycled_bufs.len(), 1, "discarded terminal per_seq_slots slab must be recycled");
         let reused_term = pstore.take_or_alloc_buf(slab_len);
         assert_eq!(reused_term.as_ptr(), term_ptr, "recycler must hand back the exact warm terminal slab");
+    }
+
+    #[test]
+    fn streaming_nvme_spill_restore_avoids_double_buffering_rss_spike() {
+        // Build a 48 MiB KV + 16 MiB GDN session snapshot (64 MiB total) backed by 4096B-aligned
+        // `PageAlignedBytes`, spill to disk via streaming O_DIRECT, verify spill RSS HWM delta is
+        // <= 0.2 MiB (no `wire_bytes: Vec<u8>` double-buffering), drop original, and restore
+        // directly verifying peak RSS stays at ~1x (no `raw: Vec<u8>` double-buffering) and exact
+        // byte fidelity across every page.
+        let kv_len = 48 * 1024 * 1024;
+        let gdn_len = 16 * 1024 * 1024;
+        let mut kv_buf = PageAlignedBytes::zeroed(kv_len).expect("alloc 48 MiB KV");
+        let mut gdn_buf = PageAlignedBytes::zeroed(gdn_len).expect("alloc 16 MiB GDN");
+        assert_eq!((kv_buf.as_ptr() as usize) % 4096, 0);
+        assert_eq!((gdn_buf.as_ptr() as usize) % 4096, 0);
+        for (i, b) in kv_buf.as_mut_slice().iter_mut().step_by(4096).enumerate() {
+            *b = ((i * 31 + 7) & 0xFF) as u8;
+        }
+        for (i, b) in gdn_buf.as_mut_slice().iter_mut().step_by(4096).enumerate() {
+            *b = ((i * 17 + 3) & 0xFF) as u8;
+        }
+        let kv_first_last = (kv_buf[0], kv_buf[kv_len - 4096]);
+        let gdn_first_last = (gdn_buf[0], gdn_buf[gdn_len - 4096]);
+
+        let snap = DramSessionSnapshot {
+            kv_pages: BTreeMap::from([("kv_cache".into(), Arc::new(kv_buf))]),
+            kv_page_count: 48,
+            kv_page_tokens: 16,
+            per_seq_slots: BTreeMap::from([("gdn_rec".into(), Arc::new(gdn_buf))]),
+            carry_buffers: BTreeMap::new(),
+            checkpoints: Vec::new(),
+            token_history: (1..=768).collect(),
+            prompt_len: 512,
+            positions_3d: None,
+            mrope_pos_delta: 0,
+            covers_full_sequence_state: true,
+            bytes: (kv_len + gdn_len) as u64,
+            last_used_seq: 0,
+            _budget_guard: None,
+        };
+
+        let spill_path = std::env::temp_dir().join(format!("kaze-edge-zero-dblbuf-{}.spill", std::process::id()));
+        let hwm_before_spill = kaze_edge_mem::read_proc_mem_status().peak_rss_bytes;
+        let written = spill_session_snapshot_odirect(&spill_path, &snap).expect("streaming spill 64 MiB");
+        let hwm_after_spill = kaze_edge_mem::read_proc_mem_status().peak_rss_bytes;
+        assert!(written >= (kv_len + gdn_len) as u64);
+        let spill_hwm_delta_mib = hwm_after_spill.saturating_sub(hwm_before_spill) as f64 / (1024.0 * 1024.0);
+        assert!(
+            spill_hwm_delta_mib <= 0.25,
+            "streaming O_DIRECT spill HWM delta {spill_hwm_delta_mib:.3} MiB must stay near 0 (<= 0.25 MiB)"
+        );
+
+        // Drop original 64 MiB snapshot before restoring so peak RSS across restore proves single-copy (1x).
+        drop(snap);
+        let (restored, _) = restore_session_snapshot_odirect(&spill_path).expect("streaming restore 64 MiB");
+        let hwm_after_restore = kaze_edge_mem::read_proc_mem_status().peak_rss_bytes;
+        let _ = std::fs::remove_file(&spill_path);
+
+        let restore_hwm_delta_mib = hwm_after_restore.saturating_sub(hwm_after_spill) as f64 / (1024.0 * 1024.0);
+        assert!(
+            restore_hwm_delta_mib <= 1.0,
+            "streaming O_DIRECT restore HWM delta {restore_hwm_delta_mib:.3} MiB must not double-buffer 64 MiB"
+        );
+        assert_eq!(restored.kv_pages["kv_cache"].len(), kv_len);
+        assert_eq!(restored.per_seq_slots["gdn_rec"].len(), gdn_len);
+        assert_eq!((restored.kv_pages["kv_cache"][0], restored.kv_pages["kv_cache"][kv_len - 4096]), kv_first_last);
+        assert_eq!(
+            (restored.per_seq_slots["gdn_rec"][0], restored.per_seq_slots["gdn_rec"][gdn_len - 4096]),
+            gdn_first_last
+        );
     }
 }

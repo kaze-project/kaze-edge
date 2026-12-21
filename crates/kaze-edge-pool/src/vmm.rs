@@ -301,6 +301,27 @@ pub enum VmmResizeAction {
     UpdateStateCapacityScalar { state_name: String, active_bytes: u64 },
 }
 
+/// Request to temporarily map physical VRAM for one transient `vram_vmm` state
+/// (e.g. `encode_vision` scratch or transient KV).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransientStateRequest {
+    pub state_name: String,
+    pub current_bytes: u64,
+    pub target_bytes: u64,
+    pub reclaim_bytes: u64,
+}
+
+/// Ordered shrink-before-grow VMM resize plans for borrowing and reclaiming transient VMM states.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransientBorrowPlan {
+    /// Executed before launching the transient program (`ShrinkState(expert_cache)` ->
+    /// `GrowState(transient)` -> `UpdateStateCapacityScalar`).
+    pub borrow_actions: Vec<VmmResizeAction>,
+    /// Executed after the transient program completes or unwinds (`ShrinkState(transient)` ->
+    /// `GrowState(expert_cache)` -> `UpdateStateCapacityScalar`).
+    pub reclaim_actions: Vec<VmmResizeAction>,
+}
+
 /// Pure-CPU deterministic ledger for elastic `vram_vmm` budget partitioning.
 #[derive(Debug, Clone)]
 pub struct ElasticVmmLedger {
@@ -1042,5 +1063,122 @@ impl ElasticVmmLedger {
         self.gdn_used_bytes = if self.cfg.gdn_state_name.is_some() { required_gdn_bytes } else { 0 };
 
         actions
+    }
+
+    /// Plans shrink-before-grow VMM actions to borrow physical VRAM for `requests` (transient
+    /// `vram_vmm` states such as `encode_vision` scratch/KV) and the exact reverse reclaim plan.
+    ///
+    /// When free slack inside `effective_total_bytes()` is insufficient, shrinks `expert_cache`
+    /// FIRST (never below `expert_min_aligned_bytes`), then grows each transient state, then
+    /// refreshes `state_capacity` scalars. On reclaim, shrinks transient states FIRST in reverse
+    /// order, then re-grows `expert_cache` to its exact pre-borrow footprint, then refreshes
+    /// `state_capacity` scalars.
+    pub fn plan_transient_borrow(
+        &mut self,
+        requests: &[TransientStateRequest],
+    ) -> Result<TransientBorrowPlan, PoolError> {
+        let mut total_grow_needed = 0u64;
+        let mut current_transient_bytes = 0u64;
+        for req in requests {
+            let grow = req.target_bytes.saturating_sub(req.current_bytes);
+            total_grow_needed = total_grow_needed.saturating_add(grow);
+            current_transient_bytes = current_transient_bytes.saturating_add(req.current_bytes);
+        }
+
+        let used = self
+            .kv_mapped_bytes
+            .saturating_add(self.gdn_mapped_bytes)
+            .saturating_add(self.cfg.secondary_vmm_fixed_bytes)
+            .saturating_add(self.expert_mapped_bytes)
+            .saturating_add(current_transient_bytes);
+        let slack = self.effective_total_bytes().saturating_sub(used);
+        let deficit = total_grow_needed.saturating_sub(slack);
+
+        let prev_expert = self.expert_mapped_bytes;
+        let mut new_expert = prev_expert;
+        if deficit > 0 {
+            if self.cfg.expert_cache_state_name.is_none() {
+                return Err(PoolError::OutOfCapacity { requested_bytes: deficit, available_bytes: 0 });
+            }
+            let max_donor_shrink = prev_expert.saturating_sub(self.expert_min_aligned_bytes);
+            if deficit > max_donor_shrink {
+                return Err(PoolError::OutOfCapacity { requested_bytes: deficit, available_bytes: max_donor_shrink });
+            }
+            let aligned_shrink =
+                align_up(deficit, self.cfg.chunk_bytes).map_or(max_donor_shrink, |a| a.min(max_donor_shrink));
+            let shrink_by = aligned_shrink.max(deficit);
+            new_expert = prev_expert.saturating_sub(shrink_by);
+        }
+
+        let mut borrow_actions = Vec::new();
+        let mut borrow_scalars = Vec::new();
+        if new_expert < prev_expert {
+            if let Some(ref expert_name) = self.cfg.expert_cache_state_name {
+                borrow_actions.push(VmmResizeAction::ShrinkState {
+                    state_name: expert_name.clone(),
+                    from_bytes: prev_expert,
+                    target_bytes: new_expert,
+                    shrink_tail_first: self.cfg.shrink_tail_first,
+                });
+                borrow_scalars.push((expert_name.clone(), new_expert));
+            }
+        }
+        for req in requests {
+            if req.target_bytes > req.current_bytes {
+                borrow_actions.push(VmmResizeAction::GrowState {
+                    state_name: req.state_name.clone(),
+                    from_bytes: req.current_bytes,
+                    target_bytes: req.target_bytes,
+                });
+                borrow_scalars.push((req.state_name.clone(), req.target_bytes));
+            }
+        }
+        for (state_name, active_bytes) in borrow_scalars {
+            borrow_actions.push(VmmResizeAction::UpdateStateCapacityScalar { state_name, active_bytes });
+        }
+
+        let mut reclaim_actions = Vec::new();
+        let mut reclaim_scalars = Vec::new();
+        for req in requests.iter().rev() {
+            let active_during = req.target_bytes.max(req.current_bytes);
+            if req.reclaim_bytes < active_during {
+                reclaim_actions.push(VmmResizeAction::ShrinkState {
+                    state_name: req.state_name.clone(),
+                    from_bytes: active_during,
+                    target_bytes: req.reclaim_bytes,
+                    shrink_tail_first: true,
+                });
+                reclaim_scalars.push((req.state_name.clone(), req.reclaim_bytes));
+            }
+        }
+        if new_expert < prev_expert {
+            if let Some(ref expert_name) = self.cfg.expert_cache_state_name {
+                reclaim_actions.push(VmmResizeAction::GrowState {
+                    state_name: expert_name.clone(),
+                    from_bytes: new_expert,
+                    target_bytes: prev_expert,
+                });
+                reclaim_scalars.push((expert_name.clone(), prev_expert));
+            }
+        }
+        for (state_name, active_bytes) in reclaim_scalars {
+            reclaim_actions.push(VmmResizeAction::UpdateStateCapacityScalar { state_name, active_bytes });
+        }
+
+        self.expert_mapped_bytes = new_expert;
+        Ok(TransientBorrowPlan { borrow_actions, reclaim_actions })
+    }
+
+    /// Updates ledger accounting after applying [`TransientBorrowPlan::reclaim_actions`].
+    pub fn apply_transient_reclaim(&mut self, plan: &TransientBorrowPlan) {
+        if let Some(ref expert_name) = self.cfg.expert_cache_state_name {
+            for act in &plan.reclaim_actions {
+                if let VmmResizeAction::GrowState { state_name, target_bytes, .. } = act {
+                    if state_name == expert_name {
+                        self.expert_mapped_bytes = *target_bytes;
+                    }
+                }
+            }
+        }
     }
 }

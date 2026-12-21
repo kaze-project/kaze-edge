@@ -110,6 +110,7 @@ pub(crate) fn fsync_parent_dir(path: &Path) {
 }
 
 /// 4096-byte aligned host buffer required for Linux `O_DIRECT` transfers.
+#[derive(Debug)]
 pub struct AlignedBuf {
     ptr: *mut u8,
     len: usize,
@@ -184,6 +185,230 @@ impl Drop for AlignedBuf {
         if !self.ptr.is_null() {
             // SAFETY: `self.ptr` came from `posix_memalign` and is freed once on drop.
             unsafe { free_raw(self.ptr.cast::<c_void>()) };
+        }
+    }
+}
+
+/// 4096B-aligned host byte buffer for payloads `>= 4 KiB` (enabling zero-copy 16 MiB `O_DIRECT`
+/// transfers in [`OdirectStreamWriter`] / [`OdirectStreamReader`]), backed by a compact `Vec<u8>`
+/// for sub-page payloads (`< 4 KiB`) so tiny buffers never waste a 4 KiB page.
+#[derive(Debug)]
+pub struct PageAlignedBytes {
+    storage: PageAlignedStorage,
+    len: usize,
+}
+
+#[derive(Debug)]
+enum PageAlignedStorage {
+    Small(Vec<u8>),
+    Aligned(AlignedBuf),
+}
+
+const PAGE_ALIGN_PREFAULT_THRESHOLD: usize = 4 * 1024 * 1024;
+
+impl PageAlignedBytes {
+    /// Allocates `len` zero-initialized bytes, 4096B-aligned whenever `len >= 4096`.
+    /// Parallelizes first-touch writable page faults for large slabs (`>= 4 MiB`).
+    pub fn zeroed(len: usize) -> Result<Self, MemError> {
+        let align = KEW_ALIGN_BYTES as usize;
+        if len < align {
+            return Ok(Self { storage: PageAlignedStorage::Small(vec![0u8; len]), len });
+        }
+        let alloc_len = align_up(len as u64, KEW_ALIGN_BYTES)
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or_else(|| MemError::InvalidArgument("PageAlignedBytes size overflow".into()))?;
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `align == 4096` is a power of two >= `sizeof(void*)` and `&mut raw` is valid.
+        let rc = unsafe { posix_memalign_raw(&mut raw, align, alloc_len) };
+        if rc != 0 || raw.is_null() {
+            return Err(MemError::Os {
+                op: "posix_memalign(PageAlignedBytes)",
+                source: std::io::Error::from_raw_os_error(rc),
+            });
+        }
+        let mut abuf = AlignedBuf { ptr: raw.cast::<u8>(), len: alloc_len, align };
+        if alloc_len >= PAGE_ALIGN_PREFAULT_THRESHOLD {
+            let slice = abuf.as_mut_slice();
+            let threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(16)
+                .min(alloc_len / (1024 * 1024));
+            if threads > 1 {
+                let chunk_len = ((alloc_len / threads) & !(align - 1)).max(align);
+                std::thread::scope(|scope| {
+                    for chunk in slice.chunks_mut(chunk_len) {
+                        scope.spawn(move || {
+                            chunk.fill(0);
+                        });
+                    }
+                });
+            } else {
+                slice.fill(0);
+            }
+        } else {
+            abuf.as_mut_slice().fill(0);
+        }
+        Ok(Self { storage: PageAlignedStorage::Aligned(abuf), len })
+    }
+
+    /// Allocates a [`PageAlignedBytes`] copy of `src`.
+    pub fn from_slice(src: &[u8]) -> Result<Self, MemError> {
+        let mut out = Self::zeroed(src.len())?;
+        out.as_mut_slice().copy_from_slice(src);
+        Ok(out)
+    }
+
+    /// Allocates `len` bytes from an uninitialized 4096B-aligned allocation (internal fast path
+    /// used only when an I/O reader is about to overwrite every byte before exposing it).
+    fn alloc_for_overwrite(len: usize) -> Result<Self, MemError> {
+        let align = KEW_ALIGN_BYTES as usize;
+        if len < align {
+            return Ok(Self { storage: PageAlignedStorage::Small(vec![0u8; len]), len });
+        }
+        let alloc_len = align_up(len as u64, KEW_ALIGN_BYTES)
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or_else(|| MemError::InvalidArgument("PageAlignedBytes size overflow".into()))?;
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `align == 4096` is a power of two >= `sizeof(void*)` and `&mut raw` is valid.
+        let rc = unsafe { posix_memalign_raw(&mut raw, align, alloc_len) };
+        if rc != 0 || raw.is_null() {
+            return Err(MemError::Os {
+                op: "posix_memalign(PageAlignedBytes::alloc_for_overwrite)",
+                source: std::io::Error::from_raw_os_error(rc),
+            });
+        }
+        let mut abuf = AlignedBuf { ptr: raw.cast::<u8>(), len: alloc_len, align };
+        // Zero only the < 4 KiB tail past `len` so all allocated bytes stay initialized once
+        // the caller fills `[0..len)`.
+        if len < alloc_len {
+            // SAFETY: `[len, alloc_len)` is within the newly allocated `alloc_len`-byte buffer.
+            unsafe {
+                std::ptr::write_bytes(abuf.as_mut_ptr().add(len), 0, alloc_len - len);
+            }
+        }
+        Ok(Self { storage: PageAlignedStorage::Aligned(abuf), len })
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        match &self.storage {
+            PageAlignedStorage::Small(v) => v.capacity(),
+            PageAlignedStorage::Aligned(b) => b.len(),
+        }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        match &self.storage {
+            PageAlignedStorage::Small(v) => &v[..self.len],
+            PageAlignedStorage::Aligned(b) => &b.as_slice()[..self.len],
+        }
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        match &mut self.storage {
+            PageAlignedStorage::Small(v) => &mut v[..self.len],
+            PageAlignedStorage::Aligned(b) => &mut b.as_mut_slice()[..self.len],
+        }
+    }
+
+    /// Shrinks the logical length in place without freeing the underlying allocation.
+    pub fn truncate(&mut self, new_len: usize) {
+        if new_len < self.len {
+            self.len = new_len;
+            if let PageAlignedStorage::Small(v) = &mut self.storage {
+                v.truncate(new_len);
+            }
+        }
+    }
+
+    /// Resizes the logical length, reusing existing capacity when `new_len <= self.capacity()`.
+    pub fn resize_zeroed(&mut self, new_len: usize) -> Result<(), MemError> {
+        if new_len <= self.len {
+            self.truncate(new_len);
+            return Ok(());
+        }
+        match &mut self.storage {
+            PageAlignedStorage::Small(v) if new_len < KEW_ALIGN_BYTES as usize => {
+                v.resize(new_len, 0);
+                self.len = new_len;
+                Ok(())
+            }
+            PageAlignedStorage::Aligned(b) if new_len <= b.len() => {
+                b.as_mut_slice()[self.len..new_len].fill(0);
+                self.len = new_len;
+                Ok(())
+            }
+            _ => {
+                let mut fresh = Self::zeroed(new_len)?;
+                fresh.as_mut_slice()[..self.len].copy_from_slice(self.as_slice());
+                *self = fresh;
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Clone for PageAlignedBytes {
+    fn clone(&self) -> Self {
+        Self::from_slice(self.as_slice())
+            .unwrap_or_else(|_| Self { storage: PageAlignedStorage::Small(self.as_slice().to_vec()), len: self.len })
+    }
+}
+
+impl PartialEq for PageAlignedBytes {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for PageAlignedBytes {}
+
+impl std::ops::Deref for PageAlignedBytes {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl std::ops::DerefMut for PageAlignedBytes {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.as_mut_slice()
+    }
+}
+
+impl AsRef<[u8]> for PageAlignedBytes {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl From<Vec<u8>> for PageAlignedBytes {
+    fn from(v: Vec<u8>) -> Self {
+        if v.len() < KEW_ALIGN_BYTES as usize {
+            let len = v.len();
+            Self { storage: PageAlignedStorage::Small(v), len }
+        } else {
+            Self::from_slice(&v).unwrap_or_else(|_| {
+                let len = v.len();
+                Self { storage: PageAlignedStorage::Small(v), len }
+            })
         }
     }
 }
@@ -2554,6 +2779,380 @@ fn read_bytes_odirect_impl(path: &Path, simulated_odirect_errno: Option<i32>) ->
 /// seamlessly falls back to `std::fs::read(path)`.
 pub fn read_bytes_odirect(path: &Path) -> Result<Vec<u8>, MemError> {
     read_bytes_odirect_impl(path, None)
+}
+
+/// Small reusable staging buffer size (`64 KiB = 0.0625 MiB`) used by [`OdirectStreamWriter`]
+/// and [`OdirectStreamReader`] for unaligned metadata/headers/tails, keeping peak RSS overhead
+/// well below `0.2 MiB` while 4096B-aligned payloads transfer zero-copy in up to `16 MiB` chunks.
+const STREAM_STAGE_BYTES: usize = 64 * 1024;
+
+fn pread_all_odirect(file: &DirectFile, file_offset: u64, dst: *mut u8, len: usize) -> Result<usize, MemError> {
+    let mut total = 0usize;
+    while total < len {
+        let cur_off = file_offset
+            .checked_add(total as u64)
+            .and_then(|v| i64::try_from(v).ok())
+            .ok_or_else(|| MemError::InvalidArgument("O_DIRECT pread offset overflow".into()))?;
+        let rem = len - total;
+        // SAFETY: Caller guarantees `[dst, dst + len)` is valid writable 4096B-aligned memory
+        // and `cur_off` / `rem` are 4096B-aligned.
+        let rc = unsafe { pread_fd(file.raw_fd(), dst.add(total).cast::<c_void>(), rem, cur_off) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(MemError::Os { op: "pread(OdirectStreamReader)", source: err });
+        }
+        if rc == 0 {
+            break;
+        }
+        total += rc as usize;
+    }
+    Ok(total)
+}
+
+enum StreamWriterBackend {
+    Direct { file: DirectFile, stage: AlignedBuf, stage_used: usize, disk_off: u64 },
+    Buffered { file: File },
+}
+
+/// Zero-double-buffer atomic streaming `O_DIRECT` file writer (Lesson #7).
+///
+/// - Writes 4096B-aligned payload buffers at 4096B-aligned file offsets directly via up to
+///   16 MiB (`SPILL_CHUNK_BYTES`) `O_DIRECT` transfers with zero staging copies and zero full-file
+///   heap buffering (`hwm_delta_mib <= 0.2 MiB`).
+/// - Buffers small headers/unaligned tails in a single reusable 64 KiB `AlignedBuf`.
+/// - Falls back seamlessly to `POSIX_FADV_DONTNEED` buffered writes on `tmpfs` (`EINVAL`/`EOPNOTSUPP`).
+/// - Atomically `fsync`s and `rename`s an RAII-guarded sibling `.tmp` file onto `target_path`.
+pub struct OdirectStreamWriter {
+    target_path: PathBuf,
+    tmp_path: PathBuf,
+    tmp_guard: TempFileGuard,
+    backend: StreamWriterBackend,
+    logical_len: u64,
+}
+
+impl OdirectStreamWriter {
+    pub fn create_atomic(path: &Path) -> Result<Self, MemError> {
+        if path.as_os_str().is_empty() {
+            return Err(MemError::InvalidArgument("OdirectStreamWriter requires a non-empty path".into()));
+        }
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .map_err(|source| MemError::Os { op: "create_dir_all(OdirectStreamWriter)", source })?;
+        }
+        let tmp_path = unique_temp_sibling(path, "spill.tmp");
+        let tmp_guard = TempFileGuard::new(tmp_path.clone());
+        let backend = match DirectFile::create_readwrite(&tmp_path) {
+            Ok(file) => {
+                let stage = AlignedBuf::new(STREAM_STAGE_BYTES, KEW_ALIGN_BYTES as usize)?;
+                StreamWriterBackend::Direct { file, stage, stage_used: 0, disk_off: 0 }
+            }
+            Err(e) if is_odirect_unsupported(&e) => {
+                let file = File::create(&tmp_path)
+                    .map_err(|source| MemError::Os { op: "create(OdirectStreamWriter::buffered)", source })?;
+                StreamWriterBackend::Buffered { file }
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(Self { target_path: path.to_path_buf(), tmp_path, tmp_guard, backend, logical_len: 0 })
+    }
+
+    pub fn logical_len(&self) -> u64 {
+        self.logical_len
+    }
+
+    pub fn write_all(&mut self, mut data: &[u8]) -> Result<(), MemError> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let align = KEW_ALIGN_BYTES as usize;
+        match &mut self.backend {
+            StreamWriterBackend::Direct { file, stage, stage_used, disk_off } => {
+                // Zero-copy 16 MiB direct fast path when file offset & source buffer are 4096B-aligned.
+                if *stage_used == 0
+                    && (*disk_off % KEW_ALIGN_BYTES == 0)
+                    && (data.as_ptr() as usize) % align == 0
+                    && data.len() >= align
+                {
+                    let direct_len = data.len() & !(align - 1);
+                    let mut off = 0usize;
+                    while off < direct_len {
+                        let take = (direct_len - off).min(SPILL_CHUNK_BYTES);
+                        // SAFETY: `data[off..off + take]` is valid readable 4096B-aligned memory.
+                        pwrite_all_odirect(file, *disk_off, unsafe { data.as_ptr().add(off) }, take)?;
+                        *disk_off = disk_off.saturating_add(take as u64);
+                        self.logical_len = self.logical_len.saturating_add(take as u64);
+                        off += take;
+                    }
+                    data = &data[direct_len..];
+                    if data.is_empty() {
+                        return Ok(());
+                    }
+                }
+                while !data.is_empty() {
+                    let cap = stage.len() - *stage_used;
+                    let take = data.len().min(cap);
+                    stage.as_mut_slice()[*stage_used..*stage_used + take].copy_from_slice(&data[..take]);
+                    *stage_used += take;
+                    self.logical_len = self.logical_len.saturating_add(take as u64);
+                    data = &data[take..];
+                    if *stage_used == stage.len() {
+                        pwrite_all_odirect(file, *disk_off, stage.as_ptr(), stage.len())?;
+                        *disk_off = disk_off.saturating_add(stage.len() as u64);
+                        *stage_used = 0;
+                    }
+                }
+            }
+            StreamWriterBackend::Buffered { file } => {
+                let mut off = 0usize;
+                while off < data.len() {
+                    let take = (data.len() - off).min(SPILL_CHUNK_BYTES);
+                    file.write_all(&data[off..off + take])
+                        .map_err(|source| MemError::Os { op: "write(OdirectStreamWriter::buffered)", source })?;
+                    fadvise_dontneed(file, self.logical_len, take as u64);
+                    self.logical_len = self.logical_len.saturating_add(take as u64);
+                    off += take;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Pads zeros to the next 4096-byte boundary and flushes the staging buffer so the next
+    /// 4096B-aligned payload write hits the zero-copy 16 MiB `O_DIRECT` fast path.
+    pub fn align_to_block(&mut self) -> Result<(), MemError> {
+        let align = KEW_ALIGN_BYTES as usize;
+        let rem = (self.logical_len % KEW_ALIGN_BYTES) as usize;
+        let pad = if rem == 0 { 0 } else { align - rem };
+        if pad > 0 {
+            let zeros = [0u8; 4096];
+            self.write_all(&zeros[..pad])?;
+        }
+        if let StreamWriterBackend::Direct { file, stage, stage_used, disk_off } = &mut self.backend {
+            if *stage_used > 0 {
+                debug_assert_eq!(*stage_used % align, 0);
+                pwrite_all_odirect(file, *disk_off, stage.as_ptr(), *stage_used)?;
+                *disk_off = disk_off.saturating_add(*stage_used as u64);
+                *stage_used = 0;
+            }
+        }
+        Ok(())
+    }
+
+    /// Flushes remaining bytes, truncates `< 4 KiB` alignment tail, `fsync`s, and atomically
+    /// renames the temp file onto the target path. Returns exact `logical_len` written.
+    pub fn finish(mut self) -> Result<u64, MemError> {
+        match self.backend {
+            StreamWriterBackend::Direct { file, mut stage, stage_used, disk_off } => {
+                if stage_used > 0 {
+                    let disk_len =
+                        align_up(stage_used as u64, KEW_ALIGN_BYTES).and_then(|v| usize::try_from(v).ok()).ok_or_else(
+                            || MemError::InvalidArgument("OdirectStreamWriter tail align overflow".into()),
+                        )?;
+                    stage.as_mut_slice()[stage_used..disk_len].fill(0);
+                    pwrite_all_odirect(&file, disk_off, stage.as_ptr(), disk_len)?;
+                }
+                if self.logical_len % KEW_ALIGN_BYTES != 0 {
+                    file.set_len(self.logical_len)?;
+                }
+                file.sync_all()?;
+                drop(file);
+            }
+            StreamWriterBackend::Buffered { file } => {
+                file.sync_all().map_err(|source| MemError::Os { op: "sync_all(OdirectStreamWriter)", source })?;
+                drop(file);
+            }
+        }
+        std::fs::rename(&self.tmp_path, &self.target_path)
+            .map_err(|source| MemError::Os { op: "rename(OdirectStreamWriter)", source })?;
+        self.tmp_guard.disarm();
+        fsync_parent_dir(&self.target_path);
+        Ok(self.logical_len)
+    }
+}
+
+enum StreamReaderBackend {
+    Direct { file: DirectFile, stage: AlignedBuf, stage_pos: usize, stage_valid: usize, disk_off: u64 },
+    Buffered { file: File },
+}
+
+/// Zero-double-buffer streaming `O_DIRECT` file reader (Lesson #7).
+///
+/// Streams 4096B-aligned payloads directly into destination buffers via up to 16 MiB `O_DIRECT`
+/// `pread` chunks (zero full-file heap copy, `hwm_delta_mib <= 0.2 MiB`), using only a single
+/// reusable 64 KiB `AlignedBuf` for headers and unaligned tails.
+pub struct OdirectStreamReader {
+    path: PathBuf,
+    backend: StreamReaderBackend,
+    file_len: u64,
+    logical_pos: u64,
+}
+
+impl OdirectStreamReader {
+    pub fn open(path: &Path) -> Result<Self, MemError> {
+        match DirectFile::open_readonly(path) {
+            Ok(file) => {
+                let file_len = file.file_len()?;
+                let stage = AlignedBuf::new(STREAM_STAGE_BYTES, KEW_ALIGN_BYTES as usize)?;
+                Ok(Self {
+                    path: path.to_path_buf(),
+                    backend: StreamReaderBackend::Direct { file, stage, stage_pos: 0, stage_valid: 0, disk_off: 0 },
+                    file_len,
+                    logical_pos: 0,
+                })
+            }
+            Err(e) if is_odirect_unsupported(&e) => {
+                let file = File::open(path)
+                    .map_err(|source| MemError::Os { op: "open(OdirectStreamReader::buffered)", source })?;
+                let file_len = file
+                    .metadata()
+                    .map_err(|source| MemError::Os { op: "fstat(OdirectStreamReader::buffered)", source })?
+                    .len();
+                Ok(Self {
+                    path: path.to_path_buf(),
+                    backend: StreamReaderBackend::Buffered { file },
+                    file_len,
+                    logical_pos: 0,
+                })
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn file_len(&self) -> u64 {
+        self.file_len
+    }
+
+    pub fn logical_pos(&self) -> u64 {
+        self.logical_pos
+    }
+
+    pub fn remaining(&self) -> u64 {
+        self.file_len.saturating_sub(self.logical_pos)
+    }
+
+    pub fn read_exact(&mut self, mut dst: &mut [u8]) -> Result<(), MemError> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        if (dst.len() as u64) > self.remaining() {
+            return Err(MemError::InvalidArgument(format!(
+                "unexpected EOF reading `{}` at offset {}/{} (requested {} B)",
+                self.path.display(),
+                self.logical_pos,
+                self.file_len,
+                dst.len()
+            )));
+        }
+        let align = KEW_ALIGN_BYTES as usize;
+        match &mut self.backend {
+            StreamReaderBackend::Direct { file, stage, stage_pos, stage_valid, disk_off } => {
+                while !dst.is_empty() {
+                    if *stage_pos < *stage_valid {
+                        let avail = *stage_valid - *stage_pos;
+                        let take = dst.len().min(avail);
+                        dst[..take].copy_from_slice(&stage.as_slice()[*stage_pos..*stage_pos + take]);
+                        *stage_pos += take;
+                        self.logical_pos = self.logical_pos.saturating_add(take as u64);
+                        dst = &mut dst[take..];
+                        continue;
+                    }
+                    // Stage empty: use zero-copy 16 MiB direct pread when aligned!
+                    let avail_aligned = ((self.file_len - self.logical_pos) & !(KEW_ALIGN_BYTES - 1)) as usize;
+                    let direct_len = (dst.len() & !(align - 1)).min(avail_aligned);
+                    if direct_len >= align
+                        && (*disk_off % KEW_ALIGN_BYTES == 0)
+                        && (dst.as_mut_ptr() as usize) % align == 0
+                    {
+                        let mut off = 0usize;
+                        while off < direct_len {
+                            let take = (direct_len - off).min(SPILL_CHUNK_BYTES);
+                            // SAFETY: `dst[off..off + take]` is valid writable 4096B-aligned memory.
+                            let got = pread_all_odirect(file, *disk_off, unsafe { dst.as_mut_ptr().add(off) }, take)?;
+                            if got < take {
+                                return Err(MemError::InvalidArgument(format!(
+                                    "short O_DIRECT read on `{}` at offset {}: got {got}/{take} B",
+                                    self.path.display(),
+                                    *disk_off
+                                )));
+                            }
+                            *disk_off = disk_off.saturating_add(take as u64);
+                            self.logical_pos = self.logical_pos.saturating_add(take as u64);
+                            off += take;
+                        }
+                        dst = &mut dst[direct_len..];
+                        continue;
+                    }
+                    // Refill the 64 KiB staging buffer via 4096B-aligned O_DIRECT pread.
+                    let rem_file = self.file_len.saturating_sub(*disk_off);
+                    if rem_file == 0 {
+                        return Err(MemError::InvalidArgument(format!(
+                            "unexpected EOF reading `{}` at offset {}/{}",
+                            self.path.display(),
+                            self.logical_pos,
+                            self.file_len
+                        )));
+                    }
+                    let req_len = align_up(rem_file.min(stage.len() as u64), KEW_ALIGN_BYTES)
+                        .and_then(|v| usize::try_from(v).ok())
+                        .ok_or_else(|| MemError::InvalidArgument("OdirectStreamReader stage align overflow".into()))?;
+                    let got = pread_all_odirect(file, *disk_off, stage.as_mut_ptr(), req_len)?;
+                    let valid = got.min(rem_file as usize);
+                    if valid == 0 {
+                        return Err(MemError::InvalidArgument(format!(
+                            "unexpected EOF reading `{}` at offset {}/{}",
+                            self.path.display(),
+                            self.logical_pos,
+                            self.file_len
+                        )));
+                    }
+                    *stage_pos = 0;
+                    *stage_valid = valid;
+                    *disk_off = disk_off.saturating_add(got as u64);
+                }
+            }
+            StreamReaderBackend::Buffered { file } => {
+                let mut off = 0usize;
+                while off < dst.len() {
+                    let take = (dst.len() - off).min(SPILL_CHUNK_BYTES);
+                    read_exact_at(file, &mut dst[off..off + take], self.logical_pos)
+                        .map_err(|source| MemError::Os { op: "pread(OdirectStreamReader::buffered)", source })?;
+                    fadvise_dontneed(file, self.logical_pos, take as u64);
+                    self.logical_pos = self.logical_pos.saturating_add(take as u64);
+                    off += take;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Allocates a single [`PageAlignedBytes`] of `len` bytes and streams directly into it via
+    /// zero-copy 16 MiB `O_DIRECT` chunks (zero temporary heap copy, zero pre-zeroing pass).
+    pub fn read_page_aligned_bytes(&mut self, len: usize) -> Result<PageAlignedBytes, MemError> {
+        if (len as u64) > self.remaining() {
+            return Err(MemError::InvalidArgument(format!(
+                "unexpected EOF reading `{}` payload ({len} B > remaining {} B)",
+                self.path.display(),
+                self.remaining()
+            )));
+        }
+        let mut out = PageAlignedBytes::alloc_for_overwrite(len)?;
+        self.read_exact(out.as_mut_slice())?;
+        Ok(out)
+    }
+
+    /// Skips `< 4 KiB` zero-padding bytes up to the next 4096-byte boundary.
+    pub fn align_to_block(&mut self) -> Result<(), MemError> {
+        let rem = (self.logical_pos % KEW_ALIGN_BYTES) as usize;
+        if rem == 0 {
+            return Ok(());
+        }
+        let pad = (KEW_ALIGN_BYTES as usize) - rem;
+        let mut sink = [0u8; 4096];
+        self.read_exact(&mut sink[..pad])
+    }
 }
 
 #[cfg(test)]

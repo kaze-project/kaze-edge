@@ -1621,6 +1621,14 @@ pub fn format_anthropic_parsed_json_response(
     })
 }
 
+/// Attaches optional `"kaze_stats": {"mean_accept_len": <f64>}` to an OpenAI or Anthropic
+/// JSON payload when speculative decoding ran for the request (`mean_accept_len` is `Some`).
+pub fn attach_kaze_stats(payload: &mut Value, mean_accept_len: Option<f64>) {
+    if let (Some(mal), Some(obj)) = (mean_accept_len, payload.as_object_mut()) {
+        obj.insert("kaze_stats".to_string(), json!({ "mean_accept_len": mal }));
+    }
+}
+
 /// Compact serializable summary of a [`PoolAction`] for `/v1/kv/warm` and `/v1/kv/blur` responses.
 pub fn describe_pool_action(action: &PoolAction) -> Value {
     match action {
@@ -1743,6 +1751,10 @@ pub struct ServeStatsSnapshot {
     pub prefill_chunks_executed: u64,
     pub prefill_tokens_processed: u64,
     pub decode_steps_executed: u64,
+    pub decode_tokens_generated: u64,
+    pub spec_decode_steps: u64,
+    pub spec_accepted_tokens: u64,
+    pub mean_accept_len: f64,
     pub kv_warm_calls: u64,
     pub kv_blur_calls: u64,
     pub vmm_resizes: u64,

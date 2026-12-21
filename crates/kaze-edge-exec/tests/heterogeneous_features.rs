@@ -430,6 +430,11 @@ int32_t always_fail_op(const uint8_t* args_pack, uint32_t args_size, const KazeC
 
     assert_eq!(engine.state_min_bytes("vision_ws"), Some(0));
     assert_eq!(engine.state_min_bytes("vision_kv"), Some(0));
+    assert_eq!(
+        engine.memory().state("vision_ws").unwrap().active_bytes,
+        0,
+        "transient BytePool vision_ws must start at 0 mapped bytes in Pass B"
+    );
     assert_eq!(engine.memory().state("vision_kv").unwrap().active_bytes, 0);
 
     let read_u64 = |eng: &Engine, buf: &str, count: usize| -> Vec<u64> {
@@ -475,6 +480,126 @@ int32_t always_fail_op(const uint8_t* args_pack, uint32_t args_size, const KazeC
     assert_eq!(engine.memory().state("vision_kv").unwrap().active_bytes, 0, "vision_kv must reclaim to 0 on error");
     assert_eq!(engine.memory().vram_vmm_active_bytes(), 0);
     assert_eq!(read_u64(&engine, "cap_kv", 1)[0], 0, "cap_kv must re-sync to 0 on error");
+}
+
+#[test]
+fn transient_byte_pool_skips_pass_b_and_borrows_from_expert_cache_via_ledger() {
+    let gpu = test_gpu_index();
+    let dir = std::env::temp_dir().join(format!("kaze_edge_transient_expert_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let _guard = TempDirGuard(dir.clone());
+
+    let cu_src = r#"
+#include <stdint.h>
+extern "C" __global__ void observe_transient_borrow(
+    uint32_t* vision_ws,
+    const uint64_t* cap_expert,
+    const uint64_t* cap_vision,
+    uint64_t* out_report
+) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        vision_ws[0] = 0xCAFE0001u;
+        out_report[0] = (uint64_t)vision_ws[0];
+        out_report[1] = cap_expert[0];
+        out_report[2] = cap_vision[0];
+    }
+}
+"#;
+    let (_, cubin_sha) = compile_cubin(gpu, &dir, "transient_exp_k", cu_src);
+
+    let manifest_json = format!(
+        r#"{{
+      "schema_version": "edge-1",
+      "model": "test-transient-expert-borrow",
+      "arenas": {{
+        "vram":    {{ "tier": "vram_static" }},
+        "elastic": {{ "tier": "vram_vmm", "chunk_mib": 2, "min_mib": 0 }}
+      }},
+      "states": {{
+        "expert_cache": {{
+          "arena": "elastic",
+          "kind": "byte_pool",
+          "min_bytes": 2097152,
+          "max_bytes": 12582912
+        }},
+        "vision_ws": {{
+          "arena": "elastic",
+          "kind": "byte_pool",
+          "min_bytes": 0,
+          "max_bytes": 4194304
+        }}
+      }},
+      "buffers": {{
+        "cap_expert": {{ "arena": "vram", "dtype": "u64", "shape": [1], "kind": "input", "fill": "state_capacity", "domain": {{ "capacity_of": "expert_cache" }} }},
+        "cap_vision": {{ "arena": "vram", "dtype": "u64", "shape": [1], "kind": "input", "fill": "state_capacity", "domain": {{ "capacity_of": "vision_ws" }} }},
+        "out_report": {{ "arena": "vram", "dtype": "u64", "shape": [3], "kind": "output" }}
+      }},
+      "modules": {{
+        "g": {{ "target": "cubin", "source": "transient_exp_k.cubin", "sha256": "{cubin_sha}" }}
+      }},
+      "ops": {{
+        "run_vit": {{
+          "params": ["inout state@elastic", "in buffer<u64>@vram", "in buffer<u64>@vram", "out buffer<u64>@vram"],
+          "impl": {{ "launches": [{{ "module": "g", "entry": "observe_transient_borrow", "grid": [1, 1, 1], "block": [32, 1, 1] }}] }}
+        }}
+      }},
+      "programs": {{
+        "encode_vision": {{
+          "role": "encode_vision",
+          "graph": false,
+          "transient_vmm_states": ["vision_ws"],
+          "calls": [{{
+            "op": "run_vit",
+            "args": [{{ "state": "vision_ws" }}, {{ "buf": "cap_expert" }}, {{ "buf": "cap_vision" }}, {{ "buf": "out_report" }}]
+          }}]
+        }}
+      }}
+    }}"#
+    );
+
+    let m = Manifest::from_json_str(&manifest_json).expect("parse manifest");
+    let verified = verify(&m, None).expect("verify manifest");
+    verify_artifacts(&verified, Some(&dir), None).expect("verify artifacts");
+
+    let mgr = MemoryManager::allocate_with_pin_mode(
+        gpu,
+        &verified,
+        MemConfig::default(),
+        &BTreeMap::new(),
+        Some(12 * 1024 * 1024),
+        PinMode::PinAfterFill,
+    )
+    .expect("allocate");
+    let mut engine = Engine::init(verified, None, gpu as u32, &dir, Box::new(mgr)).expect("init engine");
+
+    // Pass B MUST skip transient `vision_ws` (0 mapped bytes) and give full 12 MiB to `expert_cache`.
+    assert_eq!(engine.memory().state("expert_cache").unwrap().active_bytes, 12 * 1024 * 1024);
+    assert_eq!(engine.memory().state("vision_ws").unwrap().active_bytes, 0);
+
+    // Simulate tight VRAM (0 free slack): ElasticVmmLedger MUST shrink `expert_cache` (12 -> 8 MiB)
+    // BEFORE growing `vision_ws` (0 -> 4 MiB), update both `state_capacity` scalars, and restore
+    // `expert_cache` back to 12 MiB (and `vision_ws` to 0) on completion!
+    engine.set_transient_vmm_free_headroom_override(Some(0));
+    engine.run_program("encode_vision", &BTreeMap::new()).expect("tight-VRAM transient borrow");
+
+    let read_u64 = |eng: &Engine, buf: &str, count: usize| -> Vec<u64> {
+        let mut raw = vec![0u8; count * 8];
+        eng.memory().copy_d2h(buf, &mut raw).expect("copy_d2h");
+        raw.chunks_exact(8).map(|c| u64::from_ne_bytes(c.try_into().unwrap())).collect()
+    };
+    let rep = read_u64(&engine, "out_report", 3);
+    assert_eq!(rep[0], 0xCAFE_0001);
+    assert_eq!(rep[1], 8 * 1024 * 1024, "kernel must see expert_cache shrunk from 12 MiB -> 8 MiB during borrow");
+    assert_eq!(rep[2], 4 * 1024 * 1024, "kernel must see vision_ws grown to 4 MiB during borrow");
+    assert_eq!(engine.memory().state("vision_ws").unwrap().active_bytes, 0, "vision_ws must reclaim to 0");
+    assert_eq!(
+        engine.memory().state("expert_cache").unwrap().active_bytes,
+        12 * 1024 * 1024,
+        "expert_cache must re-grow back to 12 MiB after reclaim"
+    );
+    assert_eq!(read_u64(&engine, "cap_expert", 1)[0], 12 * 1024 * 1024);
+    assert_eq!(read_u64(&engine, "cap_vision", 1)[0], 0);
 }
 
 #[test]

@@ -611,6 +611,7 @@ version = "0.1.0"
 dependencies = [
  "kaze-edge-manifest",
  "kaze-edge-mem",
+ "kaze-edge-pool",
  "serde",
  "thiserror",
 ]

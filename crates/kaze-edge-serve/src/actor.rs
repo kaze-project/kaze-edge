@@ -75,6 +75,8 @@ pub enum StreamEvent {
         completion_tokens: usize,
         /// Pre-parsed output when non-streaming single-pass parsing ran inside the actor.
         parsed: Option<ParsedAssistantOutput>,
+        /// Mean accepted tokens per speculative decode step (`Some` only when `spec_decode` ran).
+        mean_accept_len: Option<f64>,
     },
     Error(String),
 }
@@ -259,6 +261,8 @@ struct InFlightRequest {
     tool_call_id_prefix: Option<String>,
     parse_output_on_finish: bool,
     decode_steps_done: usize,
+    spec_decode_steps: u64,
+    spec_accepted_tokens: u64,
     generated_text: String,
     ready_at: Instant,
     /// `true` while an async `PromoteFromNvme` job is still restoring this session's state,
@@ -995,6 +999,7 @@ impl SchedulerActor {
                     prompt_tokens: w.tokens.len(),
                     completion_tokens: 0,
                     parsed: None,
+                    mean_accept_len: None,
                 });
             } else {
                 idx += 1;
@@ -1048,6 +1053,7 @@ impl SchedulerActor {
                 prompt_tokens: req.tokens.len(),
                 completion_tokens: 0,
                 parsed: None,
+                mean_accept_len: None,
             });
         }
     }
@@ -1098,12 +1104,15 @@ impl SchedulerActor {
             if let Ok(acts) = self.pool.on_finish(sid, FinishReason::Cancelled, now) {
                 self.finish_and_run_pool_actions(sid, &acts);
             }
+            let mean_accept_len =
+                (req.spec_decode_steps > 0).then(|| req.spec_accepted_tokens as f64 / req.spec_decode_steps as f64);
             let _ = req.stream_tx.try_send(StreamEvent::Done {
                 finish_reason: FinishReason::Cancelled,
                 stop_sequence: None,
                 prompt_tokens,
                 completion_tokens: req.decode_steps_done,
                 parsed: None,
+                mean_accept_len,
             });
         }
     }
@@ -1473,6 +1482,7 @@ impl SchedulerActor {
                     prompt_tokens: next.tokens.len(),
                     completion_tokens: 0,
                     parsed: None,
+                    mean_accept_len: None,
                 });
                 continue;
             }
@@ -1625,6 +1635,8 @@ impl SchedulerActor {
             tool_call_id_prefix: req.tool_call_id_prefix,
             parse_output_on_finish: req.parse_output_on_finish,
             decode_steps_done: 0,
+            spec_decode_steps: 0,
+            spec_accepted_tokens: 0,
             generated_text: String::new(),
             ready_at: Instant::now(),
             awaiting_promote,
@@ -1822,6 +1834,7 @@ impl SchedulerActor {
                         prompt_tokens: finished_pf.tokens.len(),
                         completion_tokens: 0,
                         parsed: None,
+                        mean_accept_len: None,
                     });
                     return;
                 }
@@ -1951,14 +1964,20 @@ impl SchedulerActor {
                     return;
                 }
             };
-            // Increment `decode_steps_executed` ONCE per true batched decode launch across B sequences!
-            self.stats.decode_steps_executed += 1;
+            // Increment `decode_steps_executed` ONCE per true GPU batched decode launch across B
+            // sequences — NEVER when emitting only zero-GPU-launch prefill-end `tok0`.
+            if batch_results.iter().any(|r| r.exec_meta.gpu_launched) {
+                self.stats.decode_steps_executed += 1;
+            }
 
-            let mut results_by_sid: BTreeMap<String, Vec<DecodeStepOutput>> =
-                batch_results.into_iter().map(|r| (r.session_id, r.outputs)).collect();
+            let mut results_by_sid: BTreeMap<String, crate::backend::BatchDecodeResult> =
+                batch_results.into_iter().map(|r| (r.session_id.clone(), r)).collect();
             for sid in ready_sessions {
                 match results_by_sid.remove(&sid) {
-                    Some(outputs) if !outputs.is_empty() => self.process_decode_outputs(&sid, outputs, now),
+                    Some(res) if !res.outputs.is_empty() => {
+                        self.record_spec_decode_meta(&sid, res.exec_meta);
+                        self.process_decode_outputs(&sid, res.outputs, now);
+                    }
                     _ => self.abort_decode_with_error(&sid, "decode_batch returned zero tokens".into(), now),
                 }
             }
@@ -1966,23 +1985,56 @@ impl SchedulerActor {
         }
 
         for sid in ready_sessions {
-            let (step_idx, max_tokens, sampling, spec_draft) = match self.decode_reqs.get(&sid) {
-                Some(r) => (r.decode_steps_done, r.max_tokens, r.sampling, r.speculative_draft_tokens),
+            let item = match self.decode_reqs.get(&sid) {
+                Some(r) => {
+                    let (slot_id, page_table) = match self.pool.session_binding(&sid) {
+                        Some(b) => (b.slot_id, b.page_table),
+                        None => (None, Vec::new()),
+                    };
+                    BatchDecodeItem {
+                        session_id: sid.clone(),
+                        slot_id,
+                        page_table,
+                        step_idx: r.decode_steps_done,
+                        max_tokens: r.max_tokens,
+                        sampling: r.sampling,
+                        max_burst: r.speculative_draft_tokens.max(1),
+                    }
+                }
                 None => continue,
             };
-            let outputs = match self.backend.decode_step_batch(&sid, step_idx, max_tokens, sampling, spec_draft) {
-                Ok(v) if !v.is_empty() => v,
-                Ok(_) => {
-                    self.abort_decode_with_error(&sid, "decode_step_batch returned zero tokens".into(), now);
-                    continue;
-                }
+            let res = match self.backend.decode_batch(std::slice::from_ref(&item)) {
+                Ok(mut v) => match v.pop() {
+                    Some(r) if !r.outputs.is_empty() => r,
+                    _ => {
+                        self.abort_decode_with_error(&sid, "decode_step_batch returned zero tokens".into(), now);
+                        continue;
+                    }
+                },
                 Err(e) => {
                     self.abort_decode_with_error(&sid, e.to_string(), now);
                     continue;
                 }
             };
-            self.stats.decode_steps_executed += 1;
-            self.process_decode_outputs(&sid, outputs, now);
+            if res.exec_meta.gpu_launched {
+                self.stats.decode_steps_executed += 1;
+            }
+            self.record_spec_decode_meta(&sid, res.exec_meta);
+            self.process_decode_outputs(&sid, res.outputs, now);
+        }
+    }
+
+    fn record_spec_decode_meta(&mut self, sid: &str, meta: crate::backend::DecodeExecutionMeta) {
+        if !meta.is_speculative {
+            return;
+        }
+        let acc = u64::from(meta.spec_accepted_tokens.max(1));
+        self.stats.spec_decode_steps += 1;
+        self.stats.spec_accepted_tokens = self.stats.spec_accepted_tokens.saturating_add(acc);
+        self.stats.mean_accept_len = self.stats.spec_accepted_tokens as f64 / self.stats.spec_decode_steps as f64;
+        if let Some(req) = self.decode_reqs.get_mut(sid) {
+            req.spec_decode_steps += 1;
+            req.spec_accepted_tokens = req.spec_accepted_tokens.saturating_add(acc);
         }
     }
 
@@ -1999,6 +2051,7 @@ impl SchedulerActor {
                 break;
             };
             req.decode_steps_done += 1;
+            self.stats.decode_tokens_generated += 1;
             req.tokens.push(token_id);
             req.prefix_keys.push(PrefixKey::text(token_id));
 
@@ -2136,12 +2189,15 @@ impl SchedulerActor {
                 self.stats.requests_completed += 1;
             }
 
+            let mean_accept_len = (done_req.spec_decode_steps > 0)
+                .then(|| done_req.spec_accepted_tokens as f64 / done_req.spec_decode_steps as f64);
             let done_ev = StreamEvent::Done {
                 finish_reason: reason,
                 stop_sequence: matched_stop,
                 prompt_tokens,
                 completion_tokens: done_req.decode_steps_done,
                 parsed: parsed_for_done,
+                mean_accept_len,
             };
             if client_disconnected || reason == FinishReason::Cancelled {
                 let _ = done_req.stream_tx.try_send(done_ev);

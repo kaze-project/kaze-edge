@@ -29,7 +29,7 @@ use crate::parsers::{
     ParsedAssistantOutput, ReasoningParserKind, StreamDelta, StreamOutputParser, ToolParamSchemas,
 };
 use crate::protocol::{
-    build_multimodal_prefix_keys, canonicalize_anthropic_tools, canonicalize_messages_with_media,
+    attach_kaze_stats, build_multimodal_prefix_keys, canonicalize_anthropic_tools, canonicalize_messages_with_media,
     extract_anthropic_enable_thinking, format_anthropic_block_delta_payload, format_anthropic_block_start_payload,
     format_anthropic_block_stop_payload, format_anthropic_message_delta_payload,
     format_anthropic_message_start_payload, format_anthropic_parsed_json_response,
@@ -276,6 +276,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/kv/blur", post(handle_kv_blur))
         .route("/v1/vram", post(handle_vram_control))
         .route("/v1/pool/status", get(handle_pool_status))
+        .route("/stats", get(handle_stats))
         .route("/v1/models", get(handle_models))
         .route("/v1/models/{id}", get(handle_model_by_id))
         .route("/health", get(handle_health))
@@ -822,6 +823,17 @@ async fn handle_pool_status(State(state): State<AppState>) -> Response {
     }
 }
 
+async fn handle_stats(State(state): State<AppState>) -> Response {
+    match state.sched.pool_status_async().await {
+        Ok(status) => {
+            let mut val = serde_json::to_value(&status.stats).unwrap_or_else(|_| json!({}));
+            attach_kaze_stats(&mut val, Some(status.stats.mean_accept_len));
+            Json(val).into_response()
+        }
+        Err(e) => map_serve_error_openai(e),
+    }
+}
+
 async fn handle_kv_warm(State(state): State<AppState>, body: Bytes) -> Response {
     handle_kv_control(state, body, true).await
 }
@@ -1093,6 +1105,7 @@ async fn handle_openai_chat(State(state): State<AppState>, headers: HeaderMap, b
     let mut finish_reason = FinishReason::Stop;
     let mut matched_stop: Option<String> = None;
     let mut pre_parsed: Option<ParsedAssistantOutput> = None;
+    let mut mean_accept_len: Option<f64> = None;
     let mut saw_done = false;
 
     while let Some(ev) = rx.recv().await {
@@ -1115,12 +1128,14 @@ async fn handle_openai_chat(State(state): State<AppState>, headers: HeaderMap, b
                 prompt_tokens: pt,
                 completion_tokens: ct,
                 parsed: p,
+                mean_accept_len: mal,
             } => {
                 finish_reason = fr;
                 matched_stop = stop_sequence;
                 prompt_tokens = pt;
                 completion_tokens = ct;
                 pre_parsed = p;
+                mean_accept_len = mal;
                 saw_done = true;
                 break;
             }
@@ -1161,7 +1176,7 @@ async fn handle_openai_chat(State(state): State<AppState>, headers: HeaderMap, b
     }
 
     let lp_slice = want_logprobs.then_some(collected_logprobs.as_slice());
-    let payload = format_openai_parsed_json_response_with_logprobs(
+    let mut payload = format_openai_parsed_json_response_with_logprobs(
         &req_id,
         created,
         &model,
@@ -1173,6 +1188,7 @@ async fn handle_openai_chat(State(state): State<AppState>, headers: HeaderMap, b
         cached_tokens,
         lp_slice,
     );
+    attach_kaze_stats(&mut payload, mean_accept_len);
     Json(payload).into_response()
 }
 
@@ -1357,6 +1373,7 @@ async fn handle_openai_completions(State(state): State<AppState>, headers: Heade
     let mut cached_tokens = 0usize;
     let mut completion_tokens = 0usize;
     let mut finish_reason = FinishReason::Stop;
+    let mut mean_accept_len: Option<f64> = None;
     let mut saw_done = false;
 
     while let Some(ev) = rx.recv().await {
@@ -1373,10 +1390,17 @@ async fn handle_openai_completions(State(state): State<AppState>, headers: Heade
                     }
                 }
             }
-            StreamEvent::Done { finish_reason: fr, prompt_tokens: pt, completion_tokens: ct, .. } => {
+            StreamEvent::Done {
+                finish_reason: fr,
+                prompt_tokens: pt,
+                completion_tokens: ct,
+                mean_accept_len: mal,
+                ..
+            } => {
                 finish_reason = fr;
                 prompt_tokens_count = pt;
                 completion_tokens = ct;
+                mean_accept_len = mal;
                 saw_done = true;
                 break;
             }
@@ -1396,7 +1420,7 @@ async fn handle_openai_completions(State(state): State<AppState>, headers: Heade
     }
 
     let lp_slice = want_logprobs.then_some(collected_logprobs.as_slice());
-    let payload = format_openai_completion_json_response(
+    let mut payload = format_openai_completion_json_response(
         &req_id,
         created,
         &model,
@@ -1409,6 +1433,7 @@ async fn handle_openai_completions(State(state): State<AppState>, headers: Heade
         lp_slice,
         base_offset,
     );
+    attach_kaze_stats(&mut payload, mean_accept_len);
     Json(payload).into_response()
 }
 
@@ -1630,6 +1655,7 @@ async fn handle_anthropic_messages(State(state): State<AppState>, headers: Heade
     let mut finish_reason = FinishReason::Stop;
     let mut stop_sequence: Option<String> = None;
     let mut pre_parsed: Option<ParsedAssistantOutput> = None;
+    let mut mean_accept_len: Option<f64> = None;
     let mut saw_done = false;
 
     while let Some(ev) = rx.recv().await {
@@ -1645,12 +1671,14 @@ async fn handle_anthropic_messages(State(state): State<AppState>, headers: Heade
                 prompt_tokens: pt,
                 completion_tokens: ct,
                 parsed: p,
+                mean_accept_len: mal,
             } => {
                 finish_reason = fr;
                 stop_sequence = ss;
                 prompt_tokens = pt;
                 completion_tokens = ct;
                 pre_parsed = p;
+                mean_accept_len = mal;
                 saw_done = true;
                 break;
             }
@@ -1690,7 +1718,7 @@ async fn handle_anthropic_messages(State(state): State<AppState>, headers: Heade
         }
     }
 
-    let payload = format_anthropic_parsed_json_response(
+    let mut payload = format_anthropic_parsed_json_response(
         &req_id,
         &model,
         &session_id,
@@ -1701,6 +1729,7 @@ async fn handle_anthropic_messages(State(state): State<AppState>, headers: Heade
         completion_tokens,
         cached_tokens,
     );
+    attach_kaze_stats(&mut payload, mean_accept_len);
     Json(payload).into_response()
 }
 
@@ -1881,6 +1910,7 @@ impl Stream for OpenAiSseStream {
                     stop_sequence,
                     prompt_tokens,
                     completion_tokens,
+                    mean_accept_len,
                     ..
                 })) => {
                     let tail = self.parser.finish();
@@ -1905,16 +1935,19 @@ impl Stream for OpenAiSseStream {
                     } else {
                         finish_reason
                     };
-                    let done_payload = format_openai_sse_done_payload(
+                    let mut done_payload = format_openai_sse_done_payload(
                         &self.req_id,
                         self.created,
                         &self.model,
                         eff_reason,
                         &self.session_id,
                     );
+                    if !self.include_usage {
+                        attach_kaze_stats(&mut done_payload, mean_accept_len);
+                    }
                     self.pending.push_back(Event::default().data(done_payload.to_string()));
                     if self.include_usage {
-                        let usage_payload = format_openai_sse_usage_payload(
+                        let mut usage_payload = format_openai_sse_usage_payload(
                             &self.req_id,
                             self.created,
                             &self.model,
@@ -1923,6 +1956,7 @@ impl Stream for OpenAiSseStream {
                             completion_tokens,
                             self.cached_tokens,
                         );
+                        attach_kaze_stats(&mut usage_payload, mean_accept_len);
                         self.pending.push_back(Event::default().data(usage_payload.to_string()));
                     }
                     self.pending.push_back(Event::default().data("[DONE]"));
@@ -2048,9 +2082,15 @@ impl Stream for OpenAiCompletionsSseStream {
                     self.text_offset += text.len();
                     self.pending.push_back(Event::default().data(chunk.to_string()));
                 }
-                Poll::Ready(Some(StreamEvent::Done { finish_reason, prompt_tokens, completion_tokens, .. })) => {
+                Poll::Ready(Some(StreamEvent::Done {
+                    finish_reason,
+                    prompt_tokens,
+                    completion_tokens,
+                    mean_accept_len,
+                    ..
+                })) => {
                     self.flush_echo_if_needed();
-                    let done_chunk = format_openai_completion_sse_chunk(
+                    let mut done_chunk = format_openai_completion_sse_chunk(
                         &self.req_id,
                         self.created,
                         &self.model,
@@ -2059,9 +2099,12 @@ impl Stream for OpenAiCompletionsSseStream {
                         None,
                         self.text_offset,
                     );
+                    if !self.include_usage {
+                        attach_kaze_stats(&mut done_chunk, mean_accept_len);
+                    }
                     self.pending.push_back(Event::default().data(done_chunk.to_string()));
                     if self.include_usage {
-                        let usage = format_openai_completion_sse_usage(
+                        let mut usage = format_openai_completion_sse_usage(
                             &self.req_id,
                             self.created,
                             &self.model,
@@ -2070,6 +2113,7 @@ impl Stream for OpenAiCompletionsSseStream {
                             completion_tokens,
                             self.cached_tokens,
                         );
+                        attach_kaze_stats(&mut usage, mean_accept_len);
                         self.pending.push_back(Event::default().data(usage.to_string()));
                     }
                     self.pending.push_back(Event::default().data("[DONE]"));
@@ -2287,7 +2331,13 @@ impl Stream for AnthropicSseStream {
                     let deltas = self.parser.push(&text);
                     self.enqueue_deltas(deltas);
                 }
-                Poll::Ready(Some(StreamEvent::Done { finish_reason, stop_sequence, completion_tokens, .. })) => {
+                Poll::Ready(Some(StreamEvent::Done {
+                    finish_reason,
+                    stop_sequence,
+                    completion_tokens,
+                    mean_accept_len,
+                    ..
+                })) => {
                     self.ensure_started(0, 0);
                     let tail = self.parser.finish();
                     self.enqueue_deltas(tail);
@@ -2309,8 +2359,9 @@ impl Stream for AnthropicSseStream {
                     } else {
                         finish_reason
                     };
-                    let msg_delta =
+                    let mut msg_delta =
                         format_anthropic_message_delta_payload(eff_reason, stop_sequence.as_deref(), completion_tokens);
+                    attach_kaze_stats(&mut msg_delta, mean_accept_len);
                     self.pending.push_back(Event::default().event("message_delta").data(msg_delta.to_string()));
                     self.pending.push_back(
                         Event::default().event("message_stop").data(json!({ "type": "message_stop" }).to_string()),

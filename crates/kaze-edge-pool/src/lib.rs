@@ -43,7 +43,10 @@ pub use scheduler::{
     DEFAULT_BACKGROUND_DECODE_BUDGET_STEPS, DEFAULT_FAIRNESS_AGING_MS, DEFAULT_PREFILL_HYBRID_MAX_TOKENS,
     FULL_RESIDENCY_UNLOCK_THRESHOLD,
 };
-pub use vmm::{ElasticVmmLedger, OffloadPolicy, VmmLedgerConfig, VmmResizeAction, DEFAULT_VMM_GRANULARITY_BYTES};
+pub use vmm::{
+    ElasticVmmLedger, OffloadPolicy, TransientBorrowPlan, TransientStateRequest, VmmLedgerConfig, VmmResizeAction,
+    DEFAULT_VMM_GRANULARITY_BYTES,
+};
 
 use kaze_edge_manifest::SpillPolicy;
 use thiserror::Error;
@@ -4636,5 +4639,90 @@ prefill_cpu_threshold = 256
         let _ = ledger.reconcile(40 * MIB, 4 * MIB).expect("Tier 3 emergency fallback must succeed");
         assert_eq!(ledger.kv_mapped_bytes(), 20 * MIB, "borrows only exact 4 MiB deficit above 16 MiB slack");
         assert_eq!(ledger.expert_mapped_bytes(), 76 * MIB, "expert_cache keeps 95% instead of dropping to 56%");
+    }
+
+    #[test]
+    fn transient_borrow_and_reclaim_shrinks_expert_cache_before_growing_transient_and_restores() {
+        const MIB: u64 = 1024 * 1024;
+        let cfg = VmmLedgerConfig {
+            total_vmm_bytes: 100 * MIB,
+            chunk_bytes: 2 * MIB,
+            expert_cache_min_bytes: 40 * MIB,
+            expert_cache_max_bytes: Some(100 * MIB),
+            kv_min_bytes: 20 * MIB,
+            kv_initial_bytes: Some(20 * MIB),
+            kv_max_bytes: Some(60 * MIB),
+            kv_state_name: Some("kv_cache".into()),
+            expert_cache_state_name: Some("expert_cache".into()),
+            ..VmmLedgerConfig::default()
+        };
+        let mut ledger = ElasticVmmLedger::new(cfg).unwrap();
+        assert_eq!(ledger.kv_mapped_bytes(), 20 * MIB);
+        assert_eq!(ledger.expert_mapped_bytes(), 80 * MIB);
+
+        // Zero free slack: borrowing 12 MiB for `vision_ws` MUST shrink `expert_cache` (80 -> 68 MiB)
+        // BEFORE growing `vision_ws` (0 -> 12 MiB), then update both `state_capacity` scalars.
+        let plan = ledger
+            .plan_transient_borrow(&[TransientStateRequest {
+                state_name: "vision_ws".into(),
+                current_bytes: 0,
+                target_bytes: 12 * MIB,
+                reclaim_bytes: 0,
+            }])
+            .expect("borrow 12 MiB from 80 MiB expert_cache");
+        assert_eq!(ledger.expert_mapped_bytes(), 68 * MIB);
+        assert_eq!(
+            plan.borrow_actions,
+            vec![
+                VmmResizeAction::ShrinkState {
+                    state_name: "expert_cache".into(),
+                    from_bytes: 80 * MIB,
+                    target_bytes: 68 * MIB,
+                    shrink_tail_first: true,
+                },
+                VmmResizeAction::GrowState { state_name: "vision_ws".into(), from_bytes: 0, target_bytes: 12 * MIB },
+                VmmResizeAction::UpdateStateCapacityScalar {
+                    state_name: "expert_cache".into(),
+                    active_bytes: 68 * MIB,
+                },
+                VmmResizeAction::UpdateStateCapacityScalar { state_name: "vision_ws".into(), active_bytes: 12 * MIB },
+            ]
+        );
+        // Reclaim MUST shrink `vision_ws` back to 0 FIRST, then re-grow `expert_cache` to 80 MiB.
+        assert_eq!(
+            plan.reclaim_actions,
+            vec![
+                VmmResizeAction::ShrinkState {
+                    state_name: "vision_ws".into(),
+                    from_bytes: 12 * MIB,
+                    target_bytes: 0,
+                    shrink_tail_first: true,
+                },
+                VmmResizeAction::GrowState {
+                    state_name: "expert_cache".into(),
+                    from_bytes: 68 * MIB,
+                    target_bytes: 80 * MIB,
+                },
+                VmmResizeAction::UpdateStateCapacityScalar { state_name: "vision_ws".into(), active_bytes: 0 },
+                VmmResizeAction::UpdateStateCapacityScalar {
+                    state_name: "expert_cache".into(),
+                    active_bytes: 80 * MIB,
+                },
+            ]
+        );
+        ledger.apply_transient_reclaim(&plan);
+        assert_eq!(ledger.expert_mapped_bytes(), 80 * MIB);
+
+        // Requesting 44 MiB would push `expert_cache` below `expert_cache_min_bytes` (40 MiB): fail closed!
+        let err = ledger
+            .plan_transient_borrow(&[TransientStateRequest {
+                state_name: "vision_ws".into(),
+                current_bytes: 0,
+                target_bytes: 44 * MIB,
+                reclaim_bytes: 0,
+            }])
+            .expect_err("must reject borrow violating expert_cache_min_bytes");
+        assert!(matches!(err, PoolError::OutOfCapacity { .. }));
+        assert_eq!(ledger.expert_mapped_bytes(), 80 * MIB, "failed borrow must leave ledger untouched");
     }
 }

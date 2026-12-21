@@ -40,7 +40,8 @@ pub use numa::{
 pub use nvme::{
     read_bytes_odirect, restore_aligned_buf, restore_region_odirect, spill_aligned_buf, spill_region_odirect,
     write_bytes_odirect_atomic, AlignedBuf, DirectFile, NvmeBacking, NvmeDirectEngine, NvmeGatherStats,
-    NvmeShardSegment, SegmentedNvmeBacking, SPILL_CHUNK_BYTES,
+    NvmeShardSegment, OdirectStreamReader, OdirectStreamWriter, PageAlignedBytes, SegmentedNvmeBacking,
+    SPILL_CHUNK_BYTES,
 };
 pub use safetensors::{CopyOp, SafetensorsIndex, TensorMeta};
 

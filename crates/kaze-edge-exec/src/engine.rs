@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use kaze_edge_manifest::{
-    arena_matches_constraint, normalize_vars, parse_memop, resolve_scratch_bytes, resolve_shape_bytes,
+    align_up, arena_matches_constraint, normalize_vars, parse_memop, resolve_scratch_bytes, resolve_shape_bytes,
     validate_graph_bucket_vars, Arena, BufferKind, BuiltinLaunch, CalibRole, Call, CallArg, ConstValue, DType, Dir,
     EvalEnv, Fill, GraphMode, Launch, LaunchArg, MachineConfig, Manifest, MemOpInfo, ModuleLaunch, ModuleTarget,
     NumaPolicy, OpSpec, Pack, PackFieldSrc, PackPlan, ParamType, PinStrategy, ProgramSpec, Protocol, ScalarType,
@@ -21,6 +21,9 @@ use kaze_edge_mem::cuda_driver::{
     CU_GRAPH_NODE_TYPE_KERNEL, CU_MEMHOSTREGISTER_DEVICEMAP, CU_MEMHOSTREGISTER_PORTABLE, CU_MEMORYTYPE_DEVICE,
     CU_MEMORYTYPE_HOST, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL, CU_STREAM_CAPTURE_STATUS_ACTIVE, CU_STREAM_NON_BLOCKING,
     CU_STREAM_WAIT_VALUE_EQ, CU_STREAM_WAIT_VALUE_GEQ, CU_STREAM_WRITE_VALUE_DEFAULT,
+};
+use kaze_edge_pool::{
+    ElasticVmmLedger, TransientStateRequest, VmmLedgerConfig, VmmResizeAction, DEFAULT_VMM_GRANULARITY_BYTES,
 };
 use serde::Serialize;
 
@@ -559,17 +562,78 @@ impl Drop for OwnedScratch {
     }
 }
 
-/// RAII guard guaranteeing every transient VMM state borrowed for a program shrinks back to its
-/// `min_bytes` (`0`) on normal return, error, or panic unwind.
+/// Minimum VRAM safety reserve kept unallocated when sizing transient VMM slack against
+/// an active `expert_cache` donor (`256 MiB`, matching `kaze-edge-mem::MIN_VRAM_SAFETY_BYTES`).
+const TRANSIENT_VRAM_SAFETY_RESERVE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Computes strictly read-only `BufferKind::Input` buffers (never written by any op, worker,
+/// `Fill::StateCapacity`, or `Fill::OffloadPolicy`, and never cleared by `reset_before_exec`)
+/// so `stage_fill_async` can safely skip redundant H2D copies when identical small payloads
+/// repeat across decode steps.
+fn compute_readonly_input_buffers(
+    manifest: &Manifest,
+    state_capacity_targets: &[(String, String)],
+    offload_policy_targets: &[(String, DType)],
+) -> BTreeSet<String> {
+    let mut readonly_input_buffers: BTreeSet<String> = manifest
+        .buffers
+        .iter()
+        .filter(|(_, b)| b.kind == BufferKind::Input && b.reset_before_exec.is_none())
+        .map(|(name, _)| name.clone())
+        .collect();
+    for (_, bname) in state_capacity_targets {
+        readonly_input_buffers.remove(bname);
+    }
+    for (bname, _) in offload_policy_targets {
+        readonly_input_buffers.remove(bname);
+    }
+    for prog in manifest.programs.values() {
+        for call in &prog.calls {
+            if let Some(op) = manifest.ops.get(&call.op) {
+                for (arg, ptype) in call.args.iter().zip(op.params.iter()) {
+                    if let (CallArg::Buf { buf, .. }, ParamType::Buf { dir, .. }) = (arg, ptype) {
+                        if *dir != Dir::In {
+                            readonly_input_buffers.remove(buf);
+                        }
+                    }
+                }
+            } else {
+                for arg in &call.args {
+                    if let CallArg::Buf { buf, .. } = arg {
+                        readonly_input_buffers.remove(buf);
+                    }
+                }
+            }
+        }
+    }
+    for wspec in manifest.workers.values() {
+        for arg in &wspec.args {
+            if let WorkerArg::Call(CallArg::Buf { buf, .. }) = arg {
+                readonly_input_buffers.remove(buf);
+            }
+        }
+        for w in &wspec.writes {
+            readonly_input_buffers.remove(w);
+        }
+        readonly_input_buffers.remove(&wspec.watch.buf);
+        readonly_input_buffers.remove(&wspec.signal.buf);
+    }
+    readonly_input_buffers
+}
+
+/// RAII guard guaranteeing every transient VMM state borrowed via [`ElasticVmmLedger`] shrinks
+/// back to its `min_bytes` (`0`) and any shrunk donor (`expert_cache`) re-grows to its exact
+/// pre-borrow footprint on normal return, error, or panic unwind.
 struct TransientVmmGuard {
     memory: SharedExecMemory,
-    borrowed: Vec<(String, u64, Option<Arc<AtomicU64>>)>,
+    reclaim_actions: Vec<VmmResizeAction>,
+    state_atoms: BTreeMap<String, Arc<AtomicU64>>,
     reclaimed: bool,
 }
 
 impl TransientVmmGuard {
-    fn new(memory: SharedExecMemory) -> Self {
-        Self { memory, borrowed: Vec::new(), reclaimed: false }
+    fn new(memory: SharedExecMemory, state_atoms: BTreeMap<String, Arc<AtomicU64>>) -> Self {
+        Self { memory, reclaim_actions: Vec::new(), state_atoms, reclaimed: false }
     }
 }
 
@@ -578,11 +642,17 @@ impl Drop for TransientVmmGuard {
         if self.reclaimed {
             return;
         }
-        for (st_name, shrink_target, atom) in self.borrowed.drain(..).rev() {
-            if let Ok(actual) = self.memory.set_state_active_bytes(&st_name, shrink_target) {
-                if let Some(a) = atom {
-                    a.store(actual, Ordering::Release);
+        for act in self.reclaim_actions.drain(..) {
+            match act {
+                VmmResizeAction::ShrinkState { state_name, target_bytes, .. }
+                | VmmResizeAction::GrowState { state_name, target_bytes, .. } => {
+                    if let Ok(actual) = self.memory.set_state_active_bytes(&state_name, target_bytes) {
+                        if let Some(a) = self.state_atoms.get(&state_name) {
+                            a.store(actual, Ordering::Release);
+                        }
+                    }
                 }
+                VmmResizeAction::UpdateStateCapacityScalar { .. } => {}
             }
         }
     }
@@ -869,6 +939,7 @@ pub struct Engine {
     state_capacity_dirty: bool,
     memory_mut_touched: bool,
     derive_executed: bool,
+    transient_vmm_free_headroom_override: Option<u64>,
     cached_vram_vmm_bytes: u64,
     cached_rss_hwm_bytes: u64,
     direct_cpu_busy_ns: u64,
@@ -1234,54 +1305,8 @@ impl Engine {
         let worker_list: Vec<Arc<WorkerReactor>> = workers.values().cloned().collect();
         let worker_pre_snap = vec![WorkerPreSnap::default(); worker_list.len()];
 
-        // Compute strictly read-only `BufferKind::Input` buffers (never written by any op or
-        // worker or control sync, and never cleared by `reset_before_exec`) so `stage_fill_async`
-        // can safely skip redundant H2D copies when identical small scalar/metadata payloads
-        // repeat across decode steps.
-        let mut readonly_input_buffers: BTreeSet<String> = verified
-            .manifest()
-            .buffers
-            .iter()
-            .filter(|(_, b)| b.kind == BufferKind::Input && b.reset_before_exec.is_none())
-            .map(|(name, _)| name.clone())
-            .collect();
-        for (bname, _) in &state_capacity_targets {
-            readonly_input_buffers.remove(bname);
-        }
-        for (bname, _) in &offload_policy_targets {
-            readonly_input_buffers.remove(bname);
-        }
-        for prog in verified.manifest().programs.values() {
-            for call in &prog.calls {
-                if let Some(op) = verified.manifest().ops.get(&call.op) {
-                    for (arg, ptype) in call.args.iter().zip(op.params.iter()) {
-                        if let (CallArg::Buf { buf, .. }, ParamType::Buf { dir, .. }) = (arg, ptype) {
-                            if *dir != Dir::In {
-                                readonly_input_buffers.remove(buf);
-                            }
-                        }
-                    }
-                } else {
-                    for arg in &call.args {
-                        if let CallArg::Buf { buf, .. } = arg {
-                            readonly_input_buffers.remove(buf);
-                        }
-                    }
-                }
-            }
-        }
-        for wspec in verified.manifest().workers.values() {
-            for arg in &wspec.args {
-                if let WorkerArg::Call(CallArg::Buf { buf, .. }) = arg {
-                    readonly_input_buffers.remove(buf);
-                }
-            }
-            for w in &wspec.writes {
-                readonly_input_buffers.remove(w);
-            }
-            readonly_input_buffers.remove(&wspec.watch.buf);
-            readonly_input_buffers.remove(&wspec.signal.buf);
-        }
+        let readonly_input_buffers =
+            compute_readonly_input_buffers(verified.manifest(), &state_capacity_targets, &offload_policy_targets);
 
         Ok(Self {
             verified,
@@ -1303,6 +1328,7 @@ impl Engine {
             state_capacity_dirty: true,
             memory_mut_touched: false,
             derive_executed: false,
+            transient_vmm_free_headroom_override: None,
             cached_vram_vmm_bytes,
             cached_rss_hwm_bytes,
             direct_cpu_busy_ns: 0,
@@ -2289,7 +2315,7 @@ impl Engine {
             return self.run_program_with_hook_inner(t0, program_name, prog_id, &prog, vars, eager_hook, use_graph);
         }
 
-        let mut transient_guard = TransientVmmGuard::new(self.memory.clone());
+        let mut transient_guard = TransientVmmGuard::new(self.memory.clone(), self.state_active_bytes.clone());
         let borrow_res = self.borrow_transient_vmm_states(&prog.transient_vmm_states, &mut transient_guard);
         let body_res = match borrow_res {
             Ok(()) => self.run_program_with_hook_inner(t0, program_name, prog_id, &prog, vars, eager_hook, use_graph),
@@ -2300,23 +2326,220 @@ impl Engine {
         reclaim_res
     }
 
+    /// Overrides the usable free VRAM slack seen by transient VMM borrow planning
+    /// (`Some(0)` forces shrinking `expert_cache` via [`ElasticVmmLedger`] before growing
+    /// transient VMM states; useful for deterministic tight-VRAM testing).
+    pub fn set_transient_vmm_free_headroom_override(&mut self, bytes: Option<u64>) {
+        self.transient_vmm_free_headroom_override = bytes;
+    }
+
+    fn build_transient_vmm_ledger(&self, requests: &[TransientStateRequest]) -> Result<ElasticVmmLedger, ExecError> {
+        let manifest = self.verified.manifest();
+        let transient_all: BTreeSet<&str> =
+            manifest.programs.values().flat_map(|p| p.transient_vmm_states.iter().map(String::as_str)).collect();
+        let gran = self.memory.vmm_granularity_bytes().max(DEFAULT_VMM_GRANULARITY_BYTES);
+        let is_elastic_state = |sname: &str| {
+            manifest
+                .states
+                .get(sname)
+                .and_then(|st| manifest.arenas.get(st.arena()))
+                .is_some_and(|a| matches!(a, Arena::VramVmm { .. }))
+        };
+
+        // Pick primary non-transient elastic KV / GDN / expert_cache states.
+        let expert_state_name = self
+            .protocol
+            .as_ref()
+            .and_then(|p| p.byte_pool_state.as_ref())
+            .filter(|n| !transient_all.contains(n.as_str()) && is_elastic_state(n))
+            .cloned()
+            .or_else(|| {
+                manifest
+                    .states
+                    .iter()
+                    .find(|(n, st)| {
+                        !transient_all.contains(n.as_str())
+                            && matches!(st, StateSpec::BytePool { .. })
+                            && is_elastic_state(n)
+                    })
+                    .map(|(n, _)| n.clone())
+            });
+        let kv_state_name = self
+            .protocol
+            .as_ref()
+            .and_then(|p| p.kv_state.as_ref())
+            .filter(|n| !transient_all.contains(n.as_str()) && is_elastic_state(n))
+            .cloned()
+            .or_else(|| {
+                manifest
+                    .states
+                    .iter()
+                    .find(|(n, st)| {
+                        !transient_all.contains(n.as_str())
+                            && matches!(st, StateSpec::PagedTokens { .. })
+                            && is_elastic_state(n)
+                    })
+                    .map(|(n, _)| n.clone())
+            });
+        let gdn_state_name = self
+            .protocol
+            .as_ref()
+            .and_then(|p| p.per_seq_state.as_ref())
+            .filter(|n| !transient_all.contains(n.as_str()) && is_elastic_state(n))
+            .cloned()
+            .or_else(|| {
+                manifest
+                    .states
+                    .iter()
+                    .find(|(n, st)| {
+                        !transient_all.contains(n.as_str())
+                            && matches!(st, StateSpec::PerSeq { .. })
+                            && is_elastic_state(n)
+                    })
+                    .map(|(n, _)| n.clone())
+            });
+
+        let kv_active = kv_state_name.as_deref().and_then(|n| self.memory.state(n)).map_or(0, |s| s.active_bytes);
+        let gdn_active = gdn_state_name.as_deref().and_then(|n| self.memory.state(n)).map_or(0, |s| s.active_bytes);
+        let expert_active =
+            expert_state_name.as_deref().and_then(|n| self.memory.state(n)).map_or(0, |s| s.active_bytes);
+        let expert_min = expert_state_name.as_deref().and_then(|n| self.memory.state_min_bytes(n)).unwrap_or(0);
+        let expert_shrink_tail =
+            expert_state_name.as_deref().and_then(|n| manifest.states.get(n)).is_none_or(|st| match st {
+                StateSpec::BytePool { shrink_tail_first, .. } => *shrink_tail_first,
+                _ => true,
+            });
+
+        let mut secondary_fixed = 0u64;
+        for (sname, st) in &manifest.states {
+            if transient_all.contains(sname.as_str()) || !is_elastic_state(sname) {
+                continue;
+            }
+            let is_primary = kv_state_name.as_deref() == Some(sname.as_str())
+                || gdn_state_name.as_deref() == Some(sname.as_str())
+                || expert_state_name.as_deref() == Some(sname.as_str());
+            if is_primary {
+                continue;
+            }
+            let _ = st;
+            secondary_fixed = secondary_fixed.saturating_add(self.memory.state(sname).map_or(0, |s| s.active_bytes));
+        }
+
+        let current_transient: u64 = requests.iter().map(|r| r.current_bytes).fold(0u64, u64::saturating_add);
+        let total_grow_needed: u64 =
+            requests.iter().map(|r| r.target_bytes.saturating_sub(r.current_bytes)).fold(0u64, u64::saturating_add);
+
+        let chunk_bytes = if let Some(ref ename) = expert_state_name {
+            let manifest_chunk = manifest
+                .states
+                .get(ename)
+                .and_then(|st| manifest.arenas.get(st.arena()))
+                .and_then(|a| match a {
+                    Arena::VramVmm { chunk_mib, .. } => Some((*chunk_mib).saturating_mul(1024 * 1024)),
+                    _ => None,
+                })
+                .unwrap_or(gran);
+            let aligned_mc = align_up(manifest_chunk.max(gran), gran).unwrap_or(gran);
+            if expert_active >= aligned_mc
+                && expert_active % aligned_mc == 0
+                && expert_min % aligned_mc == 0
+                && current_transient % aligned_mc == 0
+            {
+                aligned_mc
+            } else {
+                gran
+            }
+        } else {
+            gran
+        };
+
+        let live_vmm_used = kv_active
+            .saturating_add(gdn_active)
+            .saturating_add(secondary_fixed)
+            .saturating_add(expert_active)
+            .saturating_add(current_transient);
+        let usable_free = match self.transient_vmm_free_headroom_override {
+            Some(v) => v,
+            None => match self.ctx.mem_info() {
+                Ok((free, _)) => {
+                    if expert_state_name.is_some() && expert_active > expert_min {
+                        free.saturating_sub(TRANSIENT_VRAM_SAFETY_RESERVE_BYTES)
+                    } else {
+                        free
+                    }
+                }
+                Err(_) => total_grow_needed,
+            },
+        };
+        let total_vmm_bytes = live_vmm_used.saturating_add(usable_free).max(chunk_bytes);
+
+        let cfg = VmmLedgerConfig {
+            total_vmm_bytes,
+            chunk_bytes,
+            expert_cache_min_bytes: expert_min,
+            expert_cache_max_bytes: expert_state_name.as_ref().map(|_| expert_active.max(expert_min)),
+            kv_min_bytes: kv_active,
+            kv_initial_bytes: kv_state_name.as_ref().map(|_| kv_active),
+            kv_max_bytes: kv_state_name.as_ref().map(|_| kv_active),
+            gdn_min_bytes: gdn_active,
+            gdn_initial_bytes: gdn_state_name.as_ref().map(|_| gdn_active),
+            gdn_max_bytes: gdn_state_name.as_ref().map(|_| gdn_active),
+            kv_state_name,
+            gdn_state_name,
+            expert_cache_state_name: expert_state_name,
+            secondary_vmm_fixed_bytes: secondary_fixed,
+            shrink_tail_first: expert_shrink_tail,
+            ..VmmLedgerConfig::default()
+        };
+        let mut ledger = ElasticVmmLedger::new(cfg)
+            .map_err(|e| ExecError::InvalidArg(format!("transient ElasticVmmLedger init failed: {e}")))?;
+        ledger.resync_active_bytes(kv_active, gdn_active, expert_active);
+        Ok(ledger)
+    }
+
+    fn apply_vmm_resize_actions(&mut self, actions: &[VmmResizeAction]) -> Result<(), ExecError> {
+        for act in actions {
+            match act {
+                VmmResizeAction::ShrinkState { state_name, target_bytes, .. }
+                | VmmResizeAction::GrowState { state_name, target_bytes, .. } => {
+                    let _ = self.set_state_active_bytes(state_name, *target_bytes)?;
+                }
+                VmmResizeAction::UpdateStateCapacityScalar { .. } => {
+                    self.state_capacity_dirty = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn borrow_transient_vmm_states(
         &mut self,
         state_names: &[String],
         guard: &mut TransientVmmGuard,
     ) -> Result<(), ExecError> {
+        let mut requests = Vec::with_capacity(state_names.len());
         for st_name in state_names {
             let st = self
                 .memory
                 .state(st_name)
                 .ok_or_else(|| ExecError::InvalidArg(format!("transient VMM state `{st_name}` not found in memory")))?;
-            let shrink_target = self.memory.state_min_bytes(st_name).unwrap_or(0);
-            let atom = self.state_active_bytes.get(st_name).cloned();
-            guard.borrowed.push((st_name.clone(), shrink_target, atom));
-            if st.active_bytes == 0 && st.reserved_bytes > 0 {
-                let _ = self.set_state_active_bytes(st_name, st.reserved_bytes)?;
-            }
+            let reclaim_bytes = self.memory.state_min_bytes(st_name).unwrap_or(0);
+            let target_bytes =
+                if st.active_bytes == 0 && st.reserved_bytes > 0 { st.reserved_bytes } else { st.active_bytes };
+            requests.push(TransientStateRequest {
+                state_name: st_name.clone(),
+                current_bytes: st.active_bytes,
+                target_bytes,
+                reclaim_bytes,
+            });
         }
+
+        let mut ledger = self.build_transient_vmm_ledger(&requests)?;
+        let plan = ledger
+            .plan_transient_borrow(&requests)
+            .map_err(|e| ExecError::InvalidArg(format!("transient VMM borrow rejected by ElasticVmmLedger: {e}")))?;
+        guard.reclaim_actions = plan.reclaim_actions;
+        self.apply_vmm_resize_actions(&plan.borrow_actions)?;
         if self.state_capacity_dirty && !self.state_capacity_targets.is_empty() {
             self.sync_state_capacity_buffers()?;
         }
@@ -2325,11 +2548,20 @@ impl Engine {
 
     fn reclaim_transient_vmm_states(&mut self, guard: &mut TransientVmmGuard) -> Result<(), ExecError> {
         guard.reclaimed = true;
+        let actions = std::mem::take(&mut guard.reclaim_actions);
         let mut first_err: Option<ExecError> = None;
-        for (st_name, shrink_target, _atom) in guard.borrowed.drain(..).rev() {
-            if let Err(e) = self.set_state_active_bytes(&st_name, shrink_target) {
-                if first_err.is_none() {
-                    first_err = Some(e);
+        for act in actions {
+            match act {
+                VmmResizeAction::ShrinkState { state_name, target_bytes, .. }
+                | VmmResizeAction::GrowState { state_name, target_bytes, .. } => {
+                    if let Err(e) = self.set_state_active_bytes(&state_name, target_bytes) {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+                VmmResizeAction::UpdateStateCapacityScalar { .. } => {
+                    self.state_capacity_dirty = true;
                 }
             }
         }
@@ -7147,5 +7379,47 @@ extern "C" __global__ void dev1_mul(const uint32_t* h, uint32_t* y) {
         let _ = slab.stage_copy(std::ptr::null_mut(), &payload_b).expect("steady stage b");
         assert_eq!(slab.cap, cap_after_grow);
         assert_eq!(slab.cursor, 96 * 1024);
+    }
+
+    #[test]
+    fn state_capacity_fill_buffers_are_never_classified_as_readonly_inputs() {
+        let json = r#"{
+            "schema_version": "edge-1",
+            "model": "state-cap-readonly-regression",
+            "arenas": {
+                "vram": { "tier": "vram_static" },
+                "elastic": { "tier": "vram_vmm", "chunk_mib": 2, "min_mib": 0 }
+            },
+            "states": {
+                "expert_cache": { "arena": "elastic", "kind": "byte_pool", "min_bytes": 0, "max_bytes": 8388608 }
+            },
+            "buffers": {
+                "cap_expert_bytes": {
+                    "arena": "vram",
+                    "dtype": "u64",
+                    "shape": [1],
+                    "kind": "input",
+                    "fill": "state_capacity",
+                    "domain": { "capacity_of": "expert_cache" }
+                },
+                "pure_in": {
+                    "arena": "vram",
+                    "dtype": "u32",
+                    "shape": [1],
+                    "kind": "input"
+                }
+            },
+            "modules": {},
+            "ops": {},
+            "programs": {}
+        }"#;
+        let m = Manifest::from_json_str(json).expect("parse manifest");
+        let state_capacity_targets = vec![("expert_cache".to_string(), "cap_expert_bytes".to_string())];
+        let ro = compute_readonly_input_buffers(&m, &state_capacity_targets, &[]);
+        assert!(
+            !ro.contains("cap_expert_bytes"),
+            "Fill::StateCapacity buffer must NEVER be treated as an immutable readonly input"
+        );
+        assert!(ro.contains("pure_in"), "plain unread/unwritten input buffer remains eligible for readonly dedup");
     }
 }

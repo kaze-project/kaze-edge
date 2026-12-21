@@ -3002,6 +3002,25 @@ pub struct SpecRoundRagged<'a> {
     pub mrope_pos_delta: i32,
 }
 
+/// One sequence entry in a true `B > 1` batched ragged speculative decode round.
+#[derive(Debug, Clone, Copy)]
+pub struct SpecBatchRoundEntry<'a> {
+    pub base_pos: usize,
+    pub seed_token: i64,
+    pub history_before: &'a [i64],
+    pub sampling: SamplingParams,
+    pub slot_id: u32,
+    pub page_table: &'a [u32],
+    pub mrope_pos_delta: i32,
+}
+
+/// Output of one true `B >= 1` batched speculative decode launch.
+#[derive(Debug, Clone)]
+pub struct SpecBatchRoundResult {
+    /// Per-sequence accepted tokens (`1..=block_k` per sequence, matching `entries` order).
+    pub per_seq_accepted: Vec<Vec<i64>>,
+}
+
 impl SpecDecodeStep {
     /// Discovers ALL compatible `spec_decode` programs (sorted ascending by `block_k > 1`)
     /// that unconditionally write both `Fill::OutputTokens` and `Fill::AcceptedCount`.
@@ -3356,6 +3375,177 @@ impl SpecDecodeStep {
         let accepted_count = accepted_tokens.len();
 
         Ok(SpecRoundResult { accepted_tokens, accepted_count, round_us, telemetry })
+    }
+
+    /// Returns `true` when this `spec_decode` program and its `AcceptedCount`/`OutputTokens`
+    /// output buffers support executing a ragged batch of `batch_b > 1` sequences in a single
+    /// GPU launch.
+    pub fn supports_ragged_batch(
+        &self,
+        manifest: &Manifest,
+        protocol: Option<&Protocol>,
+        mem: &dyn ExecMemory,
+        batch_b: usize,
+    ) -> bool {
+        if batch_b <= 1 {
+            return true;
+        }
+        let max_seqs = protocol
+            .and_then(|p| p.num_seqs.as_ref().map(|v| v.max as usize))
+            .or_else(|| manifest.vars.values().find(|v| v.role == Some(VarRole::NumSeqs)).map(|v| v.max as usize))
+            .unwrap_or(1);
+        if batch_b > max_seqs {
+            return false;
+        }
+        let total_rows = self.block_k.saturating_mul(batch_b);
+        if let Some(max_tok) = max_total_tokens(manifest, protocol) {
+            if total_rows > max_tok {
+                return false;
+            }
+        }
+        if !self.supports_multislot(manifest, protocol) {
+            return false;
+        }
+        let buf_elems = |name: &str| -> usize {
+            let Some(spec) = manifest.buffers.get(name) else { return 0 };
+            let Some(addr) = mem.buffer(name) else { return 0 };
+            dtype_elems_for_bytes(spec.dtype, addr.bytes)
+        };
+        buf_elems(&self.accepted_count_buf) >= batch_b && buf_elems(&self.output_tokens_buf) >= total_rows
+    }
+
+    /// Executes one true `B >= 1` ragged batched speculative verification round (`spec_decode`)
+    /// across `entries` in a single GPU launch, returning per-sequence accepted token lists.
+    pub fn execute_round_ragged_batch(
+        &self,
+        engine: &mut Engine,
+        manifest: &Manifest,
+        protocol: Option<&Protocol>,
+        fill_plan: &mut StepFillPlan,
+        entries: &[SpecBatchRoundEntry<'_>],
+    ) -> Result<SpecBatchRoundResult, String> {
+        let batch_b = entries.len();
+        if batch_b == 0 {
+            return Ok(SpecBatchRoundResult { per_seq_accepted: Vec::new() });
+        }
+        for e in entries {
+            if !self.fits_context(e.base_pos) {
+                return Err(format!(
+                    "spec_decode `{}` at pos={} with block_k={} exceeds max_context={}",
+                    self.spec_prog,
+                    e.base_pos,
+                    self.block_k,
+                    self.max_context.unwrap_or(0)
+                ));
+            }
+        }
+
+        let total_rows = self.block_k.saturating_mul(batch_b);
+        let max_ctx_needed = entries.iter().map(|e| (e.base_pos + self.block_k) as u64).max().unwrap_or(1);
+        let vars = build_step_vars_for_program(
+            manifest,
+            protocol,
+            Some(&self.spec_prog),
+            total_rows as u64,
+            batch_b as u64,
+            max_ctx_needed,
+        );
+
+        let mut tokens = vec![0i64; total_rows];
+        let mut positions = Vec::with_capacity(total_rows);
+        let any_mrope = entries.iter().any(|e| e.mrope_pos_delta != 0);
+        let mut positions_3d = any_mrope.then(|| Vec::with_capacity(total_rows));
+        let mut slots = Vec::with_capacity(batch_b);
+        let mut seq_lens = Vec::with_capacity(batch_b);
+        let mut cu_seqlens = Vec::with_capacity(batch_b + 1);
+        let mut token_to_seq = Vec::with_capacity(total_rows);
+        let mut page_tables: Vec<&[u32]> = Vec::with_capacity(batch_b);
+        let mut samplings = Vec::with_capacity(batch_b);
+        let mut histories = Vec::with_capacity(batch_b);
+        let ngram_w = fill_plan.ngram_width();
+
+        cu_seqlens.push(0i32);
+        for (s, entry) in entries.iter().enumerate() {
+            let row_base = s * self.block_k;
+            tokens[row_base] = entry.seed_token;
+            for k in 0..self.block_k {
+                let p = (entry.base_pos + k) as i32;
+                positions.push(p);
+                if let Some(ref mut p3) = positions_3d {
+                    let eff = p.saturating_add(entry.mrope_pos_delta);
+                    p3.push([eff, eff, eff]);
+                }
+                token_to_seq.push(s as i32);
+            }
+            slots.push(entry.slot_id.max(1) as i32);
+            seq_lens.push((entry.base_pos + 1) as i32);
+            cu_seqlens.push(((s + 1) * self.block_k) as i32);
+            page_tables.push(entry.page_table);
+            samplings.push(entry.sampling);
+        }
+        for (s, entry) in entries.iter().enumerate() {
+            let row_base = s * self.block_k;
+            histories.push(HistoryTail::tail_with_extra(
+                entry.history_before,
+                &tokens[row_base..row_base + 1],
+                ngram_w,
+            ));
+        }
+
+        let ragged = RaggedBatchFills {
+            tokens: &tokens,
+            positions: &positions,
+            positions_3d: positions_3d.as_deref(),
+            slots: &slots,
+            seq_lens: &seq_lens,
+            cu_seqlens: &cu_seqlens,
+            valid_mask: &[],
+            page_tables: &page_tables,
+            line_tables: &slots,
+            token_to_seq: &token_to_seq,
+            histories: &histories,
+            samplings: &samplings,
+            media_pixels: None,
+            media_grid: None,
+            media_mask: None,
+        };
+        fill_plan.stage_ragged_batch_async(engine, &ragged)?;
+
+        let (spec_ctx_opt, spec_pid_opt) = match fill_plan.last_max_page_id {
+            Some(max_pid) => (None, Some(max_pid)),
+            None => (Some(max_ctx_needed.saturating_mul(batch_b as u64)), None),
+        };
+        ensure_paged_backings_pinned_if_overflow(engine, spec_ctx_opt, spec_pid_opt)?;
+
+        if let Some(ref dprog) = self.draft_prog {
+            let draft_vars = build_step_vars_for_program(
+                manifest,
+                protocol,
+                Some(dprog),
+                total_rows as u64,
+                batch_b as u64,
+                max_ctx_needed,
+            );
+            engine.run_program(dprog, &draft_vars).map_err(|e| format!("draft `{dprog}` failed: {e}"))?;
+        }
+        engine
+            .run_program(&self.spec_prog, &vars)
+            .map_err(|e| format!("spec_decode `{}` failed: {e}", self.spec_prog))?;
+
+        let raw_cnts = read_int_buffer(manifest, engine.memory(), &self.accepted_count_buf)?;
+        let all_toks = read_int_buffer(manifest, engine.memory(), &self.output_tokens_buf)?;
+        let mut per_seq_accepted = Vec::with_capacity(batch_b);
+        for (s, entry) in entries.iter().enumerate() {
+            let raw_cnt = raw_cnts.get(s).copied().unwrap_or(1);
+            let n_acc = raw_cnt.clamp(1, self.block_k as i64) as usize;
+            let row_base = s * self.block_k;
+            let end = row_base.saturating_add(n_acc).min(all_toks.len());
+            let accepted: Vec<i64> =
+                if row_base < end { all_toks[row_base..end].to_vec() } else { vec![entry.seed_token] };
+            per_seq_accepted.push(accepted);
+        }
+
+        Ok(SpecBatchRoundResult { per_seq_accepted })
     }
 }
 
@@ -3760,6 +3950,95 @@ pub fn compute_buffer_chunked_checksum(data: &[u8]) -> u64 {
         h = mix_u64(h, ch);
     }
     h
+}
+
+/// Incremental O(1)-memory streaming 64 KiB chunked checksum (zero heap allocation).
+#[derive(Debug, Clone)]
+pub struct StreamChunkedChecksum {
+    overall: u64,
+    chunk_idx: u64,
+    chunk_pos: usize,
+    chunk_hash: u64,
+    word_buf: [u8; 8],
+    word_len: usize,
+    total_bytes: u64,
+}
+
+impl Default for StreamChunkedChecksum {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StreamChunkedChecksum {
+    pub fn new() -> Self {
+        Self {
+            overall: 0xCBF2_9CE4_8422_2325_u64,
+            chunk_idx: 0,
+            chunk_pos: 0,
+            chunk_hash: 0x1000_0000_01B3_u64,
+            word_buf: [0u8; 8],
+            word_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.total_bytes = self.total_bytes.saturating_add(data.len() as u64);
+        while !data.is_empty() {
+            let chunk_rem = CHECKSUM_CHUNK_BYTES - self.chunk_pos;
+            let take = data.len().min(chunk_rem);
+            let mut slice = &data[..take];
+            data = &data[take..];
+            self.chunk_pos += take;
+
+            if self.word_len > 0 {
+                let need = 8 - self.word_len;
+                let copy = slice.len().min(need);
+                self.word_buf[self.word_len..self.word_len + copy].copy_from_slice(&slice[..copy]);
+                self.word_len += copy;
+                slice = &slice[copy..];
+                if self.word_len == 8 {
+                    self.chunk_hash = mix_u64(self.chunk_hash, u64::from_le_bytes(self.word_buf));
+                    self.word_len = 0;
+                }
+            }
+            let mut iter = slice.chunks_exact(8);
+            for w in &mut iter {
+                let v = u64::from_le_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]);
+                self.chunk_hash = mix_u64(self.chunk_hash, v);
+            }
+            let rem = iter.remainder();
+            if !rem.is_empty() {
+                self.word_buf[..rem.len()].copy_from_slice(rem);
+                self.word_len = rem.len();
+            }
+
+            if self.chunk_pos == CHECKSUM_CHUNK_BYTES {
+                self.finish_chunk();
+            }
+        }
+    }
+
+    fn finish_chunk(&mut self) {
+        if self.word_len > 0 {
+            let mut tail = [0u8; 8];
+            tail[..self.word_len].copy_from_slice(&self.word_buf[..self.word_len]);
+            self.chunk_hash = mix_u64(self.chunk_hash, u64::from_le_bytes(tail) ^ ((self.word_len as u64) << 56));
+            self.word_len = 0;
+        }
+        self.overall = mix_u64(self.overall, self.chunk_hash);
+        self.chunk_idx = self.chunk_idx.saturating_add(1);
+        self.chunk_pos = 0;
+        self.chunk_hash = 0x1000_0000_01B3_u64 ^ self.chunk_idx;
+    }
+
+    pub fn finish(mut self) -> u64 {
+        if self.chunk_pos > 0 {
+            self.finish_chunk();
+        }
+        mix_u64(self.overall, self.total_bytes)
+    }
 }
 
 fn compute_file_chunked_checksum(path: &Path, expected_len: u64) -> Result<u64, String> {

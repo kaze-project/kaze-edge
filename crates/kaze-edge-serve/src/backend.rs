@@ -122,11 +122,30 @@ pub struct BatchDecodeItem {
     pub max_burst: usize,
 }
 
+/// Execution accounting metadata for one decode/speculative step (zero heap allocation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodeExecutionMeta {
+    /// `true` when this step executed a GPU/device forward launch; `false` when emitting
+    /// zero-GPU-launch `tok0` sampled at prefill end.
+    pub gpu_launched: bool,
+    /// `true` when this step executed a speculative verification round (`spec_decode`).
+    pub is_speculative: bool,
+    /// Accepted token count reported by the speculative verifier (`0` when non-speculative).
+    pub spec_accepted_tokens: u32,
+}
+
+impl Default for DecodeExecutionMeta {
+    fn default() -> Self {
+        Self { gpu_launched: true, is_speculative: false, spec_accepted_tokens: 0 }
+    }
+}
+
 /// Batched decode outputs for one sequence returned by [`ServeBackend::decode_batch`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct BatchDecodeResult {
     pub session_id: String,
     pub outputs: Vec<DecodeStepOutput>,
+    pub exec_meta: DecodeExecutionMeta,
 }
 
 /// Content-addressed multimodal media attachment extracted from an OpenAI or Anthropic request.
@@ -315,7 +334,16 @@ pub trait ServeBackend: Send + Sync {
                 item.sampling,
                 item.max_burst,
             )?;
-            results.push(BatchDecodeResult { session_id: item.session_id.clone(), outputs });
+            let is_spec = item.max_burst > 1 && outputs.len() > 1;
+            results.push(BatchDecodeResult {
+                session_id: item.session_id.clone(),
+                exec_meta: DecodeExecutionMeta {
+                    gpu_launched: true,
+                    is_speculative: is_spec,
+                    spec_accepted_tokens: if is_spec { outputs.len() as u32 } else { 0 },
+                },
+                outputs,
+            });
         }
         Ok(results)
     }
@@ -919,7 +947,9 @@ impl ServeBackend for SimBackend {
     }
 
     fn decode_batch(&self, items: &[BatchDecodeItem]) -> Result<Vec<BatchDecodeResult>, ServeError> {
-        self.trace.lock().expect("trace mutex").batch_decodes.push(items.to_vec());
+        if items.len() > 1 {
+            self.trace.lock().expect("trace mutex").batch_decodes.push(items.to_vec());
+        }
         let mut results = Vec::with_capacity(items.len());
         for item in items {
             let step_idx = self
@@ -930,7 +960,11 @@ impl ServeBackend for SimBackend {
                 .copied()
                 .unwrap_or(item.step_idx);
             let out = self.decode_step(&item.session_id, step_idx, item.max_tokens, item.sampling)?;
-            results.push(BatchDecodeResult { session_id: item.session_id.clone(), outputs: vec![out] });
+            results.push(BatchDecodeResult {
+                session_id: item.session_id.clone(),
+                outputs: vec![out],
+                exec_meta: DecodeExecutionMeta::default(),
+            });
         }
         Ok(results)
     }

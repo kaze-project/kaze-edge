@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 kaze-edge-manifest.workspace = true
 kaze-edge-mem.workspace = true
+kaze-edge-pool.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 

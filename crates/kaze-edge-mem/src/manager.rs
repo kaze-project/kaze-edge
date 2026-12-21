@@ -721,6 +721,7 @@ enum StateBacking {
 struct BytePoolMeta {
     upper_bytes: u64,
     explicit_cap_bytes: Option<u64>,
+    is_transient: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2001,10 +2002,21 @@ impl MemoryManager {
         states: &mut BTreeMap<String, OwnedState>,
         state_regions: &mut BTreeMap<String, StateRegion>,
     ) -> Result<(), MemError> {
-        // Count remaining Pass B pools per device so multi-GPU manifests size each GPU independently.
+        let transient_states: BTreeSet<&str> =
+            manifest.programs.values().flat_map(|p| p.transient_vmm_states.iter().map(String::as_str)).collect();
+
+        // Count remaining non-transient Pass B pools per device so multi-GPU manifests size each
+        // GPU independently and transient `BytePool`s (e.g. `vision_scratch`) NEVER steal half of
+        // free VRAM from `expert_cache` at startup.
         let mut pools_remaining_by_dev: BTreeMap<u32, u64> = BTreeMap::new();
-        for &(_, st) in byte_pool_states {
-            if let Some(dev) = manifest.arenas.get(st.arena()).and_then(Arena::device) {
+        for &(sname, st) in byte_pool_states {
+            let arena = manifest.arenas.get(st.arena());
+            let is_transient_vmm =
+                transient_states.contains(sname.as_str()) && matches!(arena, Some(Arena::VramVmm { .. }));
+            if is_transient_vmm {
+                continue;
+            }
+            if let Some(dev) = arena.and_then(Arena::device) {
                 *pools_remaining_by_dev.entry(dev).or_insert(0) += 1;
             }
         }
@@ -2076,12 +2088,23 @@ impl MemoryManager {
             let unified_used = allocated_uma_used_bytes(allocated, states);
             let aligned_min = align_up(*min_bytes, gran).unwrap_or(*min_bytes);
 
-            let (reserve_bytes, initial_bytes, vmm_chunk) = if let Some(uma_cap) = uma_unified_budget {
+            let is_transient = transient_states.contains(sname.as_str());
+            let is_vmm = matches!(arena, Arena::VramVmm { .. });
+            let is_transient_vmm = is_transient && is_vmm;
+
+            let (reserve_bytes, initial_bytes, vmm_chunk, effective_min_bytes) = if is_transient_vmm {
+                // Skip eager mapping for transient `vram_vmm` `BytePool`s: reserve VA up to
+                // `upper.min(total_vram_aligned)` with 0 physical bytes mapped at startup so
+                // `expert_cache` receives 100% of available free VRAM.
+                let va_cap = upper.min(total_vram_aligned).max(gran);
+                let chunk = if va_cap >= manifest_chunk { manifest_chunk } else { gran };
+                (va_cap, 0u64, chunk, 0u64)
+            } else if let Some(uma_cap) = uma_unified_budget {
                 let unified_remaining = uma_cap.saturating_sub(unified_used);
                 if let Some(cap) = expert_cache_cap_bytes {
                     let aligned_cap = align_up(cap.max(gran), gran).unwrap_or(cap);
                     check_uma_budget(uma_unified_budget, unified_used, aligned_cap.saturating_mul(backing_mult))?;
-                    plan_byte_pool_vmm(
+                    let (r, i, c) = plan_byte_pool_vmm(
                         *min_bytes,
                         upper,
                         manifest_chunk,
@@ -2092,7 +2115,8 @@ impl MemoryManager {
                         pass_a_vmm_active_bytes,
                         source_vram_bytes,
                         Some(cap),
-                    )
+                    );
+                    (r, i, c, *min_bytes)
                 } else {
                     let per_pool_budget =
                         align_down(unified_remaining / dev_pools_rem.saturating_mul(backing_mult), gran);
@@ -2107,7 +2131,7 @@ impl MemoryManager {
                         // reserve full VA ceiling with 0 initial physical bytes.
                         let va_cap = upper.min(total_vram_aligned);
                         let res = va_cap.max(gran);
-                        (res, 0, gran)
+                        (res, 0, gran, *min_bytes)
                     } else {
                         let capped_upper = upper.min(per_pool_budget);
                         let (_, init, chunk) = plan_byte_pool_vmm(
@@ -2125,11 +2149,11 @@ impl MemoryManager {
                         let va_cap = upper.min(total_vram_aligned);
                         let elastic_headroom = pass_a_vmm_active_bytes.saturating_add(source_vram_bytes);
                         let res = init.saturating_add(elastic_headroom).min(va_cap).max(init).max(aligned_min);
-                        (res, init, chunk)
+                        (res, init, chunk, *min_bytes)
                     }
                 }
             } else {
-                plan_byte_pool_vmm(
+                let (r, i, c) = plan_byte_pool_vmm(
                     *min_bytes,
                     upper,
                     manifest_chunk,
@@ -2140,7 +2164,8 @@ impl MemoryManager {
                     pass_a_vmm_active_bytes,
                     source_vram_bytes,
                     expert_cache_cap_bytes,
-                )
+                );
+                (r, i, c, *min_bytes)
             };
 
             let eff_numa = if dev_ctx.device_ordinal() == primary_ctx.device_ordinal() {
@@ -2158,11 +2183,15 @@ impl MemoryManager {
                 arena,
                 reserve_bytes,
                 initial_bytes,
-                *min_bytes,
+                effective_min_bytes,
                 vmm_chunk,
                 None,
                 StateGeometry::BytePool,
-                Some(BytePoolMeta { upper_bytes: upper, explicit_cap_bytes: expert_cache_cap_bytes }),
+                Some(BytePoolMeta {
+                    upper_bytes: upper,
+                    explicit_cap_bytes: expert_cache_cap_bytes,
+                    is_transient: is_transient_vmm,
+                }),
                 eff_numa,
                 budget,
                 uma_fold_active,
@@ -2170,8 +2199,10 @@ impl MemoryManager {
             )?;
             state_regions.insert(sname.clone(), owned.region);
             states.insert(sname.clone(), owned);
-            if let Some(cnt) = pools_remaining_by_dev.get_mut(&state_device) {
-                *cnt = cnt.saturating_sub(1);
+            if !is_transient_vmm {
+                if let Some(cnt) = pools_remaining_by_dev.get_mut(&state_device) {
+                    *cnt = cnt.saturating_sub(1);
+                }
             }
         }
         Ok(())
@@ -3000,7 +3031,7 @@ impl MemoryManager {
             let Some(meta) = os.byte_pool_meta else {
                 continue;
             };
-            if meta.explicit_cap_bytes.is_some() {
+            if meta.explicit_cap_bytes.is_some() || meta.is_transient {
                 continue;
             }
             if let StateBacking::Vmm(pool) = &os.primary {

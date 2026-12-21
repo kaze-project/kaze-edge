@@ -25,8 +25,8 @@ pub use actor::{
     DEFAULT_STREAM_BACKPRESSURE_TIMEOUT_MS, MAX_TOKENS_LIMIT,
 };
 pub use backend::{
-    BackendCapabilities, BatchDecodeItem, BatchDecodeResult, DecodeStepOutput, MediaAttachment, SamplingRequest,
-    ServeBackend, SimBackend, SimTrace, TokenLogprob, TopLogprobEntry, VisionEncodeOutput,
+    BackendCapabilities, BatchDecodeItem, BatchDecodeResult, DecodeExecutionMeta, DecodeStepOutput, MediaAttachment,
+    SamplingRequest, ServeBackend, SimBackend, SimTrace, TokenLogprob, TopLogprobEntry, VisionEncodeOutput,
 };
 pub use chat::{ChatRenderOptions, ChatRenderer};
 pub use http::{build_router, run_server, start_server, AppState, CancelOnDropStream, PromptFrontend, ServeHandle};
@@ -6537,6 +6537,254 @@ mod tests {
                 }
             }
         }
+        server.shutdown();
+    }
+
+    #[test]
+    fn zero_gpu_tok0_and_speculative_kaze_stats_across_openai_anthropic_and_stats_endpoint() {
+        use kaze_edge_pool::FinishReason;
+
+        struct SpecMetricsBackend {
+            base: SimBackend,
+        }
+        impl ServeBackend for SpecMetricsBackend {
+            fn model_name(&self) -> &str {
+                self.base.model_name()
+            }
+            fn total_routed_expert_bytes(&self) -> Option<u64> {
+                self.base.total_routed_expert_bytes()
+            }
+            fn tokenize(&self, text: &str) -> Result<Vec<u32>, ServeError> {
+                self.base.tokenize(text)
+            }
+            fn detokenize(&self, token_id: u32) -> String {
+                self.base.detokenize(token_id)
+            }
+            fn resize_vmm_state(
+                &self,
+                state_name: &str,
+                target_bytes: u64,
+                shrink_tail_first: bool,
+            ) -> Result<u64, ServeError> {
+                self.base.resize_vmm_state(state_name, target_bytes, shrink_tail_first)
+            }
+            fn sync_state_capacity_scalar(&self, state_name: &str, active_bytes: u64) -> Result<(), ServeError> {
+                self.base.sync_state_capacity_scalar(state_name, active_bytes)
+            }
+            fn schedule_dram_write_through(
+                &self,
+                session_id: &str,
+                kv_bytes: u64,
+                gdn_bytes: u64,
+            ) -> Result<(), ServeError> {
+                self.base.schedule_dram_write_through(session_id, kv_bytes, gdn_bytes)
+            }
+            fn demote_session_to_dram(
+                &self,
+                session_id: &str,
+                kv_bytes: u64,
+                gdn_bytes: u64,
+                already_written_through: bool,
+            ) -> Result<(), ServeError> {
+                self.base.demote_session_to_dram(session_id, kv_bytes, gdn_bytes, already_written_through)
+            }
+            fn promote_session_to_vram(
+                &self,
+                session_id: &str,
+                kv_bytes: u64,
+                gdn_bytes: u64,
+            ) -> Result<(), ServeError> {
+                self.base.promote_session_to_vram(session_id, kv_bytes, gdn_bytes)
+            }
+            fn spill_session_to_nvme(
+                &self,
+                session_id: &str,
+                path: &std::path::Path,
+                total_bytes: u64,
+            ) -> Result<u64, ServeError> {
+                self.base.spill_session_to_nvme(session_id, path, total_bytes)
+            }
+            fn restore_session_from_nvme(
+                &self,
+                session_id: &str,
+                path: &std::path::Path,
+                total_bytes: u64,
+            ) -> Result<u64, ServeError> {
+                self.base.restore_session_from_nvme(session_id, path, total_bytes)
+            }
+            fn prefill_chunk(
+                &self,
+                session_id: &str,
+                expected_prefix: &[u32],
+                tokens: &[u32],
+                token_offset: usize,
+                is_final_chunk: bool,
+                sampling: SamplingRequest,
+                cancel: &std::sync::atomic::AtomicBool,
+            ) -> Result<(), ServeError> {
+                self.base.prefill_chunk(
+                    session_id,
+                    expected_prefix,
+                    tokens,
+                    token_offset,
+                    is_final_chunk,
+                    sampling,
+                    cancel,
+                )
+            }
+            fn default_speculative_draft_tokens(&self) -> usize {
+                4
+            }
+            fn decode_step(
+                &self,
+                session_id: &str,
+                step_idx: usize,
+                max_tokens: usize,
+                sampling: SamplingRequest,
+            ) -> Result<DecodeStepOutput, ServeError> {
+                self.base.decode_step(session_id, step_idx, max_tokens, sampling)
+            }
+            fn decode_batch(&self, items: &[BatchDecodeItem]) -> Result<Vec<BatchDecodeResult>, ServeError> {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    if item.step_idx == 0 {
+                        // Zero-GPU-launch prefill-end `tok0`.
+                        out.push(BatchDecodeResult {
+                            session_id: item.session_id.clone(),
+                            outputs: vec![DecodeStepOutput {
+                                token_id: 100,
+                                text: "t0".into(),
+                                finish_reason: (item.max_tokens <= 1).then_some(FinishReason::Length),
+                                logprob: None,
+                            }],
+                            exec_meta: DecodeExecutionMeta {
+                                gpu_launched: false,
+                                is_speculative: false,
+                                spec_accepted_tokens: 0,
+                            },
+                        });
+                    } else if item.max_burst > 1 {
+                        // Speculative verify round accepting 3 tokens (total 1 + 3 = 4).
+                        out.push(BatchDecodeResult {
+                            session_id: item.session_id.clone(),
+                            outputs: vec![
+                                DecodeStepOutput {
+                                    token_id: 101,
+                                    text: " a".into(),
+                                    finish_reason: None,
+                                    logprob: None,
+                                },
+                                DecodeStepOutput {
+                                    token_id: 102,
+                                    text: " b".into(),
+                                    finish_reason: None,
+                                    logprob: None,
+                                },
+                                DecodeStepOutput {
+                                    token_id: 103,
+                                    text: " c".into(),
+                                    finish_reason: Some(FinishReason::Stop),
+                                    logprob: None,
+                                },
+                            ],
+                            exec_meta: DecodeExecutionMeta {
+                                gpu_launched: true,
+                                is_speculative: true,
+                                spec_accepted_tokens: 3,
+                            },
+                        });
+                    } else {
+                        // Standard non-speculative GPU decode step.
+                        out.push(BatchDecodeResult {
+                            session_id: item.session_id.clone(),
+                            outputs: vec![DecodeStepOutput {
+                                token_id: 200,
+                                text: " plain".into(),
+                                finish_reason: Some(FinishReason::Stop),
+                                logprob: None,
+                            }],
+                            exec_meta: DecodeExecutionMeta {
+                                gpu_launched: true,
+                                is_speculative: false,
+                                spec_accepted_tokens: 0,
+                            },
+                        });
+                    }
+                }
+                Ok(out)
+            }
+        }
+
+        let backend = Arc::new(SpecMetricsBackend { base: SimBackend::new("spec-metrics-model") });
+        let server = ServeHandle::start(test_cfg(), backend).expect("start server");
+        let addr = server.local_addr();
+
+        // 1. Non-speculative request (`speculative_draft_tokens: 1`, 2 tokens: zero-GPU tok0 + 1 GPU step):
+        //    `decode_steps_executed` must be 1 (NOT 2!), `decode_tokens_generated` = 2, and NO `kaze_stats`.
+        let (s0, r0) = http_json(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[("X-Session-Id", "plain_req")],
+            Some(serde_json::json!({
+                "model": "spec-metrics-model",
+                "messages": [{"role": "user", "content": "hello"}],
+                "max_tokens": 4,
+                "speculative_draft_tokens": 1,
+                "stream": false
+            })),
+        );
+        assert_eq!(s0, 200, "plain request failed: {r0}");
+        assert!(r0.get("kaze_stats").is_none(), "non-speculative OpenAI response must omit kaze_stats: {r0}");
+
+        let (ss0, stats0) = http_json(addr, "GET", "/stats", &[], None);
+        assert_eq!(ss0, 200, "/stats failed: {stats0}");
+        assert_eq!(stats0["decode_steps_executed"], 1, "zero-GPU tok0 must NOT increment decode_steps_executed");
+        assert_eq!(stats0["decode_tokens_generated"], 2);
+        assert_eq!(stats0["spec_decode_steps"], 0);
+
+        // 2. Speculative OpenAI request (tok0 + 1 spec round accepting 3 tokens -> mean_accept_len == 3.0):
+        let (s1, r1) = http_json(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[("X-Session-Id", "spec_oai")],
+            Some(serde_json::json!({
+                "model": "spec-metrics-model",
+                "messages": [{"role": "user", "content": "speculate openai"}],
+                "max_tokens": 8,
+                "stream": false
+            })),
+        );
+        assert_eq!(s1, 200, "spec OpenAI request failed: {r1}");
+        assert_eq!(r1["kaze_stats"]["mean_accept_len"].as_f64(), Some(3.0));
+
+        // 3. Speculative Anthropic request -> must also include `kaze_stats.mean_accept_len == 3.0`.
+        let (s2, r2) = http_json(
+            addr,
+            "POST",
+            "/v1/messages",
+            &[("X-Session-Id", "spec_anth")],
+            Some(serde_json::json!({
+                "model": "spec-metrics-model",
+                "messages": [{"role": "user", "content": "speculate anthropic"}],
+                "max_tokens": 8,
+                "stream": false
+            })),
+        );
+        assert_eq!(s2, 200, "spec Anthropic request failed: {r2}");
+        assert_eq!(r2["kaze_stats"]["mean_accept_len"].as_f64(), Some(3.0));
+
+        // 4. `/stats` reports exact cumulative counters + `kaze_stats.mean_accept_len`.
+        let (ss1, stats1) = http_json(addr, "GET", "/stats", &[], None);
+        assert_eq!(ss1, 200);
+        assert_eq!(stats1["decode_steps_executed"], 3, "1 plain + 2 spec GPU launches (3 zero-GPU tok0 excluded)");
+        assert_eq!(stats1["decode_tokens_generated"], 10, "2 + 4 + 4 tokens generated");
+        assert_eq!(stats1["spec_decode_steps"], 2);
+        assert_eq!(stats1["spec_accepted_tokens"], 6);
+        assert_eq!(stats1["mean_accept_len"].as_f64(), Some(3.0));
+        assert_eq!(stats1["kaze_stats"]["mean_accept_len"].as_f64(), Some(3.0));
+
         server.shutdown();
     }
 }
