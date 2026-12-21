@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -734,7 +734,7 @@ impl ArmedWorkersGuard {
             }
         }
         if let Some(pool) = self.direct_pool.take() {
-            pool.armed.store(false, Ordering::Release);
+            pool.quiesce_helpers();
         }
         first_err
     }
@@ -766,7 +766,7 @@ impl Drop for ArmedWorkersGuard {
             w.quiesce();
         }
         if let Some(pool) = self.direct_pool.take() {
-            pool.armed.store(false, Ordering::Release);
+            pool.quiesce_helpers();
         }
     }
 }
@@ -906,6 +906,66 @@ struct LazyPagedBackingInfo {
     builtin_in_program: Vec<bool>,
 }
 
+/// Bounded LRU memoization cache for [`Engine::prewarm_program_cuda_state`] preventing
+/// unbounded memory growth in long-running `serve` sessions.
+type PrewarmKey = (usize, Vec<(String, u64)>);
+
+const PREWARMED_CONFIGS_CAP: usize = 256;
+
+#[derive(Default)]
+struct PrewarmedConfigLru {
+    set: BTreeSet<PrewarmKey>,
+    order: VecDeque<PrewarmKey>,
+}
+
+impl PrewarmedConfigLru {
+    fn contains(&self, key: &PrewarmKey) -> bool {
+        self.set.contains(key)
+    }
+
+    fn insert(&mut self, key: PrewarmKey) {
+        if self.set.contains(&key) {
+            return;
+        }
+        if self.order.len() >= PREWARMED_CONFIGS_CAP {
+            if let Some(evicted) = self.order.pop_front() {
+                self.set.remove(&evicted);
+            }
+        }
+        self.order.push_back(key.clone());
+        self.set.insert(key);
+    }
+
+    fn clear(&mut self) {
+        self.set.clear();
+        self.order.clear();
+    }
+
+    fn retain<F: FnMut(&PrewarmKey) -> bool>(&mut self, mut f: F) {
+        self.order.retain(|k| f(k));
+        self.set.clear();
+        for k in &self.order {
+            self.set.insert(k.clone());
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.set.len()
+    }
+}
+
+/// Builds a prewarm memoization key retaining only GEMM/shape-relevant vars (excluding
+/// `VarRole::MaxContext` so varying KV context lengths never churn prewarm scans or bloat the cache).
+fn build_prewarm_memo_key(prog_id: usize, manifest: &Manifest, vars: &BTreeMap<String, u64>) -> PrewarmKey {
+    let relevant: Vec<(String, u64)> = vars
+        .iter()
+        .filter(|(k, _)| manifest.vars.get(*k).is_none_or(|v| v.role != Some(VarRole::MaxContext)))
+        .map(|(k, &v)| (k.clone(), v))
+        .collect();
+    (prog_id, relevant)
+}
+
 /// Pure-Rust heterogeneous execution engine (CUDA Graph + MemOp v2 + NUMA CPU/DMA/NVMe workers).
 ///
 /// Field declaration order defines Rust's exact `Drop` order (after `Drop::drop` sets `cancel_flag`,
@@ -930,6 +990,7 @@ pub struct Engine {
     pub force_eager: bool,
     profile_gpu_waits: bool,
     record_step_timing: bool,
+    record_step_timing_flag: Arc<AtomicBool>,
     sample_proc_memory_per_step: bool,
     cpu_threads_override: Option<usize>,
     cpu_scratch_bytes: usize,
@@ -957,11 +1018,12 @@ pub struct Engine {
     last_synced_state_bytes: BTreeMap<String, u64>,
     lazy_paged_backings: Vec<LazyPagedBackingInfo>,
     has_unpinned_lazy_backing: bool,
-    prewarmed_configs: BTreeSet<(usize, Vec<(String, u64)>)>,
+    prewarmed_configs: PrewarmedConfigLru,
     worker_pre_snap: Vec<WorkerPreSnap>,
 
     workers: BTreeMap<String, Arc<WorkerReactor>>,
     worker_list: Vec<Arc<WorkerReactor>>,
+    aux_reactor_cores: BTreeSet<u32>,
     direct_cpu_pool: Option<CpuThreadPool>,
     graphs: BTreeMap<GraphKey, CapturedGraph>,
     step_timer: StepTimerEvents,
@@ -1281,9 +1343,11 @@ impl Engine {
         let cached_vram_vmm_bytes = shared_mem.vram_vmm_active_bytes();
         let cached_rss_hwm_bytes = kaze_edge_mem::read_proc_mem_status().peak_rss_bytes;
 
+        let record_step_timing_flag = Arc::new(AtomicBool::new(true));
+
         // Spawn resident CPU / DMA / NVMe workers (parked until armed!) unless deferred
         // until after `post_derive_load` populates final pinned host weight pointers.
-        let workers = if spawn_workers_now {
+        let (workers, aux_reactor_cores) = if spawn_workers_now {
             spawn_workers(
                 manifest,
                 protocol.as_ref(),
@@ -1292,6 +1356,7 @@ impl Engine {
                 clamped_cpu_threads_override,
                 cpu_scratch_bytes,
                 &cancel_flag,
+                &record_step_timing_flag,
                 &state_active_bytes,
                 &ctx,
                 primary_device,
@@ -1300,7 +1365,7 @@ impl Engine {
                 &mut modules,
             )?
         } else {
-            BTreeMap::new()
+            (BTreeMap::new(), BTreeSet::new())
         };
         let worker_list: Vec<Arc<WorkerReactor>> = workers.values().cloned().collect();
         let worker_pre_snap = vec![WorkerPreSnap::default(); worker_list.len()];
@@ -1319,6 +1384,7 @@ impl Engine {
             force_eager: false,
             profile_gpu_waits: false,
             record_step_timing: true,
+            record_step_timing_flag,
             sample_proc_memory_per_step: false,
             cpu_threads_override: clamped_cpu_threads_override,
             cpu_scratch_bytes,
@@ -1344,10 +1410,11 @@ impl Engine {
             last_synced_state_bytes,
             lazy_paged_backings,
             has_unpinned_lazy_backing,
-            prewarmed_configs: BTreeSet::new(),
+            prewarmed_configs: PrewarmedConfigLru::default(),
             worker_pre_snap,
             workers,
             worker_list,
+            aux_reactor_cores,
             direct_cpu_pool: None,
             graphs: BTreeMap::new(),
             step_timer,
@@ -1372,7 +1439,7 @@ impl Engine {
         self.prewarmed_configs.clear();
         self.cached_vram_vmm_bytes = self.memory.vram_vmm_active_bytes();
         self.cached_rss_hwm_bytes = kaze_edge_mem::read_proc_mem_status().peak_rss_bytes;
-        let workers = spawn_workers(
+        let (workers, aux_reactor_cores) = spawn_workers(
             self.verified.manifest(),
             self.protocol.as_ref(),
             &self.resolved_calib,
@@ -1380,6 +1447,7 @@ impl Engine {
             self.cpu_threads_override,
             self.cpu_scratch_bytes,
             &self.cancel_flag,
+            &self.record_step_timing_flag,
             &self.state_active_bytes,
             &self.ctx,
             self.primary_device,
@@ -1390,6 +1458,7 @@ impl Engine {
         self.worker_list = workers.values().cloned().collect();
         self.worker_pre_snap = vec![WorkerPreSnap::default(); self.worker_list.len()];
         self.workers = workers;
+        self.aux_reactor_cores = aux_reactor_cores;
         Ok(())
     }
 
@@ -1449,6 +1518,7 @@ impl Engine {
     /// can disable it to eliminate per-token `cuEventRecord` overhead.
     pub fn set_record_step_timing(&mut self, enable: bool) {
         self.record_step_timing = enable;
+        self.record_step_timing_flag.store(enable, Ordering::Relaxed);
     }
 
     /// Opt-in per-step `/proc/self/status` and VMM memory sampling (defaults to `false` to avoid
@@ -2930,7 +3000,7 @@ impl Engine {
         prog: &ProgramSpec,
         vars: &BTreeMap<String, u64>,
     ) -> Result<(), ExecError> {
-        let memo_key = prog_id.map(|id| (id, vars.iter().map(|(k, &v)| (k.clone(), v)).collect::<Vec<_>>()));
+        let memo_key = prog_id.map(|id| build_prewarm_memo_key(id, self.verified.manifest(), vars));
         if let Some(ref mk) = memo_key {
             if self.prewarmed_configs.contains(mk) {
                 return Ok(());
@@ -4368,7 +4438,7 @@ impl Engine {
                 self.gpu_numa_node,
                 4096,
                 self.cpu_scratch_bytes,
-                &BTreeSet::new(),
+                &self.aux_reactor_cores,
                 Some(Arc::clone(&self.cancel_flag)),
             )?);
         }
@@ -5678,6 +5748,50 @@ fn infer_buffer_row_bytes(manifest: &Manifest, buf_name: &str, env: &EvalEnv<'_>
     resolve_shape_bytes(spec.dtype, &spec.shape[1..], env).ok().and_then(|b| usize::try_from(b).ok()).unwrap_or(0)
 }
 
+/// Assigns each CPU worker `(name, num_workers, numa_policy, scratch_bytes)` to a shared
+/// [`CpuThreadPool`] group index. Workers that are mutually exclusive across all programs
+/// (`!active_workers` overlap) and share identical `(num_workers, numa_policy, scratch_bytes)`
+/// reuse a single `Arc<CpuThreadPool>` without duplicating threads or physical cores.
+fn plan_cpu_worker_pool_groups(manifest: &Manifest, cpu_workers: &[(String, usize, NumaPolicy, usize)]) -> Vec<usize> {
+    let mut conflicts: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for prog in manifest.programs.values() {
+        for (i, a) in prog.active_workers.iter().enumerate() {
+            for b in prog.active_workers.iter().skip(i + 1) {
+                if a != b {
+                    conflicts.entry(a.as_str()).or_default().insert(b.as_str());
+                    conflicts.entry(b.as_str()).or_default().insert(a.as_str());
+                }
+            }
+        }
+    }
+
+    struct GroupMeta<'a> {
+        key: (usize, NumaPolicy, usize),
+        members: Vec<&'a str>,
+    }
+    let mut groups: Vec<GroupMeta<'_>> = Vec::new();
+    let mut assignment = Vec::with_capacity(cpu_workers.len());
+    for (wname, nw, policy, scratch) in cpu_workers {
+        let key = (*nw, *policy, *scratch);
+        let w_conflicts = conflicts.get(wname.as_str());
+        let found_group = groups
+            .iter()
+            .position(|g| g.key == key && g.members.iter().all(|&m| w_conflicts.is_none_or(|cs| !cs.contains(m))));
+        match found_group {
+            Some(gid) => {
+                groups[gid].members.push(wname.as_str());
+                assignment.push(gid);
+            }
+            None => {
+                let gid = groups.len();
+                groups.push(GroupMeta { key, members: vec![wname.as_str()] });
+                assignment.push(gid);
+            }
+        }
+    }
+    assignment
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_workers(
     manifest: &Manifest,
@@ -5687,20 +5801,22 @@ fn spawn_workers(
     cpu_threads_override: Option<usize>,
     cpu_scratch_bytes: usize,
     cancel_flag: &Arc<AtomicU32>,
+    record_step_timing_flag: &Arc<AtomicBool>,
     state_active_bytes: &BTreeMap<String, Arc<AtomicU64>>,
     ctx: &CudaContext,
     primary_device: u32,
     secondary_devices: &BTreeMap<u32, DeviceExecState>,
     shared_mem: &SharedExecMemory,
     modules: &mut ModuleRegistry,
-) -> Result<BTreeMap<String, Arc<WorkerReactor>>, ExecError> {
+) -> Result<(BTreeMap<String, Arc<WorkerReactor>>, BTreeSet<u32>), ExecError> {
     let mut out = BTreeMap::new();
     let max_vars: BTreeMap<String, u64> = manifest.vars.iter().map(|(k, v)| (k.clone(), v.max)).collect();
     let env = EvalEnv { constants: &manifest.constants, vars: &max_vars, calib: resolved_calib };
     let mem: &dyn ExecMemory = shared_mem;
 
     // Spawn CPU workers first so DMA/NVMe reactors pick dedicated unclaimed physical cores
-    // and multiple CPU workers claim disjoint cores!
+    // and concurrent CPU workers claim disjoint cores, while mutually exclusive program CPU
+    // workers share one `Arc<CpuThreadPool>` (0 duplicate threads or wasted cores).
     let mut ordered_workers: Vec<(&String, &WorkerSpec)> = manifest.workers.iter().collect();
     ordered_workers.sort_by_key(|(_, ws)| match ws.device {
         WorkerDevice::Cpu => 0u8,
@@ -5708,7 +5824,50 @@ fn spawn_workers(
         WorkerDevice::Nvme => 2u8,
     });
     let mut claimed_cpu_cores: BTreeSet<u32> = BTreeSet::new();
+    let mut aux_reactor_cores: BTreeSet<u32> = BTreeSet::new();
     let mut aux_slot: usize = 0;
+
+    // Pre-compute pool sharing groups across all CPU workers before spawning.
+    let mut cpu_worker_specs: Vec<(String, usize, NumaPolicy, usize)> = Vec::new();
+    for (wname, wspec) in &ordered_workers {
+        if wspec.device != WorkerDevice::Cpu {
+            continue;
+        }
+        let num_workers = match &wspec.threads {
+            Some(expr) => {
+                expr.eval(&env).map_err(|e| ExecError::Worker(format!("worker `{wname}` threads: {e}")))? as usize
+            }
+            None => calib_name_for_role(manifest, protocol, CalibRole::CpuWorkers)
+                .and_then(|cname| resolved_calib.get(cname))
+                .and_then(|c| c.as_u64())
+                .map(|v| v as usize)
+                .or(cpu_threads_override)
+                .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get())),
+        }
+        .max(1);
+        let worker_scratch_bytes = match &wspec.scratch_bytes {
+            Some(expr) => {
+                let val =
+                    expr.eval(&env).map_err(|e| ExecError::Worker(format!("worker `{wname}` scratch_bytes: {e}")))?;
+                usize::try_from(val)
+                    .map_err(|_| ExecError::Worker(format!("worker `{wname}` scratch_bytes {val} exceeds usize")))?
+                    .max(64)
+            }
+            None => cpu_scratch_bytes,
+        };
+        cpu_worker_specs.push((
+            (*wname).clone(),
+            num_workers,
+            wspec.numa.unwrap_or(NumaPolicy::GpuLocal),
+            worker_scratch_bytes,
+        ));
+    }
+    let cpu_pool_groups = plan_cpu_worker_pool_groups(manifest, &cpu_worker_specs);
+    let mut cpu_group_by_name: BTreeMap<String, usize> = BTreeMap::new();
+    for ((wname, _, _, _), &gid) in cpu_worker_specs.iter().zip(cpu_pool_groups.iter()) {
+        cpu_group_by_name.insert(wname.clone(), gid);
+    }
+    let mut shared_cpu_pools: BTreeMap<usize, Arc<CpuThreadPool>> = BTreeMap::new();
 
     for (wname, wspec) in ordered_workers {
         let watch_addr = mem
@@ -5787,7 +5946,10 @@ fn spawn_workers(
                     None => cpu_scratch_bytes,
                 };
 
-                let reactor = CpuWorkerReactor::spawn(CpuWorkerConfig {
+                let numa_policy = wspec.numa.unwrap_or(NumaPolicy::GpuLocal);
+                let spin_budget = wspec.spin_budget.unwrap_or(32768);
+                let group_id = cpu_group_by_name.get(wname).copied();
+                let worker_cfg = CpuWorkerConfig {
                     name: wname.clone(),
                     op_fn,
                     pack_template,
@@ -5798,14 +5960,27 @@ fn spawn_workers(
                     signal_mode: wspec.signal.mode,
                     signal_value: wspec.signal.value,
                     num_workers: num_workers.max(1),
-                    numa_policy: wspec.numa.unwrap_or(NumaPolicy::GpuLocal),
+                    numa_policy,
                     gpu_numa_node,
-                    spin_budget: wspec.spin_budget.unwrap_or(32768),
+                    spin_budget,
                     scratch_bytes: worker_scratch_bytes,
                     excluded_cores: claimed_cpu_cores.clone(),
                     cancel_flag: Some(Arc::clone(cancel_flag)),
-                })?;
-                claimed_cpu_cores.extend(reactor.pinned_cores().iter().copied());
+                };
+                let reactor = if let Some(gid) = group_id {
+                    if let Some(existing_pool) = shared_cpu_pools.get(&gid) {
+                        CpuWorkerReactor::spawn_with_pool(worker_cfg, Arc::clone(existing_pool))?
+                    } else {
+                        let r = CpuWorkerReactor::spawn(worker_cfg)?;
+                        claimed_cpu_cores.extend(r.pinned_cores().iter().copied());
+                        shared_cpu_pools.insert(gid, Arc::clone(r.pool()));
+                        r
+                    }
+                } else {
+                    let r = CpuWorkerReactor::spawn(worker_cfg)?;
+                    claimed_cpu_cores.extend(r.pinned_cores().iter().copied());
+                    r
+                };
                 out.insert(wname.clone(), Arc::new(WorkerReactor::Cpu(reactor)));
             }
             WorkerDevice::Dma => {
@@ -5853,6 +6028,10 @@ fn spawn_workers(
                     _ => ctx.raw_ctx() as usize,
                 };
 
+                let dma_pin_core = select_aux_reactor_core(gpu_numa_node, &claimed_cpu_cores, aux_slot);
+                if let Some(c) = dma_pin_core {
+                    aux_reactor_cores.insert(c);
+                }
                 let reactor = DmaWorkerReactor::spawn(DmaWorkerConfig {
                     name: wname.clone(),
                     drv: ctx.driver(),
@@ -5870,8 +6049,9 @@ fn spawn_workers(
                     signal_dev_ptr: signal_addr.dev_ptr,
                     signal_mode: wspec.signal.mode,
                     signal_value: wspec.signal.value,
-                    pin_core: select_aux_reactor_core(gpu_numa_node, &claimed_cpu_cores, aux_slot),
+                    pin_core: dma_pin_core,
                     spin_budget: wspec.spin_budget.unwrap_or(32768),
+                    record_timing: Arc::clone(record_step_timing_flag),
                 })?;
                 aux_slot += 1;
                 out.insert(wname.clone(), Arc::new(WorkerReactor::Dma(reactor)));
@@ -5922,6 +6102,10 @@ fn spawn_workers(
                     }
                 }
 
+                let nvme_pin_core = select_aux_reactor_core(gpu_numa_node, &claimed_cpu_cores, aux_slot);
+                if let Some(c) = nvme_pin_core {
+                    aux_reactor_cores.insert(c);
+                }
                 let reactor = NvmeWorkerReactor::spawn(NvmeWorkerConfig {
                     name: wname.clone(),
                     memory: shared_mem.clone(),
@@ -5939,7 +6123,7 @@ fn spawn_workers(
                     signal_host_ptr,
                     signal_mode: wspec.signal.mode,
                     signal_value: wspec.signal.value,
-                    pin_core: select_aux_reactor_core(gpu_numa_node, &claimed_cpu_cores, aux_slot),
+                    pin_core: nvme_pin_core,
                     spin_budget: wspec.spin_budget.unwrap_or(32768),
                 })?;
                 aux_slot += 1;
@@ -5947,7 +6131,7 @@ fn spawn_workers(
             }
         }
     }
-    Ok(out)
+    Ok((out, aux_reactor_cores))
 }
 
 fn allocate_op_scratches(
@@ -7421,5 +7605,61 @@ extern "C" __global__ void dev1_mul(const uint32_t* h, uint32_t* y) {
             "Fill::StateCapacity buffer must NEVER be treated as an immutable readonly input"
         );
         assert!(ro.contains("pure_in"), "plain unread/unwritten input buffer remains eligible for readonly dedup");
+    }
+
+    #[test]
+    fn prewarm_memo_key_excludes_max_ctx_and_lru_caps_entries() {
+        let json = r#"{
+            "schema_version": "edge-1",
+            "model": "prewarm-key-test",
+            "vars": {
+                "tokens": { "max": 4096, "role": "total_tokens", "graph_mode": "bucket", "buckets": [1, 64, 512] },
+                "max_ctx": { "max": 32768, "role": "max_context", "graph_mode": "update_node" }
+            },
+            "arenas": {},
+            "buffers": {},
+            "modules": {},
+            "ops": {},
+            "programs": {}
+        }"#;
+        let m = Manifest::from_json_str(json).expect("parse manifest");
+        let vars_short = BTreeMap::from([("tokens".to_string(), 64), ("max_ctx".to_string(), 1024)]);
+        let vars_long = BTreeMap::from([("tokens".to_string(), 64), ("max_ctx".to_string(), 16384)]);
+        let k1 = build_prewarm_memo_key(0, &m, &vars_short);
+        let k2 = build_prewarm_memo_key(0, &m, &vars_long);
+        assert_eq!(k1, k2, "varying max_ctx must produce identical prewarm memo key");
+
+        let mut lru = PrewarmedConfigLru::default();
+        for i in 0..(PREWARMED_CONFIGS_CAP + 32) {
+            lru.insert((0, vec![("tokens".to_string(), i as u64)]));
+        }
+        assert_eq!(lru.len(), PREWARMED_CONFIGS_CAP, "prewarmed_configs LRU must stay bounded");
+        assert!(!lru.contains(&(0, vec![("tokens".to_string(), 0)])), "oldest key must be evicted");
+        assert!(lru.contains(&(0, vec![("tokens".to_string(), (PREWARMED_CONFIGS_CAP + 31) as u64)])));
+    }
+
+    #[test]
+    fn cpu_worker_pool_grouping_shares_mutually_exclusive_and_separates_concurrent() {
+        let json = r#"{
+            "schema_version": "edge-1",
+            "model": "pool-group-test",
+            "arenas": {},
+            "buffers": {},
+            "modules": {},
+            "ops": {},
+            "programs": {
+                "prefill": { "calls": [], "active_workers": ["w_prefill"] },
+                "decode":  { "calls": [], "active_workers": ["w_decode", "w_aux_cpu"] }
+            }
+        }"#;
+        let m = Manifest::from_json_str(json).expect("parse manifest");
+        let specs = vec![
+            ("w_prefill".to_string(), 8, NumaPolicy::GpuLocal, 65536),
+            ("w_decode".to_string(), 8, NumaPolicy::GpuLocal, 65536),
+            ("w_aux_cpu".to_string(), 8, NumaPolicy::GpuLocal, 65536),
+        ];
+        let groups = plan_cpu_worker_pool_groups(&m, &specs);
+        assert_eq!(groups[0], groups[1], "mutually exclusive w_prefill and w_decode must share one CpuThreadPool");
+        assert_ne!(groups[1], groups[2], "concurrent w_decode and w_aux_cpu in decode must stay disjoint");
     }
 }

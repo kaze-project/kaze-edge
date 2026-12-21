@@ -126,6 +126,9 @@ pub struct DmaWorkerConfig {
     /// Optional dedicated physical core outside pinned CPU compute worker cores (None = OS-scheduled).
     pub pin_core: Option<u32>,
     pub spin_budget: u64,
+    /// Shared flag controlling whether CUDA timing events (`cuEventRecord` / `cuEventElapsedTime_v2`)
+    /// are emitted on `dma_stream`. When `false`, serving incurs zero CUDA timing event overhead.
+    pub record_timing: Arc<AtomicBool>,
 }
 
 struct DmaControl {
@@ -136,6 +139,7 @@ struct DmaControl {
     quiesce_waiters: AtomicBool,
     shutdown: AtomicBool,
     has_error: AtomicBool,
+    record_timing: Arc<AtomicBool>,
     last_monotonic: AtomicU64,
     dispatches: AtomicU64,
     bytes_transferred: AtomicU64,
@@ -223,6 +227,7 @@ impl DmaWorkerReactor {
             quiesce_waiters: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             has_error: AtomicBool::new(false),
+            record_timing: Arc::clone(&cfg.record_timing),
             last_monotonic: AtomicU64::new(0),
             dispatches: AtomicU64::new(0),
             bytes_transferred: AtomicU64::new(0),
@@ -333,6 +338,10 @@ impl DmaWorkerReactor {
 
     pub fn busy_ns(&self) -> u64 {
         self.ctrl.busy_ns.load(Ordering::Relaxed)
+    }
+
+    pub fn set_record_timing(&self, enable: bool) {
+        self.ctrl.record_timing.store(enable, Ordering::Relaxed);
     }
 }
 
@@ -462,6 +471,7 @@ fn dma_reactor_loop(cfg: DmaWorkerConfig, ctrl: Arc<DmaControl>, init_tx: std::s
     let spin_budget = cfg.spin_budget.max(1024);
     let mut seq = 0u64;
     let mut idle_spins = 0u64;
+    let mut dispatched_since_sync = false;
 
     loop {
         if ctrl.shutdown.load(Ordering::Acquire) {
@@ -481,13 +491,18 @@ fn dma_reactor_loop(cfg: DmaWorkerConfig, ctrl: Arc<DmaControl>, init_tx: std::s
             idle_spins = 0;
             seq = 0;
             // Drain any pending async Copy Engine operations requested by quiesce() and harvest
-            // true hardware PCIe transfer timing via CUDA events (zero hot-path sync!).
+            // hardware PCIe transfer timing only when `record_timing` recorded event pairs.
             if ctrl.sync_req.load(Ordering::Acquire) {
-                // SAFETY: `dma_stream` is owned exclusively by this reactor thread.
-                let _ = unsafe { (drv.cuStreamSynchronize)(dma_stream) };
-                let hw_ns = timing_pool.harvest_elapsed_ns();
-                if hw_ns > 0 {
-                    ctrl.busy_ns.fetch_add(hw_ns, Ordering::Relaxed);
+                if dispatched_since_sync || timing_pool.recorded > 0 {
+                    // SAFETY: `dma_stream` is owned exclusively by this reactor thread.
+                    let _ = unsafe { (drv.cuStreamSynchronize)(dma_stream) };
+                    dispatched_since_sync = false;
+                }
+                if timing_pool.recorded > 0 {
+                    let hw_ns = timing_pool.harvest_elapsed_ns();
+                    if hw_ns > 0 {
+                        ctrl.busy_ns.fetch_add(hw_ns, Ordering::Relaxed);
+                    }
                 }
                 ctrl.sync_req.store(false, Ordering::SeqCst);
                 if ctrl.quiesce_waiters.load(Ordering::SeqCst) {
@@ -538,11 +553,16 @@ fn dma_reactor_loop(cfg: DmaWorkerConfig, ctrl: Arc<DmaControl>, init_tx: std::s
 
             // Ensure all GPU/CPU writes to `plan_buf` prior to the doorbell store are visible.
             fence(Ordering::Acquire);
+            dispatched_since_sync = true;
 
-            let ev_pair = timing_pool.next_pair().filter(|&(start, _)| {
-                // SAFETY: `start` and `dma_stream` are owned by this reactor thread.
-                unsafe { (drv.cuEventRecord)(start, dma_stream) == CUDA_SUCCESS }
-            });
+            let ev_pair = if ctrl.record_timing.load(Ordering::Relaxed) {
+                timing_pool.next_pair().filter(|&(start, _)| {
+                    // SAFETY: `start` and `dma_stream` are owned by this reactor thread.
+                    unsafe { (drv.cuEventRecord)(start, dma_stream) == CUDA_SUCCESS }
+                })
+            } else {
+                None
+            };
             let res = match cfg.op {
                 DmaWorkerOp::GatherBatch => execute_dma_gather_batch(&cfg, dma_stream),
                 DmaWorkerOp::Gather2d => execute_dma_gather_2d(&cfg, dma_stream),
@@ -663,6 +683,75 @@ fn checked_host_addr(ep: &DmaEndpoint, off: u64, ctx: &str) -> Result<usize, Exe
         .ok_or_else(|| ExecError::InvalidArg(format!("{ctx}: host pointer overflow on `{}`", ep.name)))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DmaCopyInterval {
+    src_off: u64,
+    dst_off: u64,
+    num_bytes: u64,
+}
+
+/// Coalesces consecutive contiguous `(src_off, dst_off, num_bytes)` intervals into a single
+/// larger transfer (`next.src_off == cur.src_off + cur.num_bytes && next.dst_off == cur.dst_off + cur.num_bytes`),
+/// reducing per-copy CUDA driver launch overhead on contiguous expert/KV gathers.
+fn try_coalesce_interval(cur: &mut DmaCopyInterval, next: DmaCopyInterval) -> bool {
+    let Some(cur_src_end) = cur.src_off.checked_add(cur.num_bytes) else {
+        return false;
+    };
+    let Some(cur_dst_end) = cur.dst_off.checked_add(cur.num_bytes) else {
+        return false;
+    };
+    if next.src_off == cur_src_end && next.dst_off == cur_dst_end {
+        if let Some(merged_len) = cur.num_bytes.checked_add(next.num_bytes) {
+            if usize::try_from(merged_len).is_ok() {
+                cur.num_bytes = merged_len;
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn issue_dma_copy_interval(
+    cfg: &DmaWorkerConfig,
+    dir: CopyDir,
+    interval: DmaCopyInterval,
+    stream: CUstream,
+) -> Result<(), ExecError> {
+    let byte_count = usize::try_from(interval.num_bytes)
+        .map_err(|_| ExecError::InvalidArg("dma_gather_batch interval num_bytes overflows usize".into()))?;
+    let drv = cfg.drv;
+    match dir {
+        CopyDir::HtoD => {
+            let src_addr = checked_host_addr(&cfg.src, interval.src_off, "dma_gather_batch HtoD src")?;
+            let dst_addr = checked_dev_addr(&cfg.dst, interval.dst_off, "dma_gather_batch HtoD dst")?;
+            drv.check(
+                // SAFETY: Bounds and non-null/checked-pointer checks above ensure valid live ranges.
+                unsafe { (drv.cuMemcpyHtoDAsync_v2)(dst_addr, src_addr as *const c_void, byte_count, stream) },
+                "cuMemcpyHtoDAsync_v2(dma_gather_batch)",
+            )?;
+        }
+        CopyDir::DtoD => {
+            let src_addr = checked_dev_addr(&cfg.src, interval.src_off, "dma_gather_batch DtoD src")?;
+            let dst_addr = checked_dev_addr(&cfg.dst, interval.dst_off, "dma_gather_batch DtoD dst")?;
+            drv.check(
+                // SAFETY: Bounds and non-null/checked-pointer checks above ensure valid live device ranges.
+                unsafe { (drv.cuMemcpyDtoDAsync_v2)(dst_addr, src_addr, byte_count, stream) },
+                "cuMemcpyDtoDAsync_v2(dma_gather_batch)",
+            )?;
+        }
+        CopyDir::DtoH => {
+            let src_addr = checked_dev_addr(&cfg.src, interval.src_off, "dma_gather_batch DtoH src")?;
+            let dst_addr = checked_host_addr(&cfg.dst, interval.dst_off, "dma_gather_batch DtoH dst")?;
+            drv.check(
+                // SAFETY: Bounds and non-null/checked-pointer checks above ensure valid live ranges.
+                unsafe { (drv.cuMemcpyDtoHAsync_v2)(dst_addr as *mut c_void, src_addr, byte_count, stream) },
+                "cuMemcpyDtoHAsync_v2(dma_gather_batch)",
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn execute_dma_gather_batch(cfg: &DmaWorkerConfig, stream: CUstream) -> Result<DmaTransferStats, ExecError> {
     if cfg.plan_bytes < 8 {
         return Err(ExecError::InvalidArg(format!("dma_plan buffer too small ({} B < 8 B header)", cfg.plan_bytes)));
@@ -690,8 +779,8 @@ fn execute_dma_gather_batch(cfg: &DmaWorkerConfig, stream: CUstream) -> Result<D
     let dir = resolve_copy_dir(flags, &cfg.src, &cfg.dst)?;
     let src_cap = cfg.src.live_bytes();
     let dst_cap = cfg.dst.live_bytes();
-    let drv = cfg.drv;
     let mut total_bytes = 0u64;
+    let mut pending: Option<DmaCopyInterval> = None;
 
     for i in 0..count {
         // SAFETY: `8 + count * 24 <= cfg.plan_bytes` verified above and 8-byte alignment preserved (`8 + i * 24`).
@@ -717,39 +806,21 @@ fn execute_dma_gather_batch(cfg: &DmaWorkerConfig, stream: CUstream) -> Result<D
                 cfg.dst.name
             )));
         }
-        let byte_count = usize::try_from(num_bytes)
-            .map_err(|_| ExecError::InvalidArg(format!("dma_gather_batch entry[{i}] num_bytes overflows usize")))?;
-
-        match dir {
-            CopyDir::HtoD => {
-                let src_addr = checked_host_addr(&cfg.src, src_off, "dma_gather_batch HtoD src")?;
-                let dst_addr = checked_dev_addr(&cfg.dst, dst_off, "dma_gather_batch HtoD dst")?;
-                drv.check(
-                    // SAFETY: Bounds and non-null/checked-pointer checks above ensure valid live ranges.
-                    unsafe { (drv.cuMemcpyHtoDAsync_v2)(dst_addr, src_addr as *const c_void, byte_count, stream) },
-                    "cuMemcpyHtoDAsync_v2(dma_gather_batch)",
-                )?;
+        let next = DmaCopyInterval { src_off, dst_off, num_bytes };
+        match pending.as_mut() {
+            Some(cur) => {
+                if !try_coalesce_interval(cur, next) {
+                    let to_issue = *cur;
+                    *cur = next;
+                    issue_dma_copy_interval(cfg, dir, to_issue, stream)?;
+                }
             }
-            CopyDir::DtoD => {
-                let src_addr = checked_dev_addr(&cfg.src, src_off, "dma_gather_batch DtoD src")?;
-                let dst_addr = checked_dev_addr(&cfg.dst, dst_off, "dma_gather_batch DtoD dst")?;
-                drv.check(
-                    // SAFETY: Bounds and non-null/checked-pointer checks above ensure valid live device ranges.
-                    unsafe { (drv.cuMemcpyDtoDAsync_v2)(dst_addr, src_addr, byte_count, stream) },
-                    "cuMemcpyDtoDAsync_v2(dma_gather_batch)",
-                )?;
-            }
-            CopyDir::DtoH => {
-                let src_addr = checked_dev_addr(&cfg.src, src_off, "dma_gather_batch DtoH src")?;
-                let dst_addr = checked_host_addr(&cfg.dst, dst_off, "dma_gather_batch DtoH dst")?;
-                drv.check(
-                    // SAFETY: Bounds and non-null/checked-pointer checks above ensure valid live ranges.
-                    unsafe { (drv.cuMemcpyDtoHAsync_v2)(dst_addr as *mut c_void, src_addr, byte_count, stream) },
-                    "cuMemcpyDtoHAsync_v2(dma_gather_batch)",
-                )?;
-            }
+            None => pending = Some(next),
         }
         total_bytes = total_bytes.saturating_add(num_bytes);
+    }
+    if let Some(last) = pending {
+        issue_dma_copy_interval(cfg, dir, last, stream)?;
     }
 
     let pcie_bytes = if matches!(dir, CopyDir::DtoD) { 0 } else { total_bytes };
@@ -1084,6 +1155,7 @@ mod tests {
                 signal_value: SignalValue::Special(SignalSpecialValue::WatchSeq),
                 pin_core: None,
                 spin_budget: 4096,
+                record_timing: Arc::new(AtomicBool::new(true)),
             })
             .expect("spawn dma batch reactor");
 
@@ -1186,6 +1258,7 @@ mod tests {
                 signal_value: SignalValue::Special(SignalSpecialValue::WatchSeq),
                 pin_core: None,
                 spin_budget: 4096,
+                record_timing: Arc::new(AtomicBool::new(true)),
             })
             .expect("spawn dma 2d reactor");
 
@@ -1268,6 +1341,7 @@ mod tests {
             signal_value: SignalValue::Const(1),
             pin_core: None,
             spin_budget: 1024,
+            record_timing: Arc::new(AtomicBool::new(true)),
         })
         .err()
         .expect("must reject 4B-aligned plan_host_ptr");
@@ -1292,6 +1366,7 @@ mod tests {
             signal_value: SignalValue::Const(1),
             pin_core: None,
             spin_budget: 1024,
+            record_timing: Arc::new(AtomicBool::new(true)),
         })
         .err()
         .expect("must reject 4B-aligned signal_dev_ptr for StreamWriteU64");
@@ -1317,6 +1392,7 @@ mod tests {
             signal_value: SignalValue::Const(1),
             pin_core: None,
             spin_budget: 1024,
+            record_timing: Arc::new(AtomicBool::new(true)),
         })
         .err()
         .expect("MonotonicU32 with clear_on_ack=true must fail closed");
@@ -1343,6 +1419,7 @@ mod tests {
             signal_value: SignalValue::Const(1),
             pin_core: None,
             spin_budget: 1024,
+            record_timing: Arc::new(AtomicBool::new(true)),
         })
         .err()
         .expect("unpinned host endpoint (dev_ptr == 0) must fail closed");
@@ -1378,6 +1455,7 @@ mod tests {
             signal_value: SignalValue::Const(1),
             pin_core: None,
             spin_budget: 1024,
+            record_timing: Arc::new(AtomicBool::new(true)),
         })
         .expect("spawn DtoD DMA reactor");
         // Write 1024 B copy within dst_vram: [0..1024) -> [4096..5120)
@@ -1406,5 +1484,100 @@ mod tests {
         assert_eq!(dtod_reactor.dispatch_count(), 1);
         assert_eq!(dtod_reactor.bytes_transferred(), 0, "VRAM DtoD must NOT be counted as pcie_bytes");
         assert_eq!(dtod_reactor.busy_ns(), 0, "VRAM DtoD must NOT be counted as pcie_transfer_ms");
+
+        // 6. Disabling `record_timing` skips CUDA timing events (`busy_ns == 0`) while still
+        // transferring contiguous coalesced intervals accurately.
+        {
+            let record_flag = Arc::new(AtomicBool::new(false));
+            let reactor = DmaWorkerReactor::spawn(DmaWorkerConfig {
+                name: "test_dma_notiming_coalesce".to_string(),
+                drv: ctx.driver(),
+                cuda_ctx: ctx.raw_ctx() as usize,
+                memory: shared.clone(),
+                op: DmaWorkerOp::GatherBatch,
+                src: DmaEndpoint {
+                    name: "src_host".to_string(),
+                    is_state: false,
+                    is_host: true,
+                    host_ptr: src_addr.host_ptr.map(|p| p as usize),
+                    dev_ptr: src_addr.dev_ptr,
+                    offset: 0,
+                    base_bytes: src_addr.bytes,
+                    live_state_bytes: None,
+                },
+                dst: DmaEndpoint {
+                    name: "dst_vram".to_string(),
+                    is_state: false,
+                    is_host: false,
+                    host_ptr: None,
+                    dev_ptr: dst_addr.dev_ptr,
+                    offset: 0,
+                    base_bytes: dst_addr.bytes,
+                    live_state_bytes: None,
+                },
+                plan_host_ptr: plan_addr.host_ptr.unwrap() as usize,
+                plan_bytes: plan_addr.bytes,
+                watch_host_ptr: ready_addr.host_ptr.unwrap() as usize,
+                watch_mode: WatchMode::MonotonicU32,
+                clear_on_ack: false,
+                signal_host_ptr: done_addr.host_ptr.unwrap() as usize,
+                signal_dev_ptr: done_addr.dev_ptr,
+                signal_mode: SignalMode::StreamWriteU32,
+                signal_value: SignalValue::Special(SignalSpecialValue::WatchSeq),
+                pin_core: None,
+                spin_budget: 4096,
+                record_timing: Arc::clone(&record_flag),
+            })
+            .expect("spawn no-timing coalescing reactor");
+            let zeros = vec![0u8; 65536];
+            shared.copy_h2d("dst_vram", &zeros).expect("zero dst_vram");
+            shared.reset_mailboxes();
+            reactor.reset_for_step();
+            reactor.arm(10);
+            let plan_u32 = plan_addr.host_ptr.unwrap() as *mut u32;
+            let plan_u64 = plan_addr.host_ptr.unwrap() as *mut u64;
+            // SAFETY: `plan_addr`, `ready_addr`, `done_addr` are valid 64B-aligned mailbox buffers.
+            unsafe {
+                // Two contiguous entries [2048..4096)->[0..2048) and [4096..6144)->[2048..4096)
+                // plus one discontiguous entry [16384..17408)->[8192..9216).
+                std::ptr::write_volatile(plan_u32, 3);
+                std::ptr::write_volatile(plan_u32.add(1), 0);
+                std::ptr::write_volatile(plan_u64.add(1), 2048);
+                std::ptr::write_volatile(plan_u64.add(2), 0);
+                std::ptr::write_volatile(plan_u64.add(3), 2048);
+                std::ptr::write_volatile(plan_u64.add(4), 4096);
+                std::ptr::write_volatile(plan_u64.add(5), 2048);
+                std::ptr::write_volatile(plan_u64.add(6), 2048);
+                std::ptr::write_volatile(plan_u64.add(7), 16384);
+                std::ptr::write_volatile(plan_u64.add(8), 8192);
+                std::ptr::write_volatile(plan_u64.add(9), 1024);
+                (*(ready_addr.host_ptr.unwrap() as *const AtomicU32)).store(1, Ordering::Release);
+                let done_atom = &*(done_addr.host_ptr.unwrap() as *const AtomicU32);
+                while done_atom.load(Ordering::Acquire) < 1 {
+                    std::hint::spin_loop();
+                }
+            }
+            reactor.quiesce();
+            assert!(reactor.take_error().is_none());
+            assert_eq!(reactor.bytes_transferred(), 5120);
+            assert_eq!(reactor.busy_ns(), 0, "record_timing == false must emit zero CUDA timing events");
+            let mut vram_back = vec![0u8; 65536];
+            shared.copy_d2h("dst_vram", &mut vram_back).expect("read dst_vram");
+            assert_eq!(&vram_back[0..4096], &src_data[2048..6144]);
+            assert_eq!(&vram_back[8192..9216], &src_data[16384..17408]);
+        }
+    }
+
+    #[test]
+    fn dma_interval_coalescer_merges_contiguous_runs_only() {
+        let mut cur = DmaCopyInterval { src_off: 1024, dst_off: 0, num_bytes: 2048 };
+        assert!(try_coalesce_interval(&mut cur, DmaCopyInterval { src_off: 3072, dst_off: 2048, num_bytes: 4096 }));
+        assert_eq!(cur, DmaCopyInterval { src_off: 1024, dst_off: 0, num_bytes: 6144 });
+
+        // Non-contiguous dst_off must NOT merge.
+        assert!(!try_coalesce_interval(&mut cur, DmaCopyInterval { src_off: 7168, dst_off: 8192, num_bytes: 1024 }));
+        // Non-contiguous src_off must NOT merge.
+        assert!(!try_coalesce_interval(&mut cur, DmaCopyInterval { src_off: 8192, dst_off: 6144, num_bytes: 1024 }));
+        assert_eq!(cur, DmaCopyInterval { src_off: 1024, dst_off: 0, num_bytes: 6144 });
     }
 }

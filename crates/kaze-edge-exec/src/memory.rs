@@ -12,7 +12,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
 
 use kaze_edge_mem::cuda_driver::{CUdevice, CUdeviceptr, CUstream, CudaContext, CudaDriver};
-use kaze_edge_mem::{os, MemError, MemoryManager};
+use kaze_edge_mem::{os, MemError, MemoryManager, NvmeGatherHandle};
 pub use kaze_edge_mem::{BufferAddr, NvmeGatherStats, StateRegion, TierBytesBreakdown};
 
 use crate::ExecError;
@@ -257,6 +257,13 @@ pub trait ExecMemory: Send + Sync {
         None
     }
 
+    /// Clones a lightweight lock-free NVMe gather handle when backed by `MemoryManager`, allowing
+    /// concurrent readers (`SharedExec::nvme_gather_fixed`) to drop their `RwLock` before blocking
+    /// `O_DIRECT` disk I/O.
+    fn nvme_gather_handle(&self, _buf_name: &str) -> Option<NvmeGatherHandle> {
+        None
+    }
+
     /// Executes `extern:nvme_gather_fixed` (`O_DIRECT` + `io_uring`/AIO when backed on NVMe,
     /// or transparent host `memcpy` fast-path when resident in `host_pinned` RAM).
     ///
@@ -461,6 +468,10 @@ impl<T: ExecMemory + ?Sized> ExecMemory for Box<T> {
 
     fn as_memory_manager_mut(&mut self) -> Option<&mut MemoryManager> {
         (**self).as_memory_manager_mut()
+    }
+
+    fn nvme_gather_handle(&self, buf_name: &str) -> Option<NvmeGatherHandle> {
+        (**self).nvme_gather_handle(buf_name)
     }
 
     unsafe fn nvme_gather_fixed(
@@ -694,6 +705,10 @@ impl<T: ExecMemory + ?Sized> ExecMemory for SharedExec<T> {
         self.0.write().expect("SharedExec lock poisoned").reclaim_free_vram_for_byte_pools()
     }
 
+    fn nvme_gather_handle(&self, buf_name: &str) -> Option<NvmeGatherHandle> {
+        self.0.read().expect("SharedExec lock poisoned").nvme_gather_handle(buf_name)
+    }
+
     unsafe fn nvme_gather_fixed(
         &self,
         buf_name: &str,
@@ -702,6 +717,17 @@ impl<T: ExecMemory + ?Sized> ExecMemory for SharedExec<T> {
         dst_host_ptr: *mut u8,
         cancel: Option<&AtomicBool>,
     ) -> Result<NvmeGatherStats, ExecError> {
+        // Clone the lock-free NVMe/file gather handle under a brief read lock and drop the
+        // `RwLockReadGuard` BEFORE executing blocking `O_DIRECT` I/O so concurrent VMM/state
+        // mutations on `SharedExec` are never stalled behind disk latency.
+        let handle = {
+            let guard = self.0.read().expect("SharedExec lock poisoned");
+            guard.nvme_gather_handle(buf_name)
+        };
+        if let Some(h) = handle {
+            // SAFETY: Caller guarantees `dst_host_ptr` has room for `byte_offsets.len() * row_bytes` writable bytes.
+            return Ok(unsafe { h.gather_fixed(byte_offsets, row_bytes, dst_host_ptr, cancel)? });
+        }
         let guard = self.0.read().expect("SharedExec lock poisoned");
         // SAFETY: Caller guarantees `dst_host_ptr` has room for `byte_offsets.len() * row_bytes` writable bytes.
         unsafe { guard.nvme_gather_fixed(buf_name, byte_offsets, row_bytes, dst_host_ptr, cancel) }
@@ -789,9 +815,15 @@ impl ExecMemory for MemoryManager {
                 addr.tier
             )));
         }
+        let dev = MemoryManager::buffer_device(self, buf_name).unwrap_or(0);
+        let _ctx_guard = match MemoryManager::device_context(self, dev) {
+            Some(ctx) => Some(ctx.make_current_guard()?),
+            None => None,
+        };
         let drv = CudaDriver::global()?;
         // SAFETY: Bounds check above verifies `data.len() <= addr.bytes` for live VRAM allocation
-        // `addr.dev_ptr`, and caller provides a valid CUDA `stream` on the bound context.
+        // `addr.dev_ptr`, the buffer's owning CUDA context is bound via `_ctx_guard`, and caller
+        // provides a valid CUDA `stream` on that context.
         let rc =
             unsafe { (drv.cuMemcpyHtoDAsync_v2)(addr.dev_ptr, data.as_ptr() as *const c_void, data.len(), stream) };
         drv.check(rc, "cuMemcpyHtoDAsync_v2(ExecMemory::copy_h2d_async)")?;
@@ -928,6 +960,10 @@ impl ExecMemory for MemoryManager {
 
     fn as_memory_manager_mut(&mut self) -> Option<&mut MemoryManager> {
         Some(self)
+    }
+
+    fn nvme_gather_handle(&self, buf_name: &str) -> Option<NvmeGatherHandle> {
+        MemoryManager::nvme_gather_handle(self, buf_name)
     }
 
     unsafe fn nvme_gather_fixed(

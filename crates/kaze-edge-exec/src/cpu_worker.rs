@@ -414,6 +414,33 @@ struct ActiveJob {
     user_ctx: usize, // *mut c_void stored as usize for Send/Sync
 }
 
+/// 64-byte cache-line-aligned wrapper eliminating cross-core false sharing between hot
+/// contended atomics (`next_chunk`, `done_workers`) and read-mostly dispatch metadata (`job`/`job_epoch`).
+#[repr(align(64))]
+pub(crate) struct CachePadded<T>(pub(crate) T);
+
+impl<T> std::ops::Deref for CachePadded<T> {
+    type Target = T;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+struct JobDispatchSlot {
+    job_epoch: AtomicU64,
+    // Protected only when publishing the job before epoch increment
+    job: std::cell::UnsafeCell<ActiveJob>,
+}
+
+struct ParkState {
+    armed: AtomicBool,
+    arm_epoch: AtomicU64,
+    shutdown: AtomicBool,
+    parked_helpers: AtomicU32,
+    park_mu: Mutex<()>,
+    park_cv: Condvar,
+}
+
 pub(crate) struct PoolShared {
     num_workers: u32,
     primary_numa_node: u32,
@@ -424,19 +451,33 @@ pub(crate) struct PoolShared {
     spin_budget: u64,
     scratches: Vec<AlignedScratch>,
 
-    // Lock-free job dispatch state (written by worker 0 before releasing job_epoch)
-    job_epoch: AtomicU64,
-    next_chunk: AtomicU64,
-    done_workers: AtomicU32,
-    // Protected only when publishing the job before epoch increment
-    job: std::cell::UnsafeCell<ActiveJob>,
+    // Lock-free job dispatch state isolated onto dedicated 64B cache lines:
+    // - `job_dispatch`: read-mostly during worker execution (written only by worker 0 between epochs)
+    // - `next_chunk`: heavily contended atomic `fetch_add` across all workers in `DynamicSteal`
+    // - `done_workers`: heavily contended atomic `fetch_add` at job barrier
+    // - `park`: cold park/wake state isolated from hot dispatch counters
+    job_dispatch: CachePadded<JobDispatchSlot>,
+    next_chunk: CachePadded<AtomicU64>,
+    done_workers: CachePadded<AtomicU32>,
+    park: CachePadded<ParkState>,
+}
 
-    // Park / wake synchronization (used only after WORKER_IDLE_PARK_MS idle grace or shutdown)
-    pub(crate) armed: AtomicBool,
-    shutdown: AtomicBool,
-    pub(crate) parked_helpers: AtomicU32,
-    pub(crate) park_mu: Mutex<()>,
-    pub(crate) park_cv: Condvar,
+impl PoolShared {
+    /// Wakes helpers into hot spin using a lock-free `SeqCst` Dekker fast path (0 mutex/futex
+    /// when helpers are already spinning within their hot window).
+    pub(crate) fn arm_helpers(&self) {
+        self.park.arm_epoch.fetch_add(1, Ordering::SeqCst);
+        self.park.armed.store(true, Ordering::SeqCst);
+        if self.park.parked_helpers.load(Ordering::SeqCst) > 0 {
+            let _g = self.park.park_mu.lock().unwrap_or_else(|e| e.into_inner());
+            self.park.park_cv.notify_all();
+        }
+    }
+
+    /// Releases helpers from armed state into their `WORKER_IDLE_PARK_MS` auto-park grace window.
+    pub(crate) fn quiesce_helpers(&self) {
+        self.park.armed.store(false, Ordering::Release);
+    }
 }
 
 // SAFETY: `PoolShared` coordinates worker access to `job` via `job_epoch` release/acquire
@@ -525,20 +566,25 @@ impl CpuThreadPool {
             numa_group_counts,
             spin_budget: spin_budget.max(1024),
             scratches,
-            job_epoch: AtomicU64::new(0),
-            next_chunk: AtomicU64::new(0),
-            done_workers: AtomicU32::new(0),
-            job: std::cell::UnsafeCell::new(ActiveJob {
-                mode: DispatchMode::StaticFor,
-                total_chunks: 0,
-                fn_ptr: None,
-                user_ctx: 0,
+            job_dispatch: CachePadded(JobDispatchSlot {
+                job_epoch: AtomicU64::new(0),
+                job: std::cell::UnsafeCell::new(ActiveJob {
+                    mode: DispatchMode::StaticFor,
+                    total_chunks: 0,
+                    fn_ptr: None,
+                    user_ctx: 0,
+                }),
             }),
-            armed: AtomicBool::new(false),
-            shutdown: AtomicBool::new(false),
-            parked_helpers: AtomicU32::new(0),
-            park_mu: Mutex::new(()),
-            park_cv: Condvar::new(),
+            next_chunk: CachePadded(AtomicU64::new(0)),
+            done_workers: CachePadded(AtomicU32::new(0)),
+            park: CachePadded(ParkState {
+                armed: AtomicBool::new(false),
+                arm_epoch: AtomicU64::new(0),
+                shutdown: AtomicBool::new(false),
+                parked_helpers: AtomicU32::new(0),
+                park_mu: Mutex::new(()),
+                park_cv: Condvar::new(),
+            }),
         });
 
         // Spawn helper threads for worker_idx = 1..n (worker_idx = 0 is the reactor thread).
@@ -556,10 +602,10 @@ impl CpuThreadPool {
                 Err(e) => {
                     // Roll back and join all already-spawned helper threads so zero threads leak.
                     {
-                        let _g = shared.park_mu.lock().unwrap_or_else(|x| x.into_inner());
-                        shared.shutdown.store(true, Ordering::Release);
-                        shared.armed.store(false, Ordering::Release);
-                        shared.park_cv.notify_all();
+                        let _g = shared.park.park_mu.lock().unwrap_or_else(|x| x.into_inner());
+                        shared.park.shutdown.store(true, Ordering::Release);
+                        shared.park.armed.store(false, Ordering::Release);
+                        shared.park.park_cv.notify_all();
                     }
                     for h in helpers {
                         let _ = h.join();
@@ -591,19 +637,15 @@ impl CpuThreadPool {
     }
 
     /// Wakes helpers into hot spin using a lock-free `SeqCst` Dekker fast path (0 mutex/futex
-    /// when helpers are already within their `WORKER_IDLE_PARK_MS` grace window).
+    /// when helpers are already within their hot-spin window).
     pub fn arm_helpers(&self) {
-        self.shared.armed.store(true, Ordering::SeqCst);
-        if self.shared.parked_helpers.load(Ordering::SeqCst) > 0 {
-            let _g = self.shared.park_mu.lock().unwrap_or_else(|e| e.into_inner());
-            self.shared.park_cv.notify_all();
-        }
+        self.shared.arm_helpers();
     }
 
     /// Releases helpers from armed state into their `WORKER_IDLE_PARK_MS` auto-park grace window
     /// (zero mutex/futex churn between consecutive decode steps).
     pub fn quiesce_helpers(&self) {
-        self.shared.armed.store(false, Ordering::Release);
+        self.shared.quiesce_helpers();
     }
 
     /// Builds a `KazeCpuCtx` valid for the duration of a single CPU op invocation on worker 0.
@@ -631,10 +673,10 @@ impl CpuThreadPool {
     pub fn shutdown(&mut self) {
         self.cancel_flag.store(1, Ordering::Release);
         {
-            let _g = self.shared.park_mu.lock().unwrap_or_else(|e| e.into_inner());
-            self.shared.shutdown.store(true, Ordering::Release);
-            self.shared.armed.store(false, Ordering::Release);
-            self.shared.park_cv.notify_all();
+            let _g = self.shared.park.park_mu.lock().unwrap_or_else(|e| e.into_inner());
+            self.shared.park.shutdown.store(true, Ordering::Release);
+            self.shared.park.armed.store(false, Ordering::Release);
+            self.shared.park.park_cv.notify_all();
         }
         for h in self.helpers.drain(..) {
             let _ = h.join();
@@ -649,34 +691,54 @@ impl Drop for CpuThreadPool {
 }
 
 fn helper_thread_loop(shared: Arc<PoolShared>, worker_idx: u32) {
+    const ARMED_YIELD_BUDGET: u32 = 64;
     let mut last_epoch = 0u64;
     let mut idle_spins = 0u64;
+    let mut armed_yields = 0u32;
 
     loop {
-        if shared.shutdown.load(Ordering::Acquire) {
+        if shared.park.shutdown.load(Ordering::Acquire) {
             return;
         }
 
-        let cur = shared.job_epoch.load(Ordering::Acquire);
+        let cur = shared.job_dispatch.job_epoch.load(Ordering::Acquire);
         if cur != last_epoch {
             last_epoch = cur;
             idle_spins = 0;
+            armed_yields = 0;
             // SAFETY: `job_epoch` acquire pairs with worker 0's `SeqCst` publish after writing `job`.
             unsafe { execute_worker_slice(&shared, worker_idx) };
             shared.done_workers.fetch_add(1, Ordering::Release);
             continue;
         }
 
-        if shared.armed.load(Ordering::Acquire) {
+        if shared.park.armed.load(Ordering::Acquire) {
             if idle_spins < shared.spin_budget {
                 idle_spins += 1;
                 std::hint::spin_loop();
-            } else {
-                // Yield rather than parking on Condvar while armed so hot-path dispatch
-                // never suffers lost wakeups during long GPU stages.
-                thread::yield_now();
-                idle_spins = shared.spin_budget / 2;
+                continue;
             }
+            if armed_yields < ARMED_YIELD_BUDGET {
+                armed_yields += 1;
+                thread::yield_now();
+                continue;
+            }
+            // Adaptive park during long GPU phases while `armed == true` (0% CPU burn instead of
+            // indefinite `yield_now()`). Preserves Lesson #4: predicate is checked under `park_mu`
+            // paired with `SeqCst` Dekker `(job_epoch, arm_epoch) <-> parked_helpers` so `dispatch_job`
+            // and `arm_helpers` never lose a wakeup.
+            let cur_arm = shared.park.arm_epoch.load(Ordering::Acquire);
+            let mut guard = shared.park.park_mu.lock().unwrap_or_else(|e| e.into_inner());
+            shared.park.parked_helpers.fetch_add(1, Ordering::SeqCst);
+            while !shared.park.shutdown.load(Ordering::Acquire)
+                && shared.job_dispatch.job_epoch.load(Ordering::SeqCst) == last_epoch
+                && shared.park.arm_epoch.load(Ordering::SeqCst) == cur_arm
+            {
+                guard = shared.park.park_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+            shared.park.parked_helpers.fetch_sub(1, Ordering::SeqCst);
+            idle_spins = 0;
+            armed_yields = 0;
             continue;
         }
 
@@ -684,9 +746,9 @@ fn helper_thread_loop(shared: Arc<PoolShared>, worker_idx: u32) {
         // without futex churn, then auto-park on Condvar at 0% idle CPU.
         let idle_start = Instant::now();
         let mut grace_spins = 0u32;
-        while !shared.shutdown.load(Ordering::Acquire)
-            && shared.job_epoch.load(Ordering::Acquire) == last_epoch
-            && !shared.armed.load(Ordering::Acquire)
+        while !shared.park.shutdown.load(Ordering::Acquire)
+            && shared.job_dispatch.job_epoch.load(Ordering::Acquire) == last_epoch
+            && !shared.park.armed.load(Ordering::Acquire)
         {
             grace_spins += 1;
             if grace_spins <= 512 {
@@ -698,32 +760,34 @@ fn helper_thread_loop(shared: Arc<PoolShared>, worker_idx: u32) {
                 thread::yield_now();
             }
         }
-        if shared.shutdown.load(Ordering::Acquire)
-            || shared.job_epoch.load(Ordering::Acquire) != last_epoch
-            || shared.armed.load(Ordering::Acquire)
+        if shared.park.shutdown.load(Ordering::Acquire)
+            || shared.job_dispatch.job_epoch.load(Ordering::Acquire) != last_epoch
+            || shared.park.armed.load(Ordering::Acquire)
         {
             idle_spins = 0;
+            armed_yields = 0;
             continue;
         }
 
         // Park on Condvar after grace timeout (between requests: 0% idle CPU).
         // `parked_helpers` + `park_mu` + `SeqCst` Dekker pair guarantees zero lost wakeups on x86_64 and ARM64.
-        let mut guard = shared.park_mu.lock().unwrap_or_else(|e| e.into_inner());
-        shared.parked_helpers.fetch_add(1, Ordering::SeqCst);
-        while !shared.shutdown.load(Ordering::Acquire)
-            && shared.job_epoch.load(Ordering::SeqCst) == last_epoch
-            && !shared.armed.load(Ordering::SeqCst)
+        let mut guard = shared.park.park_mu.lock().unwrap_or_else(|e| e.into_inner());
+        shared.park.parked_helpers.fetch_add(1, Ordering::SeqCst);
+        while !shared.park.shutdown.load(Ordering::Acquire)
+            && shared.job_dispatch.job_epoch.load(Ordering::SeqCst) == last_epoch
+            && !shared.park.armed.load(Ordering::SeqCst)
         {
-            guard = shared.park_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+            guard = shared.park.park_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
         }
-        shared.parked_helpers.fetch_sub(1, Ordering::SeqCst);
+        shared.park.parked_helpers.fetch_sub(1, Ordering::SeqCst);
         idle_spins = 0;
+        armed_yields = 0;
     }
 }
 
 unsafe fn execute_worker_slice(shared: &PoolShared, worker_idx: u32) {
-    // SAFETY: Caller synchronized via `job_epoch` so `shared.job` is immutable for this epoch.
-    let job = unsafe { &*shared.job.get() };
+    // SAFETY: Caller synchronized via `job_epoch` so `shared.job_dispatch.job` is immutable for this epoch.
+    let job = unsafe { &*shared.job_dispatch.job.get() };
     let Some(task_fn) = job.fn_ptr else {
         return;
     };
@@ -820,15 +884,16 @@ unsafe fn dispatch_job(
     // Publish job description, reset counters, and bump epoch.
     // SAFETY: Only worker 0 calls `dispatch_job` and all helpers finished the prior epoch before returning.
     unsafe {
-        *shared.job.get() = ActiveJob { mode, total_chunks, fn_ptr: Some(fn_ptr), user_ctx: user_ctx as usize };
+        *shared.job_dispatch.job.get() =
+            ActiveJob { mode, total_chunks, fn_ptr: Some(fn_ptr), user_ctx: user_ctx as usize };
     }
     shared.next_chunk.store(0, Ordering::Relaxed);
     shared.done_workers.store(0, Ordering::Release);
-    shared.job_epoch.fetch_add(1, Ordering::SeqCst);
+    shared.job_dispatch.job_epoch.fetch_add(1, Ordering::SeqCst);
 
-    if shared.parked_helpers.load(Ordering::SeqCst) > 0 || !shared.armed.load(Ordering::SeqCst) {
-        let _g = shared.park_mu.lock().unwrap_or_else(|e| e.into_inner());
-        shared.park_cv.notify_all();
+    if shared.park.parked_helpers.load(Ordering::SeqCst) > 0 {
+        let _g = shared.park.park_mu.lock().unwrap_or_else(|e| e.into_inner());
+        shared.park.park_cv.notify_all();
     }
 
     // Worker 0 executes concurrently with helpers 1..num_workers.
@@ -1122,6 +1187,7 @@ pub struct CpuWorkerReactor {
     pub name: String,
     core_ids: Vec<u32>,
     ctrl: Arc<ReactorControl>,
+    pool: Arc<CpuThreadPool>,
     pool_armed: Arc<PoolShared>,
     cancel_flag: Arc<AtomicU32>,
     thread: Option<JoinHandle<()>>,
@@ -1174,6 +1240,22 @@ pub(crate) fn check_ptr_align(worker_name: &str, role: &str, addr: u64, align: u
 
 impl CpuWorkerReactor {
     pub fn spawn(cfg: CpuWorkerConfig) -> Result<Self, ExecError> {
+        let scratch_bytes = if cfg.scratch_bytes == 0 { THREAD_SCRATCH_BYTES } else { cfg.scratch_bytes };
+        let pool = Arc::new(CpuThreadPool::new_with_options(
+            cfg.num_workers,
+            cfg.numa_policy,
+            cfg.gpu_numa_node,
+            cfg.spin_budget,
+            scratch_bytes,
+            &cfg.excluded_cores,
+            cfg.cancel_flag.clone(),
+        )?);
+        Self::spawn_with_pool(cfg, pool)
+    }
+
+    /// Spawns a resident CPU worker reactor backed by a shared [`Arc<CpuThreadPool>`] (for
+    /// mutually exclusive program workers that are never armed concurrently).
+    pub fn spawn_with_pool(cfg: CpuWorkerConfig, pool: Arc<CpuThreadPool>) -> Result<Self, ExecError> {
         validate_watch_clear_on_ack(&cfg.name, cfg.watch_mode, cfg.clear_on_ack)?;
         if cfg.watch_host_ptr == 0 || cfg.signal_host_ptr == 0 {
             return Err(ExecError::Worker(format!(
@@ -1189,16 +1271,6 @@ impl CpuWorkerReactor {
             required_signal_align(cfg.signal_mode),
         )?;
 
-        let scratch_bytes = if cfg.scratch_bytes == 0 { THREAD_SCRATCH_BYTES } else { cfg.scratch_bytes };
-        let pool = CpuThreadPool::new_with_options(
-            cfg.num_workers,
-            cfg.numa_policy,
-            cfg.gpu_numa_node,
-            cfg.spin_budget,
-            scratch_bytes,
-            &cfg.excluded_cores,
-            cfg.cancel_flag.clone(),
-        )?;
         let core_ids = pool.core_ids.clone();
         let pool_armed = Arc::clone(&pool.shared);
         let cancel_flag = Arc::clone(pool.cancel_flag());
@@ -1222,19 +1294,25 @@ impl CpuWorkerReactor {
 
         let name_clone = cfg.name.clone();
         let ctrl_clone = Arc::clone(&ctrl);
+        let pool_thread = Arc::clone(&pool);
         let spin_budget = cfg.spin_budget.max(1024);
 
         let thread = thread::Builder::new()
             .name(format!("kaze-reactor-{}", cfg.name))
             .spawn(move || {
-                if let Some(core) = pool.primary_core() {
+                if let Some(core) = pool_thread.primary_core() {
                     pin_current_thread_to_cpu(core);
                 }
-                reactor_loop(cfg, pool, ctrl_clone, spin_budget);
+                reactor_loop(cfg, pool_thread, ctrl_clone, spin_budget);
             })
             .map_err(|e| ExecError::Worker(format!("failed to spawn reactor thread: {e}")))?;
 
-        Ok(Self { name: name_clone, core_ids, ctrl, pool_armed, cancel_flag, thread: Some(thread) })
+        Ok(Self { name: name_clone, core_ids, ctrl, pool, pool_armed, cancel_flag, thread: Some(thread) })
+    }
+
+    /// Underlying thread pool (may be shared across mutually exclusive program workers).
+    pub fn pool(&self) -> &Arc<CpuThreadPool> {
+        &self.pool
     }
 
     /// Physical CPU core IDs claimed by this CPU worker pool.
@@ -1260,11 +1338,7 @@ impl CpuWorkerReactor {
     /// using lock-free Dekker fast paths (0 mutex/futex during steady-state decode).
     pub fn arm(&self, step_id: u64) {
         self.ctrl.step_id.store(step_id, Ordering::Release);
-        self.pool_armed.armed.store(true, Ordering::SeqCst);
-        if self.pool_armed.parked_helpers.load(Ordering::SeqCst) > 0 {
-            let _g = self.pool_armed.park_mu.lock().unwrap_or_else(|e| e.into_inner());
-            self.pool_armed.park_cv.notify_all();
-        }
+        self.pool_armed.arm_helpers();
         self.ctrl.quiesce_req.store(false, Ordering::Release);
         self.ctrl.armed.store(true, Ordering::SeqCst);
         if self.ctrl.parked.load(Ordering::SeqCst) {
@@ -1302,7 +1376,7 @@ impl CpuWorkerReactor {
                 break;
             }
         }
-        self.pool_armed.armed.store(false, Ordering::Release);
+        self.pool_armed.quiesce_helpers();
     }
 
     pub fn take_error(&self) -> Option<String> {
@@ -1333,9 +1407,9 @@ impl Drop for CpuWorkerReactor {
             self.ctrl.idle_cv.notify_all();
         }
         {
-            let _g = self.pool_armed.park_mu.lock().unwrap_or_else(|e| e.into_inner());
-            self.pool_armed.armed.store(false, Ordering::Release);
-            self.pool_armed.park_cv.notify_all();
+            let _g = self.pool_armed.park.park_mu.lock().unwrap_or_else(|e| e.into_inner());
+            self.pool_armed.park.armed.store(false, Ordering::Release);
+            self.pool_armed.park.park_cv.notify_all();
         }
         if let Some(h) = self.thread.take() {
             let _ = h.join();
@@ -1446,14 +1520,14 @@ pub(crate) fn write_signal(
     }
 }
 
-fn reactor_loop(cfg: CpuWorkerConfig, mut pool: CpuThreadPool, ctrl: Arc<ReactorControl>, spin_budget: u64) {
+fn reactor_loop(cfg: CpuWorkerConfig, pool: Arc<CpuThreadPool>, ctrl: Arc<ReactorControl>, spin_budget: u64) {
     let mut pack_buf = AlignedPackBuf::with_byte_capacity(cfg.pack_template.bytes.len());
     let mut seq = 0u64;
     let mut idle_spins = 0u64;
 
     loop {
         if ctrl.shutdown.load(Ordering::Acquire) {
-            pool.shutdown();
+            // `pool` drops cleanly once all sharing `CpuWorkerReactor`s have joined.
             return;
         }
 
@@ -2169,5 +2243,142 @@ mod tests {
             assert!(st_fb.chunk_worker[c].load(Ordering::Acquire) < 4);
         }
         pool.quiesce_helpers();
+    }
+
+    #[test]
+    fn pool_shared_cache_line_padding_separates_hot_atomics() {
+        assert_eq!(align_of::<CachePadded<AtomicU64>>(), 64);
+        assert_eq!(align_of::<CachePadded<AtomicU32>>(), 64);
+        let off_dispatch = offset_of!(PoolShared, job_dispatch);
+        let off_next = offset_of!(PoolShared, next_chunk);
+        let off_done = offset_of!(PoolShared, done_workers);
+        let off_park = offset_of!(PoolShared, park);
+        assert_eq!(off_dispatch % 64, 0);
+        assert_eq!(off_next % 64, 0);
+        assert_eq!(off_done % 64, 0);
+        assert_eq!(off_park % 64, 0);
+        assert_ne!(off_dispatch / 64, off_next / 64);
+        assert_ne!(off_next / 64, off_done / 64);
+        assert_ne!(off_done / 64, off_park / 64);
+    }
+
+    #[test]
+    fn cpu_pool_armed_idle_parks_and_wakes_without_lost_wakeup() {
+        let pool = CpuThreadPool::new(4, NumaPolicy::Any, -1, 1024).expect("spawn 4-worker pool");
+        pool.arm_helpers();
+        // Wait briefly while `armed == true` with no CPU jobs (simulating a long GPU phase);
+        // helpers must transition from bounded spin -> adaptive park at 0% CPU.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while pool.shared.park.parked_helpers.load(Ordering::SeqCst) < 3 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            pool.shared.park.parked_helpers.load(Ordering::SeqCst),
+            3,
+            "helpers must adaptively park during long armed GPU idle phases"
+        );
+
+        // Immediately dispatch parallel work across all 4 workers while armed: must wake all
+        // parked helpers cleanly with zero lost wakeups.
+        unsafe extern "C" fn count_task(_widx: u32, _chunk: u32, uctx: *mut c_void) {
+            // SAFETY: `uctx` points to live `AtomicU32` for the duration of `parallel_for`.
+            let ctr = unsafe { &*(uctx as *const AtomicU32) };
+            ctr.fetch_add(1, Ordering::Relaxed);
+        }
+        let ctx = pool.make_ctx(1, 1);
+        let pfor = ctx.parallel_for.expect("parallel_for callback");
+        let counter = AtomicU32::new(0);
+        for _ in 0..32 {
+            // SAFETY: `ctx.pool_handle` and `&counter` remain valid for the synchronous dispatch.
+            unsafe { pfor(ctx.pool_handle, 16, count_task, (&counter as *const AtomicU32) as *mut c_void) };
+        }
+        assert_eq!(counter.load(Ordering::Acquire), 32 * 16);
+        pool.quiesce_helpers();
+    }
+
+    #[test]
+    fn shared_cpu_thread_pool_serves_mutually_exclusive_reactors_cleanly() {
+        let shared_pool = Arc::new(CpuThreadPool::new(2, NumaPolicy::Any, -1, 1024).expect("shared pool"));
+        let mut out_a = vec![0u32; 64];
+        let mut out_b = vec![0u32; 64];
+        let watch_a = Box::new(AtomicU32::new(0));
+        let sig_a = Box::new(AtomicU32::new(0));
+        let watch_b = Box::new(AtomicU32::new(0));
+        let sig_b = Box::new(AtomicU32::new(0));
+
+        let make_tpl = |out_ptr: *mut u32| {
+            let mut bytes = vec![0u8; 16];
+            bytes[0..8].copy_from_slice(&(out_ptr as usize as u64).to_ne_bytes());
+            CpuPackTemplate { bytes: AlignedPackBuf::from_bytes(&bytes), watch_value_patches: vec![(8, 8)] }
+        };
+
+        let r_a = CpuWorkerReactor::spawn_with_pool(
+            CpuWorkerConfig {
+                name: "w_prefill".into(),
+                op_fn: test_steal_op,
+                pack_template: make_tpl(out_a.as_mut_ptr()),
+                watch_host_ptr: (&*watch_a as *const AtomicU32) as usize,
+                watch_mode: WatchMode::MonotonicU32,
+                clear_on_ack: false,
+                signal_host_ptr: (&*sig_a as *const AtomicU32) as usize,
+                signal_mode: SignalMode::StoreReleaseU32,
+                signal_value: SignalValue::Special(SignalSpecialValue::WatchSeq),
+                num_workers: 2,
+                numa_policy: NumaPolicy::Any,
+                gpu_numa_node: -1,
+                spin_budget: 1024,
+                scratch_bytes: THREAD_SCRATCH_BYTES,
+                excluded_cores: BTreeSet::new(),
+                cancel_flag: None,
+            },
+            Arc::clone(&shared_pool),
+        )
+        .expect("spawn reactor A");
+        let r_b = CpuWorkerReactor::spawn_with_pool(
+            CpuWorkerConfig {
+                name: "w_decode".into(),
+                op_fn: test_steal_op,
+                pack_template: make_tpl(out_b.as_mut_ptr()),
+                watch_host_ptr: (&*watch_b as *const AtomicU32) as usize,
+                watch_mode: WatchMode::MonotonicU32,
+                clear_on_ack: false,
+                signal_host_ptr: (&*sig_b as *const AtomicU32) as usize,
+                signal_mode: SignalMode::StoreReleaseU32,
+                signal_value: SignalValue::Special(SignalSpecialValue::WatchSeq),
+                num_workers: 2,
+                numa_policy: NumaPolicy::Any,
+                gpu_numa_node: -1,
+                spin_budget: 1024,
+                scratch_bytes: THREAD_SCRATCH_BYTES,
+                excluded_cores: BTreeSet::new(),
+                cancel_flag: None,
+            },
+            Arc::clone(&shared_pool),
+        )
+        .expect("spawn reactor B");
+
+        assert!(Arc::ptr_eq(r_a.pool(), r_b.pool()));
+
+        // Arm A (exclusively), fire doorbell, quiesce.
+        r_a.reset_for_step();
+        r_a.arm(1);
+        watch_a.store(1, Ordering::Release);
+        while sig_a.load(Ordering::Acquire) < 1 {
+            thread::yield_now();
+        }
+        r_a.quiesce();
+        assert_eq!(out_a[0], 1);
+        assert_eq!(out_a[63], 63 * 3 + 1);
+
+        // Arm B (exclusively), fire doorbell, quiesce.
+        r_b.reset_for_step();
+        r_b.arm(2);
+        watch_b.store(2, Ordering::Release);
+        while sig_b.load(Ordering::Acquire) < 2 {
+            thread::yield_now();
+        }
+        r_b.quiesce();
+        assert_eq!(out_b[0], 2);
+        assert_eq!(out_b[63], 63 * 3 + 2);
     }
 }

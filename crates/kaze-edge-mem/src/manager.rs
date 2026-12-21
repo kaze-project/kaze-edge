@@ -747,7 +747,7 @@ struct AllocatedBuffers {
     host_pinned_buffers: BTreeMap<String, HostPinnedRegion>,
     host_mapped_arenas: BTreeMap<String, HostMappedArena>,
     host_mapped_buffer_arenas: BTreeMap<String, String>,
-    nvme_engines: BTreeMap<String, NvmeDirectEngine>,
+    nvme_engines: BTreeMap<String, Arc<NvmeDirectEngine>>,
     nvme_buffer_arenas: BTreeMap<String, String>,
     buffers: BTreeMap<String, BufferAddr>,
     source_buffers: BTreeSet<String>,
@@ -946,6 +946,46 @@ impl Drop for PinThreadGuard<'_> {
     }
 }
 
+/// Cloneable lock-free handle to an NVMe/file-backed gather source, allowing concurrent callers
+/// (such as `SharedExec::nvme_gather_fixed`) to drop their `RwLock` BEFORE executing blocking
+/// `O_DIRECT` I/O.
+#[derive(Clone)]
+pub enum NvmeGatherHandle {
+    Direct { engine: Arc<NvmeDirectEngine>, backing: Arc<NvmeBacking> },
+    SegmentedDirect { engine: Arc<NvmeDirectEngine>, backing: Arc<SegmentedNvmeBacking> },
+    SegmentedMmap { mmap: Arc<SegmentedFileMmap> },
+}
+
+impl NvmeGatherHandle {
+    /// Executes `extern:nvme_gather_fixed` directly against the cloned handle without holding
+    /// any `MemoryManager` lock.
+    ///
+    /// # Safety
+    /// `[dst_host_ptr, dst_host_ptr + byte_offsets.len() * row_bytes)` must be valid writable memory.
+    pub unsafe fn gather_fixed(
+        &self,
+        byte_offsets: &[u64],
+        row_bytes: usize,
+        dst_host_ptr: *mut u8,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<NvmeGatherStats, MemError> {
+        match self {
+            Self::Direct { engine, backing } => {
+                // SAFETY: Caller guarantees `dst_host_ptr` has room for `byte_offsets.len() * row_bytes` bytes.
+                unsafe { engine.gather_fixed(backing, byte_offsets, row_bytes, dst_host_ptr, cancel) }
+            }
+            Self::SegmentedDirect { engine, backing } => {
+                // SAFETY: Caller guarantees `dst_host_ptr` has room for `byte_offsets.len() * row_bytes` bytes.
+                unsafe { engine.gather_fixed_segmented(backing, byte_offsets, row_bytes, dst_host_ptr, cancel) }
+            }
+            Self::SegmentedMmap { mmap } => {
+                // SAFETY: Caller guarantees `dst_host_ptr` has room for `byte_offsets.len() * row_bytes` bytes.
+                unsafe { mmap.gather_fixed(byte_offsets, row_bytes, dst_host_ptr, cancel) }
+            }
+        }
+    }
+}
+
 /// Complete five-tier physical memory manager for a verified `kaze-edge` manifest.
 pub struct MemoryManager {
     mem_config: MemConfig,
@@ -966,14 +1006,14 @@ pub struct MemoryManager {
     vram_buffers: BTreeMap<String, VramBuffer>,
     buffer_devices: BTreeMap<String, u32>,
     host_pinned_buffers: BTreeMap<String, HostPinnedRegion>,
-    segmented_file_mmaps: BTreeMap<String, SegmentedFileMmap>,
+    segmented_file_mmaps: BTreeMap<String, Arc<SegmentedFileMmap>>,
     host_mapped_arenas: BTreeMap<String, HostMappedArena>,
     host_mapped_buffer_arenas: BTreeMap<String, String>,
-    nvme_engines: BTreeMap<String, NvmeDirectEngine>,
-    default_nvme_engine: NvmeDirectEngine,
+    nvme_engines: BTreeMap<String, Arc<NvmeDirectEngine>>,
+    default_nvme_engine: Arc<NvmeDirectEngine>,
     nvme_spill_dir: PathBuf,
-    nvme_backings: BTreeMap<String, NvmeBacking>,
-    segmented_nvme_backings: BTreeMap<String, SegmentedNvmeBacking>,
+    nvme_backings: BTreeMap<String, Arc<NvmeBacking>>,
+    segmented_nvme_backings: BTreeMap<String, Arc<SegmentedNvmeBacking>>,
     nvme_buffer_arenas: BTreeMap<String, String>,
     states: BTreeMap<String, OwnedState>,
 
@@ -1255,7 +1295,7 @@ impl MemoryManager {
             &mut state_regions,
         )?;
 
-        let default_nvme_engine = NvmeDirectEngine::new(IoEngine::Auto, 64, KEW_ALIGN_BYTES)?;
+        let default_nvme_engine = Arc::new(NvmeDirectEngine::new(IoEngine::Auto, 64, KEW_ALIGN_BYTES)?);
         let nvme_spill_dir = default_nvme_spill_dir();
 
         Ok(Self {
@@ -1391,7 +1431,7 @@ impl MemoryManager {
                 }
                 Arena::NvmeDirect { io_engine, align_bytes } => {
                     let eng = NvmeDirectEngine::new(*io_engine, 64, *align_bytes)?;
-                    allocated.nvme_engines.insert(aname.clone(), eng);
+                    allocated.nvme_engines.insert(aname.clone(), Arc::new(eng));
                 }
                 _ => {}
             }
@@ -1736,6 +1776,13 @@ impl MemoryManager {
             });
             let is_transient = transient_states.contains(sname.as_str());
             let is_vmm = matches!(arena, Arena::VramVmm { .. });
+            let manifest_vmm_chunk = match arena {
+                Arena::VramVmm { chunk_mib, .. } => {
+                    let req = chunk_mib.saturating_mul(1024 * 1024);
+                    align_up(req.max(gran), gran).unwrap_or(gran)
+                }
+                _ => gran,
+            };
 
             let (reserve_bytes, initial_bytes, min_bytes, vmm_chunk, backing_target_bytes, geometry) = match st {
                 StateSpec::PerSeq { bytes_per_seq, initial_seqs, max_seqs: spec_max_seqs, .. } => {
@@ -1788,7 +1835,14 @@ impl MemoryManager {
                     } else {
                         need
                     };
-                    (reserve, need, min_b, gran, None, StateGeometry::PerSeq { bytes_per_seq: *bytes_per_seq })
+                    (
+                        reserve,
+                        need,
+                        min_b,
+                        manifest_vmm_chunk,
+                        None,
+                        StateGeometry::PerSeq { bytes_per_seq: *bytes_per_seq },
+                    )
                 }
                 StateSpec::PagedTokens {
                     bytes_per_token,
@@ -1931,7 +1985,14 @@ impl MemoryManager {
                     } else {
                         need
                     };
-                    (reserve, need, min_b, gran, back_bytes, StateGeometry::PagedTokens { page_bytes: bytes_per_page })
+                    (
+                        reserve,
+                        need,
+                        min_b,
+                        manifest_vmm_chunk,
+                        back_bytes,
+                        StateGeometry::PagedTokens { page_bytes: bytes_per_page },
+                    )
                 }
                 StateSpec::BytePool { .. } => unreachable!(),
             };
@@ -1977,6 +2038,7 @@ impl MemoryManager {
                 budget,
                 uma_fold_active,
                 pin_mode,
+                !is_transient,
             )?;
             state_regions.insert(sname.clone(), owned.region);
             states.insert(sname.clone(), owned);
@@ -2196,6 +2258,7 @@ impl MemoryManager {
                 budget,
                 uma_fold_active,
                 PinMode::PinAfterFill,
+                false,
             )?;
             state_regions.insert(sname.clone(), owned.region);
             states.insert(sname.clone(), owned);
@@ -2227,10 +2290,17 @@ impl MemoryManager {
         budget: &Arc<RamBudgetLedger>,
         uma_fold_active: bool,
         pin_mode: PinMode,
+        zero_on_grow: bool,
     ) -> Result<OwnedState, MemError> {
         let (primary, base_dev_ptr, reserved_bytes, active_bytes) = match arena {
             Arena::VramVmm { .. } => {
-                let pool = VramVmmPool::new(Arc::clone(ctx), reserve_bytes, initial_bytes, vmm_chunk)?;
+                let pool = VramVmmPool::new_with_zero_on_grow(
+                    Arc::clone(ctx),
+                    reserve_bytes,
+                    initial_bytes,
+                    vmm_chunk,
+                    zero_on_grow,
+                )?;
                 let base = pool.base_ptr();
                 let res = pool.reserved_bytes();
                 let act = pool.active_bytes();
@@ -2512,7 +2582,7 @@ impl MemoryManager {
     }
 
     pub fn nvme_engine(&self, arena_name: &str) -> Option<&NvmeDirectEngine> {
-        self.nvme_engines.get(arena_name)
+        self.nvme_engines.get(arena_name).map(Arc::as_ref)
     }
 
     pub fn default_nvme_engine(&self) -> &NvmeDirectEngine {
@@ -2532,19 +2602,56 @@ impl MemoryManager {
     /// Returns the active 4096B-aligned `O_DIRECT` [`NvmeBacking`] for an `nvme_direct`
     /// or `--ram-budget`-overflowed buffer, if materialized/opened as a single file.
     pub fn nvme_backing(&self, buf_name: &str) -> Option<&NvmeBacking> {
-        self.nvme_backings.get(buf_name)
+        self.nvme_backings.get(buf_name).map(Arc::as_ref)
     }
 
     /// Returns the active zero-copy multi-shard `O_DIRECT` [`SegmentedNvmeBacking`] for an
     /// `nvme_direct` or `--ram-budget`-overflowed `.safetensors` weight buffer, if active.
     pub fn segmented_nvme_backing(&self, buf_name: &str) -> Option<&SegmentedNvmeBacking> {
-        self.segmented_nvme_backings.get(buf_name)
+        self.segmented_nvme_backings.get(buf_name).map(Arc::as_ref)
     }
 
     /// Returns the active zero-copy multi-segment read-only file mapping [`SegmentedFileMmap`]
     /// for a gather-only `PinStrategy::None` weight buffer, if active.
     pub fn segmented_file_mmap(&self, buf_name: &str) -> Option<&SegmentedFileMmap> {
-        self.segmented_file_mmaps.get(buf_name)
+        self.segmented_file_mmaps.get(buf_name).map(Arc::as_ref)
+    }
+
+    /// Clones a lightweight lock-free [`NvmeGatherHandle`] for `buf_name` if it is backed by
+    /// `O_DIRECT` NVMe or a read-only file mapping, allowing concurrent workers to release any
+    /// `MemoryManager` lock before performing blocking disk I/O.
+    pub fn nvme_gather_handle(&self, buf_name: &str) -> Option<NvmeGatherHandle> {
+        if let Some(backing) = self.nvme_backings.get(buf_name) {
+            let engine = self
+                .nvme_buffer_arenas
+                .get(buf_name)
+                .and_then(|aname| self.nvme_engines.get(aname))
+                .unwrap_or(&self.default_nvme_engine);
+            return Some(NvmeGatherHandle::Direct { engine: Arc::clone(engine), backing: Arc::clone(backing) });
+        }
+        if let Some(backing) = self.segmented_nvme_backings.get(buf_name) {
+            let engine = self
+                .nvme_buffer_arenas
+                .get(buf_name)
+                .and_then(|aname| self.nvme_engines.get(aname))
+                .unwrap_or(&self.default_nvme_engine);
+            return Some(NvmeGatherHandle::SegmentedDirect {
+                engine: Arc::clone(engine),
+                backing: Arc::clone(backing),
+            });
+        }
+        if let Some(mmap) = self.segmented_file_mmaps.get(buf_name) {
+            return Some(NvmeGatherHandle::SegmentedMmap { mmap: Arc::clone(mmap) });
+        }
+        None
+    }
+
+    /// Returns whether a `vram_vmm` state zeroes newly mapped physical chunks on grow.
+    pub fn state_vmm_zero_on_grow(&self, state_name: &str) -> Option<bool> {
+        match &self.states.get(state_name)?.primary {
+            StateBacking::Vmm(pool) => Some(pool.zero_on_grow()),
+            StateBacking::Static(_) => None,
+        }
     }
 
     /// Executes `extern:nvme_gather_fixed` for `workers(device="nvme")`.
@@ -3364,7 +3471,7 @@ impl MemoryManager {
             for (bname, expected_bytes, dtype) in kew_nvme_work {
                 self.segmented_nvme_backings.remove(&bname);
                 let backing = reader.open_buffer_nvme_backing_typed(&bname, expected_bytes, Some(dtype))?;
-                self.nvme_backings.insert(bname.clone(), backing);
+                self.nvme_backings.insert(bname.clone(), Arc::new(backing));
                 if self.overflowed_buffers.contains(&bname) {
                     nvme_overflow_buffers += 1;
                 }
@@ -3437,7 +3544,7 @@ impl MemoryManager {
                 // Reconcile deferred `--ram-budget` / `FileMmapReadOnly` reload before anonymous read.
                 if !self.reconcile_host_pinned_for_write(&bname)? {
                     let backing = reader.open_buffer_nvme_backing_typed(&bname, expected_bytes, Some(dtype))?;
-                    self.nvme_backings.insert(bname, backing);
+                    self.nvme_backings.insert(bname, Arc::new(backing));
                     nvme_overflow_buffers += 1;
                     kew_buffers_loaded += 1;
                     buffers_loaded += 1;
@@ -3779,7 +3886,7 @@ impl MemoryManager {
                     self.host_pinned_buffers.remove(&bname);
                     self.deferred_budget_buffers.remove(&bname);
                     self.deferred_overflow_arenas.remove(&bname);
-                    self.segmented_file_mmaps.insert(bname.clone(), seg_mmap);
+                    self.segmented_file_mmaps.insert(bname.clone(), Arc::new(seg_mmap));
                     if let Some(addr) = self.buffers.get_mut(&bname) {
                         addr.host_ptr = None;
                         addr.dev_ptr = 0;
@@ -3855,7 +3962,7 @@ impl MemoryManager {
             };
             if let Some(seg_backing) = direct_ok {
                 self.nvme_backings.remove(&bname);
-                self.segmented_nvme_backings.insert(bname, seg_backing);
+                self.segmented_nvme_backings.insert(bname, Arc::new(seg_backing));
                 if is_overflow {
                     nvme_overflow_buffers += 1;
                 }
@@ -3871,7 +3978,7 @@ impl MemoryManager {
             let backing = st.materialize_nvme_backing(&copies, buf_bytes, &backing_path, engine, threads)?;
             nvme_mat_ns += tm.elapsed().as_nanos();
             self.segmented_nvme_backings.remove(&bname);
-            self.nvme_backings.insert(bname, backing);
+            self.nvme_backings.insert(bname, Arc::new(backing));
             if is_overflow {
                 nvme_overflow_buffers += 1;
             }

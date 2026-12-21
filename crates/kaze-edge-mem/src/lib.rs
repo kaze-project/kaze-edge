@@ -27,7 +27,7 @@ pub use kew::{
 };
 pub use manager::{
     peek_kew_derive_completed, plan_staged_derive_deferred_weights, AllocateOptions, BufferAddr, LoadOptions,
-    MemoryManager, StateRegion, TierBytesBreakdown, WeightLoadFilter, WeightLoadStats,
+    MemoryManager, NvmeGatherHandle, StateRegion, TierBytesBreakdown, WeightLoadFilter, WeightLoadStats,
 };
 pub use numa::{
     advise_hugepage, advise_random, cached_numa_topology, detect_gpu_numa_node, detect_numa_topology, fadvise_dontneed,
@@ -998,7 +998,8 @@ mod tests {
 
         let gran = mgr.vmm_granularity_bytes();
         assert!(gran >= 4096 && gran.is_power_of_two());
-        assert_eq!(mgr.state_vmm_chunk_bytes("kv_cache"), Some(gran));
+        // Pass A honors the arena's `chunk_mib` (64 MiB) clamped to the state's 4 MiB VA reservation.
+        assert_eq!(mgr.state_vmm_chunk_bytes("kv_cache"), Some((4 * 1024 * 1024u64).max(gran)));
         assert!(mgr.state_vmm_chunk_bytes("expert_cache").is_some());
         assert_eq!(mgr.state_vmm_chunk_bytes("missing_state"), None);
 
@@ -5385,5 +5386,89 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gpu_uma_folded_pin_after_fill_zeroes_once_and_uses_host_memcpy_fast_path() {
+        let ctx = CudaContext::new(test_gpu_index()).expect("open test GPU");
+        let buf = VramBuffer::alloc_uma_folded_zeroed(Arc::clone(&ctx), 256 * 1024, 4096).expect("alloc uma folded");
+        assert!(buf.is_uma_folded());
+        assert!(buf.host_ptr().is_some());
+        assert_ne!(buf.dev_ptr(), 0);
+        assert_eq!(buf.dev_ptr() % 4096, 0);
+
+        // Freshly allocated UMA-folded buffer must already be zeroed in a single pass.
+        let mut readback = vec![0xAAu8; 4096];
+        buf.copy_to_host(0, &mut readback).unwrap();
+        assert!(readback.iter().all(|&b| b == 0), "UMA-folded buffer must start zeroed");
+
+        // `copy_from_host` must take the direct host memcpy fast path and roundtrip via `copy_to_host`.
+        let pat: Vec<u8> = (0..4096usize).map(|i| ((i * 37 + 11) & 0xFF) as u8).collect();
+        buf.copy_from_host(8192, &pat).unwrap();
+        buf.copy_to_host(8192, &mut readback).unwrap();
+        assert_eq!(readback, pat);
+    }
+
+    #[test]
+    fn gpu_pass_a_uses_arena_chunk_mib_and_skips_zero_on_grow_for_byte_pools() {
+        let manifest_json = r#"{
+          "schema_version": "edge-1",
+          "model": "vmm_chunk_and_zero_on_grow_test",
+          "vars": {
+            "S": { "max": 4, "role": "num_seqs" },
+            "T": { "max": 64, "role": "total_tokens" }
+          },
+          "arenas": {
+            "elastic": { "tier": "vram_vmm", "chunk_mib": 4, "min_mib": 4 }
+          },
+          "states": {
+            "kv": {
+              "arena": "elastic",
+              "kind": "paged_tokens",
+              "bytes_per_token": 131072,
+              "page_tokens": 16,
+              "min_pages": 1,
+              "initial_pages": 2,
+              "max_pages": 4
+            },
+            "expert_cache": {
+              "arena": "elastic",
+              "kind": "byte_pool",
+              "min_bytes": 4194304,
+              "max_bytes": 8388608
+            }
+          },
+          "buffers": {},
+          "modules": {
+            "m": { "target": "cubin", "source": "m.cubin", "sha256": "1111111111111111111111111111111111111111111111111111111111111111" }
+          },
+          "ops": {
+            "k": {
+              "params": ["inout state@elastic", "inout state@elastic"],
+              "impl": { "launches": [{ "module": "m", "entry": "k", "grid": ["S", "T", 1], "block": [32,1,1] }] }
+            }
+          },
+          "programs": {
+            "p": { "init": true, "calls": [{ "op": "k", "args": [{ "state": "kv" }, { "state": "expert_cache" }] }] }
+          }
+        }"#;
+        let m = Manifest::from_json_str(manifest_json).unwrap();
+        let verified = verify(&m, None).unwrap();
+        let mgr = MemoryManager::allocate_on_gpu(
+            test_gpu_index(),
+            &verified,
+            MemConfig::default(),
+            &BTreeMap::new(),
+            Some(4 * 1024 * 1024),
+        )
+        .unwrap();
+
+        assert_eq!(mgr.state_vmm_chunk_bytes("kv"), Some(4 * 1024 * 1024), "Pass A must honor arena chunk_mib");
+        assert_eq!(mgr.state_vmm_zero_on_grow("kv"), Some(true), "PagedTokens keeps deterministic zero_on_grow");
+        assert_eq!(
+            mgr.state_vmm_zero_on_grow("expert_cache"),
+            Some(false),
+            "BytePool caches skip cuMemsetD8_v2 + null-stream sync on grow"
+        );
     }
 }

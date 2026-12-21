@@ -39,16 +39,6 @@ pub const CUBLASLT_MATMUL_DESC_TRANSA: c_int = 3;
 pub const CUBLASLT_MATMUL_DESC_TRANSB: c_int = 4;
 pub const CUBLASLT_MATMUL_DESC_A_SCALE_POINTER: c_int = 17;
 pub const CUBLASLT_MATMUL_DESC_B_SCALE_POINTER: c_int = 18;
-#[allow(dead_code)]
-pub const CUBLASLT_MATMUL_DESC_A_SCALE_MODE: c_int = 31;
-#[allow(dead_code)]
-pub const CUBLASLT_MATMUL_DESC_B_SCALE_MODE: c_int = 32;
-
-// cublasLtMatmulMatrixScale_t
-#[allow(dead_code)]
-pub const CUBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F: c_int = 0;
-#[allow(dead_code)]
-pub const CUBLASLT_MATMUL_MATRIX_SCALE_BLK128X128_32F: c_int = 5;
 
 // cublasLtMatmulPreferenceAttributes_t
 pub const CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES: c_int = 1;
@@ -65,7 +55,7 @@ pub const CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID: c_int = 8;
 
 /// Exact CUDA 13 `cublasLtMatmulAlgo_t` (64 bytes, 8-byte aligned).
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct cublasLtMatmulAlgo_t {
     pub data: [u64; 8],
 }
@@ -330,20 +320,109 @@ impl Hash for CublasAlgoKey {
     }
 }
 
-/// Per-stream cuBLASLt handle plus dedicated pre-allocated 32 MiB device workspace and algo cache.
+/// Maximum number of heuristic algorithms requested from `cublasLtMatmulAlgoGetHeuristic`.
+const HEURISTIC_ALGO_CANDIDATES: usize = 8;
+
+/// Outcome of heuristic candidate selection across `HEURISTIC_ALGO_CANDIDATES` results.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HeuristicChoice {
+    algo: Option<cublasLtMatmulAlgo_t>,
+    used_small_batch_path: bool,
+    fallback_default: bool,
+}
+
+/// Pure candidate selector over `results[..found]` enforcing `state == CUBLAS_STATUS_SUCCESS`
+/// and `workspaceSize <= max_workspace_bytes`.
+///
+/// For small-batch shapes (`m < 8`), scans all returned candidates (up to 8) preferring a
+/// ranked Tensor Core / HMMA candidate (`wavesCount > 0.0`, finite) over unranked candidates
+/// before falling back to the first valid candidate or explicit default-kernel fallback.
+fn select_heuristic_candidate(
+    results: &[cublasLtMatmulHeuristicResult_t],
+    found: usize,
+    m: u64,
+    max_workspace_bytes: usize,
+) -> HeuristicChoice {
+    let valid_slice = &results[..found.min(results.len())];
+    let mut first_valid: Option<&cublasLtMatmulHeuristicResult_t> = None;
+    let mut best_small_m: Option<&cublasLtMatmulHeuristicResult_t> = None;
+
+    for cand in valid_slice {
+        if cand.state != CUBLAS_STATUS_SUCCESS || cand.workspaceSize > max_workspace_bytes {
+            continue;
+        }
+        if first_valid.is_none() {
+            first_valid = Some(cand);
+        }
+        if m < 8 && best_small_m.is_none() && cand.wavesCount.is_finite() && cand.wavesCount > 0.0 {
+            best_small_m = Some(cand);
+        }
+    }
+
+    let picked = if m < 8 { best_small_m.or(first_valid) } else { first_valid };
+    match picked {
+        Some(res) => HeuristicChoice { algo: Some(res.algo), used_small_batch_path: m < 8, fallback_default: false },
+        None => HeuristicChoice { algo: None, used_small_batch_path: m < 8, fallback_default: true },
+    }
+}
+
+/// Pre-built cuBLASLt descriptors, layouts, and chosen algorithm cached per [`CublasAlgoKey`],
+/// eliminating per-GEMM descriptor create/destroy overhead on the hot path.
+struct CachedMatmulPlan {
+    desc: cublasLtMatmulDesc_t,
+    layout_w: cublasLtMatrixLayout_t,
+    layout_a: cublasLtMatrixLayout_t,
+    layout_c: cublasLtMatrixLayout_t,
+    algo: Option<cublasLtMatmulAlgo_t>,
+    last_scales: Option<(CUdeviceptr, CUdeviceptr)>,
+    fallback_default: bool,
+}
+
+impl CachedMatmulPlan {
+    unsafe fn destroy(&mut self, lib: &CublasLtLib) {
+        // SAFETY: Caller owns this plan exclusively and destroys each non-null descriptor once.
+        unsafe {
+            if !self.layout_c.is_null() {
+                let _ = (lib.cublasLtMatrixLayoutDestroy)(self.layout_c);
+                self.layout_c = std::ptr::null_mut();
+            }
+            if !self.layout_a.is_null() {
+                let _ = (lib.cublasLtMatrixLayoutDestroy)(self.layout_a);
+                self.layout_a = std::ptr::null_mut();
+            }
+            if !self.layout_w.is_null() {
+                let _ = (lib.cublasLtMatrixLayoutDestroy)(self.layout_w);
+                self.layout_w = std::ptr::null_mut();
+            }
+            if !self.desc.is_null() {
+                let _ = (lib.cublasLtMatmulDescDestroy)(self.desc);
+                self.desc = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
+struct CublasCacheInner {
+    plans: BTreeMap<CublasAlgoKey, CachedMatmulPlan>,
+    /// Prewarm override keys recorded when oversized-output prewarm fell back to `warm_m = 1`
+    /// (lives inside the same single lock; never touched on steady-state hot GEMM execution).
+    warmed_overrides: BTreeSet<CublasAlgoKey>,
+}
+
+/// Per-stream cuBLASLt handle plus dedicated pre-allocated 32 MiB device workspace and single
+/// unified descriptor+layout+algorithm cache.
 pub struct CublasLtStreamCtx {
     pub lib: &'static CublasLtLib,
     drv: &'static CudaDriver,
     pub handle: cublasLtHandle_t,
     pub workspace: CUdeviceptr,
     pub workspace_bytes: usize,
-    algo_cache: Mutex<BTreeMap<CublasAlgoKey, Option<cublasLtMatmulAlgo_t>>>,
-    warmed_keys: Mutex<BTreeSet<CublasAlgoKey>>,
+    cache: Mutex<CublasCacheInner>,
 }
 
-// SAFETY: `CublasLtStreamCtx` owns its cuBLASLt handle and workspace, with caches guarded by `Mutex`.
+// SAFETY: `CublasLtStreamCtx` owns its cuBLASLt handle, workspace, and cached descriptors under `Mutex`.
 unsafe impl Send for CublasLtStreamCtx {}
-// SAFETY: Shared references only mutate mutex-guarded caches or enqueue cuBLASLt ops on caller's stream.
+// SAFETY: Shared references serialize plan cache access and descriptor updates via `self.cache`.
 unsafe impl Sync for CublasLtStreamCtx {}
 
 impl CublasLtStreamCtx {
@@ -374,25 +453,34 @@ impl CublasLtStreamCtx {
             handle,
             workspace: ws,
             workspace_bytes: Self::WORKSPACE_BYTES,
-            algo_cache: Mutex::new(BTreeMap::new()),
-            warmed_keys: Mutex::new(BTreeSet::new()),
+            cache: Mutex::new(CublasCacheInner { plans: BTreeMap::new(), warmed_overrides: BTreeSet::new() }),
         })
     }
 
     pub fn is_warmed(&self, key: CublasAlgoKey) -> bool {
-        self.warmed_keys.lock().unwrap_or_else(|e| e.into_inner()).contains(&key)
+        let inner = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        inner.plans.contains_key(&key) || inner.warmed_overrides.contains(&key)
     }
 
     pub fn mark_warmed(&self, key: CublasAlgoKey) {
-        self.warmed_keys.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
+        let mut inner = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if !inner.plans.contains_key(&key) {
+            inner.warmed_overrides.insert(key);
+        }
     }
 
     pub fn algo_cache_len(&self) -> usize {
-        self.algo_cache.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).plans.len()
     }
 
     pub fn warmed_count(&self) -> usize {
-        self.warmed_keys.lock().unwrap_or_else(|e| e.into_inner()).len()
+        let inner = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        inner.plans.len() + inner.warmed_overrides.len()
+    }
+
+    pub fn fallback_count(&self) -> usize {
+        let inner = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        inner.plans.values().filter(|p| p.fallback_default).count()
     }
 
     fn build_pinned_algo(
@@ -456,49 +544,85 @@ impl CublasLtStreamCtx {
         Ok(raw)
     }
 
-    /// Shared row-major TN cuBLASLt execution path backing both BF16 and FP8 GEMMs.
-    ///
-    /// # Safety
-    /// `stream` and all device pointers (`a_ptr`, `w_ptr`, `c_ptr`, and optional scale pointers)
-    /// must be valid live allocations on the active CUDA context.
-    unsafe fn gemm_tn_common(&self, spec: GemmTnSpec<'_>) -> Result<(), ExecError> {
-        let out_ty = if spec.f32_out { CUDA_R_32F } else { CUDA_R_16BF };
-        let tag = if spec.is_fp8 { "fp8" } else { "bf16" };
+    unsafe fn set_fp8_scale_ptrs(
+        &self,
+        desc: cublasLtMatmulDesc_t,
+        a_scale_ptr: CUdeviceptr,
+        w_scale_ptr: CUdeviceptr,
+    ) -> Result<(), ExecError> {
+        // Column-major swap: cublas A = W (scale w_scale_ptr), cublas B = A (scale a_scale_ptr).
+        let sw = w_scale_ptr as *const c_void;
+        let sa = a_scale_ptr as *const c_void;
+        // SAFETY: `desc` is a valid initialized `cublasLtMatmulDesc_t` and `&sw`/`&sa` hold pointer values.
+        unsafe {
+            check_lt(
+                (self.lib.cublasLtMatmulDescSetAttribute)(
+                    desc,
+                    CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+                    &sw as *const _ as *const c_void,
+                    std::mem::size_of::<*const c_void>(),
+                ),
+                "set A_SCALE_POINTER",
+            )?;
+            check_lt(
+                (self.lib.cublasLtMatmulDescSetAttribute)(
+                    desc,
+                    CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+                    &sa as *const _ as *const c_void,
+                    std::mem::size_of::<*const c_void>(),
+                ),
+                "set B_SCALE_POINTER",
+            )?;
+        }
+        Ok(())
+    }
 
-        struct Guard<'a> {
+    /// Builds a cached `(MatmulDesc, W/A/C MatrixLayout, MatmulAlgo)` plan once per distinct
+    /// [`CublasAlgoKey`], requesting `HEURISTIC_ALGO_CANDIDATES` (8) candidates with explicit
+    /// `M < 8` small-batch handling and clear diagnostics on default-kernel fallback.
+    unsafe fn build_cached_plan(
+        &self,
+        spec: &GemmTnSpec<'_>,
+        out_ty: cudaDataType_t,
+        tag: &str,
+    ) -> Result<CachedMatmulPlan, ExecError> {
+        struct BuildGuard<'a> {
             lib: &'a CublasLtLib,
             desc: cublasLtMatmulDesc_t,
             pref: cublasLtMatmulPreference_t,
             layouts: [cublasLtMatrixLayout_t; 3],
+            committed: bool,
         }
-        impl Drop for Guard<'_> {
+        impl Drop for BuildGuard<'_> {
             fn drop(&mut self) {
-                // SAFETY: Destroys any non-null cuBLASLt descriptors created in this scope.
+                // SAFETY: Destroys temporary preference always, and destroys descriptors/layouts on rollback.
                 unsafe {
                     if !self.pref.is_null() {
                         let _ = (self.lib.cublasLtMatmulPreferenceDestroy)(self.pref);
                     }
-                    for l in self.layouts {
-                        if !l.is_null() {
-                            let _ = (self.lib.cublasLtMatrixLayoutDestroy)(l);
+                    if !self.committed {
+                        for l in self.layouts {
+                            if !l.is_null() {
+                                let _ = (self.lib.cublasLtMatrixLayoutDestroy)(l);
+                            }
                         }
-                    }
-                    if !self.desc.is_null() {
-                        let _ = (self.lib.cublasLtMatmulDescDestroy)(self.desc);
+                        if !self.desc.is_null() {
+                            let _ = (self.lib.cublasLtMatmulDescDestroy)(self.desc);
+                        }
                     }
                 }
             }
         }
 
-        let mut g = Guard {
+        let mut g = BuildGuard {
             lib: self.lib,
             desc: std::ptr::null_mut(),
             pref: std::ptr::null_mut(),
             layouts: [std::ptr::null_mut(); 3],
+            committed: false,
         };
 
-        // SAFETY: `self.handle` and `self.workspace` are valid, descriptors are cleaned up by `Guard`,
-        // and caller guarantees `spec.stream` and all device pointers are valid.
+        // SAFETY: `self.handle` and `self.workspace` are valid, and `BuildGuard` cleans up on any error.
         unsafe {
             check_lt(
                 (self.lib.cublasLtMatmulDescCreate)(&mut g.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F),
@@ -526,27 +650,7 @@ impl CublasLtStreamCtx {
             )?;
 
             if let Some((a_scale_ptr, w_scale_ptr)) = spec.scales {
-                // Column-major swap: cublas A = W (scale w_scale_ptr), cublas B = A (scale a_scale_ptr).
-                let sw = w_scale_ptr as *const c_void;
-                let sa = a_scale_ptr as *const c_void;
-                check_lt(
-                    (self.lib.cublasLtMatmulDescSetAttribute)(
-                        g.desc,
-                        CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
-                        &sw as *const _ as *const c_void,
-                        std::mem::size_of::<*const c_void>(),
-                    ),
-                    "set A_SCALE_POINTER",
-                )?;
-                check_lt(
-                    (self.lib.cublasLtMatmulDescSetAttribute)(
-                        g.desc,
-                        CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
-                        &sa as *const _ as *const c_void,
-                        std::mem::size_of::<*const c_void>(),
-                    ),
-                    "set B_SCALE_POINTER",
-                )?;
+                self.set_fp8_scale_ptrs(g.desc, a_scale_ptr, w_scale_ptr)?;
             }
 
             check_lt(
@@ -568,27 +672,7 @@ impl CublasLtStreamCtx {
                 &format!("layout C({tag})"),
             )?;
 
-            let cache_key = CublasAlgoKey {
-                is_fp8: spec.is_fp8,
-                m: spec.m,
-                n: spec.n,
-                k: spec.k,
-                ldc: spec.ldc,
-                a_stride: spec.a_stride,
-                f32_out: spec.f32_out,
-                beta_nonzero: spec.beta != 0.0,
-                pinned: spec.pinned.copied(),
-            };
-            let cached_algo = self.algo_cache.lock().unwrap_or_else(|e| e.into_inner()).get(&cache_key).copied();
-            let chosen_algo = if let Some(cached) = cached_algo {
-                if spec.require_algo && cached.is_none() {
-                    return Err(ExecError::CublasLt(format!(
-                        "cublasLt found no {tag} algorithm for m={} n={} k={}",
-                        spec.m, spec.n, spec.k
-                    )));
-                }
-                cached
-            } else if let Some(pa) = spec.pinned {
+            let (chosen_algo, fallback_default) = if let Some(pa) = spec.pinned {
                 let algo = self.build_pinned_algo(spec.in_ty, spec.in_ty, out_ty, pa)?;
                 let mut res = cublasLtMatmulHeuristicResult_t::default();
                 check_lt(
@@ -616,8 +700,7 @@ impl CublasLtStreamCtx {
                         res.workspaceSize, self.workspace_bytes
                     )));
                 }
-                self.algo_cache.lock().unwrap_or_else(|e| e.into_inner()).insert(cache_key, Some(algo));
-                Some(algo)
+                (Some(algo), false)
             } else {
                 check_lt(
                     (self.lib.cublasLtMatmulPreferenceCreate)(&mut g.pref),
@@ -633,7 +716,7 @@ impl CublasLtStreamCtx {
                     ),
                     &format!("set MAX_WORKSPACE_BYTES({tag})"),
                 )?;
-                let mut res = cublasLtMatmulHeuristicResult_t::default();
+                let mut results = [cublasLtMatmulHeuristicResult_t::default(); HEURISTIC_ALGO_CANDIDATES];
                 let mut found: c_int = 0;
                 check_lt(
                     (self.lib.cublasLtMatmulAlgoGetHeuristic)(
@@ -644,51 +727,123 @@ impl CublasLtStreamCtx {
                         g.layouts[2],
                         g.layouts[2],
                         g.pref,
-                        1,
-                        &mut res,
+                        HEURISTIC_ALGO_CANDIDATES as c_int,
+                        results.as_mut_ptr(),
                         &mut found,
                     ),
                     &format!("cublasLtMatmulAlgoGetHeuristic({tag})"),
                 )?;
-                let picked = if found > 0 && res.state == CUBLAS_STATUS_SUCCESS { Some(res.algo) } else { None };
-                if spec.require_algo && picked.is_none() {
+                let found_usize = usize::try_from(found).unwrap_or(0);
+                let choice = select_heuristic_candidate(&results, found_usize, spec.m, self.workspace_bytes);
+                if spec.require_algo && choice.algo.is_none() {
                     return Err(ExecError::CublasLt(format!(
-                        "cublasLt found no {tag} algorithm for m={} n={} k={}",
-                        spec.m, spec.n, spec.k
+                        "cublasLt found no valid {tag} algorithm across {found_usize}/{} candidates for m={} n={} k={} (ws={} B)",
+                        HEURISTIC_ALGO_CANDIDATES, spec.m, spec.n, spec.k, self.workspace_bytes
                     )));
                 }
-                self.algo_cache.lock().unwrap_or_else(|e| e.into_inner()).insert(cache_key, picked);
-                picked
+                if choice.fallback_default {
+                    let batch_hint = if choice.used_small_batch_path { "small-batch (m<8)" } else { "general" };
+                    eprintln!(
+                        "[kaze-edge] cublasLt {batch_hint} heuristic returned 0 valid {tag} algos ({found_usize}/{} returned, ws={} B) for m={} n={} k={} ldc={} a_stride={}; falling back to cuBLASLt default kernel",
+                        HEURISTIC_ALGO_CANDIDATES,
+                        self.workspace_bytes,
+                        spec.m,
+                        spec.n,
+                        spec.k,
+                        spec.ldc,
+                        spec.a_stride
+                    );
+                }
+                (choice.algo, choice.fallback_default)
             };
 
-            let alpha: f32 = 1.0;
-            let algo_ptr = match &chosen_algo {
-                Some(a) => a as *const cublasLtMatmulAlgo_t,
-                None => std::ptr::null(),
-            };
+            g.committed = true;
+            Ok(CachedMatmulPlan {
+                desc: g.desc,
+                layout_w: g.layouts[0],
+                layout_a: g.layouts[1],
+                layout_c: g.layouts[2],
+                algo: chosen_algo,
+                last_scales: spec.scales,
+                fallback_default,
+            })
+        }
+    }
+
+    /// Shared row-major TN cuBLASLt execution path backing both BF16 and FP8 GEMMs.
+    ///
+    /// Performs a single `cache` lookup to reuse pre-built `(MatmulDesc, W/A/C MatrixLayout,
+    /// MatmulAlgo)` with zero per-GEMM descriptor create/destroy overhead and zero second warm-key lock.
+    ///
+    /// # Safety
+    /// `stream` and all device pointers (`a_ptr`, `w_ptr`, `c_ptr`, and optional scale pointers)
+    /// must be valid live allocations on the active CUDA context.
+    unsafe fn gemm_tn_common(&self, spec: GemmTnSpec<'_>) -> Result<(), ExecError> {
+        let out_ty = if spec.f32_out { CUDA_R_32F } else { CUDA_R_16BF };
+        let tag = if spec.is_fp8 { "fp8" } else { "bf16" };
+        let cache_key = CublasAlgoKey {
+            is_fp8: spec.is_fp8,
+            m: spec.m,
+            n: spec.n,
+            k: spec.k,
+            ldc: spec.ldc,
+            a_stride: spec.a_stride,
+            f32_out: spec.f32_out,
+            beta_nonzero: spec.beta != 0.0,
+            pinned: spec.pinned.copied(),
+        };
+
+        let mut inner = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if !inner.plans.contains_key(&cache_key) {
+            // SAFETY: `self.handle` is live and active context is bound by caller.
+            let plan = unsafe { self.build_cached_plan(&spec, out_ty, tag)? };
+            inner.warmed_overrides.remove(&cache_key);
+            inner.plans.insert(cache_key, plan);
+        }
+        let plan = inner.plans.get_mut(&cache_key).expect("cached plan present");
+        if spec.require_algo && plan.algo.is_none() {
+            return Err(ExecError::CublasLt(format!(
+                "cublasLt found no {tag} algorithm for m={} n={} k={}",
+                spec.m, spec.n, spec.k
+            )));
+        }
+        if spec.scales != plan.last_scales {
+            if let Some((a_scale_ptr, w_scale_ptr)) = spec.scales {
+                // SAFETY: `plan.desc` is owned by `self` and locked exclusively under `inner`.
+                unsafe { self.set_fp8_scale_ptrs(plan.desc, a_scale_ptr, w_scale_ptr)? };
+                plan.last_scales = spec.scales;
+            }
+        }
+
+        let alpha: f32 = 1.0;
+        let algo_ptr = match &plan.algo {
+            Some(a) => a as *const cublasLtMatmulAlgo_t,
+            None => std::ptr::null(),
+        };
+        // SAFETY: Cached descriptors/layouts belong to `self.handle`, `self.workspace` is live,
+        // and caller guarantees `spec.stream` and all device pointers are valid.
+        unsafe {
             check_lt(
                 (self.lib.cublasLtMatmul)(
                     self.handle,
-                    g.desc,
+                    plan.desc,
                     &alpha as *const f32 as *const c_void,
                     spec.w_ptr as *const c_void,
-                    g.layouts[0],
+                    plan.layout_w,
                     spec.a_ptr as *const c_void,
-                    g.layouts[1],
+                    plan.layout_a,
                     &spec.beta as *const f32 as *const c_void,
                     spec.c_ptr as *const c_void,
-                    g.layouts[2],
+                    plan.layout_c,
                     spec.c_ptr as *mut c_void,
-                    g.layouts[2],
+                    plan.layout_c,
                     algo_ptr,
                     self.workspace as *mut c_void,
                     self.workspace_bytes,
                     spec.stream,
                 ),
                 &format!("cublasLtMatmul {tag}_tn(m={}, n={}, k={}, f32_out={})", spec.m, spec.n, spec.k, spec.f32_out),
-            )?;
-            self.mark_warmed(cache_key);
-            Ok(())
+            )
         }
     }
 
@@ -826,6 +981,13 @@ struct GemmTnSpec<'a> {
 
 impl Drop for CublasLtStreamCtx {
     fn drop(&mut self) {
+        // Destroy all cached descriptors/layouts BEFORE freeing workspace VRAM and destroying handle.
+        if let Ok(inner) = self.cache.get_mut() {
+            for (_, mut plan) in std::mem::take(&mut inner.plans) {
+                // SAFETY: `self` is dropping exclusively and each plan owns its cuBLASLt descriptors.
+                unsafe { plan.destroy(self.lib) };
+            }
+        }
         // SAFETY: Frees owned workspace VRAM and cuBLASLt handle once on drop.
         unsafe {
             if self.workspace != 0 {
@@ -1142,5 +1304,41 @@ mod tests {
         map.insert(k1, 2usize);
         map.insert(k2, 3usize);
         assert_eq!(map.len(), 4);
+    }
+
+    #[test]
+    fn select_heuristic_candidate_scans_8_candidates_and_handles_small_m() {
+        let mut results = [cublasLtMatmulHeuristicResult_t::default(); HEURISTIC_ALGO_CANDIDATES];
+        // Candidate 0: fails state check; Candidate 1: exceeds workspace; Candidate 2: valid but wavesCount=0;
+        // Candidate 3: valid with positive wavesCount (preferred on M < 8).
+        results[0].state = 15;
+        results[0].algo.data[0] = 10;
+        results[1].state = CUBLAS_STATUS_SUCCESS;
+        results[1].workspaceSize = 64 * 1024 * 1024;
+        results[1].algo.data[0] = 20;
+        results[2].state = CUBLAS_STATUS_SUCCESS;
+        results[2].workspaceSize = 0;
+        results[2].wavesCount = 0.0;
+        results[2].algo.data[0] = 30;
+        results[3].state = CUBLAS_STATUS_SUCCESS;
+        results[3].workspaceSize = 4096;
+        results[3].wavesCount = 1.5;
+        results[3].algo.data[0] = 40;
+
+        let small = select_heuristic_candidate(&results, 4, 4, 32 * 1024 * 1024);
+        assert_eq!(small.algo.unwrap().data[0], 40);
+        assert!(small.used_small_batch_path);
+        assert!(!small.fallback_default);
+
+        let large = select_heuristic_candidate(&results, 4, 16, 32 * 1024 * 1024);
+        assert_eq!(large.algo.unwrap().data[0], 30);
+        assert!(!large.used_small_batch_path);
+        assert!(!large.fallback_default);
+
+        // When no candidate fits workspace or succeeds, explicitly flag fallback_default.
+        let empty = select_heuristic_candidate(&results, 2, 1, 32 * 1024 * 1024);
+        assert!(empty.algo.is_none());
+        assert!(empty.fallback_default);
+        assert!(empty.used_small_batch_path);
     }
 }
