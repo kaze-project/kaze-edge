@@ -4,10 +4,11 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use kaze_edge_manifest::{Protocol, ReasoningParser, ToolParser};
+use kaze_edge_manifest::{sha256_file, Protocol, ReasoningParser, ToolParser};
 use kaze_edge_mem::{parse_byte_size, RamBudgetLedger};
 use kaze_edge_pool::DEFAULT_STOP_IDLE_GRACE_MS;
-use kaze_edge_serve::{describe_server, run_server, ServeConfig};
+use kaze_edge_serve::{describe_server, run_server, ServeConfig, StepTraceSample, StepTraceSink};
+use kaze_edge_trace::{OnlineTraceSession, StepTraceRow, TraceWriterConfig};
 
 /// Default upper bound (`16 GiB`) on cold-session Host DRAM caching when neither `--ram-budget`
 /// nor `--dram-cache-budget` is explicitly provided. Managed exclusively by
@@ -51,6 +52,54 @@ pub struct ServeOpts {
     pub tool_parser: Option<ToolParser>,
     pub reasoning_parser: Option<ReasoningParser>,
     pub seed: Option<u64>,
+    pub trace: bool,
+    pub trace_dir: Option<PathBuf>,
+    pub trace_port: Option<u16>,
+    pub trace_spans: bool,
+    pub trace_gpu_kernels: bool,
+}
+
+/// Lock-free bridge from `kaze-edge-serve`'s [`StepTraceSink`] into `kaze-edge-trace`'s
+/// [`OnlineTraceSession`] (zero heap allocation on `record_step`).
+struct OnlineTraceSinkAdapter {
+    session: Arc<OnlineTraceSession>,
+}
+
+impl StepTraceSink for OnlineTraceSinkAdapter {
+    fn record_step(&self, sample: &StepTraceSample) {
+        let dur_ns = sample.end_mono_ns.saturating_sub(sample.start_mono_ns).max(0);
+        let end_rel = self.session.mono_now_ns();
+        let start_rel = end_rel.saturating_sub(dur_ns);
+        let row = StepTraceRow {
+            seq: 0,
+            program: sample.program,
+            program_len: sample.program_len,
+            shape: sample.shape,
+            shape_len: sample.shape_len,
+            vars: sample.vars,
+            vars_len: sample.vars_len,
+            graph: sample.graph,
+            kv: sample.kv,
+            start_ns: start_rel,
+            end_ns: end_rel,
+            accept_len: sample.accept_len,
+            vmm_kv_mib: sample.vmm_kv_mib,
+            vmm_expert_mib: sample.vmm_expert_mib,
+            expert_cache_hit_permille: sample.expert_cache_hit_permille,
+            pcie_h2d_bytes: sample.pcie_h2d_bytes,
+            nvme_read_bytes: sample.nvme_read_bytes,
+            cpu_worker_ms: sample.cpu_worker_ms,
+            cpu_dispatches: sample.cpu_dispatches,
+            dma_ms: sample.dma_ms,
+            nvme_io_ms: sample.nvme_io_ms,
+            nvme_sectors: sample.nvme_sectors,
+        };
+        let _ = self.session.push_step(row, true);
+    }
+
+    fn rotate_now(&self) -> Result<String, String> {
+        self.session.rotate_now()
+    }
 }
 
 pub fn run(opts: ServeOpts) -> Result<(), String> {
@@ -159,6 +208,23 @@ pub fn run(opts: ServeOpts) -> Result<(), String> {
     serve_cfg.lifecycle_config.stop_idle_grace_ms = opts.stop_idle_grace_ms.unwrap_or(DEFAULT_STOP_IDLE_GRACE_MS);
 
     let model_name = engine.manifest().model.clone();
+    let trace_enabled = opts.trace || opts.trace_dir.is_some() || opts.trace_spans || opts.trace_gpu_kernels;
+    let trace_session = if trace_enabled {
+        let tdir = opts.trace_dir.clone().unwrap_or_else(|| PathBuf::from(".kaze-edge/traces"));
+        let manifest_sha256 = sha256_file(&opts.manifest)
+            .map_err(|e| format!("hash manifest `{}` for trace: {e}", opts.manifest.display()))?;
+        let mut tcfg = TraceWriterConfig::new(tdir, model_name.clone(), manifest_sha256);
+        tcfg.record_spans = opts.trace_spans;
+        tcfg.gpu_kernels = opts.trace_gpu_kernels;
+        let sess = Arc::new(OnlineTraceSession::start(tcfg)?);
+        let sink: Arc<dyn StepTraceSink> = Arc::new(OnlineTraceSinkAdapter { session: Arc::clone(&sess) });
+        serve_cfg.trace_sink = Some(sink);
+        serve_cfg.trace_port = opts.trace_port;
+        Some(sess)
+    } else {
+        None
+    };
+
     let mut backend = EngineServeBackend::new(
         engine,
         protocol,
@@ -171,6 +237,8 @@ pub fn run(opts: ServeOpts) -> Result<(), String> {
             reasoning_parser_override: opts.reasoning_parser,
             tokenizer,
             chat_renderer,
+            trace_enabled,
+            trace_spans: opts.trace_spans,
         },
     )?;
     if let Some(seed) = opts.seed {
@@ -195,7 +263,11 @@ pub fn run(opts: ServeOpts) -> Result<(), String> {
 
     // `run_server` extracts pure-CPU `PromptFrontend` (preserving `supports_vision`) and moves
     // `backend` exclusively into `SchedulerActor` so `Engine` / VMM / workers run `Drop` cleanly.
-    run_server(serve_cfg, backend).map_err(|e| format!("serve error: {e}"))
+    let res = run_server(serve_cfg, backend).map_err(|e| format!("serve error: {e}"));
+    if let Some(sess) = trace_session {
+        sess.shutdown();
+    }
+    res
 }
 
 /// Computes the single unified cold-session host DRAM cache budget from the live post-`derive`

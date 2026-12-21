@@ -22,7 +22,7 @@
 //! - Bounded shutdown drain timeout + immediate scheduler shutdown on `SIGINT`/`SIGTERM`.
 
 use crate::actor::{spawn_scheduler_actor, GenerateCommand, SchedulerHandle, StreamEvent};
-use crate::backend::{MediaAttachment, SamplingRequest, ServeBackend, TokenLogprob};
+use crate::backend::{MediaAttachment, SamplingRequest, ServeBackend, StepTraceSink, TokenLogprob};
 use crate::chat::{ChatRenderOptions, ChatRenderer};
 use crate::parsers::{
     extract_tool_param_schemas, parse_assistant_output_with_schemas, prompt_ends_with_open_reasoning,
@@ -262,6 +262,7 @@ impl PromptFrontend {
 pub struct AppState {
     pub sched: SchedulerHandle,
     pub frontend: PromptFrontend,
+    pub trace_sink: Option<Arc<dyn StepTraceSink>>,
 }
 
 /// Builds the complete `axum::Router` with all OpenAI, Anthropic, and control-plane endpoints,
@@ -277,12 +278,21 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/vram", post(handle_vram_control))
         .route("/v1/pool/status", get(handle_pool_status))
         .route("/stats", get(handle_stats))
+        .route("/kaze/trace/rotate", post(handle_trace_rotate))
         .route("/v1/models", get(handle_models))
         .route("/v1/models/{id}", get(handle_model_by_id))
         .route("/health", get(handle_health))
         .fallback(handle_not_found)
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .layer(middleware::from_fn(cors_middleware))
+        .with_state(state)
+}
+
+fn build_trace_control_router(state: AppState) -> Router {
+    Router::new()
+        .route("/kaze/trace/rotate", post(handle_trace_rotate))
+        .route("/health", get(handle_health))
+        .fallback(handle_not_found)
         .with_state(state)
 }
 
@@ -368,10 +378,20 @@ impl ServeHandle {
         let local_addr = std_listener.local_addr().map_err(|e| ServeError::Io(format!("local_addr: {e}")))?;
         std_listener.set_nonblocking(true).map_err(|e| ServeError::Io(format!("set_nonblocking: {e}")))?;
 
+        let std_trace_listener = match cfg.trace_port {
+            Some(tp) if tp != cfg.port && tp != local_addr.port() => {
+                let tl = StdTcpListener::bind((cfg.host.as_str(), tp))
+                    .map_err(|e| ServeError::Io(format!("bind trace control {}:{}: {e}", cfg.host, tp)))?;
+                tl.set_nonblocking(true).map_err(|e| ServeError::Io(format!("trace listener set_nonblocking: {e}")))?;
+                Some(tl)
+            }
+            _ => None,
+        };
+
         // Extract pure-CPU `PromptFrontend` BEFORE moving `backend` exclusively into `SchedulerActor`.
         let frontend = PromptFrontend::from_backend(backend.as_ref());
         let (sched, actor_thread) = spawn_scheduler_actor(&cfg, backend)?;
-        let state = AppState { sched: sched.clone(), frontend };
+        let state = AppState { sched: sched.clone(), frontend, trace_sink: cfg.trace_sink.clone() };
         let sched_for_shutdown = sched.clone();
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -396,10 +416,33 @@ impl ServeHandle {
                             return;
                         }
                     };
+                    let trace_listener = match std_trace_listener {
+                        Some(tl) => match tokio::net::TcpListener::from_std(tl) {
+                            Ok(l) => Some(l),
+                            Err(e) => {
+                                let _ = ready_tx.send(Err(ServeError::Io(format!("tokio trace listener: {e}"))));
+                                return;
+                            }
+                        },
+                        None => None,
+                    };
+                    let trace_state = state.clone();
                     let app = build_router(state);
                     let _ = ready_tx.send(Ok(()));
 
                     let (drain_tx, drain_rx) = oneshot::channel::<()>();
+                    let (trace_shut_tx, trace_shut_rx) = oneshot::channel::<()>();
+                    let trace_task = trace_listener.map(|tl| {
+                        let trace_app = build_trace_control_router(trace_state);
+                        tokio::spawn(async move {
+                            let _ = axum::serve(tl, trace_app)
+                                .with_graceful_shutdown(async move {
+                                    let _ = trace_shut_rx.await;
+                                })
+                                .await;
+                        })
+                    });
+
                     let serve_fut = axum::serve(listener, app)
                         .with_graceful_shutdown(async move {
                             if listen_os_signals {
@@ -407,6 +450,7 @@ impl ServeHandle {
                             } else {
                                 let _ = shutdown_rx.await;
                             }
+                            let _ = trace_shut_tx.send(());
                             sched_for_shutdown.shutdown();
                             let _ = drain_tx.send(());
                         })
@@ -420,6 +464,9 @@ impl ServeHandle {
                         _ = drain_rx => {
                             let _ = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, &mut serve_fut).await;
                         }
+                    }
+                    if let Some(t) = trace_task {
+                        let _ = tokio::time::timeout(Duration::from_secs(1), t).await;
                     }
                 });
 
@@ -831,6 +878,22 @@ async fn handle_stats(State(state): State<AppState>) -> Response {
             Json(val).into_response()
         }
         Err(e) => map_serve_error_openai(e),
+    }
+}
+
+async fn handle_trace_rotate(State(state): State<AppState>) -> Response {
+    let Some(ref sink) = state.trace_sink else {
+        return openai_error_response(StatusCode::NOT_FOUND, "not_found_error", "online tracing is not enabled");
+    };
+    let sink = Arc::clone(sink);
+    match tokio::task::spawn_blocking(move || sink.rotate_now()).await {
+        Ok(Ok(path)) => Json(json!({ "status": "ok", "rotated": path })).into_response(),
+        Ok(Err(e)) => openai_error_response(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e),
+        Err(e) => openai_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            format!("trace rotate task failed: {e}"),
+        ),
     }
 }
 

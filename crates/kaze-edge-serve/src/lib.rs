@@ -27,8 +27,8 @@ pub use actor::{
 pub use backend::{
     BackendCapabilities, BackendDescriptor, BatchDecodeItem, BatchDecodeResult, DecodeExecutionMeta, DecodeStepOutput,
     MediaAttachment, PhysicalLayoutOp, PrefillChunkRequest, PrefixReuseInfo, SamplingRequest, ServeBackend,
-    SessionControlOp, SessionTransferOp, SimBackend, SimTrace, TokenLogprob, TopLogprobEntry, VisionEncodeOutput,
-    VmmBackendOp,
+    SessionControlOp, SessionTransferOp, SimBackend, SimTrace, StepTraceSample, StepTraceSink, TokenLogprob,
+    TopLogprobEntry, VisionEncodeOutput, VmmBackendOp,
 };
 pub use chat::{ChatRenderOptions, ChatRenderer};
 pub use http::{build_router, run_server, start_server, AppState, CancelOnDropStream, PromptFrontend, ServeHandle};
@@ -72,7 +72,7 @@ pub enum ServeError {
 }
 
 /// Server runtime configuration (host/port, anti-avalanche cap, and `kaze-edge-pool` settings).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ServeConfig {
     pub host: String,
     pub port: u16,
@@ -84,6 +84,28 @@ pub struct ServeConfig {
     pub tick_interval_ms: u64,
     /// Per-session SSE backpressure timeout before aborting ONLY the stalled client.
     pub stream_backpressure_timeout_ms: u64,
+    /// Optional zero-privilege online trace sink (`kaze-edge serve --trace`).
+    pub trace_sink: Option<std::sync::Arc<dyn StepTraceSink>>,
+    /// Optional dedicated HTTP control port for `POST /kaze/trace/rotate` (`--trace-port`).
+    pub trace_port: Option<u16>,
+}
+
+impl std::fmt::Debug for ServeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServeConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("max_concurrent_offload", &self.max_concurrent_offload)
+            .field("vmm_config", &self.vmm_config)
+            .field("lifecycle_config", &self.lifecycle_config)
+            .field("gate_config", &self.gate_config)
+            .field("prefill_slicer_config", &self.prefill_slicer_config)
+            .field("tick_interval_ms", &self.tick_interval_ms)
+            .field("stream_backpressure_timeout_ms", &self.stream_backpressure_timeout_ms)
+            .field("trace_enabled", &self.trace_sink.is_some())
+            .field("trace_port", &self.trace_port)
+            .finish()
+    }
 }
 
 impl Default for ServeConfig {
@@ -98,6 +120,8 @@ impl Default for ServeConfig {
             prefill_slicer_config: PrefillSlicerConfig::default(),
             tick_interval_ms: 50,
             stream_backpressure_timeout_ms: DEFAULT_STREAM_BACKPRESSURE_TIMEOUT_MS,
+            trace_sink: None,
+            trace_port: None,
         }
     }
 }
@@ -5785,10 +5809,15 @@ mod tests {
                                 gpu_launched: false,
                                 is_speculative: false,
                                 spec_accepted_tokens: 0,
+                                // Even if a trace sample were attached, `gpu_launched == false` (tok0) MUST skip tracing.
+                                step_trace: Some(StepTraceSample { kv: 999, ..StepTraceSample::default() }),
                             },
                         });
                     } else if item.max_burst > 1 {
                         // Speculative verify round accepting 3 tokens (total 1 + 3 = 4).
+                        let mut tr =
+                            StepTraceSample { kv: 64, graph: true, accept_len: 3, ..StepTraceSample::default() };
+                        tr.set_program("spec_decode");
                         out.push(BatchDecodeResult {
                             session_id: item.session_id.clone(),
                             outputs: vec![
@@ -5815,10 +5844,14 @@ mod tests {
                                 gpu_launched: true,
                                 is_speculative: true,
                                 spec_accepted_tokens: 3,
+                                step_trace: Some(tr),
                             },
                         });
                     } else {
                         // Standard non-speculative GPU decode step.
+                        let mut tr =
+                            StepTraceSample { kv: 32, graph: true, accept_len: 1, ..StepTraceSample::default() };
+                        tr.set_program("decode");
                         out.push(BatchDecodeResult {
                             session_id: item.session_id.clone(),
                             outputs: vec![DecodeStepOutput {
@@ -5831,6 +5864,7 @@ mod tests {
                                 gpu_launched: true,
                                 is_speculative: false,
                                 spec_accepted_tokens: 0,
+                                step_trace: Some(tr),
                             },
                         });
                     }
@@ -5839,8 +5873,28 @@ mod tests {
             }
         }
 
+        struct MockTraceSink {
+            recorded: std::sync::Mutex<Vec<StepTraceSample>>,
+            rotations: std::sync::atomic::AtomicU64,
+        }
+        impl StepTraceSink for MockTraceSink {
+            fn record_step(&self, sample: &StepTraceSample) {
+                self.recorded.lock().expect("recorded").push(*sample);
+            }
+            fn rotate_now(&self) -> Result<String, String> {
+                let n = self.rotations.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                Ok(format!("/tmp/rotated_{n}.steps.parquet"))
+            }
+        }
+
+        let sink = Arc::new(MockTraceSink {
+            recorded: std::sync::Mutex::new(Vec::new()),
+            rotations: std::sync::atomic::AtomicU64::new(0),
+        });
+        let mut cfg = test_cfg();
+        cfg.trace_sink = Some(Arc::clone(&sink) as Arc<dyn StepTraceSink>);
         let backend = Arc::new(SpecMetricsBackend { base: SimBackend::new("spec-metrics-model") });
-        let server = ServeHandle::start(test_cfg(), backend).expect("start server");
+        let server = ServeHandle::start(cfg, backend).expect("start server");
         let addr = server.local_addr();
 
         // 1. Non-speculative request (`speculative_draft_tokens: 1`, 2 tokens: zero-GPU tok0 + 1 GPU step):
@@ -5908,6 +5962,20 @@ mod tests {
         assert_eq!(stats1["spec_accepted_tokens"], 6);
         assert_eq!(stats1["mean_accept_len"].as_f64(), Some(3.0));
         assert_eq!(stats1["kaze_stats"]["mean_accept_len"].as_f64(), Some(3.0));
+
+        // 5. Trace sink recorded ONLY the 3 real GPU launches (excluding all 3 zero-GPU tok0),
+        //    and `POST /kaze/trace/rotate` returns 200 with the rotated file path.
+        {
+            let recs = sink.recorded.lock().expect("recorded");
+            assert_eq!(recs.len(), 3, "zero-GPU tok0 must be excluded from trace sink");
+            assert_eq!(recs[0].accept_len, 1);
+            assert_eq!(recs[1].accept_len, 3);
+            assert_eq!(recs[2].accept_len, 3);
+        }
+        let (rs, rbody) = http_json(addr, "POST", "/kaze/trace/rotate", &[], None);
+        assert_eq!(rs, 200, "POST /kaze/trace/rotate failed: {rbody}");
+        assert_eq!(rbody["status"], "ok");
+        assert_eq!(rbody["rotated"], "/tmp/rotated_1.steps.parquet");
 
         server.shutdown();
     }

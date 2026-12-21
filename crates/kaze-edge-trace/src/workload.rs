@@ -1,0 +1,366 @@
+//! Trace-to-workload compiler (`kaze-edge workload --manifest <m> --trace <dir> --out <path> --json`).
+//!
+//! Reads rotated `*.steps.parquet` files under `--trace <dir>`, verifies `manifest_sha256` fail-closed,
+//! buckets steps by `(program, shape, kv_bucket)` with real step counts as `weight`, computes
+//! pre-GPU `fidelity_pct` and `worst_bucket`, and sorts emitted `[[scenarios]]` strictly in
+//! monotonically non-decreasing `context * seqs` order to eliminate mid-pass VMM/expert-cache churn.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use kaze_edge_manifest::{sha256_hex, verify, Manifest, Protocol, TokensPerSeq, VarRole};
+use serde::{Deserialize, Serialize};
+
+use crate::parquet::{read_steps_parquet, StepRecord};
+
+/// JSON output contract emitted by `kaze-edge workload --manifest <m> --trace <dir> --out <p> --json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkloadCompileReport {
+    pub pass: bool,
+    pub steps: u64,
+    pub buckets: u64,
+    pub dropped: u64,
+    pub fidelity_pct: f64,
+    pub worst_bucket: String,
+    pub out: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct BucketKey {
+    program: String,
+    shape: String,
+    kv_bucket: u64,
+}
+
+#[derive(Debug, Clone)]
+struct BucketAccum {
+    phase: String,
+    rows: u64,
+    seqs: u64,
+    context: u64,
+    count: u64,
+    fidelity_sum: f64,
+}
+
+#[derive(Debug, Clone)]
+struct CompiledScenario {
+    name: String,
+    phase: String,
+    rows: u64,
+    seqs: u64,
+    context: u64,
+    weight: u64,
+    fidelity: f64,
+}
+
+fn collect_steps_parquet_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = std::fs::read_dir(dir).map_err(|e| format!("read trace dir `{}`: {e}", dir.display()))?;
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for ent in entries {
+        let ent = ent.map_err(|e| format!("iterate trace dir `{}`: {e}", dir.display()))?;
+        paths.push(ent.path());
+    }
+    paths.sort();
+    for p in paths {
+        if p.is_dir() {
+            collect_steps_parquet_files(&p, out)?;
+        } else if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+            if fname.ends_with(".steps.parquet") {
+                out.push(p);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_kv_pairs(s: &str) -> BTreeMap<&str, u64> {
+    let mut map = BTreeMap::new();
+    for part in s.split([',', ';', ' ']) {
+        let p = part.trim();
+        if let Some((k, v)) = p.split_once('=') {
+            if let Ok(num) = v.trim().parse::<u64>() {
+                map.insert(k.trim(), num);
+            }
+        }
+    }
+    map
+}
+
+fn resolve_program_phase(manifest: &Manifest, proto: Option<&Protocol>, program: &str) -> Option<&'static str> {
+    if let Some(p) = proto {
+        if p.prefill.as_ref().is_some_and(|x| x.name == program) {
+            return Some("prefill");
+        }
+        if p.decode.as_ref().is_some_and(|x| x.name == program) {
+            return Some("decode");
+        }
+        if p.spec_decode.iter().any(|x| x.name == program) {
+            return Some("spec_decode");
+        }
+    }
+    let spec = manifest.programs.get(program)?;
+    let step = spec.step.as_ref()?;
+    match step.tokens_per_seq {
+        TokensPerSeq::Var(_) => Some("prefill"),
+        TokensPerSeq::Fixed(1) => Some("decode"),
+        TokensPerSeq::Fixed(k) if k > 1 => Some("spec_decode"),
+        _ => None,
+    }
+}
+
+fn extract_rows_and_seqs(
+    manifest: &Manifest,
+    proto: Option<&Protocol>,
+    step: &StepRecord,
+    phase: &str,
+) -> Option<(u64, u64)> {
+    let shape_kv = parse_kv_pairs(&step.shape);
+    let vars_kv = parse_kv_pairs(&step.vars);
+
+    let seqs_var_name = proto
+        .and_then(|p| p.num_seqs.as_ref().map(|v| v.name.as_str()))
+        .or_else(|| manifest.vars.iter().find(|(_, v)| v.role == Some(VarRole::NumSeqs)).map(|(k, _)| k.as_str()));
+    let tokens_var_name = proto
+        .and_then(|p| p.total_tokens.as_ref().map(|v| v.name.as_str()))
+        .or_else(|| manifest.vars.iter().find(|(_, v)| v.role == Some(VarRole::TotalTokens)).map(|(k, _)| k.as_str()));
+
+    let seqs = shape_kv
+        .get("seqs")
+        .or_else(|| shape_kv.get("b"))
+        .or_else(|| seqs_var_name.and_then(|k| vars_kv.get(k)))
+        .or_else(|| vars_kv.get("seqs"))
+        .copied()
+        .unwrap_or(1);
+    if seqs == 0 {
+        return None;
+    }
+
+    let default_rows = match manifest.programs.get(&step.program).and_then(|p| p.step.as_ref()) {
+        Some(st) => match st.tokens_per_seq {
+            TokensPerSeq::Fixed(k) => k.max(1),
+            TokensPerSeq::Var(_) => 1,
+        },
+        None => 1,
+    };
+
+    let rows = shape_kv
+        .get("rows")
+        .copied()
+        .or_else(|| shape_kv.get("t").copied().map(|t| (t / seqs).max(1)))
+        .or_else(|| tokens_var_name.and_then(|k| vars_kv.get(k)).copied().map(|t| (t / seqs).max(1)))
+        .or_else(|| vars_kv.get("tokens").copied().map(|t| (t / seqs).max(1)))
+        .unwrap_or(default_rows);
+
+    if rows == 0 {
+        return None;
+    }
+    if phase == "decode" && rows > 1 {
+        return Some((rows, seqs));
+    }
+    Some((rows, seqs))
+}
+
+/// Snaps a raw KV token count to the smallest manifest `max_context` bucket `>= kv` (or a clean
+/// power-of-two bucket `>= 16` when the manifest declares no `max_context` buckets).
+pub fn snap_kv_bucket(kv: u64, manifest_buckets: &[u64]) -> u64 {
+    let kv = kv.max(1);
+    if !manifest_buckets.is_empty() {
+        for &b in manifest_buckets {
+            if b >= kv {
+                return b;
+            }
+        }
+        return *manifest_buckets.last().unwrap_or(&kv);
+    }
+    if kv <= 16 {
+        return 16;
+    }
+    kv.next_power_of_two()
+}
+
+fn sanitize_scenario_name(program: &str, shape: &str, kv_bucket: u64) -> String {
+    let clean_shape: String = shape.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    let trimmed = clean_shape.trim_matches('_');
+    if trimmed.is_empty() {
+        format!("{program}_kv{kv_bucket}")
+    } else {
+        format!("{program}_{trimmed}_kv{kv_bucket}")
+    }
+}
+
+/// Compiles rotated `*.steps.parquet` serving traces into a monotonic `workload.toml` verified
+/// against `manifest_path`'s SHA-256.
+pub fn compile_trace_to_workload(
+    manifest_path: &Path,
+    trace_dir: &Path,
+    out_path: &Path,
+) -> Result<WorkloadCompileReport, String> {
+    let manifest_bytes =
+        std::fs::read(manifest_path).map_err(|e| format!("read manifest `{}`: {e}", manifest_path.display()))?;
+    let expected_sha = sha256_hex(&manifest_bytes);
+    let manifest_str = std::str::from_utf8(&manifest_bytes)
+        .map_err(|e| format!("manifest `{}` is not valid UTF-8: {e}", manifest_path.display()))?;
+    let manifest = Manifest::from_json_str(manifest_str).map_err(|e| e.to_string())?;
+    let verified = verify(&manifest, None).map_err(|r| r.to_string())?;
+    let proto = Protocol::check(&verified).ok();
+
+    let mut manifest_kv_buckets: Vec<u64> = manifest
+        .vars
+        .values()
+        .find(|v| v.role == Some(VarRole::MaxContext))
+        .map(|v| v.buckets.clone())
+        .unwrap_or_default();
+    manifest_kv_buckets.sort_unstable();
+    manifest_kv_buckets.dedup();
+
+    let mut parquet_files = Vec::new();
+    collect_steps_parquet_files(trace_dir, &mut parquet_files)?;
+    if parquet_files.is_empty() {
+        return Err(format!("no `*.steps.parquet` files found under `{}`", trace_dir.display()));
+    }
+
+    let mut total_steps = 0u64;
+    let mut dropped = 0u64;
+    let mut buckets: BTreeMap<BucketKey, BucketAccum> = BTreeMap::new();
+
+    for pfile in &parquet_files {
+        let (meta, rows) = read_steps_parquet(pfile)?;
+        if !meta.manifest_sha256.eq_ignore_ascii_case(&expected_sha) {
+            return Err(format!(
+                "trace `{}` manifest_sha256 mismatch: trace has `{}`, target manifest `{}` is `{expected_sha}`",
+                pfile.display(),
+                meta.manifest_sha256,
+                manifest_path.display()
+            ));
+        }
+        for step in rows {
+            total_steps += 1;
+            let Some(phase) = resolve_program_phase(&manifest, proto.as_ref(), &step.program) else {
+                dropped += 1;
+                continue;
+            };
+            let Some((rows_per_seq, seqs)) = extract_rows_and_seqs(&manifest, proto.as_ref(), &step, phase) else {
+                dropped += 1;
+                continue;
+            };
+            if step.kv < 0 {
+                dropped += 1;
+                continue;
+            }
+            let raw_kv = (step.kv as u64).max(rows_per_seq);
+            let kv_bucket = snap_kv_bucket(raw_kv, &manifest_kv_buckets).max(rows_per_seq);
+            let rel_err = (kv_bucket.abs_diff(raw_kv) as f64) / (kv_bucket.max(1) as f64);
+            let step_fidelity = (1.0 - rel_err.min(1.0)).clamp(0.0, 1.0);
+
+            let shape_norm = if step.shape.trim().is_empty() {
+                format!("rows={rows_per_seq},seqs={seqs}")
+            } else {
+                step.shape.clone()
+            };
+            let key = BucketKey { program: step.program.clone(), shape: shape_norm, kv_bucket };
+            let entry = buckets.entry(key).or_insert_with(|| BucketAccum {
+                phase: phase.to_string(),
+                rows: rows_per_seq,
+                seqs,
+                context: kv_bucket,
+                count: 0,
+                fidelity_sum: 0.0,
+            });
+            entry.count += 1;
+            entry.fidelity_sum += step_fidelity;
+        }
+    }
+
+    if buckets.is_empty() {
+        return Err(format!(
+            "trace `{}` produced 0 valid workload buckets (total_steps={total_steps}, dropped={dropped})",
+            trace_dir.display()
+        ));
+    }
+
+    let mut scenarios: Vec<CompiledScenario> = Vec::with_capacity(buckets.len());
+    let mut kept_fidelity_sum = 0.0f64;
+    let mut worst_bucket = String::new();
+    let mut worst_fidelity = f64::INFINITY;
+    let mut worst_weight = 0u64;
+
+    let mut used_names: BTreeMap<String, usize> = BTreeMap::new();
+    for (key, acc) in &buckets {
+        let mean_fid = if acc.count > 0 { acc.fidelity_sum / (acc.count as f64) } else { 0.0 };
+        kept_fidelity_sum += acc.fidelity_sum;
+        let bucket_label = format!("{}:{}:kv={}", key.program, key.shape, key.kv_bucket);
+        if mean_fid < worst_fidelity - 1e-12 || ((mean_fid - worst_fidelity).abs() <= 1e-12 && acc.count > worst_weight)
+        {
+            worst_fidelity = mean_fid;
+            worst_weight = acc.count;
+            worst_bucket = bucket_label;
+        }
+        let base_name = sanitize_scenario_name(&key.program, &key.shape, key.kv_bucket);
+        let dup = used_names.entry(base_name.clone()).or_insert(0);
+        let unique_name = if *dup == 0 { base_name } else { format!("{base_name}_{}", *dup) };
+        *dup += 1;
+
+        scenarios.push(CompiledScenario {
+            name: unique_name,
+            phase: acc.phase.clone(),
+            rows: acc.rows,
+            seqs: acc.seqs,
+            context: acc.context,
+            weight: acc.count,
+            fidelity: mean_fid,
+        });
+    }
+
+    // Automatically sort `[[scenarios]]` in strictly monotonically non-decreasing `context * seqs`
+    // order so `kaze-edge bench` never suffers mid-pass VMM/expert-cache churn.
+    scenarios.sort_by(|a, b| {
+        a.context
+            .saturating_mul(a.seqs)
+            .cmp(&b.context.saturating_mul(b.seqs))
+            .then_with(|| a.context.cmp(&b.context))
+            .then_with(|| a.seqs.cmp(&b.seqs))
+            .then_with(|| a.phase.cmp(&b.phase))
+            .then_with(|| a.rows.cmp(&b.rows))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    let fidelity_pct =
+        if total_steps > 0 { ((kept_fidelity_sum / (total_steps as f64)) * 10000.0).round() / 100.0 } else { 0.0 };
+
+    let mut toml_out = String::new();
+    toml_out.push_str("# Generated by `kaze-edge workload --trace`\n");
+    toml_out.push_str(&format!("# manifest_sha256 = \"{expected_sha}\"\n"));
+    toml_out.push_str(&format!(
+        "# steps = {total_steps}, buckets = {}, dropped = {dropped}, fidelity_pct = {fidelity_pct:.2}\n\n",
+        scenarios.len()
+    ));
+
+    for sc in &scenarios {
+        toml_out.push_str("[[scenarios]]\n");
+        toml_out.push_str(&format!("name = \"{}\"\n", sc.name));
+        toml_out.push_str(&format!("phase = \"{}\"\n", sc.phase));
+        toml_out.push_str(&format!("rows = {}\n", sc.rows));
+        toml_out.push_str(&format!("seqs = {}\n", sc.seqs));
+        toml_out.push_str(&format!("context = {}\n", sc.context));
+        toml_out.push_str(&format!("weight = {}\n", sc.weight));
+        toml_out.push_str(&format!("# bucket_fidelity_pct = {:.2}\n\n", sc.fidelity * 100.0));
+    }
+
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create workload output dir `{}`: {e}", parent.display()))?;
+        }
+    }
+    std::fs::write(out_path, toml_out).map_err(|e| format!("write workload `{}`: {e}", out_path.display()))?;
+
+    Ok(WorkloadCompileReport {
+        pass: true,
+        steps: total_steps,
+        buckets: scenarios.len() as u64,
+        dropped,
+        fidelity_pct,
+        worst_bucket,
+        out: out_path.display().to_string(),
+    })
+}

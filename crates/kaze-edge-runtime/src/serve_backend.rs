@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use kaze_edge_exec::Engine;
 use kaze_edge_manifest::{
@@ -26,8 +26,8 @@ use kaze_edge_pool::{FinishReason, SessionPhysicalBinding};
 use kaze_edge_serve::{
     BackendCapabilities, BackendDescriptor, BatchDecodeItem, BatchDecodeResult, ChatRenderer, DecodeExecutionMeta,
     DecodeStepOutput, EdgeTokenizer, MediaAttachment, ParserDelimiters, PhysicalLayoutOp, PrefillChunkRequest,
-    PrefixReuseInfo, SamplingRequest, ServeBackend, ServeError, SessionControlOp, SessionTransferOp, StreamDecoder,
-    TokenLogprob, VisionEncodeOutput, VmmBackendOp,
+    PrefixReuseInfo, SamplingRequest, ServeBackend, ServeError, SessionControlOp, SessionTransferOp, StepTraceSample,
+    StreamDecoder, TokenLogprob, VisionEncodeOutput, VmmBackendOp,
 };
 
 use crate::engine_load::{
@@ -59,6 +59,10 @@ pub struct ServeBackendConfig {
     pub reasoning_parser_override: Option<ReasoningParser>,
     pub tokenizer: Option<Arc<EdgeTokenizer>>,
     pub chat_renderer: Option<Arc<ChatRenderer>>,
+    /// Enables zero-allocation per-step trace sample capture for `kaze-edge serve --trace`.
+    pub trace_enabled: bool,
+    /// Enables hardware 4-engine span timing (`--trace-spans`) on DMA/CPU/NVMe workers.
+    pub trace_spans: bool,
 }
 
 struct GpuExecState {
@@ -300,6 +304,10 @@ pub struct EngineServeBackend {
     catalog: RwLock<SnapshotCatalog>,
     /// Live GPU engine, fill staging plan, and reusable scratch buffers.
     gpu: Mutex<GpuExecState>,
+    /// Zero-cost trace toggle (`1 branch` when false).
+    trace_enabled: bool,
+    /// Last recorded prefill/vision [`StepTraceSample`] when `trace_enabled == true`.
+    last_step_trace: Mutex<Option<StepTraceSample>>,
 }
 
 impl EngineServeBackend {
@@ -329,7 +337,7 @@ impl EngineServeBackend {
     /// [`ServeBackendConfig`].
     pub fn new(mut engine: Engine, protocol: Protocol, cfg: ServeBackendConfig) -> Result<Self, String> {
         let manifest = engine.manifest().clone();
-        engine.set_record_step_timing(false);
+        engine.set_record_step_timing(cfg.trace_enabled && cfg.trace_spans);
 
         if !cfg.already_initialized {
             engine
@@ -552,7 +560,68 @@ impl EngineServeBackend {
                 ngram_tail_scratch: Vec::new(),
                 batch_ngram_tails: Vec::new(),
             }),
+            trace_enabled: cfg.trace_enabled,
+            last_step_trace: Mutex::new(None),
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn capture_step_trace(
+        &self,
+        engine: &Engine,
+        program: &str,
+        rows_per_seq: u64,
+        seqs: u64,
+        kv_tokens: u64,
+        vars: &BTreeMap<String, u64>,
+        graph_used: bool,
+        dur_ns: i64,
+        accept_len: i32,
+    ) -> StepTraceSample {
+        use std::fmt::Write;
+        let mut s = StepTraceSample {
+            kv: kv_tokens.min(i64::MAX as u64) as i64,
+            graph: graph_used,
+            start_mono_ns: 0,
+            end_mono_ns: dur_ns.max(0),
+            accept_len,
+            ..StepTraceSample::default()
+        };
+        s.set_program(program);
+        let mut shape_buf = String::with_capacity(32);
+        let _ = write!(&mut shape_buf, "rows={rows_per_seq},seqs={seqs}");
+        s.set_shape(&shape_buf);
+        let mut vars_buf = String::with_capacity(64);
+        for (i, (k, v)) in vars.iter().enumerate() {
+            if i > 0 {
+                vars_buf.push(',');
+            }
+            let _ = write!(&mut vars_buf, "{k}={v}");
+        }
+        s.set_vars(&vars_buf);
+
+        let kv_bytes =
+            self.vmm_kv_state_name.as_deref().and_then(|n| engine.memory().state(n)).map_or(0, |st| st.active_bytes);
+        let expert_bytes = self
+            .vmm_expert_state_name
+            .as_deref()
+            .and_then(|n| engine.memory().state(n))
+            .map_or(0, |st| st.active_bytes);
+        s.vmm_kv_mib = (kv_bytes as f64 / (1024.0 * 1024.0)) as f32;
+        s.vmm_expert_mib = (expert_bytes as f64 / (1024.0 * 1024.0)) as f32;
+        s.expert_cache_hit_permille = match self.total_routed_expert_bytes {
+            Some(total) if total > 0 => ((expert_bytes.min(total) * 1000) / total) as i32,
+            _ => 1000,
+        };
+        let tel = engine.last_telemetry();
+        s.pcie_h2d_bytes = tel.pcie_bytes.min(i64::MAX as u64) as i64;
+        s.nvme_read_bytes = tel.nvme_bytes.min(i64::MAX as u64) as i64;
+        s.cpu_worker_ms = tel.cpu_worker_ms as f32;
+        s.cpu_dispatches = tel.cpu_dispatches.min(u32::MAX as u64) as u32;
+        s.dma_ms = tel.pcie_transfer_ms as f32;
+        s.nvme_io_ms = tel.nvme_io_ms as f32;
+        s.nvme_sectors = tel.nvme_unique_sectors.min(u32::MAX as u64) as u32;
+        s
     }
 
     /// Configures a deterministic base seed for unseeded (`seed: None`) requests.
@@ -1315,11 +1384,31 @@ impl EngineServeBackend {
                     .map_err(ServeError::Backend)?;
             }
 
+            let (trace_t0, graph_before) =
+                if self.trace_enabled { (Some(Instant::now()), gpu.engine.stats().graph_launches) } else { (None, 0) };
             if let Err(e) = gpu.engine.run_program(prefill_prog, &vars) {
                 if let Ok(mut cat) = self.write_catalog() {
                     cat.invalidate_slot(slot_id);
                 }
                 return Err(ServeError::Backend(e.to_string()));
+            }
+            if let Some(t0) = trace_t0 {
+                let dur_ns = t0.elapsed().as_nanos().min(i64::MAX as u128) as i64;
+                let graph_used = gpu.engine.stats().graph_launches > graph_before;
+                let sample = self.capture_step_trace(
+                    &gpu.engine,
+                    prefill_prog,
+                    slice.len() as u64,
+                    1,
+                    seq_len.max(0) as u64,
+                    &vars,
+                    graph_used,
+                    dur_ns,
+                    0,
+                );
+                if let Ok(mut slot) = self.last_step_trace.lock() {
+                    *slot = Some(sample);
+                }
             }
 
             last_chunk_len = slice.len();
@@ -1637,7 +1726,12 @@ impl EngineServeBackend {
                     finish_reason: finish0,
                     logprob: emit_logprob,
                 }],
-                exec_meta: DecodeExecutionMeta { gpu_launched: false, is_speculative: false, spec_accepted_tokens: 0 },
+                exec_meta: DecodeExecutionMeta {
+                    gpu_launched: false,
+                    is_speculative: false,
+                    spec_accepted_tokens: 0,
+                    step_trace: None,
+                },
             });
         }
 
@@ -1667,11 +1761,16 @@ impl EngineServeBackend {
                     cur.pending_logprob = emit_logprob;
                 }
             }
-            let out = self.decode_single_step_gpu(session_id, step_idx, max_tokens, sampling)?;
+            let (out, step_trace) = self.decode_single_step_gpu(session_id, step_idx, max_tokens, sampling)?;
             return Ok(BatchDecodeResult {
                 session_id: session_id.to_string(),
                 outputs: vec![out],
-                exec_meta: DecodeExecutionMeta { gpu_launched: true, is_speculative: false, spec_accepted_tokens: 0 },
+                exec_meta: DecodeExecutionMeta {
+                    gpu_launched: true,
+                    is_speculative: false,
+                    spec_accepted_tokens: 0,
+                    step_trace,
+                },
             });
         };
 
@@ -1700,6 +1799,7 @@ impl EngineServeBackend {
                         gpu_launched: false,
                         is_speculative: false,
                         spec_accepted_tokens: 0,
+                        step_trace: None,
                     },
                 });
             }
@@ -1730,9 +1830,14 @@ impl EngineServeBackend {
             seed: active_seed.wrapping_add((if emit_new { step_idx } else { step_idx + 1 }) as u64),
             ..sampling_params
         };
-        let spec_res = {
+        let (spec_res, spec_trace) = {
             let gpu_ref: &mut GpuExecState = &mut gpu;
             gpu_ref.engine.reset_cancel();
+            let (trace_t0, graph_before) = if self.trace_enabled {
+                (Some(Instant::now()), gpu_ref.engine.stats().graph_launches)
+            } else {
+                (None, 0)
+            };
             let use_ragged = self.requires_ragged_staging(live_slot_id, &live_page_table, live_mrope_delta != 0, false);
             let res = if use_ragged {
                 spec_step.execute_round_ragged(
@@ -1763,7 +1868,33 @@ impl EngineServeBackend {
                 )
             };
             match res {
-                Ok(r) => r,
+                Ok(r) => {
+                    let st = trace_t0.map(|t0| {
+                        let dur_ns = t0.elapsed().as_nanos().min(i64::MAX as u128) as i64;
+                        let graph_used = gpu_ref.engine.stats().graph_launches > graph_before;
+                        let kv_now = (pos + spec_step.block_k) as u64;
+                        let spec_vars = build_step_vars_for_program(
+                            &self.manifest,
+                            Some(&self.protocol),
+                            Some(&spec_step.spec_prog),
+                            spec_step.block_k as u64,
+                            1,
+                            kv_now,
+                        );
+                        self.capture_step_trace(
+                            &gpu_ref.engine,
+                            &spec_step.spec_prog,
+                            spec_step.block_k as u64,
+                            1,
+                            kv_now,
+                            &spec_vars,
+                            graph_used,
+                            dur_ns,
+                            r.accepted_tokens.len().max(1) as i32,
+                        )
+                    });
+                    (r, st)
+                }
                 Err(e) => {
                     if let Ok(mut cat) = self.write_catalog() {
                         cat.invalidate_slot(live_slot_id);
@@ -1776,8 +1907,12 @@ impl EngineServeBackend {
 
         let accepted = spec_res.accepted_tokens;
         let n_acc = accepted.len().max(1);
-        let exec_meta =
-            DecodeExecutionMeta { gpu_launched: true, is_speculative: true, spec_accepted_tokens: n_acc as u32 };
+        let exec_meta = DecodeExecutionMeta {
+            gpu_launched: true,
+            is_speculative: true,
+            spec_accepted_tokens: n_acc as u32,
+            step_trace: spec_trace,
+        };
 
         let mut cat = self.write_catalog()?;
         let mut outputs = Vec::with_capacity(n_acc);
@@ -1877,7 +2012,7 @@ impl EngineServeBackend {
         step_idx: usize,
         max_tokens: usize,
         sampling: SamplingRequest,
-    ) -> Result<DecodeStepOutput, ServeError> {
+    ) -> Result<(DecodeStepOutput, Option<StepTraceSample>), ServeError> {
         let mut gpu = self.lock_gpu()?;
 
         let (slot_id, emit_tok, emit_logprob, pos, first_emitted, active_seed, mrope_pos_delta) = {
@@ -1917,7 +2052,7 @@ impl EngineServeBackend {
                 }
             }
             let text = self.decode_token_text(&mut cat, session_id, tok_u32, finish_reason)?;
-            return Ok(DecodeStepOutput { token_id: tok_u32, text, finish_reason, logprob: emit_logprob });
+            return Ok((DecodeStepOutput { token_id: tok_u32, text, finish_reason, logprob: emit_logprob }, None));
         }
 
         let emit_new = first_emitted && self.prefill_prog.is_some();
@@ -2027,13 +2162,34 @@ impl EngineServeBackend {
             }
             gpu.ngram_tail_scratch = tail_scratch;
 
+            let mut step_trace = None;
             if let Some(ref decode_prog) = self.decode_prog {
                 gpu.engine.reset_cancel();
+                let (trace_t0, graph_before) = if self.trace_enabled {
+                    (Some(Instant::now()), gpu.engine.stats().graph_launches)
+                } else {
+                    (None, 0)
+                };
                 if let Err(e) = gpu.engine.run_program(decode_prog, &vars) {
                     if let Ok(mut cat) = self.write_catalog() {
                         cat.invalidate_slot(live_slot_id);
                     }
                     return Err(ServeError::Backend(e.to_string()));
+                }
+                if let Some(t0) = trace_t0 {
+                    let dur_ns = t0.elapsed().as_nanos().min(i64::MAX as u128) as i64;
+                    let graph_used = gpu.engine.stats().graph_launches > graph_before;
+                    step_trace = Some(self.capture_step_trace(
+                        &gpu.engine,
+                        decode_prog,
+                        1,
+                        1,
+                        seq_len.max(0) as u64,
+                        &vars,
+                        graph_used,
+                        dur_ns,
+                        1,
+                    ));
                 }
             }
 
@@ -2111,7 +2267,10 @@ impl EngineServeBackend {
                     }
                 }
                 let text = self.decode_token_text(&mut cat, session_id, next_u32, next_fr)?;
-                return Ok(DecodeStepOutput { token_id: next_u32, text, finish_reason: next_fr, logprob: next_lp });
+                return Ok((
+                    DecodeStepOutput { token_id: next_u32, text, finish_reason: next_fr, logprob: next_lp },
+                    step_trace,
+                ));
             }
 
             if let Some(cur) = cat.active_slots.get_mut(session_id) {
@@ -2120,7 +2279,10 @@ impl EngineServeBackend {
                 cur.has_pending = true;
             }
             let text = self.decode_token_text(&mut cat, session_id, tok_u32, finish_reason)?;
-            return Ok(DecodeStepOutput { token_id: tok_u32, text, finish_reason, logprob: emit_logprob });
+            return Ok((
+                DecodeStepOutput { token_id: tok_u32, text, finish_reason, logprob: emit_logprob },
+                step_trace,
+            ));
         }
 
         let mut cat = self.write_catalog()?;
@@ -2129,7 +2291,7 @@ impl EngineServeBackend {
             cur.has_pending = false;
         }
         let text = self.decode_token_text(&mut cat, session_id, tok_u32, finish_reason)?;
-        Ok(DecodeStepOutput { token_id: tok_u32, text, finish_reason, logprob: emit_logprob })
+        Ok((DecodeStepOutput { token_id: tok_u32, text, finish_reason, logprob: emit_logprob }, None))
     }
 }
 
@@ -3182,6 +3344,7 @@ impl ServeBackend for EngineServeBackend {
                             gpu_launched: false,
                             is_speculative: false,
                             spec_accepted_tokens: 0,
+                            step_trace: None,
                         },
                     });
                     continue;
@@ -3265,9 +3428,14 @@ impl ServeBackend for EngineServeBackend {
                     }
                 }
 
-                let spec_res = {
+                let (spec_res, mut batch_spec_trace) = {
                     let gpu_ref: &mut GpuExecState = &mut gpu;
                     gpu_ref.engine.reset_cancel();
+                    let (trace_t0, graph_before) = if self.trace_enabled {
+                        (Some(Instant::now()), gpu_ref.engine.stats().graph_launches)
+                    } else {
+                        (None, 0)
+                    };
                     let round_entries: Vec<SpecBatchRoundEntry<'_>> = active
                         .iter()
                         .enumerate()
@@ -3288,7 +3456,39 @@ impl ServeBackend for EngineServeBackend {
                         &mut gpu_ref.fill_plan,
                         &round_entries,
                     ) {
-                        Ok(r) => r,
+                        Ok(r) => {
+                            let st = trace_t0.map(|t0| {
+                                let dur_ns = t0.elapsed().as_nanos().min(i64::MAX as u128) as i64;
+                                let graph_used = gpu_ref.engine.stats().graph_launches > graph_before;
+                                let max_kv = active
+                                    .iter()
+                                    .map(|e| (e.pos + spec_step.block_k) as u64)
+                                    .max()
+                                    .unwrap_or(spec_step.block_k as u64);
+                                let spec_vars = build_step_vars_for_program(
+                                    &self.manifest,
+                                    Some(&self.protocol),
+                                    Some(&spec_step.spec_prog),
+                                    (spec_step.block_k * batch_b) as u64,
+                                    batch_b as u64,
+                                    max_kv,
+                                );
+                                let avg_acc = (r.per_seq_accepted.iter().map(|v| v.len().max(1)).sum::<usize>()
+                                    / batch_b.max(1)) as i32;
+                                self.capture_step_trace(
+                                    &gpu_ref.engine,
+                                    &spec_step.spec_prog,
+                                    spec_step.block_k as u64,
+                                    batch_b as u64,
+                                    max_kv,
+                                    &spec_vars,
+                                    graph_used,
+                                    dur_ns,
+                                    avg_acc.max(1),
+                                )
+                            });
+                            (r, st)
+                        }
                         Err(e) => {
                             gpu_ref.batch_ngram_tails = batch_tails;
                             if let Ok(mut cat) = self.write_catalog() {
@@ -3312,6 +3512,7 @@ impl ServeBackend for EngineServeBackend {
                         gpu_launched: true,
                         is_speculative: true,
                         spec_accepted_tokens: n_acc as u32,
+                        step_trace: batch_spec_trace.take(),
                     };
                     let mut outputs = Vec::with_capacity(n_acc);
                     let mut hit_terminal = false;
@@ -3551,8 +3752,14 @@ impl ServeBackend for EngineServeBackend {
             }
             gpu.batch_ngram_tails = batch_tails;
 
+            let mut batch_decode_trace = None;
             if let Some(ref decode_prog) = self.decode_prog {
                 gpu.engine.reset_cancel();
+                let (trace_t0, graph_before) = if self.trace_enabled {
+                    (Some(Instant::now()), gpu.engine.stats().graph_launches)
+                } else {
+                    (None, 0)
+                };
                 if let Err(e) = gpu.engine.run_program(decode_prog, &vars) {
                     if let Ok(mut cat) = self.write_catalog() {
                         for entry in &active {
@@ -3560,6 +3767,22 @@ impl ServeBackend for EngineServeBackend {
                         }
                     }
                     return Err(ServeError::Backend(e.to_string()));
+                }
+                if let Some(t0) = trace_t0 {
+                    let dur_ns = t0.elapsed().as_nanos().min(i64::MAX as u128) as i64;
+                    let graph_used = gpu.engine.stats().graph_launches > graph_before;
+                    let max_kv = active.iter().map(|e| (e.pos + 1) as u64).max().unwrap_or(1);
+                    batch_decode_trace = Some(self.capture_step_trace(
+                        &gpu.engine,
+                        decode_prog,
+                        1,
+                        batch_b as u64,
+                        max_kv,
+                        &vars,
+                        graph_used,
+                        dur_ns,
+                        1,
+                    ));
                 }
             }
 
@@ -3673,12 +3896,20 @@ impl ServeBackend for EngineServeBackend {
                         gpu_launched: true,
                         is_speculative: false,
                         spec_accepted_tokens: 0,
+                        step_trace: batch_decode_trace.take(),
                     },
                 });
             }
         }
 
         Ok(results.into_iter().flatten().collect())
+    }
+
+    fn take_last_step_trace(&self) -> Option<StepTraceSample> {
+        if !self.trace_enabled {
+            return None;
+        }
+        self.last_step_trace.lock().ok().and_then(|mut slot| slot.take())
     }
 }
 

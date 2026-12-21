@@ -19,7 +19,7 @@
 
 use crate::backend::{
     BackendDescriptor, BatchDecodeItem, DecodeStepOutput, MediaAttachment, PhysicalLayoutOp, PrefillChunkRequest,
-    SamplingRequest, ServeBackend, SessionControlOp, SessionTransferOp, TokenLogprob, VmmBackendOp,
+    SamplingRequest, ServeBackend, SessionControlOp, SessionTransferOp, StepTraceSink, TokenLogprob, VmmBackendOp,
 };
 use crate::parsers::{
     longest_suffix_matching_prefix, parse_assistant_output_with_schemas, ParsedAssistantOutput, ToolParamSchemas,
@@ -498,6 +498,7 @@ struct SchedulerActor {
     pending_io_counts: BTreeMap<String, usize>,
     sessions_awaiting_promote: BTreeSet<String>,
     stats: ServeStatsSnapshot,
+    trace_sink: Option<Arc<dyn StepTraceSink>>,
     active_prefill_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     shutdown_flag: Arc<AtomicBool>,
     shutdown: bool,
@@ -581,6 +582,7 @@ pub fn spawn_scheduler_actor(
         pending_io_counts: BTreeMap::new(),
         sessions_awaiting_promote: BTreeSet::new(),
         stats: ServeStatsSnapshot::default(),
+        trace_sink: cfg.trace_sink.clone(),
         active_prefill_cancel: Arc::clone(&active_prefill_cancel),
         shutdown_flag: Arc::clone(&shutdown_flag),
         shutdown: false,
@@ -1864,6 +1866,11 @@ impl SchedulerActor {
         self.slicer.observe_prefill_throughput(processed, elapsed_ms);
         self.stats.prefill_chunks_executed += 1;
         self.stats.prefill_tokens_processed += processed as u64;
+        if let Some(ref sink) = self.trace_sink {
+            if let Some(sample) = self.backend.take_last_step_trace() {
+                sink.record_step(&sample);
+            }
+        }
 
         // Commit ONLY the tokens whose prefill chunk has actually completed into RadixPrefixTree.
         if let Some(req) = self.prefill_reqs.get(&chunk.session_id) {
@@ -2024,6 +2031,13 @@ impl SchedulerActor {
             // sequences — NEVER when emitting only zero-GPU-launch prefill-end `tok0`.
             if batch_results.iter().any(|r| r.exec_meta.gpu_launched) {
                 self.stats.decode_steps_executed += 1;
+                if let Some(ref sink) = self.trace_sink {
+                    if let Some(sample) =
+                        batch_results.iter().filter(|r| r.exec_meta.gpu_launched).find_map(|r| r.exec_meta.step_trace)
+                    {
+                        sink.record_step(&sample);
+                    }
+                }
             }
 
             let mut results_by_sid: BTreeMap<String, crate::backend::BatchDecodeResult> =
@@ -2074,6 +2088,11 @@ impl SchedulerActor {
             };
             if res.exec_meta.gpu_launched {
                 self.stats.decode_steps_executed += 1;
+                if let Some(ref sink) = self.trace_sink {
+                    if let Some(ref sample) = res.exec_meta.step_trace {
+                        sink.record_step(sample);
+                    }
+                }
             }
             self.record_spec_decode_meta(&sid, res.exec_meta);
             self.process_decode_outputs(&sid, res.outputs, now);

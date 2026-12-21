@@ -1,0 +1,21 @@
+[package]
+name = "kaze-edge-trace"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Zero-privilege online serving tracer (lock-free SPSC ring + pure-Rust Parquet v1) and trace-to-workload compiler for kaze-edge"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+cupti = ["dep:kaze-edge-mem"]
+
+[dependencies]
+kaze-edge-manifest = { workspace = true }
+kaze-edge-mem = { workspace = true, optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }

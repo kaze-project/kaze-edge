@@ -8,6 +8,7 @@ members = [
     "crates/kaze-edge-test",
     "crates/kaze-edge-serve",
     "crates/kaze-edge-runtime",
+    "crates/kaze-edge-trace",
     "crates/kaze-edge-cli",
 ]
 
@@ -25,6 +26,7 @@ kaze-edge-pool = { path = "crates/kaze-edge-pool" }
 kaze-edge-test = { path = "crates/kaze-edge-test" }
 kaze-edge-serve = { path = "crates/kaze-edge-serve" }
 kaze-edge-runtime = { path = "crates/kaze-edge-runtime" }
+kaze-edge-trace = { path = "crates/kaze-edge-trace" }
 
 axum = "0.8"
 clap = { version = "4", features = ["derive"] }

@@ -122,8 +122,97 @@ pub struct BatchDecodeItem {
     pub max_burst: usize,
 }
 
+/// Fixed-size zero-allocation step trace sample emitted from [`ServeBackend`] to an optional
+/// [`StepTraceSink`] (zero heap allocation, `Copy`, skipped when tracing is disabled or on
+/// zero-GPU-launch `tok0`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StepTraceSample {
+    pub program: [u8; 32],
+    pub program_len: u8,
+    pub shape: [u8; 48],
+    pub shape_len: u8,
+    pub vars: [u8; 88],
+    pub vars_len: u8,
+    pub kv: i64,
+    pub graph: bool,
+    pub start_mono_ns: i64,
+    pub end_mono_ns: i64,
+    pub accept_len: i32,
+    pub vmm_kv_mib: f32,
+    pub vmm_expert_mib: f32,
+    pub expert_cache_hit_permille: i32,
+    pub pcie_h2d_bytes: i64,
+    pub nvme_read_bytes: i64,
+    pub cpu_worker_ms: f32,
+    pub cpu_dispatches: u32,
+    pub dma_ms: f32,
+    pub nvme_io_ms: f32,
+    pub nvme_sectors: u32,
+}
+
+impl Default for StepTraceSample {
+    fn default() -> Self {
+        Self {
+            program: [0u8; 32],
+            program_len: 0,
+            shape: [0u8; 48],
+            shape_len: 0,
+            vars: [0u8; 88],
+            vars_len: 0,
+            kv: 0,
+            graph: false,
+            start_mono_ns: 0,
+            end_mono_ns: 0,
+            accept_len: 0,
+            vmm_kv_mib: 0.0,
+            vmm_expert_mib: 0.0,
+            expert_cache_hit_permille: 0,
+            pcie_h2d_bytes: 0,
+            nvme_read_bytes: 0,
+            cpu_worker_ms: 0.0,
+            cpu_dispatches: 0,
+            dma_ms: 0.0,
+            nvme_io_ms: 0.0,
+            nvme_sectors: 0,
+        }
+    }
+}
+
+impl StepTraceSample {
+    pub fn set_program(&mut self, s: &str) {
+        (self.program, self.program_len) = copy_utf8_truncated(s);
+    }
+
+    pub fn set_shape(&mut self, s: &str) {
+        (self.shape, self.shape_len) = copy_utf8_truncated(s);
+    }
+
+    pub fn set_vars(&mut self, s: &str) {
+        (self.vars, self.vars_len) = copy_utf8_truncated(s);
+    }
+}
+
+fn copy_utf8_truncated<const N: usize>(src: &str) -> ([u8; N], u8) {
+    let mut buf = [0u8; N];
+    let mut len = src.len().min(N);
+    while len > 0 && !src.is_char_boundary(len) {
+        len -= 1;
+    }
+    buf[..len].copy_from_slice(&src.as_bytes()[..len]);
+    (buf, len as u8)
+}
+
+/// Optional zero-dependency trace sink injected by `kaze-edge-cli` (implemented over
+/// `kaze-edge-trace`'s lock-free SPSC ring) so `kaze-edge-serve` stays lean.
+pub trait StepTraceSink: Send + Sync {
+    /// Records one completed GPU step without blocking decode.
+    fn record_step(&self, sample: &StepTraceSample);
+    /// Rotates and flushes the current Parquet trace file (`POST /kaze/trace/rotate`).
+    fn rotate_now(&self) -> Result<String, String>;
+}
+
 /// Execution accounting metadata for one decode/speculative step (zero heap allocation).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DecodeExecutionMeta {
     /// `true` when this step executed a GPU/device forward launch; `false` when emitting
     /// zero-GPU-launch `tok0` sampled at prefill end.
@@ -132,11 +221,14 @@ pub struct DecodeExecutionMeta {
     pub is_speculative: bool,
     /// Accepted token count reported by the speculative verifier (`0` when non-speculative).
     pub spec_accepted_tokens: u32,
+    /// Optional zero-allocation step trace sample populated only when online tracing is active
+    /// and `gpu_launched == true`.
+    pub step_trace: Option<StepTraceSample>,
 }
 
 impl Default for DecodeExecutionMeta {
     fn default() -> Self {
-        Self { gpu_launched: true, is_speculative: false, spec_accepted_tokens: 0 }
+        Self { gpu_launched: true, is_speculative: false, spec_accepted_tokens: 0, step_trace: None }
     }
 }
 
@@ -348,6 +440,11 @@ pub trait ServeBackend: Send + Sync {
         _attachments: &[MediaAttachment],
     ) -> Result<VisionEncodeOutput, ServeError> {
         Err(ServeError::Backend("vision encoding unsupported".into()))
+    }
+
+    /// Consumes the last recorded prefill/vision [`StepTraceSample`] when online tracing is active.
+    fn take_last_step_trace(&self) -> Option<StepTraceSample> {
+        None
     }
 }
 

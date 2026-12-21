@@ -17,6 +17,7 @@ kaze-edge-test.workspace = true
 kaze-edge-pool.workspace = true
 kaze-edge-serve.workspace = true
 kaze-edge-runtime.workspace = true
+kaze-edge-trace.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -1,0 +1,275 @@
+//! Zero-privilege online serving tracer (`kaze-edge-trace`) & trace-to-workload compiler.
+//!
+//! Depended on ONLY by `kaze-edge-cli` so `kaze-edge-exec` and `kaze-edge-serve` stay lean.
+//! - Lock-free bounded SPSC ring ([`StepTraceRing`]) of fixed-size `Copy` [`StepTraceRow`]s.
+//! - Zero-dependency pure-Rust Apache Parquet v1 writer/reader ([`write_steps_parquet`],
+//!   [`read_steps_parquet`], [`write_spans_parquet`], [`read_spans_parquet`]).
+//! - Quarter-hour rotated background writer ([`OnlineTraceSession`]) with atomic `.parquet.part` rename.
+//! - Monotonic trace-to-workload compiler ([`compile_trace_to_workload`]).
+
+#![cfg_attr(not(feature = "cupti"), forbid(unsafe_code))]
+
+pub mod cupti;
+pub mod parquet;
+pub mod ring;
+pub mod workload;
+pub mod writer;
+
+pub use cupti::{probe_cupti, CuptiProbeStatus};
+pub use parquet::{
+    read_spans_parquet, read_steps_parquet, write_spans_parquet, write_steps_parquet, SpanRecord, StepRecord,
+    TraceFileMetadata,
+};
+pub use ring::{
+    copy_str_truncated, StepTraceRing, StepTraceRow, MAX_PROGRAM_LEN, MAX_SHAPE_LEN, MAX_VARS_LEN, STEP_ROW_BYTES,
+};
+pub use workload::{compile_trace_to_workload, snap_kv_bucket, WorkloadCompileReport};
+pub use writer::{
+    format_rotated_parquet_path, utc_components_from_unix_secs, OnlineTraceSession, TraceWriterConfig,
+    DEFAULT_ROTATION_INTERVAL_SECS, DEFAULT_TRACE_RING_CAPACITY,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TRACE_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let id = TRACE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("kaze-edge-trace-{tag}-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    }
+
+    #[test]
+    fn lock_free_spsc_ring_preserves_order_and_drops_without_blocking_when_full() {
+        let ring = StepTraceRing::with_capacity(16);
+        assert_eq!(ring.capacity(), 16);
+
+        for i in 0..20i64 {
+            let mut r = StepTraceRow { seq: i, kv: i * 16, graph: (i % 2) == 0, accept_len: 3, ..Default::default() };
+            (r.program, r.program_len) = copy_str_truncated("decode");
+            (r.shape, r.shape_len) = copy_str_truncated("rows=1,seqs=1");
+            (r.vars, r.vars_len) = copy_str_truncated("tokens=1,seqs=1");
+            let pushed = ring.try_push(&r);
+            assert_eq!(pushed, i < 16);
+        }
+        assert_eq!(ring.dropped(), 4);
+
+        for expected in 0..16i64 {
+            let popped = ring.try_pop().expect("row available");
+            assert_eq!(popped.seq, expected);
+            assert_eq!(popped.kv, expected * 16);
+            assert_eq!(popped.graph, (expected % 2) == 0);
+            assert_eq!(popped.program_str(), "decode");
+            assert_eq!(popped.shape_str(), "rows=1,seqs=1");
+            assert_eq!(popped.vars_str(), "tokens=1,seqs=1");
+            assert_eq!(popped.accept_len, 3);
+        }
+        assert!(ring.try_pop().is_none());
+    }
+
+    #[test]
+    fn parquet_v1_roundtrip_steps_spans_metadata_and_quarter_hour_paths() {
+        let dir = temp_dir("parquet-rt");
+        let meta = TraceFileMetadata {
+            model: "test-edge-model".into(),
+            manifest_sha256: "a".repeat(64),
+            version: "0.1.0".into(),
+            clock_offset_ns: 1_700_000_000_000_000_000,
+            extra: Default::default(),
+        };
+        let rows = vec![
+            StepRecord {
+                seq: 0,
+                program: "prefill".into(),
+                shape: "rows=256,seqs=1".into(),
+                vars: "max_ctx=2048,seqs=1,tokens=256".into(),
+                kv: 256,
+                graph: false,
+                start_ns: 1_700_000_000_000_000_100,
+                end_ns: 1_700_000_000_005_000_100,
+                accept_len: 0,
+                vmm_kv_mib: 64.0,
+                vmm_expert_mib: 1024.0,
+                expert_cache_hit_permille: 875,
+                pcie_h2d_bytes: 1_048_576,
+                nvme_read_bytes: 0,
+            },
+            StepRecord {
+                seq: 1,
+                program: "decode".into(),
+                shape: "rows=1,seqs=2".into(),
+                vars: "max_ctx=4096,seqs=2,tokens=2".into(),
+                kv: 1024,
+                graph: true,
+                start_ns: 1_700_000_000_006_000_000,
+                end_ns: 1_700_000_000_006_800_000,
+                accept_len: 3,
+                vmm_kv_mib: 128.5,
+                vmm_expert_mib: 960.0,
+                expert_cache_hit_permille: 940,
+                pcie_h2d_bytes: 65_536,
+                nvme_read_bytes: 16_384,
+            },
+        ];
+
+        // Verify UTC date/time path formatting (`date=YYYY-MM-DD/rank=0/HHMMSS.steps.parquet`).
+        assert_eq!(utc_components_from_unix_secs(0), (1970, 1, 1, 0, 0, 0));
+        assert_eq!(utc_components_from_unix_secs(1_700_000_000), (2023, 11, 14, 22, 13, 20));
+        let steps_path = format_rotated_parquet_path(&dir, 0, 1_700_000_000, "steps.parquet");
+        assert!(steps_path.ends_with("date=2023-11-14/rank=0/221320.steps.parquet"));
+
+        write_steps_parquet(&steps_path, &rows, &meta).expect("write steps.parquet");
+        assert!(!Path::new(&format!("{}.part", steps_path.display())).exists(), ".part must be atomically renamed");
+        let (got_meta, got_rows) = read_steps_parquet(&steps_path).expect("read steps.parquet");
+        assert_eq!(got_meta, meta);
+        assert_eq!(got_rows, rows);
+
+        let spans_path = format_rotated_parquet_path(&dir, 0, 1_700_000_000, "spans.parquet");
+        let spans = vec![
+            SpanRecord {
+                seq: 1,
+                engine: "cpu".into(),
+                name: "decode".into(),
+                start_ns: 100,
+                end_ns: 500,
+                bytes: 0,
+                count: 4,
+            },
+            SpanRecord {
+                seq: 1,
+                engine: "dma".into(),
+                name: "decode".into(),
+                start_ns: 100,
+                end_ns: 300,
+                bytes: 65_536,
+                count: 1,
+            },
+        ];
+        write_spans_parquet(&spans_path, &spans, &meta).expect("write spans.parquet");
+        let (span_meta, got_spans) = read_spans_parquet(&spans_path).expect("read spans.parquet");
+        assert_eq!(span_meta.manifest_sha256, meta.manifest_sha256);
+        assert_eq!(got_spans, spans);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn online_trace_session_rotates_and_workload_compiler_verifies_sha_and_sorts_monotonically() {
+        let dir = temp_dir("workload-compile");
+        let trace_dir = dir.join("traces");
+        let sha_dummy = "0".repeat(64);
+        let manifest_json = serde_json::json!({
+            "schema_version": "edge-1",
+            "model": "trace-workload-test",
+            "constants": { "VOCAB": 64 },
+            "vars": {
+                "tokens": { "role": "total_tokens", "max": 256, "graph_mode": "dynamic" },
+                "seqs": { "role": "num_seqs", "max": 4, "graph_mode": "bucket", "buckets": [1, 2, 4] },
+                "max_ctx": { "role": "max_context", "max": 8192, "graph_mode": "bucket", "buckets": [512, 2048, 8192] }
+            },
+            "arenas": { "vram": { "tier": "vram_static" } },
+            "buffers": {
+                "in_toks": { "arena": "vram", "kind": "input", "fill": "input_tokens", "dtype": "i32", "shape": ["tokens"] },
+                "in_pos": { "arena": "vram", "kind": "input", "fill": "position", "dtype": "i32", "shape": ["tokens"] },
+                "in_seq": { "arena": "vram", "kind": "input", "fill": "seq_len", "dtype": "i32", "shape": ["seqs"] },
+                "out_logits": { "arena": "vram", "kind": "output", "fill": "logits", "dtype": "f32", "shape": ["tokens", "VOCAB"] }
+            },
+            "modules": { "m0": { "target": "cubin", "source": "m0.cubin", "sha256": sha_dummy } },
+            "ops": {
+                "op_step": {
+                    "params": ["in buffer<i32>", "in buffer<i32>", "in buffer<i32>", "out buffer<f32>", "u32"],
+                    "impl": { "launches": [{ "module": "m0", "entry": "k", "grid": [1, 1, 1], "block": [32, 1, 1] }] }
+                }
+            },
+            "programs": {
+                "prefill": {
+                    "graph": false,
+                    "step": { "max_seqs": 4, "tokens_per_seq": "var" },
+                    "calls": [{ "op": "op_step", "args": [{ "buf": "in_toks" }, { "buf": "in_pos" }, { "buf": "in_seq" }, { "buf": "out_logits" }, { "var": "max_ctx" }] }]
+                },
+                "decode": {
+                    "graph": true,
+                    "step": { "max_seqs": 4, "tokens_per_seq": 1 },
+                    "calls": [{ "op": "op_step", "args": [{ "buf": "in_toks" }, { "buf": "in_pos" }, { "buf": "in_seq" }, { "buf": "out_logits" }, { "var": "max_ctx" }] }]
+                }
+            }
+        });
+        let manifest_path = dir.join("manifest.json");
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest_json).unwrap();
+        std::fs::write(&manifest_path, &manifest_bytes).unwrap();
+        let manifest_sha = kaze_edge_manifest::sha256_hex(&manifest_bytes);
+
+        // Emit deliberately NON-MONOTONIC trace steps (large context*seqs first, small last) + 1 unknown program.
+        let mut cfg = TraceWriterConfig::new(trace_dir.clone(), "trace-workload-test".into(), manifest_sha.clone());
+        cfg.record_spans = true;
+        let session = OnlineTraceSession::start(cfg).expect("start online trace session");
+
+        let push = |prog: &str, shape: &str, kv: i64, pcie: i64| {
+            let mut row = StepTraceRow {
+                kv,
+                graph: prog == "decode",
+                start_ns: session.mono_now_ns(),
+                end_ns: session.mono_now_ns() + 500_000,
+                accept_len: 1,
+                vmm_kv_mib: 64.0,
+                vmm_expert_mib: 512.0,
+                expert_cache_hit_permille: 900,
+                pcie_h2d_bytes: pcie,
+                cpu_dispatches: 2,
+                cpu_worker_ms: 0.25,
+                dma_ms: 0.1,
+                ..Default::default()
+            };
+            (row.program, row.program_len) = copy_str_truncated(prog);
+            (row.shape, row.shape_len) = copy_str_truncated(shape);
+            assert!(session.push_step(row, true));
+        };
+
+        // Out-of-order footprints: 8192*2=16384, 512*1=512, 2048*2=4096, 2048*1=2048
+        push("decode", "rows=1,seqs=2", 7500, 4096);
+        push("decode", "rows=1,seqs=2", 7900, 4096);
+        push("prefill", "rows=128,seqs=1", 400, 8192);
+        push("decode", "rows=1,seqs=2", 1800, 2048);
+        push("decode", "rows=1,seqs=1", 1900, 1024);
+        push("unknown_prog", "rows=1,seqs=1", 100, 0); // dropped
+
+        let rotated_path = session.rotate_now().expect("manual rotate_now");
+        assert!(Path::new(&rotated_path).is_file());
+        session.shutdown();
+
+        let out_toml = dir.join("workloads/serve.toml");
+        let rep = compile_trace_to_workload(&manifest_path, &trace_dir, &out_toml).expect("compile workload");
+        assert!(rep.pass);
+        assert_eq!(rep.steps, 6);
+        assert_eq!(rep.buckets, 4);
+        assert_eq!(rep.dropped, 1);
+        assert!(rep.fidelity_pct > 50.0 && rep.fidelity_pct <= 100.0);
+        assert!(!rep.worst_bucket.is_empty());
+
+        // Verify emitted `[[scenarios]]` is STRICTLY monotonically non-decreasing in `context * seqs`!
+        let wl_text = std::fs::read_to_string(&out_toml).expect("read serve.toml");
+        let wl: toml::Value = toml::from_str(&wl_text).expect("parse serve.toml");
+        let scs = wl["scenarios"].as_array().expect("scenarios array");
+        assert_eq!(scs.len(), 4);
+        let footprints: Vec<i64> =
+            scs.iter().map(|sc| sc["context"].as_integer().unwrap() * sc["seqs"].as_integer().unwrap()).collect();
+        assert_eq!(footprints, vec![512, 2048, 4096, 16384], "must be monotonically sorted: {footprints:?}");
+
+        // Fail closed when target manifest SHA-256 differs from trace metadata!
+        let other_manifest = dir.join("other_manifest.json");
+        let mut altered = manifest_json.clone();
+        altered["model"] = serde_json::json!("different-model");
+        std::fs::write(&other_manifest, serde_json::to_vec_pretty(&altered).unwrap()).unwrap();
+        let err = compile_trace_to_workload(&other_manifest, &trace_dir, &out_toml)
+            .expect_err("mismatched manifest_sha256 must fail closed");
+        assert!(err.contains("manifest_sha256 mismatch"), "unexpected err: {err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

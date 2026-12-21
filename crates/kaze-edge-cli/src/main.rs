@@ -13,6 +13,7 @@ mod cmd_run;
 mod cmd_serve;
 mod cmd_test;
 mod cmd_verify;
+mod cmd_workload;
 mod config;
 
 use std::path::PathBuf;
@@ -28,6 +29,7 @@ use cmd_run::RunOpts;
 use cmd_serve::ServeOpts;
 use cmd_test::{TestInvariantsOpts, TestLogitsCheckOpts, TestLogitsRecordOpts, TestSpanOpts};
 use cmd_verify::VerifyOpts;
+use cmd_workload::WorkloadOpts;
 use config::{default_nvme_dir, CliPinMode, LoadedConfig, TargetConfig};
 use kaze_edge_runtime::SamplingParams;
 
@@ -492,6 +494,36 @@ enum Command {
         /// Optional deterministic base RNG seed for unseeded (`seed: null`) requests.
         #[arg(long)]
         seed: Option<u64>,
+        /// Enable always-on zero-privilege quarter-hour rotated Parquet step tracing (`steps.parquet`).
+        #[arg(long, default_value_t = false)]
+        trace: bool,
+        /// Directory for rotated Parquet traces (`<dir>/date=YYYY-MM-DD/rank=0/HHMMSS.steps.parquet`).
+        #[arg(long)]
+        trace_dir: Option<PathBuf>,
+        /// Optional dedicated HTTP control port for `POST /kaze/trace/rotate`.
+        #[arg(long)]
+        trace_port: Option<u16>,
+        /// Record optional 4-engine auxiliary spans (`spans.parquet`: CPU C-ABI / PCIe DMA / NVMe O_DIRECT).
+        #[arg(long, default_value_t = false)]
+        trace_spans: bool,
+        /// Opt-in GPU kernel activity tracing via feature-gated `dlopen("libcupti.so")`.
+        #[arg(long, default_value_t = false)]
+        trace_gpu_kernels: bool,
+    },
+    /// Compile rotated `steps.parquet` serving traces into a monotonically sorted `workload.toml`.
+    Workload {
+        /// Path to `manifest.json` (used to verify `manifest_sha256` and program phases).
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        /// Directory containing rotated `*.steps.parquet` trace files.
+        #[arg(long)]
+        trace: PathBuf,
+        /// Output workload TOML path (e.g. `workloads/serve.toml`).
+        #[arg(long)]
+        out: PathBuf,
+        /// Emit compact single-line JSON (default output is pretty-printed JSON).
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
 }
 
@@ -1021,6 +1053,11 @@ fn dispatch(cli: Cli) -> Result<i32, String> {
             tool_parser,
             reasoning_parser,
             seed,
+            trace,
+            trace_dir,
+            trace_port,
+            trace_spans,
+            trace_gpu_kernels,
         } => {
             let eng = engine.resolve(&target_cfg)?;
             cmd_serve::run(ServeOpts {
@@ -1050,8 +1087,17 @@ fn dispatch(cli: Cli) -> Result<i32, String> {
                 tool_parser,
                 reasoning_parser,
                 seed,
+                trace,
+                trace_dir,
+                trace_port,
+                trace_spans,
+                trace_gpu_kernels,
             })?;
             Ok(0)
+        }
+        Command::Workload { manifest, trace, out, json } => {
+            let manifest_path = require_path(manifest, target_cfg.manifest, "--manifest")?;
+            cmd_workload::run(WorkloadOpts { manifest: &manifest_path, trace: &trace, out: &out, json })
         }
     }
 }
@@ -1628,6 +1674,52 @@ ram_budget = "48G"
                 assert!(json);
             }
             _ => panic!("expected Bench"),
+        }
+
+        // Verify `serve --trace ...` and `workload --manifest ... --trace ... --out ... --json`.
+        let srv_tr = Cli::try_parse_from([
+            "kaze-edge",
+            "serve",
+            "--trace",
+            "--trace-dir",
+            "/tmp/traces",
+            "--trace-port",
+            "9100",
+            "--trace-spans",
+            "--trace-gpu-kernels",
+        ])
+        .expect("parse serve --trace");
+        match srv_tr.command {
+            Command::Serve { trace, trace_dir, trace_port, trace_spans, trace_gpu_kernels, .. } => {
+                assert!(trace);
+                assert_eq!(trace_dir.as_deref(), Some(Path::new("/tmp/traces")));
+                assert_eq!(trace_port, Some(9100));
+                assert!(trace_spans);
+                assert!(trace_gpu_kernels);
+            }
+            _ => panic!("expected Serve"),
+        }
+
+        let wl = Cli::try_parse_from([
+            "kaze-edge",
+            "workload",
+            "--manifest",
+            "m.json",
+            "--trace",
+            "/tmp/traces",
+            "--out",
+            "workloads/serve.toml",
+            "--json",
+        ])
+        .expect("parse workload --trace");
+        match wl.command {
+            Command::Workload { manifest, trace, out, json } => {
+                assert_eq!(manifest.as_deref(), Some(Path::new("m.json")));
+                assert_eq!(trace, Path::new("/tmp/traces"));
+                assert_eq!(out, Path::new("workloads/serve.toml"));
+                assert!(json);
+            }
+            _ => panic!("expected Workload"),
         }
     }
 }

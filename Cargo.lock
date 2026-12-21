@@ -601,6 +601,7 @@ dependencies = [
  "kaze-edge-runtime",
  "kaze-edge-serve",
  "kaze-edge-test",
+ "kaze-edge-trace",
  "serde",
  "serde_json",
  "toml",
@@ -686,6 +687,17 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "kaze-edge-trace"
+version = "0.1.0"
+dependencies = [
+ "kaze-edge-manifest",
+ "kaze-edge-mem",
+ "serde",
+ "serde_json",
+ "toml",
 ]
 
 [[package]]
