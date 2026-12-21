@@ -590,33 +590,33 @@ dependencies = [
 ]
 
 [[package]]
-name = "kern-edge-cli"
+name = "kaze-edge-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
- "kern-edge-exec",
- "kern-edge-manifest",
- "kern-edge-mem",
- "kern-edge-pool",
- "kern-edge-serve",
- "kern-edge-test",
+ "kaze-edge-exec",
+ "kaze-edge-manifest",
+ "kaze-edge-mem",
+ "kaze-edge-pool",
+ "kaze-edge-serve",
+ "kaze-edge-test",
  "serde",
  "serde_json",
  "toml",
 ]
 
 [[package]]
-name = "kern-edge-exec"
+name = "kaze-edge-exec"
 version = "0.1.0"
 dependencies = [
- "kern-edge-manifest",
- "kern-edge-mem",
+ "kaze-edge-manifest",
+ "kaze-edge-mem",
  "serde",
  "thiserror",
 ]
 
 [[package]]
-name = "kern-edge-manifest"
+name = "kaze-edge-manifest"
 version = "0.1.0"
 dependencies = [
  "schemars",
@@ -627,30 +627,30 @@ dependencies = [
 ]
 
 [[package]]
-name = "kern-edge-mem"
+name = "kaze-edge-mem"
 version = "0.1.0"
 dependencies = [
- "kern-edge-manifest",
+ "kaze-edge-manifest",
  "serde",
  "serde_json",
  "thiserror",
 ]
 
 [[package]]
-name = "kern-edge-pool"
+name = "kaze-edge-pool"
 version = "0.1.0"
 dependencies = [
- "kern-edge-manifest",
+ "kaze-edge-manifest",
  "thiserror",
 ]
 
 [[package]]
-name = "kern-edge-serve"
+name = "kaze-edge-serve"
 version = "0.1.0"
 dependencies = [
  "axum",
- "kern-edge-manifest",
- "kern-edge-pool",
+ "kaze-edge-manifest",
+ "kaze-edge-pool",
  "minijinja",
  "serde",
  "serde_json",
@@ -661,11 +661,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "kern-edge-test"
+name = "kaze-edge-test"
 version = "0.1.0"
 dependencies = [
- "kern-edge-manifest",
- "kern-edge-pool",
+ "kaze-edge-manifest",
+ "kaze-edge-pool",
  "serde",
  "serde_json",
  "thiserror",

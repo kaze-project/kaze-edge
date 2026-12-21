@@ -1,12 +1,12 @@
 # Architecture & First Principles
 
-`kern-edge` applies the verticalization thesis of [kern](https://github.com/pegainfer-project/kern) — decoupling a minimal, model-agnostic runtime from per-target model repositories — to **single-machine AI PCs and workstations** spanning `VRAM ⇄ DRAM ⇄ NVMe`, single-process multi-GPU pooling, and Linux UMA folding.
+`kaze-edge` applies the verticalization thesis of [kaze](https://github.com/kaze-project/kaze) — decoupling a minimal, model-agnostic runtime from per-target model repositories — to **single-machine AI PCs and workstations** spanning `VRAM ⇄ DRAM ⇄ NVMe`, single-process multi-GPU pooling, and Linux UMA folding.
 
 ---
 
 ## 1. Ecological Niche
 
-| Dimension | [kern](https://github.com/pegainfer-project/kern) (Datacenter) | `kern-edge` (Personal / Workstation) |
+| Dimension | [kaze](https://github.com/kaze-project/kaze) (Datacenter) | `kaze-edge` (Personal / Workstation) |
 | :--- | :--- | :--- |
 | **Hardware** | Multi-GPU NVLink / multi-node trays | Single-machine GPU(s) + host DRAM + NVMe, or single-node UMA ([roadmap.md](roadmap.md)) |
 | **Memory Regime** | Full HBM residency + RDMA KV fabric | Weight offloading (`VRAM < weights`) and full-VRAM residency (`miss = 0`) under one memory model |

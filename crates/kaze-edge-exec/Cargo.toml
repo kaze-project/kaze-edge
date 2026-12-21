@@ -1,0 +1,15 @@
+[package]
+name = "kaze-edge-exec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+kaze-edge-manifest.workspace = true
+kaze-edge-mem.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

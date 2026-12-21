@@ -1,28 +1,28 @@
-# CLI, Configuration (`kern-edge.toml`), Testing & Benchmarking
+# CLI, Configuration (`kaze-edge.toml`), Testing & Benchmarking
 
 ---
 
 ## 1. Eight Orthogonal CLI Commands
 
-`kern-edge` exposes 8 non-overlapping subcommands. Global options `--config <path>` and `--target <name>` resolve defaults from the nearest `kern-edge.toml`:
+`kaze-edge` exposes 8 non-overlapping subcommands. Global options `--config <path>` and `--target <name>` resolve defaults from the nearest `kaze-edge.toml`:
 
 | Command | Purpose |
 | :--- | :--- |
-| `kern-edge calibrate` | Probe primary and multi-GPU SM/VRAM/UMA (`integrated`), pairwise P2P links, NUMA topology, live `available_ram_mib`, concurrent PCIe/DRAM/CPU bandwidth, NVMe `O_DIRECT` BW, MemOp `_v2`, and VMM support → emit `machine.toml` (supports `--json`). |
-| `kern-edge pack` | Materialize local 4096B-aligned `.kew` cache from HF `.safetensors` (+ optional `--draft-weights`) with atomic temp-file + `fsync` + `rename` writes. Supports `--only-tier nvme_direct` (selective packing) or `--all`, plus `--run-derive` (mutually exclusive with `--only-tier`) with `--ram-budget` enforcement for post-`derive` layout caching, binding resolved calibration constants, `derive` module hashes, and source `.safetensors` digests into `index.manifest_sha256`. |
-| `kern-edge verify [manifest]` | Pure-CPU fail-closed static check (`verify()` Rules 1–7 + `verify_artifacts_with_context()` Rule 8) and serving `Protocol` check (unless `--no-protocol`), summarizing `devices`, `logits_layout`, `per_seq_sampling`, `encode_vision`, and `transient_vmm_states`. Supports `--machine`, `--kernels` (verifying `cpu_cabi` `.so` ABI v1 via `resolve_for_arch`, declared entry symbols, and optional `__abi_args_size` without a GPU), `--weights`, `--draft-weights`, `--kew-cache` (validating full `KewFingerprintContext` and skipping raw `.safetensors` alignment errors for `.kew`-covered buffers), and `--json`. |
-| `kern-edge dump` | Surgical bring-up debugger: runs eager on exact token IDs (automatically priming via `--prefill-first` with optional `--decode-tokens` when dumping `decode`/`spec_decode` on multi-token prompts), exports `--after <label>:<buf>` mid-program boundary tensors (rejecting malformed `--after` arguments and disambiguating duplicate labels by call index), final `logits`, and per-step 4-engine worker telemetry traces (`--trace-workers`). |
-| `kern-edge test <subcmd>` | Unified correctness & regression gate (`test span`, `test logits [record \| check]`, `test invariants`) with `--json` output (see below). |
-| `kern-edge bench` | Trajectory-realistic workload benchmark (`workload.toml`) with thermal-prewarmed `--compare <cand>` ABBA interleaving, automatic per-scenario elastic `vram_vmm` resizing (unless `--kv-resident` is pinned), and 4-engine critical-path JSON `StepTelemetry` (see below). |
-| `kern-edge run` | Interactive or scripted generation (`--prompt`, `--chat`, `--no-think`, `--speculative`, `--prompts-jsonl` + `--resume` for batch evaluations) with automatic elastic `vram_vmm` resizing when `--kv-resident` is omitted. |
-| `kern-edge serve` | Launch the local multi-session Agent HTTP/SSE server. |
+| `kaze-edge calibrate` | Probe primary and multi-GPU SM/VRAM/UMA (`integrated`), pairwise P2P links, NUMA topology, live `available_ram_mib`, concurrent PCIe/DRAM/CPU bandwidth, NVMe `O_DIRECT` BW, MemOp `_v2`, and VMM support → emit `machine.toml` (supports `--json`). |
+| `kaze-edge pack` | Materialize local 4096B-aligned `.kew` cache from HF `.safetensors` (+ optional `--draft-weights`) with atomic temp-file + `fsync` + `rename` writes. Supports `--only-tier nvme_direct` (selective packing) or `--all`, plus `--run-derive` (mutually exclusive with `--only-tier`) with `--ram-budget` enforcement for post-`derive` layout caching, binding resolved calibration constants, `derive` module hashes, and source `.safetensors` digests into `index.manifest_sha256`. |
+| `kaze-edge verify [manifest]` | Pure-CPU fail-closed static check (`verify()` Rules 1–7 + `verify_artifacts_with_context()` Rule 8) and serving `Protocol` check (unless `--no-protocol`), summarizing `devices`, `logits_layout`, `per_seq_sampling`, `encode_vision`, and `transient_vmm_states`. Supports `--machine`, `--kernels` (verifying `cpu_cabi` `.so` ABI v1 via `resolve_for_arch`, declared entry symbols, and optional `__abi_args_size` without a GPU), `--weights`, `--draft-weights`, `--kew-cache` (validating full `KewFingerprintContext` and skipping raw `.safetensors` alignment errors for `.kew`-covered buffers), and `--json`. |
+| `kaze-edge dump` | Surgical bring-up debugger: runs eager on exact token IDs (automatically priming via `--prefill-first` with optional `--decode-tokens` when dumping `decode`/`spec_decode` on multi-token prompts), exports `--after <label>:<buf>` mid-program boundary tensors (rejecting malformed `--after` arguments and disambiguating duplicate labels by call index), final `logits`, and per-step 4-engine worker telemetry traces (`--trace-workers`). |
+| `kaze-edge test <subcmd>` | Unified correctness & regression gate (`test span`, `test logits [record \| check]`, `test invariants`) with `--json` output (see below). |
+| `kaze-edge bench` | Trajectory-realistic workload benchmark (`workload.toml`) with thermal-prewarmed `--compare <cand>` ABBA interleaving, automatic per-scenario elastic `vram_vmm` resizing (unless `--kv-resident` is pinned), and 4-engine critical-path JSON `StepTelemetry` (see below). |
+| `kaze-edge run` | Interactive or scripted generation (`--prompt`, `--chat`, `--no-think`, `--speculative`, `--prompts-jsonl` + `--resume` for batch evaluations) with automatic elastic `vram_vmm` resizing when `--kv-resident` is omitted. |
+| `kaze-edge serve` | Launch the local multi-session Agent HTTP/SSE server. |
 
 ### Testing Subcommands (`test`) & Telemetry (`bench`)
 
 - **`test span`**: Runs Manifest A vs B static Span Diff (covering global declarations, `buffers`, `derive`/`init` programs, calls, `op.scratch`, `Call.after`, `preserve_on_reset`, `workers`/worker ops, and `State` read/write footprints; automatically expanding bidirectional `[trigger..wait]` worker envelopes and coalescing state-only differing spans forward to the earliest downstream state-reading consumer) plus sequential single-GPU capture/replay (`eng_a` → drop → `eng_b`), prefill-primed `decode` replay, exact integer buffer comparison, direct `State` capture via `copy_state_d2h`, explicit `inconclusive_reasons`, and self-replay noise floor.
 - **`test logits [record | check]`**: Computes teacher-forced e2e logits KL (fail-closed `inf` on `NaN`/`+inf`/mismatched `-inf`), median KL, tail regret, and top-1/top-2 margin against a SHA-256 verified `recording.json` (verified on both reference and candidate sides) or external C-order `.npy` oracle directory (rejecting Fortran-order `.npy` and untyped `.bin` files, and stepping prompts through `decode` on decode-only manifests); `--compare-all-tensors` enforces cosine, relative L2, and KL thresholds, zero NaNs, and equal element counts.
 - **`test invariants`**: Built-in reference-free invariants with explicit exit codes (`0` = Pass / NotApplicable, `1` = Fail, `2` = Skipped / inconclusive; never masked by passing CPU checks) and strict default tolerances (`cos >= 0.9999`, `kl <= 1e-4`): multi-step/multi-bucket Eager == CUDA Graph replay, single-chunk == multi-chunk prefill crossing `>= 2 * page_tokens + 7` page boundaries, multi-step forced LRU eviction invariance, cache-preserving VMM shrink/grow invariance (reporting `NotApplicable` / exit `0` on dense models without `BytePool` unless `--check-vmm-resize` is explicitly forced), `--check-ram-budget-overflow` NVMe overflow invariance (automatically sizing the Pass 2 `--ram-budget` probe from Pass 1's mandatory `respect_ram_budget` host buffers so overflowable cold tables spill without starving mandatory resident RAM pools), and checksum-verified zero-double-buffer `SpillCost`.
-- **`bench` (`--compare <cand>` & `StepTelemetry`)**: Executes `workload.toml` with fail-closed scenario-set and `(weight, context, seqs)` parity checks and strictly palindromic `A, B, B, A` blocks per `--abba-rounds` (default `1` → `A, B, B, A`) under `--compare <cand>` (or `--compare-target <name>` to resolve a `[targets.<name>]` profile from `kern-edge.toml`, with optional CLI overrides `--compare-kernels`, `--compare-kew-cache`, `--compare-draft-weights`, `--compare-workload`, and `--no-prewarm`). Every pass runs symmetric thermal prewarming (or enforces at least 2 warmup iterations under `--no-prewarm`), cold prefill iterations reset sequence state cleanly, `context > prefill_rows` pre-populates the cached prefix before timing the tail chunk, latency reports exact percentile `p95_us` / `ref_p95_ms` / `cand_p95_ms` plus `spread_pct`/`cv_pct` variance diagnostics, each scenario reports live `vmm_kv_mib` / `vmm_expert_mib` / `offload_frac_q16`, ABBA reports side-isolated `ref_load_stats` / `cand_load_stats` (with per-side instantaneous `rss_mib`, `vram_static_mib`, and `total_ms`), and `spec_decode` executes the full `SpecDecodeStep` contract (`mean_accepted_tokens`, `verify_tok_s` vs `effective_tok_s`, requiring `--prompt`/`--tokens` unless `--synthetic-verify` is explicitly set). Every benchmark reports 4-engine critical-path JSON `StepTelemetry` from the median-latency iteration's paired snapshot with bandwidth computed from unrounded floats before display rounding:
+- **`bench` (`--compare <cand>` & `StepTelemetry`)**: Executes `workload.toml` with fail-closed scenario-set and `(weight, context, seqs)` parity checks and strictly palindromic `A, B, B, A` blocks per `--abba-rounds` (default `1` → `A, B, B, A`) under `--compare <cand>` (or `--compare-target <name>` to resolve a `[targets.<name>]` profile from `kaze-edge.toml`, with optional CLI overrides `--compare-kernels`, `--compare-kew-cache`, `--compare-draft-weights`, `--compare-workload`, and `--no-prewarm`). Every pass runs symmetric thermal prewarming (or enforces at least 2 warmup iterations under `--no-prewarm`), cold prefill iterations reset sequence state cleanly, `context > prefill_rows` pre-populates the cached prefix before timing the tail chunk, latency reports exact percentile `p95_us` / `ref_p95_ms` / `cand_p95_ms` plus `spread_pct`/`cv_pct` variance diagnostics, each scenario reports live `vmm_kv_mib` / `vmm_expert_mib` / `offload_frac_q16`, ABBA reports side-isolated `ref_load_stats` / `cand_load_stats` (with per-side instantaneous `rss_mib`, `vram_static_mib`, and `total_ms`), and `spec_decode` executes the full `SpecDecodeStep` contract (`mean_accepted_tokens`, `verify_tok_s` vs `effective_tok_s`, requiring `--prompt`/`--tokens` unless `--synthetic-verify` is explicitly set). Every benchmark reports 4-engine critical-path JSON `StepTelemetry` from the median-latency iteration's paired snapshot with bandwidth computed from unrounded floats before display rounding:
   - `step_wall_ms` (full `run_program` wall-clock duration), `gpu_stream_wall_ms` (CUDA timing events across the GPU stream), `gpu_wait_ms` (host-sync wait time), and `gpu_active_ms` (`gpu_compute_ms`, estimated active GPU compute time excluding wait spans)
   - `pcie_transfer_ms` (max span across parallel DMA workers), `pcie_transfer_sum_ms`, `pcie_bytes` (excluding `DtoD`), and `pcie_gbps` (hardware CUDA events on `dma_stream` harvested at `quiesce()`)
   - `cpu_worker_ms`, `cpu_worker_sum_ms`, and `cpu_dispatches`
@@ -32,14 +32,14 @@
 
 ---
 
-## 2. `kern-edge.toml` (Local Workspace Binding)
+## 2. `kaze-edge.toml` (Local Workspace Binding)
 
-`kern-edge.toml` avoids repeating path flags across commands and enforces `#[serde(deny_unknown_fields)]` fail-closed on every configuration struct. Shared settings live at the top level (`gpu`, `machine`, `nvme_dir`, `ram_budget`, `default_target`, `kew_cache_dir` [alias `kew_cache`], `weights_dir` [alias `weights`], `tokenizer_dir` [alias `tokenizer`], `kernels_dir` [alias `kernels`]) or in an optional `[defaults]` table (same fields as `[targets.*]`, including `workload`), with `[targets.default]` selected automatically when `default_target` is omitted:
+`kaze-edge.toml` avoids repeating path flags across commands and enforces `#[serde(deny_unknown_fields)]` fail-closed on every configuration struct. Shared settings live at the top level (`gpu`, `machine`, `nvme_dir`, `ram_budget`, `default_target`, `kew_cache_dir` [alias `kew_cache`], `weights_dir` [alias `weights`], `tokenizer_dir` [alias `tokenizer`], `kernels_dir` [alias `kernels`]) or in an optional `[defaults]` table (same fields as `[targets.*]`, including `workload`), with `[targets.default]` selected automatically when `default_target` is omitted:
 
 ```toml
 gpu = 0
 machine = "machine.toml"
-nvme_dir = "/path/to/nvme/kern-edge-spill"
+nvme_dir = "/path/to/nvme/kaze-edge-spill"
 
 [targets.default]
 manifest      = "manifests/model_uva.json"
@@ -52,13 +52,13 @@ kew_cache     = "/path/to/nvme/model-nvme.kew"
 workload      = "workload.toml"
 ```
 
-Select a named profile with `--target <name>`. Every CLI flag explicitly overrides `kern-edge.toml`; without a config file, all commands work directly from CLI flags.
+Select a named profile with `--target <name>`. Every CLI flag explicitly overrides `kaze-edge.toml`; without a config file, all commands work directly from CLI flags.
 
 ---
 
 ## 3. Two-Tier Optimization Workflow
 
-`kern-edge`'s testing and benchmarking commands support a two-tier iterative optimization loop:
+`kaze-edge`'s testing and benchmarking commands support a two-tier iterative optimization loop:
 
 - **Tier A (Macro Offload Topology)**: Compare offload strategies (UVA gather vs hardware DMA Copy Engine, GPU LRU vs host planner, KV quantization, speculative draft widths, `--ram-budget` policies) using `test logits` and `bench --compare` (ABBA + 4-engine critical-path telemetry).
 - **Tier B (Micro Kernel & Fusion)**: Within a winning topology, optimize individual GPU `.cubin` or CPU `cpu_cabi` `.so` ops on the critical path using sub-second `test span` and `bench --compare`.

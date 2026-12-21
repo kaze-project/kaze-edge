@@ -1,6 +1,6 @@
 # `minimal_offload` Synthetic 2-Layer Single-Graph Smoke Test
 
-Exercises the full `kern-edge` heterogeneous execution loop on synthetic data in seconds without large checkpoints:
+Exercises the full `kaze-edge` heterogeneous execution loop on synthetic data in seconds without large checkpoints:
 
 - 2 sequential layers inside a **single** CUDA Graph (`cuGraphLaunch == 1` per step);
 - Multi-lane concurrency (`lane: 0` GPU publish + `memop:wait_u64_ge` + combine; `lane: 1` concurrent shared branch via `after` events);
@@ -18,7 +18,7 @@ Exercises the full `kern-edge` heterogeneous execution loop on synthetic data in
 `build.py` auto-detects the local GPU compute capability (or accepts `--arch sm_XX` / `--gpu <id>`) and writes the compiled `.cubin`, `.so`, and `manifest.json` into `build/` (gitignored):
 
 ```bash
-cargo build --release --bin kern-edge
+cargo build --release --bin kaze-edge
 python3 examples/minimal_offload/build.py --gpu 0
 python3 examples/minimal_offload/verify_minimal.py --gpu 0
 ```

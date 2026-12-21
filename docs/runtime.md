@@ -1,12 +1,12 @@
 # Runtime & Five-Tier Memory
 
-`kern-edge-mem` manages the five physical memory arenas (across single/multi-GPU and UMA hosts), the single unified `dlopen` CUDA driver (`CudaDriver`/`CudaContext`), OS isolation probes, and weight loading; `kern-edge-exec` loads verified device/CPU modules, captures single-graph CUDA Graphs, coordinates multi-GPU peer copies and transient VMM states, drives resident async workers, and records per-step four-engine telemetry.
+`kaze-edge-mem` manages the five physical memory arenas (across single/multi-GPU and UMA hosts), the single unified `dlopen` CUDA driver (`CudaDriver`/`CudaContext`), OS isolation probes, and weight loading; `kaze-edge-exec` loads verified device/CPU modules, captures single-graph CUDA Graphs, coordinates multi-GPU peer copies and transient VMM states, drives resident async workers, and records per-step four-engine telemetry.
 
-**Crate DAG boundary**: `kern-edge-manifest`, `kern-edge-pool`, `kern-edge-test`, and `kern-edge-serve` are 100% pure-CPU (`#![forbid(unsafe_code)]`, zero GPU or OS crate dependencies). Only `kern-edge-mem`, `kern-edge-exec`, and the binary wiring in `kern-edge-cli` interact with CUDA/OS layers.
+**Crate DAG boundary**: `kaze-edge-manifest`, `kaze-edge-pool`, `kaze-edge-test`, and `kaze-edge-serve` are 100% pure-CPU (`#![forbid(unsafe_code)]`, zero GPU or OS crate dependencies). Only `kaze-edge-mem`, `kaze-edge-exec`, and the binary wiring in `kaze-edge-cli` interact with CUDA/OS layers.
 
 ---
 
-## 1. Five-Tier Physical Arenas (`kern-edge-mem`)
+## 1. Five-Tier Physical Arenas (`kaze-edge-mem`)
 
 | Tier | Allocation Mechanism | Accessors | Key Properties |
 | :--- | :--- | :--- | :--- |
@@ -28,12 +28,12 @@
 ### Single-Process Multi-GPU (`DeviceExecState` & `extern:peer_copy`)
 - Manifests referencing multiple `Arena::device` indices run inside **one** process (`MemoryManager::device_contexts`), sharing a single `host_pinned` weight pool and a single resident CPU worker pool (zero NCCL and zero multi-process DRAM duplication). Device indices exceeding `CudaDriver::device_count()` fail closed at allocation time.
 - All CUDA allocation, copy, VMM, and drop paths preserve caller thread context via RAII `CudaContextGuard`.
-- In `kern-edge-exec`, `Engine` maintains per-device `DeviceExecState` (device context, streams, cuBLASLt handle, and `.cubin` modules loaded for each device's `ctx.arch_sm()` via `ModuleSpec::arch_sources`) with zero overhead on single-GPU manifests.
+- In `kaze-edge-exec`, `Engine` maintains per-device `DeviceExecState` (device context, streams, cuBLASLt handle, and `.cubin` modules loaded for each device's `ctx.arch_sm()` via `ModuleSpec::arch_sources`) with zero overhead on single-GPU manifests.
 - `extern:peer_copy` transfers device buffers/states across distinct GPU ordinals using `cuMemcpyPeerAsync` (enabling `cuCtxEnablePeerAccess` when `cuDeviceCanAccessPeer` succeeds, or falling back cleanly through a host-staged copy) synchronized by cross-device CUDA events.
 
 ### Unified CUDA Driver & OS Isolation Seam
-- **Unified CUDA Driver (`kern_edge_mem::cuda_driver`)**: `kern-edge-mem` owns the single `dlopen` `CudaDriver` / `CudaContext` table (using strict `_v2` driver symbols across memory, VMM, streams, events, MemOps, modules, kernels, graphs, and optional P2P symbols `cuDeviceCanAccessPeer`/`cuCtxEnablePeerAccess`/`cuMemcpyPeerAsync`) shared by both `kern-edge-mem` and `kern-edge-exec`.
-- **OS Isolation Seam (`kern_edge_mem::os`)**: All Linux-specific syscalls, arch-gated constants (`x86_64` and `aarch64`, compile-error on unsupported Linux arches), `/proc`/`/sys` probes, and `DynLib` (`dlopen`/`dlsym`/`dlclose`) live in [`crates/kern-edge-mem/src/os/linux.rs`](../crates/kern-edge-mem/src/os/linux.rs) and are re-exported via `kern_edge_mem::os` for `kern-edge-mem`, `kern-edge-exec`, and `kern-edge-cli`. Future OS backends (such as Windows WDDM) plug in behind this seam without changing upper crates.
+- **Unified CUDA Driver (`kaze_edge_mem::cuda_driver`)**: `kaze-edge-mem` owns the single `dlopen` `CudaDriver` / `CudaContext` table (using strict `_v2` driver symbols across memory, VMM, streams, events, MemOps, modules, kernels, graphs, and optional P2P symbols `cuDeviceCanAccessPeer`/`cuCtxEnablePeerAccess`/`cuMemcpyPeerAsync`) shared by both `kaze-edge-mem` and `kaze-edge-exec`.
+- **OS Isolation Seam (`kaze_edge_mem::os`)**: All Linux-specific syscalls, arch-gated constants (`x86_64` and `aarch64`, compile-error on unsupported Linux arches), `/proc`/`/sys` probes, and `DynLib` (`dlopen`/`dlsym`/`dlclose`) live in [`crates/kaze-edge-mem/src/os/linux.rs`](../crates/kaze-edge-mem/src/os/linux.rs) and are re-exported via `kaze_edge_mem::os` for `kaze-edge-mem`, `kaze-edge-exec`, and `kaze-edge-cli`. Future OS backends (such as Windows WDDM) plug in behind this seam without changing upper crates.
   - Isolated primitives: `SYS_mbind`, `SYS_move_pages`, `io_uring`, Linux AIO (`SYS_io_*`), `O_DIRECT`, `fadvise_dontneed`, `read_exact_at`, `DynLib`, CPU/NUMA topology & thread affinity, `probe_host_ram`, `probe_mem_available_bytes` (`parse_mem_available_bytes`), `probe_pcie_link`, `probe_cpu_isa`, and `/proc/self/status` (`VmRSS`/`VmHWM`).
 
 ---
@@ -41,16 +41,16 @@
 ## 2. Weight Loading & Optional `.kew` Local Cache
 
 - **Distribution Format**: Always standard Hugging Face `.safetensors` (with prefixed overlay support such as `"draft::*"` for speculative heads, and native validation of packed sub-byte 4-bit dtypes `fp4e2m1`/`i4`/`u4`). Checkpoints run directly without mandatory offline conversion.
-- **Why `.kew` Exists**: Raw `.safetensors` tensor offsets are not 4096-byte aligned, which causes `O_DIRECT` (`EINVAL`) on runtime NVMe reads. `.kew` (`Kern-Edge Weights`) is an **optional, disposable local materialized cache** (4096B-aligned shards ≤ 8 GiB plus `index.json`).
+- **Why `.kew` Exists**: Raw `.safetensors` tensor offsets are not 4096-byte aligned, which causes `O_DIRECT` (`EINVAL`) on runtime NVMe reads. `.kew` (`Kaze-Edge Weights`) is an **optional, disposable local materialized cache** (4096B-aligned shards ≤ 8 GiB plus `index.json`).
 - **Selective Packing & Hybrid Loading**:
-  - `kern-edge pack --only-tier nvme_direct` materializes **only** `nvme_direct` (and `overflow_arena` targeting `nvme_direct`) buffers into `.kew`, avoiding duplicating an entire checkpoint on SSD.
-  - `kern-edge pack --all` packs every bound weight buffer for maximum `O_DIRECT` cold-start speed.
+  - `kaze-edge pack --only-tier nvme_direct` materializes **only** `nvme_direct` (and `overflow_arena` targeting `nvme_direct`) buffers into `.kew`, avoiding duplicating an entire checkpoint on SSD.
+  - `kaze-edge pack --all` packs every bound weight buffer for maximum `O_DIRECT` cold-start speed.
   - At load time, `MemoryManager` resolves each buffer from `.kew` if present (zero-copy `O_DIRECT`) and transparently falls back to `.safetensors` for unpacked buffers.
 - **Post-`derive` Caching & Integrity**: With `--run-derive` (mutually exclusive with `--only-tier`), `pack` executes `derive: true` programs once offline (respecting `--ram-budget`) and persists finalized `weight` buffers into `.kew` via atomic temp-file + `fsync` + `rename` writes (omitting transient `source` buffers and eliminating `SIGBUS` truncation hazards). `index.manifest_sha256` binds a deterministic weight/layout fingerprint together with resolved calibration constants, source `.safetensors` digests, and (when `derive_completed: true`) `derive` programs and module `.cubin`/`.so` hashes (including `arch_sources`) so compute-kernel optimizations can share `.kew` caches across `test span` and `bench --compare` without repacking. At load time, `KewReader` verifies `index.manifest_sha256`, `index.model`, `entry.logical_bytes`, `entry.dtype`, 4096B alignment, `fstat` shard length, and entry bounds fail-closed.
 
 ---
 
-## 3. Single-Graph Execution Lifecycle & Transient VMM (`kern-edge-exec`)
+## 3. Single-Graph Execution Lifecycle & Transient VMM (`kaze-edge-exec`)
 
 Every invocation of a `graph: true` program with `active_workers` follows a strict 5-step sequence:
 

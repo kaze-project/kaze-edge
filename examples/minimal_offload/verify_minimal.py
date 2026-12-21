@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Verify examples/minimal_offload:
-1. `kern-edge verify` (strict fail-closed static + SHA-256 check)
+1. `kaze-edge verify` (strict fail-closed static + SHA-256 check)
 2. 20 consecutive single-graph CUDA Graph replays with exact analytical numerical check,
    `update_node` verification (`max_ctx` bucket switching across replays), `cuGraphLaunch == 20`,
    `host_func_calls == 0`, `worker_dispatches == 40` (2 layers x 20 steps), 0 dirty doorbells
@@ -20,7 +20,7 @@ from pathlib import Path
 import numpy as np
 
 ROOT = Path(__file__).resolve().parent
-DEFAULT_BIN = ROOT.parent.parent / "target" / "release" / "kern-edge"
+DEFAULT_BIN = ROOT.parent.parent / "target" / "release" / "kaze-edge"
 MAX_CTX_BUCKETS = (1024, 2048, 4096, 8192)
 
 
@@ -55,7 +55,7 @@ def main() -> None:
     p.add_argument("--skip-sanitizer", action="store_true")
     args = p.parse_args()
 
-    lock_path = os.path.join(tempfile.gettempdir(), f"kern-edge-gpu{args.gpu}.lock")
+    lock_path = os.path.join(tempfile.gettempdir(), f"kaze-edge-gpu{args.gpu}.lock")
 
     manifest = str(ROOT / "build" / "manifest.json")
     kernels = str(ROOT / "build")
@@ -66,7 +66,7 @@ def main() -> None:
     vcmd = [args.bin, "verify", manifest, "--kernels", kernels]
     if args.machine and Path(args.machine).exists():
         vcmd.extend(["--machine", args.machine])
-    print("==> Step 1: kern-edge verify")
+    print("==> Step 1: kaze-edge verify")
     vout = subprocess.check_output(vcmd, text=True)
     print(vout.strip())
 
@@ -77,7 +77,7 @@ def main() -> None:
         dump_dir = Path(args.dump_dir)
         dump_dir.mkdir(parents=True, exist_ok=True)
     else:
-        temp_dir = Path(tempfile.mkdtemp(prefix="kern-edge-minimal-"))
+        temp_dir = Path(tempfile.mkdtemp(prefix="kaze-edge-minimal-"))
         dump_dir = temp_dir
 
     try:

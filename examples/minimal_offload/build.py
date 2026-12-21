@@ -2,7 +2,7 @@
 """Build minimal_offload GPU .cubin + cpu_cabi .so and generate build/manifest.json.
 
 Detects the local GPU compute capability automatically via `nvidia-smi` (overridable
-with `--arch sm_XX` or `KERN_EDGE_CUDA_ARCH`) so the example stays hardware-agnostic.
+with `--arch sm_XX` or `KAZE_EDGE_CUDA_ARCH`) so the example stays hardware-agnostic.
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ def sha256_file(path: Path) -> str:
 
 
 def detect_cuda_arch(gpu_index: int) -> str:
-    env_arch = os.environ.get("KERN_EDGE_CUDA_ARCH", "").strip()
+    env_arch = os.environ.get("KAZE_EDGE_CUDA_ARCH", "").strip()
     if env_arch:
         return env_arch
     try:
@@ -43,20 +43,20 @@ def detect_cuda_arch(gpu_index: int) -> str:
     except (FileNotFoundError, subprocess.CalledProcessError) as exc:
         raise SystemExit(
             f"Failed to auto-detect CUDA compute capability for GPU {gpu_index} via `nvidia-smi` ({exc}); "
-            "pass `--arch sm_XX` or set `KERN_EDGE_CUDA_ARCH=sm_XX`."
+            "pass `--arch sm_XX` or set `KAZE_EDGE_CUDA_ARCH=sm_XX`."
         ) from exc
 
     first = out.splitlines()[0].strip() if out else ""
     if not first or first.upper() in {"[N/A]", "N/A", "[NOT SUPPORTED]", "NOT SUPPORTED"} or "." not in first:
         raise SystemExit(
             f"`nvidia-smi` returned unsupported compute capability `{first or '<empty>'}` for GPU {gpu_index} "
-            "(common on Tegra/Orin/UMA hosts); pass `--arch sm_XX` or set `KERN_EDGE_CUDA_ARCH=sm_XX`."
+            "(common on Tegra/Orin/UMA hosts); pass `--arch sm_XX` or set `KAZE_EDGE_CUDA_ARCH=sm_XX`."
         )
     major, minor = first.split(".", 1)
     if not (major.isdigit() and minor.isdigit()):
         raise SystemExit(
             f"Could not parse compute capability `{first}` from `nvidia-smi` for GPU {gpu_index}; "
-            "pass `--arch sm_XX` or set `KERN_EDGE_CUDA_ARCH=sm_XX`."
+            "pass `--arch sm_XX` or set `KAZE_EDGE_CUDA_ARCH=sm_XX`."
         )
     return f"sm_{major}{minor}"
 
@@ -495,7 +495,7 @@ def generate_manifest(cubin_sha: str, so_sha: str) -> dict:
                     "launches": [
                         {
                             "module": "min_cpu",
-                            "entry": "kern_cpu_minimal_op",
+                            "entry": "kaze_cpu_minimal_op",
                             "params": ["bytes<40>"],
                             "args": [
                                 {

@@ -1,4 +1,4 @@
-#include "kern_edge_cpu_abi.h"
+#include "kaze_edge_cpu_abi.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -18,7 +18,7 @@ typedef struct StealCtx {
     uint32_t layer;
     uint32_t dim;
     uint32_t chunk_elems;
-    const KernCpuCtx* cpu_ctx;
+    const KazeCpuCtx* cpu_ctx;
 } StealCtx;
 
 static void minimal_steal_task(uint32_t worker_idx, uint32_t chunk_id, void* user_ctx) {
@@ -29,7 +29,7 @@ static void minimal_steal_task(uint32_t worker_idx, uint32_t chunk_id, void* use
         end = s->dim;
     }
 
-    // Exercise 64B-aligned per-thread scratch buffer from KernCpuCtx.
+    // Exercise 64B-aligned per-thread scratch buffer from KazeCpuCtx.
     size_t scratch_bytes = 0;
     float* scratch = (float*)s->cpu_ctx->thread_scratch(s->cpu_ctx->pool_handle, worker_idx, &scratch_bytes);
     uint32_t count = end - start;
@@ -50,15 +50,15 @@ static void minimal_steal_task(uint32_t worker_idx, uint32_t chunk_id, void* use
     }
 }
 
-uint32_t kern_edge_cpu_abi_version(void) {
-    return KERN_EDGE_CPU_ABI_VERSION;
+uint32_t kaze_edge_cpu_abi_version(void) {
+    return KAZE_EDGE_CPU_ABI_VERSION;
 }
 
-int32_t kern_cpu_minimal_op(const uint8_t* args_pack, uint32_t args_size, const KernCpuCtx* ctx) {
+int32_t kaze_cpu_minimal_op(const uint8_t* args_pack, uint32_t args_size, const KazeCpuCtx* ctx) {
     if (args_pack == NULL || ctx == NULL) {
         return -1;
     }
-    if (ctx->abi_version != KERN_EDGE_CPU_ABI_VERSION || ctx->struct_size < sizeof(KernCpuCtx)) {
+    if (ctx->abi_version != KAZE_EDGE_CPU_ABI_VERSION || ctx->struct_size < sizeof(KazeCpuCtx)) {
         return -2;
     }
     if (args_size < sizeof(MinimalCpuArgs)) {

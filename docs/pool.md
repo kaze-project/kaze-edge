@@ -1,6 +1,6 @@
-# Elastic Pool & Edge Scheduler (`kern-edge-pool`)
+# Elastic Pool & Edge Scheduler (`kaze-edge-pool`)
 
-`kern-edge-pool` is 100% pure-CPU (`#![forbid(unsafe_code)]`) and deterministic (`BTreeMap`/`BTreeSet`). Every memory, page/slot binding, cache, and scheduling decision returns an explicit plan that `kern-edge-exec` and `kern-edge-serve` carry out.
+`kaze-edge-pool` is 100% pure-CPU (`#![forbid(unsafe_code)]`) and deterministic (`BTreeMap`/`BTreeSet`). Every memory, page/slot binding, cache, and scheduling decision returns an explicit plan that `kaze-edge-exec` and `kaze-edge-serve` carry out.
 
 ---
 
@@ -23,7 +23,7 @@
 
 ## 2. Physical Page Allocator (`PhysicalPageAllocator`) & Slot Table (`SlotTable`)
 
-To support true multi-session `B > 1` residency, Copy-on-Write (CoW) prefix sharing, and fragmented elastic VMM shrinking without copying entire KV pools, `kern-edge-pool` maintains deterministic physical bindings (`SessionPhysicalBinding { slot_id, page_table }`):
+To support true multi-session `B > 1` residency, Copy-on-Write (CoW) prefix sharing, and fragmented elastic VMM shrinking without copying entire KV pools, `kaze-edge-pool` maintains deterministic physical bindings (`SessionPhysicalBinding { slot_id, page_table }`):
 
 - **`PhysicalPageAllocator`** (0-based physical KV page IDs):
   - Atomic page allocation (`alloc_pages`) and refcounted sharing (`share_pages`) so `B > 1` concurrent active sessions share full prefix KV pages with zero duplication.
@@ -39,9 +39,9 @@ To support true multi-session `B > 1` residency, Copy-on-Write (CoW) prefix shar
 
 - Keys are opaque `PrefixKey` values (`u64`):
   - **Text token**: `PrefixKey::text(token_id: u32)` (MSB `0`).
-  - **Multimodal visual patch**: `PrefixKey::media_patch(mm_hash: u64, patch_idx: u32)` (MSB `1`), computed via deterministic 64-bit SplitMix64 mixing of `(mm_hash, patch_idx)` where `mm_hash` is the SHA-256 fingerprint of `(mime_type, raw_media_bytes)` and `patch_idx` is the 0-based visual token offset. Wired end-to-end by `kern-edge-serve` and `kern-edge-cli` so identical images hit the Radix prefix cache while distinct images isolate cleanly.
+  - **Multimodal visual patch**: `PrefixKey::media_patch(mm_hash: u64, patch_idx: u32)` (MSB `1`), computed via deterministic 64-bit SplitMix64 mixing of `(mm_hash, patch_idx)` where `mm_hash` is the SHA-256 fingerprint of `(mime_type, raw_media_bytes)` and `patch_idx` is the 0-based visual token offset. Wired end-to-end by `kaze-edge-serve` and `kaze-edge-cli` so identical images hit the Radix prefix cache while distinct images isolate cleanly.
 - **Prefill Radix Integrity**: Prefill activates sessions via `activate_session_for_prefill` (or `activate_session_keys_for_prefill_with_reusable`) without inserting uncomputed tokens into the tree; keys are committed incrementally per completed prefill chunk (`commit_session_tokens` / `commit_session_keys`), and `abort_prefill_session` rolls back uncommitted suffixes cleanly on client cancellation or backend error.
-- **Semantic Anchor Checkpoints**: For recurrent models (GDN/KDA/Mamba), `kern-edge-pool` exposes `record_anchor` / `AnchorCheckpoint` primitives to anchor checkpoints at semantic boundaries and survive Radix edge splits intact. In `kern-edge-cli` (`serve_backend.rs`), prefill automatically checkpoints both declarative `StateSpec::PerSeq::anchor_tokens` boundaries and configured open-reasoning suffixes (including BPE-merged and chunk-straddling variants) so stateless multi-turn clients achieve exact recurrent prefix reuse.
+- **Semantic Anchor Checkpoints**: For recurrent models (GDN/KDA/Mamba), `kaze-edge-pool` exposes `record_anchor` / `AnchorCheckpoint` primitives to anchor checkpoints at semantic boundaries and survive Radix edge splits intact. In `kaze-edge-cli` (`serve_backend.rs`), prefill automatically checkpoints both declarative `StateSpec::PerSeq::anchor_tokens` boundaries and configured open-reasoning suffixes (including BPE-merged and chunk-straddling variants) so stateless multi-turn clients achieve exact recurrent prefix reuse.
 - **Union-Find Connected-Component Eviction**: Eviction groups sessions by shared ancestor prefixes and computes exact `reclaimable_bytes > 0` per unpinned maximal component, preventing zero-byte evictions.
 
 ---

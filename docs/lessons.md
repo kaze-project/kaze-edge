@@ -1,6 +1,6 @@
 # Hardware & Runtime Lessons
 
-Hardware, OS, CUDA driver, and concurrency pitfalls discovered during `kern-edge` development and the permanent invariants enforced to prevent regressions. **Read this before modifying `kern-edge-mem`, `kern-edge-exec`, or `kern-edge-pool`.**
+Hardware, OS, CUDA driver, and concurrency pitfalls discovered during `kaze-edge` development and the permanent invariants enforced to prevent regressions. **Read this before modifying `kaze-edge-mem`, `kaze-edge-exec`, or `kaze-edge-pool`.**
 
 ---
 
@@ -10,7 +10,7 @@ Hardware, OS, CUDA driver, and concurrency pitfalls discovered during `kern-edge
 
 ## 2. Dirty Monotonic Doorbells Across CUDA Graph Replays
 - **Failure Mode**: Monotonic doorbell counters (e.g. `mb.seq` incrementing to `40` on step 0) remain at `40` on step 1's `cuGraphLaunch`, silently satisfying `memop:wait_u32_ge(1)` early and reading stale host memory.
-- **Invariant**: Verifier Rule 5 requires `"reset_before_exec": 0` on every watched/signaled mailbox buffer, and `kern-edge-exec` zeroes them on the host (`SeqCst` fence) before every execution.
+- **Invariant**: Verifier Rule 5 requires `"reset_before_exec": 0` on every watched/signaled mailbox buffer, and `kaze-edge-exec` zeroes them on the host (`SeqCst` fence) before every execution.
 
 ## 3. CUDA Lazy Loading `pthread_rwlock` Deadlock
 - **Failure Mode**: Calling CUDA driver APIs from a background `dma` worker concurrently with main-thread cuBLASLt lazy module initialization during initial graph capture can deadlock inside CUDA's internal `pthread_rwlock`.
@@ -34,10 +34,10 @@ Hardware, OS, CUDA driver, and concurrency pitfalls discovered during `kern-edge
 
 ## 8. NUMA Locality & PCIe Root Complex Affinity
 - **Failure Mode**: On multi-socket or SNC-partitioned hosts, placing `host_pinned` weights and CPU workers on a remote NUMA node degrades both PCIe and DRAM throughput.
-- **Invariant**: `kern-edge calibrate` reads `/sys/bus/pci/devices/<bdf>/numa_node` and records `gpu_local_cores`; `host_pinned`, `host_mapped`, and CPU workers bind to the GPU-local NUMA node by default (`numa: "gpu_local"`).
+- **Invariant**: `kaze-edge calibrate` reads `/sys/bus/pci/devices/<bdf>/numa_node` and records `gpu_local_cores`; `host_pinned`, `host_mapped`, and CPU workers bind to the GPU-local NUMA node by default (`numa: "gpu_local"`).
 
 ## 9. `std::process::{exit, abort}` Skips Destructors
-- **Invariant**: `clippy.toml` forbids `std::process::{exit, abort}` workspace-wide. In `kern-edge serve`, `AppState` holds only pure-CPU `PromptFrontend` while `SchedulerActor` retains sole ownership of `Arc<dyn ServeBackend>` and is joined on `SIGINT`/`SIGTERM` before `ServeHandle::shutdown()` returns, guaranteeing deterministic `Drop` teardown of CUDA VMM mappings, resident worker threads, and temporary `O_DIRECT` spill files.
+- **Invariant**: `clippy.toml` forbids `std::process::{exit, abort}` workspace-wide. In `kaze-edge serve`, `AppState` holds only pure-CPU `PromptFrontend` while `SchedulerActor` retains sole ownership of `Arc<dyn ServeBackend>` and is joined on `SIGINT`/`SIGTERM` before `ServeHandle::shutdown()` returns, guaranteeing deterministic `Drop` teardown of CUDA VMM mappings, resident worker threads, and temporary `O_DIRECT` spill files.
 
 ## 10. VMM State Floors & Single-Slot Recurrent Prefix Residency
 - **Failure Mode**: Unmapping chunks from a fixed-layout state lacking `fill: "state_capacity"` or starting `ElasticVmmLedger` out of sync with live GPU Pass A allocations can cause illegal addresses or invert shrink-before-grow ordering; likewise, reusing a truncated or cross-session Radix prefix on a single-slot recurrent/GDN backend corrupts non-rewindable state.

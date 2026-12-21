@@ -1,13 +1,13 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/kern-edge-manifest",
-    "crates/kern-edge-mem",
-    "crates/kern-edge-exec",
-    "crates/kern-edge-pool",
-    "crates/kern-edge-test",
-    "crates/kern-edge-serve",
-    "crates/kern-edge-cli",
+    "crates/kaze-edge-manifest",
+    "crates/kaze-edge-mem",
+    "crates/kaze-edge-exec",
+    "crates/kaze-edge-pool",
+    "crates/kaze-edge-test",
+    "crates/kaze-edge-serve",
+    "crates/kaze-edge-cli",
 ]
 
 [workspace.package]
@@ -17,12 +17,12 @@ rust-version = "1.85"
 license = "Apache-2.0"
 
 [workspace.dependencies]
-kern-edge-manifest = { path = "crates/kern-edge-manifest" }
-kern-edge-mem = { path = "crates/kern-edge-mem" }
-kern-edge-exec = { path = "crates/kern-edge-exec" }
-kern-edge-pool = { path = "crates/kern-edge-pool" }
-kern-edge-test = { path = "crates/kern-edge-test" }
-kern-edge-serve = { path = "crates/kern-edge-serve" }
+kaze-edge-manifest = { path = "crates/kaze-edge-manifest" }
+kaze-edge-mem = { path = "crates/kaze-edge-mem" }
+kaze-edge-exec = { path = "crates/kaze-edge-exec" }
+kaze-edge-pool = { path = "crates/kaze-edge-pool" }
+kaze-edge-test = { path = "crates/kaze-edge-test" }
+kaze-edge-serve = { path = "crates/kaze-edge-serve" }
 
 axum = "0.8"
 clap = { version = "4", features = ["derive"] }

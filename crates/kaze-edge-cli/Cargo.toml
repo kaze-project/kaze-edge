@@ -1,0 +1,25 @@
+[package]
+name = "kaze-edge-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "kaze-edge"
+path = "src/main.rs"
+
+[dependencies]
+kaze-edge-manifest.workspace = true
+kaze-edge-mem.workspace = true
+kaze-edge-exec.workspace = true
+kaze-edge-test.workspace = true
+kaze-edge-pool.workspace = true
+kaze-edge-serve.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+
+[lints]
+workspace = true
