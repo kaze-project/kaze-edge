@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 230 64" width="230" height="64" role="img" aria-label="kaze-edge">
+  <g transform="translate(6.5 9.5) scale(0.72)">
+    <path fill="#38BDF8" d="M6.5 53A18.57 18.57 0 0 1 25 36H34A24.74 24.74 0 0 0 55.5 23.5A21.51 21.51 0 0 1 34 44.5H25A24.38 24.38 0 0 0 6.5 53Z"/>
+    <path fill="#BAE6FD" d="M31.5 31.5A26 26 0 0 1 53.5 9.5A26 26 0 0 1 31.5 31.5Z"/>
+    <path fill="#F0F9FF" d="M31.5 31.5A26 26 0 0 1 53.5 9.5L31.5 31.5Z"/>
+  </g>
+  <text x="58" y="43.5" fill="#ECFFFA" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="34" font-weight="600" letter-spacing="-0.03em">kaze-edge</text>
+</svg>
