@@ -930,8 +930,8 @@ fn sample_token_core(
     // Path 3: `top_k == 0 && top_p < 1.0` — `O(V)` 256-bin log-prob histogram sorting ONLY
     // the single cutoff bin (`< 256` items on realistic LLM logits), achieving `< 1.5 ms` on
     // 262K `N(0, 3)` logits with zero steady-state heap allocations!
-    let span = ((max_raw - min_raw) * inv_t).min(-logit_floor);
-    if !span.is_finite() || span <= 0.0 {
+    let raw_span = (max_raw - min_raw) * inv_t;
+    if !raw_span.is_finite() || raw_span <= 0.0 {
         // All finite logits are tied (`scaled == 0.0`); exact nucleus is the first `ceil(top_p * finite_count)`
         // finite tokens in lowest-token-ID order.
         let keep = ((f64::from(top_p) * (finite_count as f64)).ceil() as usize).clamp(1, finite_count);
@@ -949,6 +949,40 @@ fn sample_token_core(
         }
         return Ok(best_idx);
     }
+    if has_min_p && logit_floor >= 0.0 {
+        // `min_p == 1.0`: only tokens tied with `max_raw` (`scaled >= 0.0`) survive `min_p`;
+        // sample uniformly across the first `ceil(top_p * tied_max_count)` tied maxima.
+        let mut tied_max_count = 0usize;
+        for i in 0..n {
+            let v = get(i);
+            if !v.is_finite() || eos_mask.is_masked(i) {
+                continue;
+            }
+            if normalize_scaled_f32(v, max_raw, inv_t) >= 0.0 {
+                tied_max_count += 1;
+            }
+        }
+        if tied_max_count <= 1 {
+            return Ok(best_idx);
+        }
+        let keep = ((f64::from(top_p) * (tied_max_count as f64)).ceil() as usize).clamp(1, tied_max_count);
+        let pick_rank = ((rng.next_f64() * (keep as f64)).floor() as usize).min(keep - 1);
+        let mut seen = 0usize;
+        for i in 0..n {
+            let v = get(i);
+            if !v.is_finite() || eos_mask.is_masked(i) {
+                continue;
+            }
+            if normalize_scaled_f32(v, max_raw, inv_t) >= 0.0 {
+                if seen == pick_rank {
+                    return Ok(i);
+                }
+                seen += 1;
+            }
+        }
+        return Ok(best_idx);
+    }
+    let span = raw_span.min(-logit_floor);
 
     let inv_step = ((HIST_BINS - 1) as f32) / span;
     let mut bin_sum = [0.0_f64; HIST_BINS];
@@ -1615,5 +1649,27 @@ mod tests {
 
         // Empty sub-byte slice fails closed with EmptyLogits.
         assert_eq!(sample_logits(DType::Fp4E2m1, &[], greedy, &mut rng), Err(SamplerError::EmptyLogits));
+    }
+
+    #[test]
+    fn min_p_one_with_top_p_lt_one_samples_only_tied_maxima() {
+        // Unique maximum: `min_p = 1.0, top_p = 0.9, top_k = 0` must NEVER fall back to uniform sampling
+        // over suppressed `-100.0` logits.
+        let logits_unique: Vec<u8> = [-100.0_f32, -100.0, 20.0, -50.0].into_iter().flat_map(f32::to_le_bytes).collect();
+        let params =
+            SamplingParams { temperature: 1.0, top_k: 0, top_p: 0.9, min_p: 1.0, seed: 123, ..Default::default() };
+        for seed in 0..32u64 {
+            let mut rng = Rng::new(seed);
+            let tok = sample_logits(DType::F32, &logits_unique, params, &mut rng).expect("min_p=1 unique");
+            assert_eq!(tok, 2, "min_p=1.0 must only pick max token 2 (seed={seed})");
+        }
+
+        // Tied maxima at indices 1 and 3: must only ever return 1 or 3.
+        let logits_tied: Vec<u8> = [-100.0_f32, 20.0, -100.0, 20.0].into_iter().flat_map(f32::to_le_bytes).collect();
+        for seed in 0..32u64 {
+            let mut rng = Rng::new(seed);
+            let tok = sample_logits(DType::F32, &logits_tied, params, &mut rng).expect("min_p=1 tied");
+            assert!(tok == 1 || tok == 3, "min_p=1.0 must only pick tied max tokens {{1, 3}}, got {tok}");
+        }
     }
 }

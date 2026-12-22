@@ -313,6 +313,7 @@ fn infer_position_layout(
 pub struct StepFillPlan {
     targets: Vec<FillTarget>,
     ngram_width: usize,
+    kv_page_tokens: usize,
     pub(crate) last_max_page_id: Option<u32>,
     scratch: Vec<u8>,
 }
@@ -495,7 +496,9 @@ impl StepFillPlan {
             }
         }
 
-        Self { targets, ngram_width, last_max_page_id: None, scratch: Vec::with_capacity(256) }
+        let kv_page_tokens =
+            usize::try_from(crate::engine_load::kv_page_tokens(manifest, protocol)).unwrap_or(1).max(1);
+        Self { targets, ngram_width, kv_page_tokens, last_max_page_id: None, scratch: Vec::with_capacity(256) }
     }
 
     /// Pre-projects all runtime input `Fill` buffers once using manifest default calibration values.
@@ -895,7 +898,10 @@ impl StepFillPlan {
                 }
                 Fill::PageTable => {
                     if !fills.page_tables.is_empty() {
-                        let stride = t.width.max(1);
+                        // Treat a 1D `[max_pages]` page table during single-sequence (`seqs == 1`) execution
+                        // as a single row of length `cap_elems` so all logical pages `0..pt.len()` are staged.
+                        let stride =
+                            if t.width <= 1 && seqs == 1 && t.cap_elems > 1 { t.cap_elems } else { t.width.max(1) };
                         let max_rows = (t.cap_elems / stride).max(1);
                         let row_cnt = seqs.min(max_rows);
                         for s in 0..row_cnt {
@@ -1370,6 +1376,20 @@ impl StepFillPlan {
         let seq_lens = [seq_len];
         let histories = [history];
         let samplings = [sampling];
+        let auto_page_tables: Vec<Vec<u32>> = if self.has_fill(Fill::PageTable) {
+            let max_pos_end = positions.iter().copied().max().map_or(0usize, |p| (p.max(0) as usize).saturating_add(1));
+            let eff_seq_len = (seq_len.max(0) as usize).max(max_pos_end).max(rps);
+            let pages_per_seq = eff_seq_len.div_ceil(self.kv_page_tokens.max(1)).max(1);
+            (0..seqs)
+                .map(|s| {
+                    let base = s.saturating_mul(pages_per_seq);
+                    (0..pages_per_seq).map(|p| (base + p) as u32).collect()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let auto_pt_slices: Vec<&[u32]> = auto_page_tables.iter().map(Vec::as_slice).collect();
         let ragged = RaggedBatchFills {
             tokens,
             positions,
@@ -1378,7 +1398,7 @@ impl StepFillPlan {
             seq_lens: &seq_lens,
             cu_seqlens,
             valid_mask: &[],
-            page_tables: &[],
+            page_tables: &auto_pt_slices,
             line_tables: &[],
             token_to_seq: &[],
             histories: &histories,
@@ -1540,4 +1560,149 @@ pub fn ensure_paged_backings_pinned_if_overflow(
     engine
         .ensure_paged_backings_pinned_if_overflow(max_ctx_tokens, max_explicit_page_id)
         .map_err(|e| format!("lazy pin of paged state host backing failed: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kaze_edge_manifest::verify;
+
+    #[test]
+    fn stage_with_writer_auto_populates_non_overlapping_page_tables_for_1d_and_2d() {
+        // 2D `[seqs, 8]` page table with `page_tokens = 4`: seq_len = 10 requires 3 pages per seq.
+        let m2d = Manifest::from_json_str(
+            r#"{
+              "schema_version": "edge-1",
+              "model": "auto-pt-2d",
+              "arenas": { "vram": { "tier": "vram_static" } },
+              "vars": {
+                "tokens": { "max": 32, "role": "total_tokens", "graph_mode": "dynamic" },
+                "seqs": { "max": 2, "role": "num_seqs", "graph_mode": "dynamic" },
+                "max_ctx": { "max": 32, "role": "max_context", "graph_mode": "dynamic" }
+              },
+              "states": {
+                "kv": { "kind": "paged_tokens", "arena": "vram", "bytes_per_token": 16, "page_tokens": 4, "max_pages": 16 }
+              },
+              "buffers": {
+                "in_toks": { "arena": "vram", "kind": "input", "dtype": "i32", "shape": ["tokens"], "fill": "input_tokens" },
+                "in_pos": { "arena": "vram", "kind": "input", "dtype": "i32", "shape": ["tokens"], "fill": "position" },
+                "in_sl": { "arena": "vram", "kind": "input", "dtype": "i32", "shape": ["seqs"], "fill": "seq_len" },
+                "pt": { "arena": "vram", "kind": "input", "dtype": "u32", "shape": ["seqs", 8], "fill": "page_table" },
+                "out_l": { "arena": "vram", "kind": "output", "dtype": "f32", "shape": ["seqs", 4], "fill": "logits" }
+              },
+              "modules": {
+                "g": { "target": "cubin", "source": "g.cubin", "sha256": "0000000000000000000000000000000000000000000000000000000000000000" }
+              },
+              "ops": {
+                "dec": {
+                  "params": ["in buffer<i32>@vram", "in buffer<i32>@vram", "in buffer<i32>@vram", "in buffer<u32>@vram", "inout state@vram", "out buffer<f32>@vram", "u32"],
+                  "impl": { "launches": [{ "module": "g", "entry": "dec_k", "grid": [1, 1, 1], "block": [32, 1, 1] }] }
+                }
+              },
+              "workers": {},
+              "programs": {
+                "decode": {
+                  "graph": false,
+                  "step": { "max_seqs": 2, "tokens_per_seq": 1 },
+                  "calls": [{ "op": "dec", "args": [{ "buf": "in_toks" }, { "buf": "in_pos" }, { "buf": "in_sl" }, { "buf": "pt" }, { "state": "kv" }, { "buf": "out_l" }, { "var": "max_ctx" }] }]
+                }
+              }
+            }"#,
+        )
+        .expect("parse 2d");
+        let v2d = verify(&m2d, None).expect("verify 2d");
+        let p2d = Protocol::check(&v2d).expect("proto 2d");
+        let mut plan2d = StepFillPlan::from_sizes(&m2d, Some(&p2d), |b| match b {
+            "pt" => Some(2 * 8 * 4),
+            _ => Some(32 * 4),
+        });
+        let mut writes: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        plan2d
+            .stage_with_writer(
+                |name, bytes| {
+                    writes.insert(name.to_string(), bytes.to_vec());
+                    Ok(())
+                },
+                &[1, 2],
+                &[9, 9],
+                10,
+                2,
+                1,
+                HistoryTail::from_full(&[]),
+                SamplingParams::default(),
+            )
+            .expect("stage 2d");
+        let pt_u32: Vec<u32> =
+            writes["pt"].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        // Row 0 -> [0, 1, 2, 0..], Row 1 -> [3, 4, 5, 0..] (non-overlapping physical pages!)
+        assert_eq!(&pt_u32[0..4], &[0, 1, 2, 0]);
+        assert_eq!(&pt_u32[8..12], &[3, 4, 5, 0]);
+
+        // 1D `[8]` single-seq page table with `page_tokens = 4`: seq_len = 10 -> `[0, 1, 2]`.
+        let m1d = Manifest::from_json_str(
+            r#"{
+              "schema_version": "edge-1",
+              "model": "auto-pt-1d",
+              "arenas": { "vram": { "tier": "vram_static" } },
+              "vars": {
+                "tokens": { "max": 32, "role": "total_tokens", "graph_mode": "dynamic" },
+                "seqs": { "max": 1, "role": "num_seqs", "graph_mode": "dynamic" },
+                "max_ctx": { "max": 32, "role": "max_context", "graph_mode": "dynamic" }
+              },
+              "states": {
+                "kv": { "kind": "paged_tokens", "arena": "vram", "bytes_per_token": 16, "page_tokens": 4, "max_pages": 8 }
+              },
+              "buffers": {
+                "in_toks": { "arena": "vram", "kind": "input", "dtype": "i32", "shape": ["tokens"], "fill": "input_tokens" },
+                "in_pos": { "arena": "vram", "kind": "input", "dtype": "i32", "shape": ["tokens"], "fill": "position" },
+                "in_sl": { "arena": "vram", "kind": "input", "dtype": "i32", "shape": ["seqs"], "fill": "seq_len" },
+                "pt": { "arena": "vram", "kind": "input", "dtype": "u32", "shape": [8], "fill": "page_table" },
+                "out_l": { "arena": "vram", "kind": "output", "dtype": "f32", "shape": ["seqs", 4], "fill": "logits" }
+              },
+              "modules": {
+                "g": { "target": "cubin", "source": "g.cubin", "sha256": "0000000000000000000000000000000000000000000000000000000000000000" }
+              },
+              "ops": {
+                "dec": {
+                  "params": ["in buffer<i32>@vram", "in buffer<i32>@vram", "in buffer<i32>@vram", "in buffer<u32>@vram", "inout state@vram", "out buffer<f32>@vram", "u32"],
+                  "impl": { "launches": [{ "module": "g", "entry": "dec_k", "grid": [1, 1, 1], "block": [32, 1, 1] }] }
+                }
+              },
+              "workers": {},
+              "programs": {
+                "decode": {
+                  "graph": false,
+                  "step": { "max_seqs": 1, "tokens_per_seq": 1 },
+                  "calls": [{ "op": "dec", "args": [{ "buf": "in_toks" }, { "buf": "in_pos" }, { "buf": "in_sl" }, { "buf": "pt" }, { "state": "kv" }, { "buf": "out_l" }, { "var": "max_ctx" }] }]
+                }
+              }
+            }"#,
+        )
+        .expect("parse 1d");
+        let v1d = verify(&m1d, None).expect("verify 1d");
+        let p1d = Protocol::check(&v1d).expect("proto 1d");
+        let mut plan1d = StepFillPlan::from_sizes(&m1d, Some(&p1d), |b| match b {
+            "pt" => Some(8 * 4),
+            _ => Some(32 * 4),
+        });
+        writes.clear();
+        plan1d
+            .stage_with_writer(
+                |name, bytes| {
+                    writes.insert(name.to_string(), bytes.to_vec());
+                    Ok(())
+                },
+                &[1],
+                &[9],
+                10,
+                1,
+                1,
+                HistoryTail::from_full(&[]),
+                SamplingParams::default(),
+            )
+            .expect("stage 1d");
+        let pt1_u32: Vec<u32> =
+            writes["pt"].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(pt1_u32, vec![0, 1, 2]);
+    }
 }

@@ -13,6 +13,8 @@ pub struct ArtifactCheckOptions<'a> {
     pub kernels_dir: Option<&'a Path>,
     pub weights_dir: Option<&'a Path>,
     pub draft_weights_dir: Option<&'a Path>,
+    /// Optional additional named `.safetensors` weight overlays (`(prefix, dir)`, e.g. `("vision::", dir)`).
+    pub weight_overlays: &'a [(String, PathBuf)],
     pub kew_cache_dir: Option<&'a Path>,
     pub machine: Option<&'a MachineConfig>,
     pub module_abi_hook: Option<&'a ModuleAbiHook<'a>>,
@@ -69,20 +71,55 @@ pub fn verify_artifacts_detailed(
         verify_modules_dir(manifest, kdir, opts.module_abi_hook, opts.check_abi, &mut report);
     }
 
+    let weights_is_kew = opts.weights_dir.is_some_and(|w| w.join(KEW_INDEX_FILENAME).is_file());
+    let has_overlays = opts.draft_weights_dir.is_some() || !opts.weight_overlays.is_empty();
+    let mut overlay_prefixes: Vec<&str> = Vec::new();
+    if opts.draft_weights_dir.is_some() {
+        overlay_prefixes.push("draft::");
+    }
+    for (prefix, _) in opts.weight_overlays {
+        overlay_prefixes.push(prefix.as_str());
+    }
+
     // 2. Optional selective or full `.kew` cache directory
     let mut kew_covered: BTreeSet<String> = BTreeSet::new();
     let mut kew_derive_completed = false;
     if let Some(kew_dir) = opts.kew_cache_dir {
         let idx_path = kew_dir.join(KEW_INDEX_FILENAME);
         if idx_path.is_file() {
+            // When verifying a paired `--weights <st_dir> --kew-cache <kew_dir>`, compute the
+            // combined `.safetensors` source digest (including draft + named overlays) whenever
+            // `kew_ctx.source_digest` is unset so overlay updates invalidate stale `.kew` caches.
+            let computed_source_digest = if kew_ctx.source_digest.is_none()
+                && opts.weights_dir.is_some()
+                && !weights_is_kew
+            {
+                match safetensors_sources_digest_with_overlays(
+                    opts.weights_dir,
+                    opts.draft_weights_dir,
+                    opts.weight_overlays,
+                ) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        report.push("E08_WEIGHTS_IO", "weights", format!("failed to digest source safetensors: {e}"));
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let cache_kew_ctx = KewFingerprintContext {
+                resolved_calib: kew_ctx.resolved_calib,
+                source_digest: kew_ctx.source_digest.or(computed_source_digest.as_deref()),
+            };
             let summary = verify_kew_dir(
                 manifest,
                 kew_dir,
                 opts.machine,
-                kew_ctx,
+                &cache_kew_ctx,
                 None,
                 true,
-                opts.draft_weights_dir.is_some(),
+                &overlay_prefixes,
                 &mut report,
             );
             kew_covered.extend(summary.covered_buffers);
@@ -96,45 +133,56 @@ pub fn verify_artifacts_detailed(
         }
     }
 
-    // 3. Base weights directory & optional `draft::` overlay directory
-    let weights_is_kew = opts.weights_dir.is_some_and(|w| w.join(KEW_INDEX_FILENAME).is_file());
+    // 3. Base weights directory & optional `draft::` / named overlay directories
     if weights_is_kew {
         let wdir = opts.weights_dir.expect("checked is_some_and");
+        // When `opts.weights_dir` is itself a standalone `.kew` directory (`kew_cache_dir` is
+        // `None`) paired with `.safetensors` overlays (`draft_weights_dir` / `weight_overlays`),
+        // do NOT compare the standalone base `.kew` against a `source_digest` derived from those
+        // overlay `.safetensors` directories.
+        let base_kew_ctx = if opts.kew_cache_dir.is_none() && has_overlays {
+            KewFingerprintContext { resolved_calib: kew_ctx.resolved_calib, source_digest: None }
+        } else {
+            kew_ctx.clone()
+        };
         // Sole `--weights` `.kew` directory has no base `.safetensors` fallback, so partial `.kew`
         // caches missing non-`nvme_direct` weight buffers must fail closed.
         let summary = verify_kew_dir(
             manifest,
             wdir,
             opts.machine,
-            kew_ctx,
+            &base_kew_ctx,
             Some(&kew_covered),
             false,
-            opts.draft_weights_dir.is_some(),
+            &overlay_prefixes,
             &mut report,
         );
         kew_covered.extend(summary.covered_buffers);
         kew_derive_completed |= summary.derive_completed;
 
-        // If `draft_weights_dir` was also supplied alongside a `.kew` base dir, verify any uncovered `draft::` bindings.
-        if let Some(ddir) = opts.draft_weights_dir {
+        // If `draft_weights_dir` or `weight_overlays` were also supplied alongside a `.kew` base
+        // dir, verify any uncovered overlay bindings.
+        if has_overlays {
             verify_safetensors_dirs(
                 manifest,
                 opts.machine,
                 kew_ctx.resolved_calib,
                 None,
-                Some(ddir),
+                opts.draft_weights_dir,
+                opts.weight_overlays,
                 &kew_covered,
                 kew_derive_completed,
                 &mut report,
             );
         }
-    } else if opts.weights_dir.is_some() || opts.draft_weights_dir.is_some() {
+    } else if opts.weights_dir.is_some() || has_overlays {
         verify_safetensors_dirs(
             manifest,
             opts.machine,
             kew_ctx.resolved_calib,
             opts.weights_dir,
             opts.draft_weights_dir,
+            opts.weight_overlays,
             &kew_covered,
             kew_derive_completed,
             &mut report,
@@ -276,7 +324,7 @@ fn verify_kew_dir(
     kew_ctx: &KewFingerprintContext<'_>,
     already_covered: Option<&BTreeSet<String>>,
     allow_partial: bool,
-    has_draft_fallback: bool,
+    overlay_fallback_prefixes: &[&str],
     report: &mut VerifyReport,
 ) -> KewVerifySummary {
     let mut summary = KewVerifySummary::default();
@@ -376,19 +424,20 @@ fn verify_kew_dir(
         };
 
         let Some(entry) = kew.buffers.get(bname) else {
-            let is_draft_only = !bspec.bind.is_empty()
+            let matches_overlay = |t: &str| overlay_fallback_prefixes.iter().any(|p| !p.is_empty() && t.starts_with(p));
+            let is_overlay_fallback_only = !overlay_fallback_prefixes.is_empty()
+                && !bspec.bind.is_empty()
                 && bspec.bind.iter().all(|e| match e {
-                    BindEntry::Tensor(t) => t.starts_with("draft::"),
+                    BindEntry::Tensor(t) => matches_overlay(t),
                     BindEntry::Segment(s) => {
-                        s.tensor.starts_with("draft::")
-                            && s.interleave.as_ref().is_none_or(|i| i.with.starts_with("draft::"))
+                        matches_overlay(&s.tensor) && s.interleave.as_ref().is_none_or(|i| matches_overlay(&i.with))
                     }
                 });
             // A post-derive `.kew` cache MUST include every `derive`-written buffer, even
             // when `partial: true`, because runtime skips re-running `derive` programs.
             let must_include_derived = kew.derive_completed && derive_written.contains(bname);
             let covered_elsewhere = already_covered.is_some_and(|s| s.contains(bname))
-                || (has_draft_fallback && is_draft_only && !must_include_derived);
+                || (is_overlay_fallback_only && !must_include_derived);
             let partial_skip = kew.partial && allow_partial && !is_nvme && !must_include_derived;
             let required = (expected_in_full_kew || must_include_derived) && !partial_skip && !covered_elsewhere;
             if required {
@@ -532,13 +581,21 @@ fn verify_safetensors_dirs(
     resolved_calib: Option<&BTreeMap<String, ConstValue>>,
     weights_dir: Option<&Path>,
     draft_weights_dir: Option<&Path>,
+    weight_overlays: &[(String, PathBuf)],
     kew_covered: &BTreeSet<String>,
     kew_derive_completed: bool,
     report: &mut VerifyReport,
 ) {
     let mut headers: BTreeMap<String, SafetensorsTensorHeader> = BTreeMap::new();
     let mut base_empty = false;
-    let mut draft_empty = false;
+
+    let mut overlays: Vec<(&str, &Path, String)> = Vec::new();
+    if let Some(ddir) = draft_weights_dir {
+        overlays.push(("draft::", ddir, "draft_weights".to_string()));
+    }
+    for (prefix, odir) in weight_overlays {
+        overlays.push((prefix.as_str(), odir.as_path(), format!("weight_overlay.{prefix}")));
+    }
 
     if let Some(wdir) = weights_dir {
         match scan_safetensors_headers(wdir) {
@@ -557,27 +614,57 @@ fn verify_safetensors_dirs(
         }
     }
 
-    if let Some(ddir) = draft_weights_dir {
-        match scan_safetensors_headers(ddir) {
-            Ok(dh) => {
-                draft_empty = dh.is_empty();
-                for (name, hdr) in dh {
-                    headers.insert(format!("draft::{name}"), hdr);
+    let mut overlay_empty = Vec::with_capacity(overlays.len());
+    for (prefix, odir, loc) in &overlays {
+        match scan_safetensors_headers(odir) {
+            Ok(oh) => {
+                overlay_empty.push(oh.is_empty());
+                for (name, hdr) in oh {
+                    let full_name = if prefix.is_empty() { name } else { format!("{prefix}{name}") };
+                    if headers.insert(full_name.clone(), hdr).is_some() {
+                        report.push(
+                            "E08_WEIGHTS_IO",
+                            loc.as_str(),
+                            format!("duplicate tensor `{full_name}` across weights/overlays"),
+                        );
+                        return;
+                    }
                 }
             }
             Err(e) => {
+                let kind_label = if *loc == "draft_weights" {
+                    "draft weights".to_string()
+                } else {
+                    format!("overlay `{prefix}` weights")
+                };
                 report.push(
                     "E08_WEIGHTS_IO",
-                    "draft_weights",
-                    format!("failed to scan draft weights dir `{}`: {e}", ddir.display()),
+                    loc.as_str(),
+                    format!("failed to scan {kind_label} dir `{}`: {e}", odir.display()),
                 );
                 return;
             }
         }
     }
 
+    let classify_overlay = |tname: &str| -> Option<usize> {
+        overlays
+            .iter()
+            .enumerate()
+            .filter(|(_, (prefix, _, _))| !prefix.is_empty() && tname.starts_with(prefix))
+            .max_by_key(|(_, (prefix, _, _))| prefix.len())
+            .map(|(idx, _)| idx)
+    };
+
     let mut need_base_st = false;
-    let mut need_draft_st = false;
+    let mut need_overlay_st = vec![false; overlays.len()];
+    let mut mark_tensor_need = |tname: &str| {
+        if let Some(idx) = classify_overlay(tname) {
+            need_overlay_st[idx] = true;
+        } else {
+            need_base_st = true;
+        }
+    };
     for (bname, bspec) in &manifest.buffers {
         if bspec.bind.is_empty()
             || kew_covered.contains(bname)
@@ -587,31 +674,19 @@ fn verify_safetensors_dirs(
         }
         for entry in &bspec.bind {
             match entry {
-                BindEntry::Tensor(t) => {
-                    if t.starts_with("draft::") {
-                        need_draft_st = true;
-                    } else {
-                        need_base_st = true;
-                    }
-                }
+                BindEntry::Tensor(t) => mark_tensor_need(t),
                 BindEntry::Segment(s) => {
-                    if s.tensor.starts_with("draft::") {
-                        need_draft_st = true;
-                    } else {
-                        need_base_st = true;
-                    }
+                    mark_tensor_need(&s.tensor);
                     if let Some(inter) = &s.interleave {
-                        if inter.with.starts_with("draft::") {
-                            need_draft_st = true;
-                        } else {
-                            need_base_st = true;
-                        }
+                        mark_tensor_need(&inter.with);
                     }
                 }
             }
         }
     }
 
+    let mut reported_empty = false;
+    let mut any_nonempty_source = false;
     if let Some(wdir) = weights_dir {
         if base_empty && need_base_st {
             report.push(
@@ -619,22 +694,25 @@ fn verify_safetensors_dirs(
                 "weights",
                 format!("no `.kew` index.json or `.safetensors` files found in `{}`", wdir.display()),
             );
-            if draft_weights_dir.is_none() {
-                return;
-            }
+            reported_empty = true;
+        } else if !base_empty {
+            any_nonempty_source = true;
         }
     }
-    if let Some(ddir) = draft_weights_dir {
-        if draft_empty && need_draft_st {
+    for (idx, (_prefix, odir, loc)) in overlays.iter().enumerate() {
+        if overlay_empty[idx] && need_overlay_st[idx] {
             report.push(
                 "E08_WEIGHTS_EMPTY",
-                "draft_weights",
-                format!("no `.safetensors` files found in `{}`", ddir.display()),
+                loc.as_str(),
+                format!("no `.safetensors` files found in `{}`", odir.display()),
             );
-            if weights_dir.is_none() {
-                return;
-            }
+            reported_empty = true;
+        } else if !overlay_empty[idx] {
+            any_nonempty_source = true;
         }
+    }
+    if reported_empty && !any_nonempty_source {
+        return;
     }
 
     let env_maps = match build_eval_maps(manifest, machine, false) {
@@ -697,15 +775,14 @@ fn verify_safetensors_dirs(
             let eloc = format!("buffers.{bname}.bind[{bi}]");
             match entry {
                 BindEntry::Tensor(tname) => {
-                    let is_draft = tname.starts_with("draft::");
-                    if weights_dir.is_none() && !is_draft {
+                    let ov_idx = classify_overlay(tname);
+                    if weights_dir.is_none() && ov_idx.is_none() {
                         all_entries_checked = false;
                         continue;
                     }
-                    let src_dir = if is_draft {
-                        draft_weights_dir.or(weights_dir).expect("at least one dir present")
-                    } else {
-                        weights_dir.expect("checked weights_dir is_some")
+                    let src_dir = match ov_idx {
+                        Some(idx) => overlays[idx].1,
+                        None => weights_dir.expect("checked weights_dir is_some"),
                     };
                     let Some(hdr) = headers.get(tname) else {
                         report.push(
@@ -727,15 +804,14 @@ fn verify_safetensors_dirs(
                     }
                 }
                 BindEntry::Segment(seg) => {
-                    let is_draft = seg.tensor.starts_with("draft::");
-                    if weights_dir.is_none() && !is_draft {
+                    let ov_idx = classify_overlay(&seg.tensor);
+                    if weights_dir.is_none() && ov_idx.is_none() {
                         all_entries_checked = false;
                         continue;
                     }
-                    let src_dir = if is_draft {
-                        draft_weights_dir.or(weights_dir).expect("at least one dir present")
-                    } else {
-                        weights_dir.expect("checked weights_dir is_some")
+                    let src_dir = match ov_idx {
+                        Some(idx) => overlays[idx].1,
+                        None => weights_dir.expect("checked weights_dir is_some"),
                     };
                     let Some(hdr) = headers.get(&seg.tensor) else {
                         report.push(
@@ -886,15 +962,14 @@ fn verify_safetensors_dirs(
                     }
 
                     if let Some(inter) = &seg.interleave {
-                        let is_draft2 = inter.with.starts_with("draft::");
-                        if weights_dir.is_none() && !is_draft2 {
+                        let ov_idx2 = classify_overlay(&inter.with);
+                        if weights_dir.is_none() && ov_idx2.is_none() {
                             all_entries_checked = false;
                             continue;
                         }
-                        let src_dir2 = if is_draft2 {
-                            draft_weights_dir.or(weights_dir).expect("at least one dir present")
-                        } else {
-                            weights_dir.expect("checked weights_dir is_some")
+                        let src_dir2 = match ov_idx2 {
+                            Some(idx) => overlays[idx].1,
+                            None => weights_dir.expect("checked weights_dir is_some"),
                         };
                         let Some(hdr2) = headers.get(&inter.with) else {
                             report.push(

@@ -2,11 +2,11 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use kaze_edge_exec::module::LoadedCpuSo;
 use kaze_edge_manifest::{
-    safetensors_sources_digest, sha256_hex, verify, verify_artifacts_detailed, AbiMismatch, Arena,
+    safetensors_sources_digest_with_overlays, sha256_hex, verify, verify_artifacts_detailed, AbiMismatch, Arena,
     ArtifactCheckOptions, ConstValue, Fill, KewFingerprintContext, Launch, LaunchArg, LogitsLayout, MachineConfig,
     Manifest, ModuleAbiHook, ModuleLaunch, ModuleSpec, ModuleTarget, OpSpec, PackPlan, Protocol, ProtocolError,
 };
@@ -19,6 +19,7 @@ pub struct VerifyOpts<'a> {
     pub kernels: Option<&'a Path>,
     pub weights: Option<&'a Path>,
     pub draft_weights: Option<&'a Path>,
+    pub weight_overlays: &'a [(String, PathBuf)],
     pub kew_cache: Option<&'a Path>,
     pub check_abi: bool,
     pub no_protocol: bool,
@@ -33,7 +34,7 @@ fn expected_cpu_args_pack_size(
 ) -> Result<u32, String> {
     match ml.args.as_deref() {
         Some([LaunchArg::Pack { pack }]) => {
-            let plan = PackPlan::from_pack_with_manifest(pack, &op.params, manifest)
+            let plan = PackPlan::from_launch_pack(pack, &op.params, manifest, ml.when.as_ref())
                 .map_err(|e| format!("cpu_cabi op `{op_name}` pack plan error: {e}"))?;
             Ok(plan.size)
         }
@@ -300,8 +301,11 @@ pub fn evaluate_verify(opts: &VerifyOpts<'_>) -> (i32, serde_json::Value) {
     let mut warnings: Vec<String> = Vec::new();
     let mut abi_mismatches: Vec<AbiMismatch> = Vec::new();
 
-    let has_artifacts =
-        opts.kernels.is_some() || opts.weights.is_some() || opts.draft_weights.is_some() || opts.kew_cache.is_some();
+    let has_artifacts = opts.kernels.is_some()
+        || opts.weights.is_some()
+        || opts.draft_weights.is_some()
+        || !opts.weight_overlays.is_empty()
+        || opts.kew_cache.is_some();
     if opts.check_abi && opts.kernels.is_none() {
         errors.push("`--check-abi` requires `--kernels <DIR>`".to_string());
     } else if has_artifacts {
@@ -312,9 +316,15 @@ pub fn evaluate_verify(opts: &VerifyOpts<'_>) -> (i32, serde_json::Value) {
             },
             None => m.calib.iter().map(|(k, v)| (k.clone(), v.default)).collect(),
         };
-        let source_digest = match safetensors_sources_digest(opts.weights, opts.draft_weights) {
-            Ok(d) => d,
-            Err(e) => return (1, failure_verify_report(vec![e], vec![], vec![])),
+        let standalone_base_kew =
+            opts.kew_cache.is_none() && opts.weights.is_some_and(|w| w.join("index.json").is_file());
+        let source_digest = if standalone_base_kew {
+            None
+        } else {
+            match safetensors_sources_digest_with_overlays(opts.weights, opts.draft_weights, opts.weight_overlays) {
+                Ok(d) => d,
+                Err(e) => return (1, failure_verify_report(vec![e], vec![], vec![])),
+            }
         };
         let kew_ctx =
             KewFingerprintContext { resolved_calib: Some(&resolved_calib), source_digest: source_digest.as_deref() };
@@ -333,6 +343,7 @@ pub fn evaluate_verify(opts: &VerifyOpts<'_>) -> (i32, serde_json::Value) {
                 kernels_dir: opts.kernels,
                 weights_dir: opts.weights,
                 draft_weights_dir: opts.draft_weights,
+                weight_overlays: opts.weight_overlays,
                 kew_cache_dir: opts.kew_cache,
                 machine: cfg.as_ref(),
                 check_abi: opts.check_abi,
@@ -466,6 +477,7 @@ mod tests {
             kernels: Some(&dir),
             weights: None,
             draft_weights: None,
+            weight_overlays: &[],
             kew_cache: None,
             check_abi: true,
             no_protocol: true,
@@ -493,6 +505,7 @@ mod tests {
             kernels: Some(&dir),
             weights: None,
             draft_weights: None,
+            weight_overlays: &[],
             kew_cache: None,
             check_abi: true,
             no_protocol: true,
@@ -520,6 +533,7 @@ mod tests {
             kernels: Some(&dir),
             weights: None,
             draft_weights: None,
+            weight_overlays: &[],
             kew_cache: None,
             check_abi: true,
             no_protocol: true,
@@ -545,6 +559,7 @@ mod tests {
             kernels: Some(&dir),
             weights: None,
             draft_weights: None,
+            weight_overlays: &[],
             kew_cache: None,
             check_abi: true,
             no_protocol: true,
@@ -572,6 +587,7 @@ mod tests {
             kernels: Some(&dir),
             weights: None,
             draft_weights: None,
+            weight_overlays: &[],
             kew_cache: None,
             check_abi: true,
             no_protocol: true,
@@ -711,6 +727,7 @@ mod tests {
             kernels: Some(&dir),
             weights: None,
             draft_weights: None,
+            weight_overlays: &[],
             kew_cache: None,
             check_abi: true,
             no_protocol: true,
@@ -728,6 +745,7 @@ mod tests {
             kernels: Some(&dir),
             weights: None,
             draft_weights: None,
+            weight_overlays: &[],
             kew_cache: None,
             check_abi: true,
             no_protocol: true,
@@ -747,6 +765,7 @@ mod tests {
             kernels: Some(&dir),
             weights: None,
             draft_weights: None,
+            weight_overlays: &[],
             kew_cache: None,
             check_abi: true,
             no_protocol: true,
@@ -871,6 +890,7 @@ mod tests {
             kernels: None,
             weights: None,
             draft_weights: None,
+            weight_overlays: &[],
             kew_cache: None,
             check_abi: false,
             no_protocol: false,

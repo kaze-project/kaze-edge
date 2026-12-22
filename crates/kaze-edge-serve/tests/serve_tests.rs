@@ -4435,7 +4435,16 @@ fn http_multimodal_vlm_openai_anthropic_encode_vision_and_prefix_cache_isolation
     assert_eq!(trace.vision_encodes[0].1[0].content_hash, trace.vision_encodes[1].1[0].content_hash);
     assert_eq!(trace.vision_encodes[2].1[0].data, b"IMG_B_BYTES");
     assert_ne!(trace.vision_encodes[0].1[0].content_hash, trace.vision_encodes[2].1[0].content_hash);
-    assert_eq!(trace.positions_3d_calls.len(), 3, "set_session_positions_3d must be invoked for all 3 requests");
+    assert!(
+        trace.positions_3d_calls.is_empty(),
+        "encode_vision must NOT be followed by redundant SetPositions3d (which would clobber VisionSpan): {:?}",
+        trace.positions_3d_calls
+    );
+    assert_eq!(
+        trace.vision_positions_3d.len(),
+        3,
+        "encode_vision must store 3D positions directly on session state for all 3 requests"
+    );
 
     vlm_server.shutdown();
 }
@@ -6175,4 +6184,953 @@ fn http_validation_top_k_min_max_tokens_unicode_completions_echo_tool_choice_non
     assert_eq!(cmpl["choices"][0]["logprobs"]["text_offset"], json!([4, 6]));
 
     server.shutdown();
+}
+
+#[test]
+fn on_finish_tool_calls_and_stop_compacts_before_bind_shrink_and_write_through() {
+    struct OrderTraceBackend {
+        inner: SimBackend,
+        events: Mutex<Vec<String>>,
+    }
+
+    impl ServeBackend for OrderTraceBackend {
+        fn descriptor(&self) -> BackendDescriptor {
+            self.inner.descriptor()
+        }
+        fn tokenize(&self, text: &str) -> Result<Vec<u32>, ServeError> {
+            self.inner.tokenize(text)
+        }
+        fn detokenize(&self, token_id: u32) -> String {
+            self.inner.detokenize(token_id)
+        }
+        fn apply_vmm_op(&self, op: VmmBackendOp<'_>) -> Result<u64, ServeError> {
+            if let VmmBackendOp::ResizeState { state_name, target_bytes, shrink_tail_first: true } = op {
+                self.events.lock().unwrap().push(format!("shrink:{state_name}:{target_bytes}"));
+            }
+            self.inner.apply_vmm_op(op)
+        }
+        fn apply_physical_op(&self, op: PhysicalLayoutOp<'_>) -> Result<(), ServeError> {
+            match op {
+                PhysicalLayoutOp::CompactKvPages { moves } => {
+                    self.events.lock().unwrap().push(format!("compact_kv:{moves:?}"));
+                }
+                PhysicalLayoutOp::CompactRecurrentSlots { moves } => {
+                    self.events.lock().unwrap().push(format!("compact_slots:{moves:?}"));
+                }
+                PhysicalLayoutOp::BindSession { session_id, binding, .. } => {
+                    self.events.lock().unwrap().push(format!("bind:{session_id}:{:?}", binding.page_table));
+                }
+                PhysicalLayoutOp::CowCopyKvPages { .. } => {}
+            }
+            self.inner.apply_physical_op(op)
+        }
+        fn transfer_session(&self, op: SessionTransferOp<'_>) -> Result<u64, ServeError> {
+            if let SessionTransferOp::WriteThroughDram { session_id, binding, .. } = op {
+                let pt = binding.map(|b| b.page_table.clone()).unwrap_or_default();
+                self.events.lock().unwrap().push(format!("write_through:{session_id}:{pt:?}"));
+            }
+            self.inner.transfer_session(op)
+        }
+        fn prefill_chunk(&self, req: &PrefillChunkRequest<'_>) -> Result<(), ServeError> {
+            self.inner.prefill_chunk(req)
+        }
+        fn decode_batch(&self, items: &[BatchDecodeItem]) -> Result<Vec<BatchDecodeResult>, ServeError> {
+            self.inner.decode_batch(items)
+        }
+    }
+
+    for tool_call_mode in [true, false] {
+        let mut cfg = test_cfg();
+        cfg.vmm_config = VmmLedgerConfig {
+            total_vmm_bytes: 32 * MIB,
+            chunk_bytes: 2 * MIB,
+            expert_cache_min_bytes: 4 * MIB,
+            expert_cache_max_bytes: Some(32 * MIB),
+            kv_min_bytes: 0,
+            kv_initial_bytes: Some(0),
+            kv_max_bytes: Some(16 * MIB),
+            kv_state_name: Some("kv_cache".into()),
+            gdn_state_name: None,
+            expert_cache_state_name: Some("expert_cache".into()),
+            ..VmmLedgerConfig::default()
+        };
+        cfg.lifecycle_config = LifecycleConfig {
+            bytes_per_kv_token: 32_768, // 512 KiB/page => 4 pages per 2 MiB chunk
+            page_tokens: 16,
+            gdn_bytes_per_seq: 0,
+            max_resident_slots: 4,
+            supports_device_state_demote: true,
+            stop_idle_grace_ms: if tool_call_mode { 0 } else { 60_000 },
+            tool_calls_ttl_ms: 20_000,
+            ..LifecycleConfig::default()
+        };
+        cfg.gate_config = ConcurrencyGateConfig { num_experts_per_layer: 0, hard_max_batch: 4, ..Default::default() };
+
+        let backend = Arc::new(OrderTraceBackend {
+            inner: SimBackend::new(TEST_MODEL)
+                .with_capabilities(BackendCapabilities {
+                    supports_batched_decode: false,
+                    supports_device_state_demote: true,
+                    max_resident_slots: 4,
+                    ..BackendCapabilities::default()
+                })
+                .with_default_reply_tokens(2),
+            events: Mutex::new(Vec::new()),
+        });
+        let (handle, join) =
+            actor::spawn_scheduler_actor(&cfg, Arc::clone(&backend) as Arc<dyn ServeBackend>).expect("spawn actor");
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+
+        let run_seed = |sid: &str, toks: Vec<u32>, max_toks: usize| {
+            backend.inner.set_session_finish_reason(sid, kaze_edge_pool::FinishReason::ToolCalls);
+            let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+            handle
+                .submit_generate(GenerateCommand {
+                    session_id: sid.into(),
+                    prompt: sid.into(),
+                    prompt_tokens: Some(toks),
+                    prompt_prefix_keys: None,
+                    media_attachments: Vec::new(),
+                    max_tokens: Some(max_toks),
+                    sampling: SamplingRequest::default(),
+                    starts_in_think: false,
+                    stop_sequences: Vec::new(),
+                    priority: kaze_edge_pool::RequestPriority::Foreground,
+                    speculative_draft_tokens: 1,
+                    tool_schemas: ToolParamSchemas::new(),
+                    suppress_tool_parsing: false,
+                    tool_call_id_prefix: None,
+                    parse_output_on_finish: false,
+                    cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    backpressure_timed_out: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    stream_tx: tx,
+                })
+                .expect("submit seed");
+            rt.block_on(async {
+                while let Some(ev) = rx.recv().await {
+                    if matches!(ev, StreamEvent::Done { .. }) {
+                        break;
+                    }
+                }
+            });
+        };
+
+        // 1. Seed `sess_a` (14 + 2 = 16 tokens -> 1 page [0]) & `sess_c` (30 + 2 = 32 tokens -> 2 pages [1, 2]).
+        //    (`default_reply_tokens == 2`, so `max_tokens = 2` completes with `FinishReason::ToolCalls`!)
+        run_seed("sess_a", (1..=14).collect(), 2);
+        run_seed("sess_c", (101..=130).collect(), 2);
+
+        // 2. Submit `sess_b` (16 prompt + 48 headroom = 64 tokens -> 4 pages [3, 4, 5, 6], KV = 8 pages)
+        //    with a 1-slot stream channel and DON'T read yet: `Started` fills slot 1, step 1 `Token`
+        //    buffers in `pending_events`, pausing `sess_b` cleanly while actor stays completely responsive!
+        backend.inner.set_session_finish_reason(
+            "sess_b",
+            if tool_call_mode { kaze_edge_pool::FinishReason::ToolCalls } else { kaze_edge_pool::FinishReason::Stop },
+        );
+        let (tx_b, mut rx_b) = tokio::sync::mpsc::channel(1);
+        handle
+            .submit_generate(GenerateCommand {
+                session_id: "sess_b".into(),
+                prompt: "b".into(),
+                prompt_tokens: Some((201..=216).collect()),
+                prompt_prefix_keys: None,
+                media_attachments: Vec::new(),
+                max_tokens: Some(48),
+                sampling: SamplingRequest::default(),
+                starts_in_think: false,
+                stop_sequences: Vec::new(),
+                priority: kaze_edge_pool::RequestPriority::Foreground,
+                speculative_draft_tokens: 1,
+                tool_schemas: ToolParamSchemas::new(),
+                suppress_tool_parsing: false,
+                tool_call_id_prefix: None,
+                parse_output_on_finish: false,
+                cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                backpressure_timed_out: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                stream_tx: tx_b,
+            })
+            .expect("submit sess_b");
+
+        // Wait until `sess_b` is bound on `[3, 4, 5, 6]` and paused on step 1 backpressure.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if backend.events.lock().unwrap().iter().any(|e| e == "bind:sess_b:[3, 4, 5, 6]") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        // Blur `sess_c`: frees `[1, 2]`, while `sess_a` ([0]) + `sess_b` ([3, 4, 5, 6]) = 5 pages > 4 so KV stays 8 pages!
+        handle.kv_blur("sess_c".into()).expect("blur sess_c");
+        assert_eq!(handle.pool_status().unwrap().vram_vmm.kv_mapped_bytes, 4 * MIB);
+
+        // Clear log, then drain `rx_b` so `sess_b` runs step 2 (`16 + 2 = 18` tokens -> 2 pages `[3, 4]`) and finishes!
+        backend.events.lock().unwrap().clear();
+        rt.block_on(async {
+            while let Some(ev) = rx_b.recv().await {
+                if matches!(ev, StreamEvent::Done { .. }) {
+                    break;
+                }
+            }
+        });
+        if tool_call_mode {
+            let wt_deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < wt_deadline {
+                if backend.events.lock().unwrap().iter().any(|e| e.starts_with("write_through:sess_b:")) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let events = backend.events.lock().unwrap().clone();
+        handle.shutdown();
+        join.join().expect("actor join");
+
+        let compact_idx = events
+            .iter()
+            .position(|e| e == "compact_kv:[(4, 1)]")
+            .unwrap_or_else(|| panic!("expected compact_kv:[(4, 1)] (tool_call={tool_call_mode}): {events:?}"));
+        let bind_idx = events
+            .iter()
+            .position(|e| e == "bind:sess_b:[3, 1]")
+            .unwrap_or_else(|| panic!("expected bind:sess_b:[3, 1] (tool_call={tool_call_mode}): {events:?}"));
+        let shrink_idx = events
+            .iter()
+            .position(|e| e == &format!("shrink:kv_cache:{}", 2 * MIB))
+            .unwrap_or_else(|| panic!("expected shrink:kv_cache:2MiB (tool_call={tool_call_mode}): {events:?}"));
+        assert!(
+            compact_idx < bind_idx && bind_idx < shrink_idx,
+            "strict causal order CompactKvPages ({compact_idx}) < BindSession ({bind_idx}) < ShrinkState ({shrink_idx}) required (tool_call={tool_call_mode}): {events:?}"
+        );
+        if tool_call_mode {
+            let wt_idx = events
+                .iter()
+                .position(|e| e == "write_through:sess_b:[3, 1]")
+                .unwrap_or_else(|| panic!("expected write_through:sess_b:[3, 1]: {events:?}"));
+            assert!(
+                shrink_idx < wt_idx,
+                "WriteThroughDram ({wt_idx}) MUST run after CompactKvPages/BindSession/ShrinkState ({shrink_idx}): {events:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn handle_generate_rejects_session_with_in_flight_background_io_job() {
+    use std::sync::Condvar;
+
+    struct BlockingIoBackend {
+        inner: SimBackend,
+        wt_entered: Arc<(Mutex<bool>, Condvar)>,
+        wt_release: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl ServeBackend for BlockingIoBackend {
+        fn descriptor(&self) -> BackendDescriptor {
+            self.inner.descriptor()
+        }
+        fn tokenize(&self, text: &str) -> Result<Vec<u32>, ServeError> {
+            self.inner.tokenize(text)
+        }
+        fn detokenize(&self, token_id: u32) -> String {
+            self.inner.detokenize(token_id)
+        }
+        fn apply_vmm_op(&self, op: VmmBackendOp<'_>) -> Result<u64, ServeError> {
+            self.inner.apply_vmm_op(op)
+        }
+        fn transfer_session(&self, op: SessionTransferOp<'_>) -> Result<u64, ServeError> {
+            if matches!(op, SessionTransferOp::WriteThroughDram { session_id: "io_busy_sess", .. }) {
+                {
+                    let (lock, cvar) = &*self.wt_entered;
+                    *lock.lock().unwrap() = true;
+                    cvar.notify_all();
+                }
+                let (lock, cvar) = &*self.wt_release;
+                let mut g = lock.lock().unwrap();
+                while !*g {
+                    g = cvar.wait(g).unwrap();
+                }
+            }
+            self.inner.transfer_session(op)
+        }
+        fn prefill_chunk(&self, req: &PrefillChunkRequest<'_>) -> Result<(), ServeError> {
+            self.inner.prefill_chunk(req)
+        }
+        fn decode_batch(&self, items: &[BatchDecodeItem]) -> Result<Vec<BatchDecodeResult>, ServeError> {
+            self.inner.decode_batch(items)
+        }
+    }
+
+    let wt_entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let wt_release = Arc::new((Mutex::new(false), Condvar::new()));
+    let backend = Arc::new(BlockingIoBackend {
+        inner: SimBackend::new(TEST_MODEL).with_default_reply_tokens(2),
+        wt_entered: Arc::clone(&wt_entered),
+        wt_release: Arc::clone(&wt_release),
+    });
+    let server = ServeHandle::start(test_cfg(), Arc::clone(&backend) as Arc<dyn ServeBackend>).expect("start server");
+    let addr = server.local_addr();
+
+    // Turn 1 finishes with ToolCalls -> dispatches `IoJob::WriteThrough` to background I/O worker.
+    let (st1, r1) = http_json(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        &[],
+        Some(json!({
+            "session_id": "io_busy_sess",
+            "messages": [{"role": "user", "content": "[tokens:64] [tool_call] turn 1"}],
+            "max_tokens": 2,
+            "stream": false
+        })),
+    );
+    assert_eq!(st1, 200, "turn 1 failed: {r1}");
+
+    // Wait until background `kaze-edge-io` worker is actively holding `WriteThroughDram`.
+    {
+        let (lock, cvar) = &*wt_entered;
+        let mut g = lock.lock().unwrap();
+        while !*g {
+            g = cvar.wait(g).unwrap();
+        }
+    }
+
+    // Turn 2 reusing `io_busy_sess` while `WriteThrough` IoJob is in-flight MUST get HTTP 409 Conflict!
+    let (st2, r2) = http_json(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        &[],
+        Some(json!({
+            "session_id": "io_busy_sess",
+            "messages": [{"role": "user", "content": "[tokens:64] turn 2"}],
+            "max_tokens": 2,
+            "stream": false
+        })),
+    );
+    assert_eq!(st2, 409, "reusing session with in-flight WriteThrough IoJob must return 409 Conflict: {r2}");
+
+    // Release the background I/O job -> Turn 3 succeeds with 200 OK!
+    {
+        let (lock, cvar) = &*wt_release;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+    let ok_deadline = Instant::now() + Duration::from_secs(2);
+    let mut succeeded = false;
+    while Instant::now() < ok_deadline {
+        let (st3, _) = http_json(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[],
+            Some(json!({
+                "session_id": "io_busy_sess",
+                "messages": [{"role": "user", "content": "[tokens:64] turn 3"}],
+                "max_tokens": 2,
+                "stream": false
+            })),
+        );
+        if st3 == 200 {
+            succeeded = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(succeeded, "session must become reusable once background IoJob completes");
+    server.shutdown();
+}
+
+#[test]
+fn mid_op_failures_rollback_failed_spill_vram_reserve_and_decode_kv_grow() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct FaultInjectBackend {
+        inner: SimBackend,
+        fail_spill: AtomicBool,
+        fail_expert_shrink: AtomicBool,
+        fail_kv_grow_above: Mutex<Option<u64>>,
+        kv_active: Mutex<u64>,
+        gdn_active: Mutex<u64>,
+        expert_active: Mutex<u64>,
+        restore_calls: Mutex<Vec<String>>,
+    }
+
+    impl ServeBackend for FaultInjectBackend {
+        fn descriptor(&self) -> BackendDescriptor {
+            self.inner.descriptor()
+        }
+        fn tokenize(&self, text: &str) -> Result<Vec<u32>, ServeError> {
+            self.inner.tokenize(text)
+        }
+        fn detokenize(&self, token_id: u32) -> String {
+            self.inner.detokenize(token_id)
+        }
+        fn query_vmm_active_bytes(&self) -> Option<(u64, u64, u64)> {
+            Some((
+                *self.kv_active.lock().unwrap(),
+                *self.gdn_active.lock().unwrap(),
+                *self.expert_active.lock().unwrap(),
+            ))
+        }
+        fn apply_vmm_op(&self, op: VmmBackendOp<'_>) -> Result<u64, ServeError> {
+            match op {
+                VmmBackendOp::ResizeState { state_name, target_bytes, shrink_tail_first } => {
+                    if state_name == "expert_cache"
+                        && shrink_tail_first
+                        && self.fail_expert_shrink.load(Ordering::Acquire)
+                    {
+                        return Err(ServeError::Backend("injected expert shrink failure".into()));
+                    }
+                    if state_name == "kv_cache" && !shrink_tail_first {
+                        if let Some(limit) = *self.fail_kv_grow_above.lock().unwrap() {
+                            if target_bytes > limit {
+                                return Err(ServeError::Backend("injected kv grow failure".into()));
+                            }
+                        }
+                    }
+                    match state_name {
+                        "kv_cache" => *self.kv_active.lock().unwrap() = target_bytes,
+                        "gdn_rec" => *self.gdn_active.lock().unwrap() = target_bytes,
+                        "expert_cache" => *self.expert_active.lock().unwrap() = target_bytes,
+                        _ => {}
+                    }
+                    Ok(target_bytes)
+                }
+                other => self.inner.apply_vmm_op(other),
+            }
+        }
+        fn transfer_session(&self, op: SessionTransferOp<'_>) -> Result<u64, ServeError> {
+            match op {
+                SessionTransferOp::SpillToNvme { .. } if self.fail_spill.load(Ordering::Acquire) => {
+                    Err(ServeError::Io("injected NVMe ENOSPC".into()))
+                }
+                SessionTransferOp::RestoreFromNvme { session_id, .. } => {
+                    self.restore_calls.lock().unwrap().push(session_id.to_string());
+                    self.inner.transfer_session(op)
+                }
+                other => self.inner.transfer_session(other),
+            }
+        }
+        fn prefill_chunk(&self, req: &PrefillChunkRequest<'_>) -> Result<(), ServeError> {
+            self.inner.prefill_chunk(req)
+        }
+        fn decode_batch(&self, items: &[BatchDecodeItem]) -> Result<Vec<BatchDecodeResult>, ServeError> {
+            self.inner.decode_batch(items)
+        }
+    }
+
+    // (a) Failed async `SpillToNvme` evicts the session from `NvmeSpilled` so future requests never ENOENT.
+    {
+        let mut cfg = test_cfg();
+        cfg.lifecycle_config.dram_budget_bytes = 1;
+        cfg.lifecycle_config.has_spill_arena = true;
+        cfg.lifecycle_config.spill_policy = SpillPolicy::Always;
+        let backend = Arc::new(FaultInjectBackend {
+            inner: SimBackend::new(TEST_MODEL).with_default_reply_tokens(2),
+            fail_spill: AtomicBool::new(true),
+            fail_expert_shrink: AtomicBool::new(false),
+            fail_kv_grow_above: Mutex::new(None),
+            kv_active: Mutex::new(0),
+            gdn_active: Mutex::new(0),
+            expert_active: Mutex::new(16 * GIB),
+            restore_calls: Mutex::new(Vec::new()),
+        });
+        let server =
+            ServeHandle::start(cfg, Arc::clone(&backend) as Arc<dyn ServeBackend>).expect("start spill server");
+        let addr = server.local_addr();
+
+        let (st1, _) = http_json(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[],
+            Some(json!({
+                "session_id": "spill_fail_s",
+                "messages": [{"role": "user", "content": "[tokens:64] spill me"}],
+                "max_tokens": 2,
+                "stream": false
+            })),
+        );
+        assert_eq!(st1, 200);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut evicted = false;
+        while Instant::now() < deadline {
+            let (_, ps) = http_json(addr, "GET", "/v1/pool/status", &[], None);
+            let still_present = ps["sessions"].as_array().unwrap().iter().any(|s| s["session_id"] == "spill_fail_s");
+            if !still_present && ps["stats"]["pool_action_errors"].as_u64().unwrap_or(0) >= 1 {
+                evicted = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(evicted, "failed async SpillToNvme must evict session instead of leaving it stuck in NvmeSpilled");
+
+        // Reusing `spill_fail_s` must succeed freshly without calling RestoreFromNvme!
+        let (st2, r2) = http_json(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[],
+            Some(json!({
+                "session_id": "spill_fail_s",
+                "messages": [{"role": "user", "content": "[tokens:64] spill me"}],
+                "max_tokens": 2,
+                "stream": false
+            })),
+        );
+        assert_eq!(st2, 200, "followup after failed spill must succeed: {r2}");
+        assert_eq!(r2["usage"]["prompt_tokens_details"]["cached_tokens"], 0);
+        assert!(backend.restore_calls.lock().unwrap().is_empty(), "must never attempt RestoreFromNvme on failed spill");
+        server.shutdown();
+    }
+
+    // (b) Failed `ShrinkState` in `POST /v1/vram` after `mutated_backend == true` (DemoteToDram succeeded)
+    //     MUST roll back `reserved_vram_bytes` to pre-call value and stay synced with backend VMM bytes!
+    {
+        let mut cfg = test_cfg();
+        cfg.lifecycle_config.stop_idle_grace_ms = 60_000;
+        let backend = Arc::new(FaultInjectBackend {
+            inner: SimBackend::new(TEST_MODEL).with_default_reply_tokens(2),
+            fail_spill: AtomicBool::new(false),
+            fail_expert_shrink: AtomicBool::new(false),
+            fail_kv_grow_above: Mutex::new(None),
+            kv_active: Mutex::new(0),
+            gdn_active: Mutex::new(0),
+            expert_active: Mutex::new(16 * GIB),
+            restore_calls: Mutex::new(Vec::new()),
+        });
+        let server = ServeHandle::start(cfg, Arc::clone(&backend) as Arc<dyn ServeBackend>).expect("start vram server");
+        let addr = server.local_addr();
+
+        // Seed a VramIdle session so `/v1/vram` mutates backend via `ShrinkState(kv)`/`DemoteToDram` before expert shrink fails!
+        let (st_seed, _) = http_json(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[],
+            Some(json!({
+                "session_id": "idle_s",
+                "messages": [{"role": "user", "content": "[tokens:64] seed"}],
+                "max_tokens": 2,
+                "stream": false
+            })),
+        );
+        assert_eq!(st_seed, 200);
+        let (_, before_ps) = http_json(addr, "GET", "/v1/pool/status", &[], None);
+        let before_total = before_ps["vram_vmm"]["total_bytes"].as_u64().unwrap();
+
+        // Now inject failure on `ShrinkState(expert_cache)` and request 4 GiB external VRAM reservation!
+        backend.fail_expert_shrink.store(true, Ordering::Release);
+        let (st_vram, _) = http_json(addr, "POST", "/v1/vram", &[], Some(json!({ "reserve_mib": 4096 })));
+        assert_ne!(st_vram, 200, "injected ShrinkState(expert_cache) failure must fail /v1/vram");
+
+        let (_, after_ps) = http_json(addr, "GET", "/v1/pool/status", &[], None);
+        assert_eq!(
+            after_ps["vram_vmm"]["total_bytes"].as_u64().unwrap(),
+            before_total,
+            "failed /v1/vram ShrinkState must roll back reserved_vram_bytes to pre-call value: {after_ps}"
+        );
+        assert_eq!(
+            after_ps["vram_vmm"]["expert_cache_bytes"].as_u64().unwrap(),
+            *backend.expert_active.lock().unwrap(),
+            "expert_cache_bytes must match live backend VMM bytes after failure"
+        );
+        server.shutdown();
+    }
+
+    // (c) Failed `GrowState(kv)` during `execute_decode_step` releases newly allocated speculative pages
+    //     BEFORE shrinking `page_allocator` capacity and resyncing VMM, allowing subsequent requests cleanly!
+    {
+        let mut cfg = test_cfg();
+        cfg.vmm_config = VmmLedgerConfig {
+            total_vmm_bytes: 16 * MIB,
+            chunk_bytes: 2 * MIB,
+            expert_cache_min_bytes: 4 * MIB,
+            expert_cache_max_bytes: Some(16 * MIB),
+            kv_min_bytes: 0,
+            kv_initial_bytes: Some(0),
+            kv_max_bytes: Some(8 * MIB),
+            kv_state_name: Some("kv_cache".into()),
+            gdn_state_name: None,
+            expert_cache_state_name: Some("expert_cache".into()),
+            ..VmmLedgerConfig::default()
+        };
+        cfg.lifecycle_config = LifecycleConfig {
+            bytes_per_kv_token: 32_768, // 512 KiB/page => 4 pages per 2 MiB chunk (64 tokens/chunk)
+            page_tokens: 16,
+            gdn_bytes_per_seq: 0,
+            max_resident_slots: 4,
+            supports_device_state_demote: true,
+            ..LifecycleConfig::default()
+        };
+        let backend = Arc::new(FaultInjectBackend {
+            inner: SimBackend::new(TEST_MODEL).with_default_reply_tokens(6),
+            fail_spill: AtomicBool::new(false),
+            fail_expert_shrink: AtomicBool::new(false),
+            // Allow 1 chunk (2 MiB = 4 pages = 64 tokens), fail growing to 2 chunks (4 MiB)!
+            fail_kv_grow_above: Mutex::new(Some(2 * MIB)),
+            kv_active: Mutex::new(0),
+            gdn_active: Mutex::new(0),
+            expert_active: Mutex::new(16 * MIB),
+            restore_calls: Mutex::new(Vec::new()),
+        });
+        let server = ServeHandle::start(cfg, Arc::clone(&backend) as Arc<dyn ServeBackend>).expect("start grow server");
+        let addr = server.local_addr();
+
+        // 63 prompt tokens fit in 1 chunk (64 tok = 4 pages); step 2 crosses 64 -> 65 tokens -> GrowState(kv -> 4 MiB) fails!
+        let (st_fail, _) = http_json(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[],
+            Some(json!({
+                "session_id": "decode_grow_fail",
+                "messages": [{"role": "user", "content": "[tokens:63]"}],
+                "max_tokens": 5,
+                "stream": false
+            })),
+        );
+        assert_ne!(st_fail, 200, "mid-decode GrowState(kv) failure must abort request with error");
+
+        let (_, ps) = http_json(addr, "GET", "/v1/pool/status", &[], None);
+        assert!(ps["stats"]["pool_action_errors"].as_u64().unwrap_or(0) >= 1);
+        assert_eq!(ps["vram_vmm"]["kv_mapped_bytes"].as_u64().unwrap(), *backend.kv_active.lock().unwrap());
+
+        // Subsequent request fitting within 1 chunk succeeds cleanly (no leaked pages / stale allocator cap)!
+        let (st_ok, r_ok) = http_json(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[],
+            Some(json!({
+                "session_id": "healthy_after_fail",
+                "messages": [{"role": "user", "content": "[tokens:32]"}],
+                "max_tokens": 2,
+                "stream": false
+            })),
+        );
+        assert_eq!(st_ok, 200, "subsequent request after mid-decode GrowState failure must succeed: {r_ok}");
+        server.shutdown();
+    }
+}
+
+#[test]
+fn backpressure_queue_overflow_aborts_slow_reader_with_error_without_dropping_tokens() {
+    struct BurstDecodeBackend {
+        inner: SimBackend,
+    }
+
+    impl ServeBackend for BurstDecodeBackend {
+        fn descriptor(&self) -> BackendDescriptor {
+            let mut d = self.inner.descriptor();
+            d.default_speculative_draft_tokens = 600;
+            d
+        }
+        fn tokenize(&self, text: &str) -> Result<Vec<u32>, ServeError> {
+            self.inner.tokenize(text)
+        }
+        fn detokenize(&self, token_id: u32) -> String {
+            self.inner.detokenize(token_id)
+        }
+        fn apply_vmm_op(&self, op: VmmBackendOp<'_>) -> Result<u64, ServeError> {
+            self.inner.apply_vmm_op(op)
+        }
+        fn transfer_session(&self, op: SessionTransferOp<'_>) -> Result<u64, ServeError> {
+            self.inner.transfer_session(op)
+        }
+        fn prefill_chunk(&self, req: &PrefillChunkRequest<'_>) -> Result<(), ServeError> {
+            self.inner.prefill_chunk(req)
+        }
+        fn decode_batch(&self, items: &[BatchDecodeItem]) -> Result<Vec<BatchDecodeResult>, ServeError> {
+            // Emit 550 tokens in one burst so a stalled receiver with cap=4 overflows MAX_PENDING_EVENTS (512).
+            Ok(items
+                .iter()
+                .map(|it| BatchDecodeResult {
+                    session_id: it.session_id.clone(),
+                    outputs: (0..550u32)
+                        .map(|i| DecodeStepOutput {
+                            token_id: 100 + i,
+                            text: format!("w{i} "),
+                            finish_reason: (i == 549).then_some(kaze_edge_pool::FinishReason::Stop),
+                            logprob: None,
+                        })
+                        .collect(),
+                    exec_meta: DecodeExecutionMeta::default(),
+                })
+                .collect())
+        }
+    }
+
+    let mut cfg = test_cfg();
+    cfg.stream_backpressure_timeout_ms = 5_000;
+    let backend = Arc::new(BurstDecodeBackend { inner: SimBackend::new(TEST_MODEL) });
+    let (handle, join) =
+        actor::spawn_scheduler_actor(&cfg, backend as Arc<dyn ServeBackend>).expect("spawn burst actor");
+
+    let bp_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (stream_tx, mut stream_rx) = tokio::sync::mpsc::channel(4);
+    handle
+        .submit_generate(GenerateCommand {
+            session_id: "bp_overflow".into(),
+            prompt: "burst".into(),
+            prompt_tokens: Some(vec![1, 2, 3, 4]),
+            prompt_prefix_keys: None,
+            media_attachments: Vec::new(),
+            max_tokens: Some(600),
+            sampling: SamplingRequest::default(),
+            starts_in_think: false,
+            stop_sequences: Vec::new(),
+            priority: kaze_edge_pool::RequestPriority::Foreground,
+            speculative_draft_tokens: 600,
+            tool_schemas: ToolParamSchemas::new(),
+            suppress_tool_parsing: false,
+            tool_call_id_prefix: None,
+            parse_output_on_finish: false,
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            backpressure_timed_out: Arc::clone(&bp_flag),
+            stream_tx,
+        })
+        .expect("submit burst");
+
+    // Wait briefly for the burst to trigger overflow before draining `stream_rx`.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !bp_flag.load(std::sync::atomic::Ordering::Acquire) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(bp_flag.load(std::sync::atomic::Ordering::Acquire), "overflow must set backpressure_timed_out flag");
+
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let events: Vec<StreamEvent> = rt.block_on(async {
+        let mut out = Vec::new();
+        while let Some(ev) = stream_rx.recv().await {
+            let is_term = matches!(ev, StreamEvent::Done { .. } | StreamEvent::Error(_));
+            out.push(ev);
+            if is_term {
+                break;
+            }
+        }
+        out
+    });
+
+    assert!(matches!(events.first(), Some(StreamEvent::Started { .. })));
+    // Terminal event MUST be explicit `StreamEvent::Error` (never dropped, never silently `Done`!).
+    assert!(
+        matches!(events.last(), Some(StreamEvent::Error(m)) if m.contains("backpressure")),
+        "overflow must end with explicit backpressure StreamEvent::Error, got {:?}",
+        events.last()
+    );
+    // Verify EVERY buffered token delivered before the error was strictly sequential (zero silent drops!).
+    let token_ids: Vec<u32> = events
+        .iter()
+        .filter_map(|e| match e {
+            StreamEvent::Token { token_id, .. } => Some(*token_id),
+            _ => None,
+        })
+        .collect();
+    assert!(!token_ids.is_empty());
+    for (i, &tid) in token_ids.iter().enumerate() {
+        assert_eq!(tid, 100 + i as u32, "token sequence gap at {i}: zero tokens may be silently dropped");
+    }
+
+    handle.shutdown();
+    join.join().expect("actor join");
+}
+
+#[test]
+fn xml_tool_call_streaming_vs_non_streaming_parity_and_utf8_stray_chars() {
+    let tools = json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "search",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "q": { "type": "string" } }
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "write_file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "content": { "type": "string" },
+                        "path": { "type": "string" }
+                    }
+                }
+            }
+        }
+    ]);
+
+    let cases: Vec<(&str, Vec<String>, &str, usize)> = vec![
+        (
+            "utf8_stray_and_empty_key",
+            "<tool_call><function=search>中🔥<parameter=>ignored</parameter><parameter=q>rust</parameter></function></tool_call>"
+                .chars()
+                .map(|c| c.to_string())
+                .collect(),
+            "tool_calls",
+            1,
+        ),
+        (
+            "schema_anchored_embedded_fake_param",
+            concat!(
+                "<tool_call>\n<function=write_file>\n",
+                "<parameter=content>\nline1\n</parameter>\n<parameter=fake>\nnot_real\n</parameter>\n",
+                "<parameter=path>\nsrc/main.rs\n</parameter>\n",
+                "</function>\n</tool_call>"
+            )
+            .chars()
+            .map(|c| c.to_string())
+            .collect(),
+            "tool_calls",
+            1,
+        ),
+        (
+            "stray_text_after_function_close_no_tool_close",
+            concat!(
+                "<tool_call>\n<function=search>\n<parameter=q>\nrust\n</parameter>\n</function>\n",
+                "Oops forgot closing tag"
+            )
+            .chars()
+            .map(|c| c.to_string())
+            .collect(),
+            "stop",
+            0,
+        ),
+        (
+            "stray_then_valid_second_tool_call",
+            concat!(
+                "<tool_call>\n<function=search>\n<parameter=q>\nbroken\n</parameter>\n</function>\n",
+                "Retry:\n",
+                "<tool_call>\n<function=search>\n<parameter=q>\nvalid\n</parameter>\n</function>\n</tool_call>"
+            )
+            .chars()
+            .map(|c| c.to_string())
+            .collect(),
+            "tool_calls",
+            1,
+        ),
+    ];
+
+    for (label, chunks, expected_finish, expected_count) in cases {
+        let backend = Arc::new(
+            SimBackend::new(TEST_MODEL)
+                .with_chat_config(ChatConfig {
+                    reasoning_parser: Some(ReasoningParser::None),
+                    tool_parser: Some(ToolParser::XmlFunction),
+                    tool_close: Some("</tool_call>".into()),
+                    ..ChatConfig::default()
+                })
+                .with_reply_chunks(chunks),
+        );
+        let server = ServeHandle::start(test_cfg(), backend as Arc<dyn ServeBackend>).expect("start xml parity server");
+        let addr = server.local_addr();
+
+        // 1. Non-streaming `/v1/chat/completions`
+        let (st_ns, resp_ns) = http_json(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[],
+            Some(json!({
+                "session_id": format!("ns_{label}"),
+                "messages": [{"role": "user", "content": "run"}],
+                "tools": tools,
+                "max_tokens": 512,
+                "stream": false
+            })),
+        );
+        assert_eq!(st_ns, 200, "case={label} non-stream failed: {resp_ns}");
+        assert_eq!(
+            resp_ns["choices"][0]["finish_reason"].as_str(),
+            Some(expected_finish),
+            "case={label} non-stream finish_reason mismatch: {resp_ns}"
+        );
+        let ns_calls = resp_ns["choices"][0]["message"]["tool_calls"].as_array().cloned().unwrap_or_default();
+        assert_eq!(ns_calls.len(), expected_count, "case={label} non-stream tool_calls: {resp_ns}");
+
+        // 2. Streaming `/v1/chat/completions` (SSE)
+        let (st_s, sse_raw) = http_request_raw(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[],
+            Some(
+                &json!({
+                    "session_id": format!("sse_{label}"),
+                    "messages": [{"role": "user", "content": "run"}],
+                    "tools": tools,
+                    "max_tokens": 512,
+                    "stream": true
+                })
+                .to_string(),
+            ),
+        );
+        assert_eq!(st_s, 200, "case={label} sse failed: {sse_raw}");
+
+        let mut sse_finish: Option<String> = None;
+        let mut sse_args_by_idx: std::collections::BTreeMap<u64, String> = std::collections::BTreeMap::new();
+        let mut sse_names_by_idx: std::collections::BTreeMap<u64, String> = std::collections::BTreeMap::new();
+        for line in sse_raw.lines() {
+            let Some(data) = line.strip_prefix("data: ") else {
+                continue;
+            };
+            if data == "[DONE]" {
+                break;
+            }
+            let v: Value = serde_json::from_str(data).unwrap_or_else(|e| panic!("bad sse json ({e}): {data}"));
+            if let Some(fr) = v["choices"][0]["finish_reason"].as_str() {
+                sse_finish = Some(fr.to_string());
+            }
+            if let Some(tcs) = v["choices"][0]["delta"]["tool_calls"].as_array() {
+                for tc in tcs {
+                    let idx = tc["index"].as_u64().unwrap_or(0);
+                    if let Some(name) = tc["function"]["name"].as_str() {
+                        sse_names_by_idx.insert(idx, name.to_string());
+                    }
+                    if let Some(args) = tc["function"]["arguments"].as_str() {
+                        sse_args_by_idx.entry(idx).or_default().push_str(args);
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            sse_finish.as_deref(),
+            Some(expected_finish),
+            "case={label} SSE finish_reason must match non-streaming ({expected_finish}): {sse_raw}"
+        );
+
+        match label {
+            "utf8_stray_and_empty_key" => {
+                let ns_args: Value =
+                    serde_json::from_str(ns_calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+                let sse_args: Value = serde_json::from_str(&sse_args_by_idx[&0]).unwrap();
+                assert_eq!(ns_args, json!({"q": "rust"}));
+                assert_eq!(sse_args, ns_args);
+            }
+            "schema_anchored_embedded_fake_param" => {
+                let ns_args: Value =
+                    serde_json::from_str(ns_calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+                let sse_args: Value = serde_json::from_str(&sse_args_by_idx[&0]).unwrap();
+                assert_eq!(ns_args["content"], "line1\n</parameter>\n<parameter=fake>\nnot_real");
+                assert_eq!(ns_args["path"], "src/main.rs");
+                assert!(ns_args.get("fake").is_none());
+                assert_eq!(sse_args, ns_args, "streaming and non-streaming arguments must match identically");
+            }
+            "stray_then_valid_second_tool_call" => {
+                let ns_args: Value =
+                    serde_json::from_str(ns_calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+                assert_eq!(ns_args, json!({"q": "valid"}), "must retain valid 2nd call, not unclosed 1st call");
+                let sse_last_args: Value = serde_json::from_str(&sse_args_by_idx[&1]).unwrap();
+                assert_eq!(sse_last_args, json!({"q": "valid"}));
+            }
+            _ => {}
+        }
+
+        server.shutdown();
+    }
 }

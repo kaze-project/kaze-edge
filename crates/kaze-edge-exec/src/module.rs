@@ -431,7 +431,7 @@ fn expected_cpu_args_pack_size(
 ) -> Result<u32, ExecError> {
     match ml.args.as_deref() {
         Some([LaunchArg::Pack { pack }]) => {
-            let plan = PackPlan::from_pack_with_manifest(pack, &op.params, manifest)
+            let plan = PackPlan::from_launch_pack(pack, &op.params, manifest, ml.when.as_ref())
                 .map_err(|e| ExecError::InvalidArg(format!("cpu_cabi op `{op_name}` pack plan error: {e}")))?;
             Ok(plan.size)
         }

@@ -727,6 +727,15 @@ impl ElasticVmmLedger {
         self.expert_mapped_bytes = if self.cfg.expert_cache_state_name.is_some() { expert_active } else { 0 };
     }
 
+    /// Resynchronizes the ledger's external `reserved_vram_bytes` (e.g., rolling back to the
+    /// pre-call reservation when a mid-plan `/v1/vram` `ShrinkState` fails).
+    pub fn resync_reserved_vram_bytes(&mut self, reserved_bytes: u64) {
+        let chunk = self.cfg.chunk_bytes;
+        let aligned =
+            if reserved_bytes == 0 { 0 } else { align_up(reserved_bytes, chunk).unwrap_or(self.total_aligned_bytes) };
+        self.reserved_vram_bytes = aligned.min(self.total_aligned_bytes);
+    }
+
     /// Emits `UpdateStateCapacityScalar` actions matching the ledger's current mapped bytes for
     /// all enabled elastic VMM states (useful immediately after [`Self::resync_active_bytes`] to
     /// guarantee GPU `state_capacity` scalars match live physical mappings).

@@ -677,6 +677,13 @@ impl RadixPrefixTree {
     /// Computes the set of all protected nodes (`root` + every pinned node + all ancestors of
     /// pinned nodes). Protected nodes have 0 reclaimable bytes and cannot be evicted.
     fn compute_protected_closure(&self) -> BTreeSet<NodeId> {
+        self.compute_protected_closure_with(&BTreeSet::new())
+    }
+
+    /// Computes the protected closure (`root` + pinned nodes + `extra_protected_leaves` + all of
+    /// their ancestors up to `root`). Protected nodes have 0 reclaimable bytes and cannot be
+    /// evicted or deleted.
+    fn compute_protected_closure_with(&self, extra_protected_leaves: &BTreeSet<NodeId>) -> BTreeSet<NodeId> {
         let mut protected = BTreeSet::new();
         protected.insert(self.root());
         for node in self.nodes.values() {
@@ -688,6 +695,15 @@ impl RadixPrefixTree {
                     }
                     cur = self.nodes.get(&id).and_then(|n| n.parent);
                 }
+            }
+        }
+        for &leaf in extra_protected_leaves {
+            let mut cur = Some(leaf);
+            while let Some(id) = cur {
+                if !protected.insert(id) {
+                    break;
+                }
+                cur = self.nodes.get(&id).and_then(|n| n.parent);
             }
         }
         protected
@@ -783,7 +799,17 @@ impl RadixPrefixTree {
     /// 4. Orders evictable components deterministically: coldest (`max_last_access_ms ASC`),
     ///    then largest (`reclaimable_bytes DESC`), then `root_node ASC`.
     pub fn find_evictable_components(&self, target_tier: StorageTier) -> (Vec<EvictableComponent>, EvictionScanStats) {
-        let protected = self.compute_protected_closure();
+        self.find_evictable_components_excluding(target_tier, &BTreeSet::new())
+    }
+
+    /// Like [`Self::find_evictable_components`], additionally protecting every leaf in
+    /// `extra_protected_leaves` and its entire ancestor chain up to `root`.
+    pub fn find_evictable_components_excluding(
+        &self,
+        target_tier: StorageTier,
+        extra_protected_leaves: &BTreeSet<NodeId>,
+    ) -> (Vec<EvictableComponent>, EvictionScanStats) {
+        let protected = self.compute_protected_closure_with(extra_protected_leaves);
         let unprotected: Vec<NodeId> = self.nodes.keys().copied().filter(|id| !protected.contains(id)).collect();
 
         if unprotected.is_empty() {
@@ -905,7 +931,17 @@ impl RadixPrefixTree {
     ///   silently flipped to a colder tier without an actual spill action — only leaf nodes
     ///   belonging solely to `target_tier` are deleted and counted as reclaimed.
     pub fn evict_component(&mut self, component: &EvictableComponent) -> u64 {
-        let protected = self.compute_protected_closure();
+        self.evict_component_excluding(component, &BTreeSet::new())
+    }
+
+    /// Like [`Self::evict_component`], additionally protecting every leaf in
+    /// `extra_protected_leaves` and its ancestor chain fail-closed.
+    pub fn evict_component_excluding(
+        &mut self,
+        component: &EvictableComponent,
+        extra_protected_leaves: &BTreeSet<NodeId>,
+    ) -> u64 {
+        let protected = self.compute_protected_closure_with(extra_protected_leaves);
         let next_colder = match component.target_tier {
             StorageTier::Vram => Some(StorageTier::Dram),
             StorageTier::Dram | StorageTier::Nvme => None,

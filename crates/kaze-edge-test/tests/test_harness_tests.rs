@@ -4299,6 +4299,7 @@ fn v1_control_plane_json_schemas_for_invariants_span_and_logits_gate() {
         LogitsGateThresholds {
             cos_threshold: 0.99,
             kl_threshold: 0.05,
+            max_kl_threshold: None,
             median_kl_threshold: Some(0.01),
             max_regret_1: Some(0),
         },
@@ -4328,6 +4329,7 @@ fn v1_control_plane_json_schemas_for_invariants_span_and_logits_gate() {
         LogitsGateThresholds {
             cos_threshold: 0.0,
             kl_threshold: 100.0,
+            max_kl_threshold: None,
             median_kl_threshold: Some(100.0),
             max_regret_1: Some(0),
         },
@@ -4345,6 +4347,7 @@ fn v1_control_plane_json_schemas_for_invariants_span_and_logits_gate() {
         LogitsGateThresholds {
             cos_threshold: 0.99,
             kl_threshold: f64::NAN,
+            max_kl_threshold: None,
             median_kl_threshold: None,
             max_regret_1: None,
         },
@@ -4902,4 +4905,347 @@ fn p1_custom_worker_op_frontier_and_cross_program_workspace_overlap() {
         "cross-program shared workspace diff must be Inconclusive: {rep:?}"
     );
     assert!(rep.inconclusive_reasons.iter().any(|r| r.contains("mid")));
+}
+
+#[test]
+fn redteam_3_4_dead_workspace_state_consumer_never_silently_passes() {
+    // Exact counterexample [3.4]:
+    //   Call 0 (changed op): mutates `inout state kv` + writes unchanged `Output out_h`.
+    //   Call 1 (unchanged op): reads `in state kv` and writes ONLY dead `Workspace ws_tmp`
+    //                          (dropped from `frontier_outputs`).
+    //   `kv` MUST remain unverified / in `state_outputs` and NEVER produce a silent `Pass`!
+    let make_counterexample = |op0_entry: &str| {
+        let raw = format!(
+            r#"{{
+              "schema_version": "edge-1",
+              "model": "dead-ws-state-{op0_entry}",
+              "arenas": {{ "vram": {{ "tier": "vram_static" }}, "vmm": {{ "tier": "vram_vmm", "chunk_mib": 2 }} }},
+              "states": {{
+                "kv": {{ "arena": "vmm", "kind": "byte_pool", "min_bytes": 4096, "dtype": "f32" }}
+              }},
+              "buffers": {{
+                "x":      {{ "arena": "vram", "dtype": "f32", "shape": [4], "kind": "input" }},
+                "out_h":  {{ "arena": "vram", "dtype": "f32", "shape": [4], "kind": "output" }},
+                "ws_tmp": {{ "arena": "vram", "dtype": "f32", "shape": [4], "kind": "workspace" }}
+              }},
+              "modules": {{
+                "m": {{ "target": "cubin", "source": "m.cubin", "sha256": "0000000000000000000000000000000000000000000000000000000000000000" }}
+              }},
+              "ops": {{
+                "op0": {{
+                  "params": ["in buffer<f32>@vram", "inout state@vmm", "out buffer<f32>@vram"],
+                  "impl": {{ "launches": [{{ "module": "m", "entry": "{op0_entry}", "grid": [1,1,1], "block": [32,1,1] }}] }}
+                }},
+                "dead_reader": {{
+                  "params": ["in state@vmm", "out buffer<f32>@vram"],
+                  "impl": {{ "launches": [{{ "module": "m", "entry": "dead_k", "grid": [1,1,1], "block": [32,1,1] }}] }}
+                }}
+              }},
+              "programs": {{
+                "decode": {{
+                  "step": {{ "max_seqs": 1, "tokens_per_seq": 1 }},
+                  "graph": false,
+                  "calls": [
+                    {{ "op": "op0", "args": [{{ "buf": "x" }}, {{ "state": "kv" }}, {{ "buf": "out_h" }}] }},
+                    {{ "op": "dead_reader", "args": [{{ "state": "kv" }}, {{ "buf": "ws_tmp" }}] }}
+                  ]
+                }}
+              }}
+            }}"#
+        );
+        let m = Manifest::from_json_str(&raw).unwrap();
+        verify(&m, None).expect("counterexample manifest verifies");
+        m
+    };
+
+    let ref_m = make_counterexample("op0_v1");
+    let cand_m = make_counterexample("op0_v2");
+
+    // 1. Static checks: `ws_tmp` is NOT in `frontier_outputs(0..2)`, `kv` MUST remain in `unverified_state_writes(0..2)`,
+    //    and `diff_manifests` must NOT coalesce Call 1 (dead workspace writer) as a state-observing consumer.
+    assert_eq!(frontier_outputs(&ref_m, "decode", 0..2), ["out_h".to_string()].into_iter().collect());
+    assert!(
+        unverified_state_writes(&ref_m, "decode", 0..2).contains("kv"),
+        "dead workspace writer must NOT clear unverified state `kv`"
+    );
+    let diff = diff_manifests(&ref_m, &cand_m);
+    let dec = diff.programs.iter().find(|p| p.program == "decode").unwrap();
+    assert_eq!(dec.spans.len(), 1);
+    assert_eq!(dec.spans[0].a_range(), 0..1, "dead workspace consumer must not swallow state write");
+
+    // 2. Live span replay with corrupted `kv` and unchanged `out_h`:
+    struct DeadWsTarget {
+        manifest: Manifest,
+        calib: BTreeMap<String, ConstValue>,
+        buffers: BTreeMap<String, Vec<u8>>,
+        kv_bytes: Vec<u8>,
+        capture_state: bool,
+        corrupt_kv: bool,
+    }
+    impl DeadWsTarget {
+        fn new(manifest: Manifest, capture_state: bool, corrupt_kv: bool) -> Self {
+            let mut buffers = BTreeMap::new();
+            buffers.insert("x".into(), f32_bytes(&[1.0, 2.0, 3.0, 4.0]));
+            buffers.insert("out_h".into(), vec![0u8; 16]);
+            buffers.insert("ws_tmp".into(), vec![0u8; 16]);
+            Self { manifest, calib: BTreeMap::new(), buffers, kv_bytes: vec![0u8; 16], capture_state, corrupt_kv }
+        }
+    }
+    impl BufferAccess for DeadWsTarget {
+        fn copy_d2h(&self, buf_name: &str, dst: &mut [u8]) -> Result<(), TestError> {
+            dst.copy_from_slice(&self.buffers[buf_name][..dst.len()]);
+            Ok(())
+        }
+        fn copy_h2d(&mut self, buf_name: &str, src: &[u8]) -> Result<(), TestError> {
+            self.buffers.get_mut(buf_name).unwrap()[..src.len()].copy_from_slice(src);
+            Ok(())
+        }
+        fn supports_state_capture(&self, state_name: &str) -> bool {
+            self.capture_state && state_name == "kv"
+        }
+        fn copy_state_d2h(&self, state_name: &str) -> Result<Option<Vec<u8>>, TestError> {
+            if self.capture_state && state_name == "kv" {
+                Ok(Some(self.kv_bytes.clone()))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+    impl ReplayTarget for DeadWsTarget {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+        fn resolved_calib(&self) -> &BTreeMap<String, ConstValue> {
+            &self.calib
+        }
+        fn buffer_size(&self, name: &str) -> Result<usize, TestError> {
+            Ok(self.buffers[name].len())
+        }
+        fn set_force_eager(&mut self, _force: bool) {}
+        fn run_program(&mut self, _name: &str, _vars: &BTreeMap<String, u64>) -> Result<(), TestError> {
+            Ok(())
+        }
+        fn run_program_with_hook(
+            &mut self,
+            name: &str,
+            _vars: &BTreeMap<String, u64>,
+            hook: &mut dyn FnMut(usize, &Call, &mut dyn BufferAccess) -> Result<(), TestError>,
+        ) -> Result<(), TestError> {
+            let calls = self.manifest.programs[name].calls.clone();
+            for (cidx, c) in calls.iter().enumerate() {
+                if c.op == "op0" {
+                    // `out_h` is identical on both ref and cand; only `kv` differs!
+                    self.buffers.insert("out_h".into(), f32_bytes(&[10.0, 20.0, 30.0, 40.0]));
+                    let kv_vals = if self.corrupt_kv { [-99.0, -99.0, -99.0, -99.0] } else { [1.0, 2.0, 3.0, 4.0] };
+                    self.kv_bytes = f32_bytes(&kv_vals);
+                } else if c.op == "dead_reader" {
+                    self.buffers.insert("ws_tmp".into(), self.kv_bytes.clone());
+                }
+                hook(cidx, c, self)?;
+            }
+            Ok(())
+        }
+        fn reset_sequence_state(&mut self, _preserve_expert_cache: bool) -> Result<(), TestError> {
+            self.buffers.insert("out_h".into(), vec![0u8; 16]);
+            self.buffers.insert("ws_tmp".into(), vec![0u8; 16]);
+            self.kv_bytes.fill(0);
+            Ok(())
+        }
+        fn state_info(&self, _state_name: &str) -> Option<(u64, u64)> {
+            None
+        }
+        fn set_state_active_bytes(&mut self, state_name: &str, _target_bytes: u64) -> Result<u64, TestError> {
+            Err(TestError::Invalid(state_name.into()))
+        }
+        fn graph_stats(&self) -> (u64, u64, u64) {
+            (0, 0, 0)
+        }
+    }
+
+    let cfg = SpanReplayConfig { program: "decode".into(), vars: BTreeMap::new(), ..SpanReplayConfig::default() };
+
+    // Without state capture -> MUST return Inconclusive (never silent Pass)!
+    let mut ta_nocap = DeadWsTarget::new(ref_m.clone(), false, false);
+    let mut tb_nocap = DeadWsTarget::new(cand_m.clone(), false, true);
+    let rep_inc = run_span_replay(&mut ta_nocap, &mut tb_nocap, &cfg).unwrap();
+    assert_eq!(rep_inc.verdict, SpanReplayVerdict::Inconclusive, "must fail closed as Inconclusive: {rep_inc:?}");
+    assert!(rep_inc.spans[0].reason.contains("kv"), "reason={}", rep_inc.spans[0].reason);
+
+    // With state capture -> `kv` is captured in `state_outputs` and corruption MUST Fail!
+    let mut ta_cap = DeadWsTarget::new(ref_m.clone(), true, false);
+    let mut tb_cap_bad = DeadWsTarget::new(cand_m.clone(), true, true);
+    let rep_fail = run_span_replay(&mut ta_cap, &mut tb_cap_bad, &cfg).unwrap();
+    assert_eq!(rep_fail.verdict, SpanReplayVerdict::Fail, "corrupted kv must fail via state_outputs: {rep_fail:?}");
+    assert!(rep_fail.spans[0].outputs.iter().any(|o| o.buffer == "state:kv" && !o.pass));
+
+    // Even when `dead_reader` IS forced inside the span (e.g., both Call 0 and Call 1 are modified),
+    // `kv` MUST STILL remain in `state_outputs` and catch corruption (not cleared by dead `ws_tmp`)!
+    let mut cand_both = cand_m;
+    if let kaze_edge_manifest::Launch::Module(ref mut ml) =
+        cand_both.ops.get_mut("dead_reader").unwrap().implementation.launches[0]
+    {
+        ml.entry = "dead_k_v2".into();
+    }
+    let diff_both = diff_manifests(&ref_m, &cand_both);
+    let dec_both = diff_both.programs.iter().find(|p| p.program == "decode").unwrap();
+    assert_eq!(dec_both.spans[0].a_range(), 0..2);
+    let mut ta_both = DeadWsTarget::new(ref_m, true, false);
+    let mut tb_both = DeadWsTarget::new(cand_both, true, true);
+    let rep_both_fail = run_span_replay(&mut ta_both, &mut tb_both, &cfg).unwrap();
+    assert_eq!(
+        rep_both_fail.verdict,
+        SpanReplayVerdict::Fail,
+        "in-span dead_reader must not mask kv: {rep_both_fail:?}"
+    );
+    assert!(rep_both_fail.spans[0].outputs.iter().any(|o| o.buffer == "state:kv" && !o.pass));
+
+    // 3. Positive intra-span reachability & overwrite-kill check:
+    //    `kv` -> `ws1` -> `out_y` DOES verify `kv`; inserting a pure overwrite of `ws1` kills reachability!
+    let chain_json = r#"{
+      "schema_version": "edge-1",
+      "model": "ws-chain-reachability",
+      "arenas": { "vram": { "tier": "vram_static" }, "vmm": { "tier": "vram_vmm", "chunk_mib": 2 } },
+      "states": { "kv": { "arena": "vmm", "kind": "byte_pool", "min_bytes": 4096, "dtype": "f32" } },
+      "buffers": {
+        "x":     { "arena": "vram", "dtype": "f32", "shape": [4], "kind": "input" },
+        "ws1":   { "arena": "vram", "dtype": "f32", "shape": [4], "kind": "workspace" },
+        "out_y": { "arena": "vram", "dtype": "f32", "shape": [4], "kind": "output" }
+      },
+      "modules": {
+        "m": { "target": "cubin", "source": "m.cubin", "sha256": "0000000000000000000000000000000000000000000000000000000000000000" }
+      },
+      "ops": {
+        "w_kv":    { "params": ["in buffer<f32>@vram", "out state@vmm"], "impl": { "launches": [{ "module": "m", "entry": "w", "grid": [1,1,1], "block": [32,1,1] }] } },
+        "r_kv":    { "params": ["in state@vmm", "out buffer<f32>@vram"], "impl": { "launches": [{ "module": "m", "entry": "r", "grid": [1,1,1], "block": [32,1,1] }] } },
+        "copy_b":  { "params": ["in buffer<f32>@vram", "out buffer<f32>@vram"], "impl": { "launches": [{ "module": "m", "entry": "c", "grid": [1,1,1], "block": [32,1,1] }] } }
+      },
+      "programs": {
+        "decode": {
+          "step": { "max_seqs": 1, "tokens_per_seq": 1 },
+          "graph": false,
+          "calls": [
+            { "op": "w_kv",   "args": [{ "buf": "x" },   { "state": "kv" }] },
+            { "op": "r_kv",   "args": [{ "state": "kv" }, { "buf": "ws1" }] },
+            { "op": "copy_b", "args": [{ "buf": "ws1" }, { "buf": "out_y" }] }
+          ]
+        }
+      }
+    }"#;
+    let chain_m = Manifest::from_json_str(chain_json).unwrap();
+    verify(&chain_m, None).unwrap();
+    assert!(
+        unverified_state_writes(&chain_m, "decode", 0..3).is_empty(),
+        "live intra-span chain kv -> ws1 -> out_y must observe kv"
+    );
+
+    // Pure overwrite of `ws1` between `r_kv` and `copy_b(ws1 -> out_y)` kills `r_kv`'s write to `ws1`!
+    let mut killed_m = chain_m;
+    killed_m.programs.get_mut("decode").unwrap().calls.insert(
+        2,
+        Call {
+            label: None,
+            op: "copy_b".into(),
+            lane: 0,
+            after: vec![],
+            update_on: vec![],
+            triggers_worker: None,
+            bypass_signals: vec![],
+            preserve_on_reset: false,
+            args: vec![
+                kaze_edge_manifest::CallArg::Buf { buf: "x".into(), offset: 0 },
+                kaze_edge_manifest::CallArg::Buf { buf: "ws1".into(), offset: 0 },
+            ],
+        },
+    );
+    assert!(
+        unverified_state_writes(&killed_m, "decode", 0..4).contains("kv"),
+        "overwritten workspace must NOT count as reaching frontier_outputs"
+    );
+}
+
+#[test]
+fn redteam_4_4_logits_kl_threshold_gates_mean_kl_and_optional_max_kl_threshold() {
+    // 4 steps: 3 exact matches (KL = 0) + 1 mildly shifted step so `mean_kl = max_kl / 4`!
+    let mut ref_steps = BTreeMap::new();
+    let mut cand_steps = BTreeMap::new();
+    for s in 0..4 {
+        let name = format!("step_{s}_logits");
+        ref_steps.insert(name.clone(), vec![5.0, 2.0, 0.0, -1.0]);
+        if s < 3 {
+            cand_steps.insert(name, vec![5.0, 2.0, 0.0, -1.0]);
+        } else {
+            // Noticeable symmetric KL without flipping top-1 or dropping cosine below 0.99.
+            cand_steps.insert(name, vec![4.2, 2.6, 0.0, -1.0]);
+        }
+    }
+    let rec = LogitsRecording::from_f64_steps("kl-gate-test", None, vec![1], vec![0], 4, &ref_steps).unwrap();
+
+    // Measure actual `mean_kl` and `max_kl` first under generous thresholds.
+    let probe =
+        check_logits_recording_with_thresholds(&rec, &cand_steps, LogitsGateThresholds::new(0.9, 10.0)).unwrap();
+    assert!(probe.pass);
+    let mean_kl = probe.logits.mean_kl;
+    let max_kl = probe.logits.max_kl;
+    assert!(mean_kl > 0.0 && max_kl > mean_kl * 3.5, "expected max_kl ({max_kl}) ~= 4 * mean_kl ({mean_kl})");
+    let mid_lim = (mean_kl + max_kl) * 0.5;
+    assert!(mean_kl < mid_lim && mid_lim < max_kl);
+
+    // 1. `kl_threshold = mid_lim` with `max_kl_threshold = None` MUST PASS because `mean_kl < mid_lim`!
+    let r_mean_ok = check_logits_recording_with_thresholds(
+        &rec,
+        &cand_steps,
+        LogitsGateThresholds {
+            cos_threshold: 0.9,
+            kl_threshold: mid_lim,
+            max_kl_threshold: None,
+            median_kl_threshold: None,
+            max_regret_1: None,
+        },
+    )
+    .unwrap();
+    assert!(r_mean_ok.pass, "kl_threshold gates mean_kl ({mean_kl} <= {mid_lim}), got: {r_mean_ok:?}");
+    assert!(r_mean_ok.max_kl_threshold.is_none());
+
+    // 2. Setting `max_kl_threshold = Some(mid_lim)` MUST FAIL on `max_kl > max_kl_threshold`!
+    let r_max_fail = check_logits_recording_with_thresholds(
+        &rec,
+        &cand_steps,
+        LogitsGateThresholds {
+            cos_threshold: 0.9,
+            kl_threshold: mid_lim,
+            max_kl_threshold: Some(mid_lim),
+            median_kl_threshold: None,
+            max_regret_1: None,
+        },
+    )
+    .unwrap();
+    assert!(!r_max_fail.pass, "max_kl_threshold ({mid_lim}) must reject max_kl ({max_kl})");
+    assert!(r_max_fail.reason.contains("max_kl="), "reason={}", r_max_fail.reason);
+    assert!(r_max_fail.reason.contains("max_kl_threshold="), "reason={}", r_max_fail.reason);
+    assert_eq!(r_max_fail.max_kl_threshold, Some(mid_lim));
+
+    // 3. Setting `kl_threshold` below `mean_kl` MUST FAIL on `mean_kl > kl_threshold`!
+    let low_lim = mean_kl * 0.5;
+    let r_mean_fail =
+        check_logits_recording_with_thresholds(&rec, &cand_steps, LogitsGateThresholds::new(0.9, low_lim)).unwrap();
+    assert!(!r_mean_fail.pass, "kl_threshold ({low_lim}) must reject mean_kl ({mean_kl})");
+    assert!(r_mean_fail.reason.contains("mean_kl="), "reason={}", r_mean_fail.reason);
+
+    // 4. Non-finite or negative `max_kl_threshold` fails closed!
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1e-6] {
+        let r_bad = check_logits_recording_with_thresholds(
+            &rec,
+            &cand_steps,
+            LogitsGateThresholds {
+                cos_threshold: 0.9,
+                kl_threshold: 10.0,
+                max_kl_threshold: Some(bad),
+                median_kl_threshold: None,
+                max_regret_1: None,
+            },
+        )
+        .unwrap();
+        assert!(!r_bad.pass, "max_kl_threshold={bad} must fail closed");
+        assert!(r_bad.reason.contains("non-finite or negative threshold"), "reason={}", r_bad.reason);
+    }
 }

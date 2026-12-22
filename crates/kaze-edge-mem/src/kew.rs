@@ -26,9 +26,9 @@ use crate::MemError;
 pub use kaze_edge_manifest::canonical_manifest_sha256;
 use kaze_edge_manifest::{
     align_up, compute_layout, derive_written_buffers, kew_fingerprint_matches_with_context,
-    kew_weights_fingerprint_with_context, validate_relative_artifact_path, ArenaTier, BufferKind, BufferSpec,
-    ConstValue, DType, IoEngine, KewBufferEntry, KewFingerprintContext, KewIndex, KewShardMeta, MachineConfig,
-    Manifest, Verified, KEW_ALIGN_BYTES, KEW_FORMAT_VERSION, KEW_INDEX_FILENAME,
+    kew_weights_fingerprint_with_context, safetensors_sources_digest_with_overlays, validate_relative_artifact_path,
+    ArenaTier, BufferKind, BufferSpec, ConstValue, DType, IoEngine, KewBufferEntry, KewFingerprintContext, KewIndex,
+    KewShardMeta, MachineConfig, Manifest, Verified, KEW_ALIGN_BYTES, KEW_FORMAT_VERSION, KEW_INDEX_FILENAME,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -109,7 +109,11 @@ impl ShardWriter {
             Self::Direct { file } => {
                 // SAFETY: `buf` is 4096B-aligned with length >= `len`, and callers only pass
                 // 4096B-aligned `file_offset` and `len`.
-                unsafe { engine.write_raw_aligned(file, file_offset, buf.as_ptr(), len) }
+                let res = unsafe { engine.write_raw_aligned(file, file_offset, buf.as_ptr(), len) };
+                if res.is_err() && engine.is_poisoned() {
+                    buf.mark_dma_poisoned();
+                }
+                res
             }
             Self::Buffered { file } => {
                 // Defer `sync_data()` to `finish()`, dropping clean cache asynchronously.
@@ -348,7 +352,19 @@ pub fn pack_kew_selective(
         Some(cfg) => Some(cfg.resolve_calib(&manifest.calib).map_err(|e| MemError::Weights(e.to_string()))?),
         None => None,
     };
-    let kew_ctx = KewFingerprintContext { resolved_calib: resolved_calib.as_ref(), source_digest: None };
+    let mut draft_dir: Option<&Path> = None;
+    let mut named_overlays: Vec<(String, PathBuf)> = Vec::new();
+    for &(prefix, dir) in overlays {
+        if prefix == "draft::" && draft_dir.is_none() {
+            draft_dir = Some(dir);
+        } else {
+            named_overlays.push((prefix.to_string(), dir.to_path_buf()));
+        }
+    }
+    let source_digest = safetensors_sources_digest_with_overlays(Some(weights_dir), draft_dir, &named_overlays)
+        .map_err(MemError::Weights)?;
+    let kew_ctx =
+        KewFingerprintContext { resolved_calib: resolved_calib.as_ref(), source_digest: source_digest.as_deref() };
     pack_kew_selective_with_context(verified, machine, weights_dir, overlays, out_dir, max_shard_bytes, mode, &kew_ctx)
 }
 
@@ -409,7 +425,7 @@ pub fn pack_kew_selective_with_context(
                 }
             },
         ) {
-            if writer.is_engine_poisoned() {
+            if writer.is_engine_poisoned() || stage.is_dma_poisoned() {
                 retain_in_flight_dma_buf(stage);
             }
             return Err(e);
@@ -505,7 +521,7 @@ pub fn pack_kew_from_memory_with_context(
                 Ok(())
             },
         ) {
-            if writer.is_engine_poisoned() {
+            if writer.is_engine_poisoned() || stage.is_dma_poisoned() {
                 retain_in_flight_dma_buf(stage);
             }
             return Err(e);
@@ -922,22 +938,28 @@ impl KewReader {
 
     /// Loads a `.kew` buffer into an arbitrary writable host byte slice (e.g. a `host_mapped`
     /// `Source` or `Weight` buffer). Returns disk read time in nanoseconds.
-    pub(crate) fn load_buffer_into_slice(
+    pub fn load_buffer_into_slice(
         &self,
         buf_name: &str,
         expected_dtype: Option<DType>,
         dst: &mut [u8],
     ) -> Result<u128, MemError> {
         let (entry, shard) = self.validated_entry(buf_name, dst.len() as u64, expected_dtype)?;
+        if entry.disk_bytes == 0 {
+            return Ok(0);
+        }
+        let stage_cap_u64 = align_up(KEW_VRAM_HALF_STAGE_BYTES, self.index.align_bytes)
+            .ok_or_else(|| MemError::Weights("kew slice stage alignment overflow".into()))?;
+        let stage_u64 = entry.disk_bytes.min(stage_cap_u64).max(self.index.align_bytes);
+        let stage_cap =
+            usize::try_from(stage_u64).map_err(|_| MemError::Weights("kew slice stage exceeds usize".into()))?;
         let align_usize = usize::try_from(self.index.align_bytes)
             .map_err(|_| MemError::InvalidAlignment { tier: ArenaTier::NvmeDirect, align: self.index.align_bytes })?;
-        let stage_cap = usize::try_from(entry.disk_bytes.min(KEW_VRAM_HALF_STAGE_BYTES))
-            .map_err(|_| MemError::Weights("kew slice stage exceeds usize".into()))?;
         let mut stage = AlignedBuf::new(stage_cap, align_usize)?;
         let tr = Instant::now();
         let mut done = 0u64;
         while done < entry.disk_bytes {
-            let disk_take = (entry.disk_bytes - done).min(stage_cap as u64) as usize;
+            let disk_take = (entry.disk_bytes - done).min(stage_u64) as usize;
             let file_off = entry
                 .offset
                 .checked_add(done)
@@ -1276,6 +1298,10 @@ impl KewReader {
             .checked_add(rel_offset)
             .ok_or_else(|| MemError::InvalidArgument("nvme read file offset overflow".into()))?;
         // SAFETY: `dst` is an owned `AlignedBuf` aligned to >= `align_bytes` with length `dst.len()`.
-        unsafe { shard.read_aligned(&self.engine, file_off, dst.as_mut_ptr(), dst.len()) }
+        let res = unsafe { shard.read_aligned(&self.engine, file_off, dst.as_mut_ptr(), dst.len()) };
+        if res.is_err() && self.engine.is_poisoned() {
+            dst.mark_dma_poisoned();
+        }
+        res
     }
 }

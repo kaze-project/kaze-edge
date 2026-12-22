@@ -603,7 +603,7 @@ fn plan_span_reference<A: ReplayTarget + ?Sized>(
     let unverified = manifest_a.programs.get(program).map_or_else(BTreeSet::new, |p| {
         let end = span.a_end.min(p.calls.len());
         let start = span.a_start.min(end);
-        unverified_state_writes_in_calls_checked(manifest_a, &p.calls[start..end], |c| {
+        unverified_state_writes_in_calls_checked(manifest_a, &p.calls[start..end], &writes, |c| {
             changed_ops.contains_key(&c.op)
                 || c.triggers_worker.as_deref().is_some_and(|w| changed_workers.contains_key(w))
         })

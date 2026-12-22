@@ -672,7 +672,9 @@ impl CpuThreadPool {
     }
 
     pub fn shutdown(&mut self) {
-        self.cancel_flag.store(1, Ordering::Release);
+        // Never mutate `self.cancel_flag` here: it may be shared with a live `Engine` and
+        // resident workers (e.g. dropping a pre-derive `direct_cpu_pool` during init).
+        // Helper threads exit cleanly via `shared.park.shutdown` + `park_cv.notify_all()`.
         {
             let _g = self.shared.park.park_mu.lock().unwrap_or_else(|e| e.into_inner());
             self.shared.park.shutdown.store(true, Ordering::Release);
@@ -2159,7 +2161,7 @@ mod tests {
         }
         cancel.store(0, Ordering::Release);
         drop(pool);
-        assert_eq!(cancel.load(Ordering::Acquire), 1, "CpuThreadPool::drop must set cancel_flag=1");
+        assert_eq!(cancel.load(Ordering::Acquire), 0, "CpuThreadPool::drop must NOT poison shared cancel_flag");
     }
 
     #[test]
@@ -2581,5 +2583,27 @@ mod tests {
         assert!(r_b.take_error().is_none());
         assert_eq!(out_b[0], 3);
         assert_eq!(out_b[63], 63 * 3 + 3);
+    }
+
+    #[test]
+    fn cpu_pool_drop_does_not_poison_shared_cancel_flag() {
+        let cancel = Arc::new(AtomicU32::new(0));
+        let pool = CpuThreadPool::new_with_options(
+            2,
+            NumaPolicy::Any,
+            -1,
+            1024,
+            THREAD_SCRATCH_BYTES,
+            &BTreeSet::new(),
+            Some(Arc::clone(&cancel)),
+        )
+        .expect("create CpuThreadPool with shared cancel_flag");
+        assert_eq!(cancel.load(Ordering::Acquire), 0);
+        drop(pool);
+        assert_eq!(
+            cancel.load(Ordering::Acquire),
+            0,
+            "dropping a CpuThreadPool sharing Engine::cancel_flag must leave cancel_flag == 0"
+        );
     }
 }

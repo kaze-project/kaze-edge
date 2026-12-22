@@ -10,7 +10,7 @@
 use kaze_edge_manifest::{ChatConfig, ReasoningParser, ToolParser};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Default opening tag recognized by `ReasoningParser::ThinkTags` / `Auto`.
 pub const REASONING_OPEN_TAG: &str = "<think>";
@@ -249,23 +249,23 @@ pub fn parse_assistant_output_with_schemas(
     tool_schemas: &ToolParamSchemas,
     id_prefix: Option<&str>,
 ) -> ParsedAssistantOutput {
+    enum EmittedCall {
+        Atomic(ParsedToolCall),
+        Streamed { index: usize, call: ParsedToolCall },
+    }
     let mut parser =
         StreamOutputParser::with_options(cfg, starts_in_think, tool_schemas.clone(), id_prefix.map(str::to_string));
     let mut reasoning_buf = String::new();
     let mut content_buf = String::new();
-    let mut tool_calls = Vec::new();
+    let mut emitted_calls = Vec::new();
     let mut active_calls: BTreeMap<usize, ParsedToolCall> = BTreeMap::new();
 
-    let mut absorb = |deltas: Vec<StreamDelta>, allow_tool_complete: bool| {
+    let mut absorb = |deltas: Vec<StreamDelta>| {
         for d in deltas {
             match d {
                 StreamDelta::Reasoning(r) => reasoning_buf.push_str(&r),
                 StreamDelta::Content(c) => content_buf.push_str(&c),
-                StreamDelta::ToolCall(tc) => {
-                    if allow_tool_complete {
-                        tool_calls.push(tc);
-                    }
-                }
+                StreamDelta::ToolCall(tc) => emitted_calls.push(EmittedCall::Atomic(tc)),
                 StreamDelta::ToolCallStart { index, id, name } => {
                     active_calls.insert(index, ParsedToolCall { id, name, arguments: String::new() });
                 }
@@ -275,21 +275,26 @@ pub fn parse_assistant_output_with_schemas(
                     }
                 }
                 StreamDelta::ToolCallEnd { index } => {
-                    if let Some(tc) = active_calls.remove(&index) {
-                        if allow_tool_complete {
-                            tool_calls.push(tc);
-                        }
+                    if let Some(call) = active_calls.remove(&index) {
+                        emitted_calls.push(EmittedCall::Streamed { index, call });
                     }
                 }
             }
         }
     };
 
-    absorb(parser.push(raw), true);
-    // `finish()` only emits `ToolCallEnd` to close truncated/unclosed tool calls without
-    // incrementing `completed_tool_calls`, so disallow promoting those to completed `tool_calls`.
-    absorb(parser.finish(), false);
-    tool_calls.truncate(parser.tool_call_count());
+    absorb(parser.push(raw));
+    absorb(parser.finish());
+    // Retain ONLY tool calls that genuinely completed (`</tool_call>` matched), matching
+    // `StreamOutputParser::has_tool_calls()` / `tool_call_count()` even if an earlier unclosed
+    // tool block was closed by stray trailing text or EOF truncation.
+    let tool_calls: Vec<ParsedToolCall> = emitted_calls
+        .into_iter()
+        .filter_map(|e| match e {
+            EmittedCall::Atomic(tc) => Some(tc),
+            EmittedCall::Streamed { index, call } => parser.is_tool_call_completed(index).then_some(call),
+        })
+        .collect();
 
     let reasoning = (!reasoning_buf.is_empty()).then_some(reasoning_buf);
     let content = if tool_calls.is_empty() { content_buf } else { content_buf.trim().to_string() };
@@ -727,6 +732,7 @@ pub struct StreamOutputParser {
     trim_next_newline: bool,
     next_tool_index: usize,
     completed_tool_calls: usize,
+    completed_tool_indices: BTreeSet<usize>,
 }
 
 impl StreamOutputParser {
@@ -776,6 +782,7 @@ impl StreamOutputParser {
             trim_next_newline: false,
             next_tool_index: 0,
             completed_tool_calls: 0,
+            completed_tool_indices: BTreeSet::new(),
         }
     }
 
@@ -788,6 +795,12 @@ impl StreamOutputParser {
     /// Returns the number of completed structured tool calls emitted so far.
     pub fn tool_call_count(&self) -> usize {
         self.completed_tool_calls
+    }
+
+    /// Returns `true` if the tool call emitted with `index` completed cleanly (matching closing
+    /// delimiter) rather than being closed by stray trailing text or EOF truncation.
+    pub fn is_tool_call_completed(&self, index: usize) -> bool {
+        self.completed_tool_indices.contains(&index)
     }
 
     /// Feeds one raw text delta and returns all immediately ready structured deltas.
@@ -1149,8 +1162,12 @@ impl StreamOutputParser {
         let remainder = self.tool_buf[arr_end..].to_string();
         let block = self.tool_buf[..arr_end].to_string();
         if let Some(calls) = parse_json_array_block(&block, self.next_tool_index, self.id_prefix.as_deref()) {
+            let base = self.next_tool_index;
             self.next_tool_index += calls.len();
             self.completed_tool_calls += calls.len();
+            for offset in 0..calls.len() {
+                self.completed_tool_indices.insert(base + offset);
+            }
             for tc in calls {
                 out.push(StreamDelta::ToolCall(tc));
             }
@@ -1256,8 +1273,12 @@ impl StreamOutputParser {
                         self.id_prefix.as_deref(),
                     );
                     if !calls.is_empty() {
+                        let base = self.next_tool_index;
                         self.next_tool_index += calls.len();
                         self.completed_tool_calls += calls.len();
+                        for offset in 0..calls.len() {
+                            self.completed_tool_indices.insert(base + offset);
+                        }
                         for tc in calls {
                             out.push(StreamDelta::ToolCall(tc));
                         }
@@ -1283,8 +1304,12 @@ impl StreamOutputParser {
                         if let Some(calls) =
                             parse_json_array_block(&block, self.next_tool_index, self.id_prefix.as_deref())
                         {
+                            let base = self.next_tool_index;
                             self.next_tool_index += calls.len();
                             self.completed_tool_calls += calls.len();
+                            for offset in 0..calls.len() {
+                                self.completed_tool_indices.insert(base + offset);
+                            }
                             for tc in calls {
                                 out.push(StreamDelta::ToolCall(tc));
                             }
@@ -1342,8 +1367,12 @@ impl StreamOutputParser {
                         let key = xml.buf[PARAM_PREFIX.len()..PARAM_PREFIX.len() + gt_pos].trim().to_string();
                         let remainder = xml.buf[PARAM_PREFIX.len() + gt_pos + 1..].to_string();
                         xml.buf.clear();
-                        let declared_type = declared_params.as_ref().and_then(|m| m.get(&key)).cloned();
-                        if declared_type.as_deref() == Some("string") {
+                        let declared_type = if key.is_empty() {
+                            None
+                        } else {
+                            declared_params.as_ref().and_then(|m| m.get(&key)).cloned()
+                        };
+                        if !key.is_empty() && declared_type.as_deref() == Some("string") {
                             let mut prefix = String::new();
                             if !xml.opened_brace {
                                 prefix.push('{');
@@ -1367,9 +1396,10 @@ impl StreamOutputParser {
                     if PARAM_PREFIX.starts_with(&xml.buf) || FUNC_CLOSE.starts_with(&xml.buf) {
                         return false;
                     }
-                    // Skip any stray characters between tags until next `<`.
-                    if let Some(next_lt) = xml.buf[1..].find('<') {
-                        xml.buf.drain(..1 + next_lt);
+                    // Skip any stray characters between tags until next `<` (UTF-8 char-boundary safe).
+                    let first_len = xml.buf.chars().next().map_or(0, char::len_utf8);
+                    if let Some(next_lt) = xml.buf[first_len..].find('<') {
+                        xml.buf.drain(..first_len + next_lt);
                         continue;
                     }
                     xml.buf.clear();
@@ -1394,7 +1424,10 @@ impl StreamOutputParser {
                     if let Some(close_pos) = pending_val.find(PARAM_CLOSE) {
                         let after_close = &pending_val[close_pos + PARAM_CLOSE.len()..];
                         let after_ws = after_close.trim_start();
-                        let confirmed = after_ws.starts_with(FUNC_CLOSE) || parse_next_param_key(after_ws).is_some();
+                        let confirmed = after_ws.starts_with(FUNC_CLOSE)
+                            || parse_next_param_key(after_ws).is_some_and(|next_k| {
+                                declared_params.as_ref().is_none_or(|m| m.is_empty() || m.contains_key(next_k))
+                            });
                         if confirmed {
                             let body_slice = &pending_val[..close_pos];
                             let clean_body = body_slice
@@ -1462,9 +1495,9 @@ impl StreamOutputParser {
                     return false;
                 }
                 XmlParamMode::InTypedParam { key, declared_type, buf } => {
-                    // Promote schema-less parameters whose value cannot parse as any JSON non-string
-                    // (e.g. code/prose edits) directly into live string streaming!
-                    if declared_type.is_none() && cannot_be_json_non_string(buf) {
+                    // Promote schema-less non-empty parameters whose value cannot parse as any JSON
+                    // non-string (e.g. code/prose edits) directly into live string streaming!
+                    if !key.is_empty() && declared_type.is_none() && cannot_be_json_non_string(buf) {
                         let mut prefix = String::new();
                         if !xml.opened_brace {
                             prefix.push('{');
@@ -1490,7 +1523,10 @@ impl StreamOutputParser {
                         let pos = search_from + rel;
                         let after = &buf[pos + PARAM_CLOSE.len()..];
                         let after_ws = after.trim_start();
-                        let is_anchored = after_ws.starts_with(FUNC_CLOSE) || parse_next_param_key(after_ws).is_some();
+                        let is_anchored = after_ws.starts_with(FUNC_CLOSE)
+                            || parse_next_param_key(after_ws).is_some_and(|next_k| {
+                                declared_params.as_ref().is_none_or(|m| m.is_empty() || m.contains_key(next_k))
+                            });
                         if is_anchored {
                             confirmed_pos = Some(pos);
                             break;
@@ -1506,22 +1542,24 @@ impl StreamOutputParser {
                         search_from = pos + PARAM_CLOSE.len();
                     }
                     if let Some(pos) = confirmed_pos {
-                        let raw_val = strip_single_enclosing_newlines(&buf[..pos]);
-                        let val = parse_param_value_with_schema(raw_val, declared_type.as_deref());
-                        let mut delta = String::new();
-                        if !xml.opened_brace {
-                            delta.push('{');
-                            xml.opened_brace = true;
-                        } else {
-                            delta.push(',');
+                        if !key.is_empty() {
+                            let raw_val = strip_single_enclosing_newlines(&buf[..pos]);
+                            let val = parse_param_value_with_schema(raw_val, declared_type.as_deref());
+                            let mut delta = String::new();
+                            if !xml.opened_brace {
+                                delta.push('{');
+                                xml.opened_brace = true;
+                            } else {
+                                delta.push(',');
+                            }
+                            let key_json = serde_json::to_string(key).unwrap_or_else(|_| "\"\"".to_string());
+                            let val_json = serde_json::to_string(&val).unwrap_or_else(|_| "null".to_string());
+                            delta.push_str(&key_json);
+                            delta.push(':');
+                            delta.push_str(&val_json);
+                            out.push(StreamDelta::ToolCallArgumentsDelta { index: xml.index, delta });
+                            xml.param_count += 1;
                         }
-                        let key_json = serde_json::to_string(key).unwrap_or_else(|_| "\"\"".to_string());
-                        let val_json = serde_json::to_string(&val).unwrap_or_else(|_| "null".to_string());
-                        delta.push_str(&key_json);
-                        delta.push(':');
-                        delta.push_str(&val_json);
-                        out.push(StreamDelta::ToolCallArgumentsDelta { index: xml.index, delta });
-                        xml.param_count += 1;
                         let rest = buf[pos + PARAM_CLOSE.len()..].to_string();
                         xml.buf = rest;
                         xml.mode = XmlParamMode::BetweenParams;
@@ -1544,12 +1582,11 @@ impl StreamOutputParser {
                     if xml.buf.starts_with(tool_close) {
                         let remainder = xml.buf[tool_close.len()..].to_string();
                         let close_delta = if xml.opened_brace { "}" } else { "{}" };
-                        out.push(StreamDelta::ToolCallArgumentsDelta {
-                            index: xml.index,
-                            delta: close_delta.to_string(),
-                        });
-                        out.push(StreamDelta::ToolCallEnd { index: xml.index });
+                        let index = xml.index;
+                        out.push(StreamDelta::ToolCallArgumentsDelta { index, delta: close_delta.to_string() });
+                        out.push(StreamDelta::ToolCallEnd { index });
                         self.completed_tool_calls += 1;
+                        self.completed_tool_indices.insert(index);
                         self.reset_tool_buf();
                         self.pending = remainder;
                         self.state = StreamState::Content;
@@ -1639,6 +1676,7 @@ impl StreamOutputParser {
             let index = h.index;
             out.push(StreamDelta::ToolCallEnd { index });
             self.completed_tool_calls += 1;
+            self.completed_tool_indices.insert(index);
             self.reset_tool_buf();
             self.pending = remainder;
             self.state = StreamState::Content;
@@ -2377,34 +2415,79 @@ mod tests {
     }
 
     #[test]
-    fn xml_undeclared_parameter_close_anchor_and_awaiting_close_stray_text() {
+    fn xml_schema_anchored_close_empty_key_utf8_stray_and_awaiting_close_parity() {
         let cfg = ChatConfig {
             reasoning_parser: Some(ReasoningParser::None),
             tool_parser: Some(ToolParser::XmlFunction),
             tool_close: Some("</tool_call>".into()),
             ..ChatConfig::default()
         };
-        // Only `path` is declared in schema; `extra_flag` is undeclared yet MUST act as a valid
-        // closing anchor for `</parameter>` right before `<parameter=extra_flag>`.
+        // 1. When declared schema is non-empty (`{"content": "string", "path": "string"}`),
+        //    literal `</parameter>\n<parameter=fake>` inside `content` MUST NOT split into a fake
+        //    parameter — matching non-streaming `find_anchored_param_close` across 1-char streaming
+        //    and non-streaming!
         let mut schemas = ToolParamSchemas::new();
-        let mut read_schema = BTreeMap::new();
-        read_schema.insert("path".to_string(), "string".to_string());
-        schemas.insert("read_file".to_string(), read_schema);
+        let mut write_schema = BTreeMap::new();
+        write_schema.insert("content".to_string(), "string".to_string());
+        write_schema.insert("path".to_string(), "string".to_string());
+        schemas.insert("write_file".to_string(), write_schema);
 
-        let raw = concat!(
+        let fake_embedded_raw = concat!(
+            "<tool_call>\n<function=write_file>\n",
+            "<parameter=content>\nexample:\n</parameter>\n<parameter=fake>\nnot a param\n</parameter>\n",
+            "<parameter=path>\nsrc/lib.rs\n</parameter>\n",
+            "</function>\n</tool_call>"
+        );
+        let parsed = parse_assistant_output_with_schemas(&cfg, fake_embedded_raw, false, &schemas, Some("req1"));
+        assert_eq!(parsed.tool_calls.len(), 1);
+        let args: Value = serde_json::from_str(&parsed.tool_calls[0].arguments).expect("valid args json");
+        assert_eq!(args["content"], "example:\n</parameter>\n<parameter=fake>\nnot a param");
+        assert_eq!(args["path"], "src/lib.rs");
+        assert!(args.get("fake").is_none(), "undeclared <parameter=fake> must not split declared string param");
+
+        // When no schema is declared, any valid `<parameter=KEY>` still anchors cleanly.
+        let noschema_raw = concat!(
             "<tool_call>\n<function=read_file>\n",
             "<parameter=path>\nCargo.toml\n</parameter>\n",
             "<parameter=extra_flag>\ntrue\n</parameter>\n",
             "</function>\n</tool_call>"
         );
-        let parsed = parse_assistant_output_with_schemas(&cfg, raw, false, &schemas, Some("req1"));
-        assert_eq!(parsed.tool_calls.len(), 1);
-        let args: Value = serde_json::from_str(&parsed.tool_calls[0].arguments).expect("valid args json");
-        assert_eq!(args["path"], "Cargo.toml");
-        assert_eq!(args["extra_flag"], true);
+        let parsed_ns =
+            parse_assistant_output_with_schemas(&cfg, noschema_raw, false, &ToolParamSchemas::new(), Some("req1b"));
+        assert_eq!(parsed_ns.tool_calls.len(), 1);
+        let args_ns: Value = serde_json::from_str(&parsed_ns.tool_calls[0].arguments).expect("valid args json");
+        assert_eq!(args_ns["path"], "Cargo.toml");
+        assert_eq!(args_ns["extra_flag"], true);
 
-        // Stray text after `</function>` without `</tool_call>` must NOT swallow infinitely:
-        // it must close the XML block and emit the stray text as visible Content.
+        // 2. Empty parameter keys (`<parameter=>val</parameter>`) are skipped in streaming & non-streaming,
+        //    and multi-byte UTF-8 CJK/emoji stray characters in BetweenParams NEVER panic!
+        for utf8_raw in [
+            "<tool_call><function=search>中🔥<parameter=q>rust</parameter></function></tool_call>",
+            "<tool_call><function=search>中🔥<parameter=>skipme</parameter><parameter=q>rust</parameter></function></tool_call>",
+        ] {
+            let parsed_u = parse_assistant_output(&cfg, utf8_raw);
+            assert_eq!(parsed_u.tool_calls.len(), 1);
+            assert_eq!(parsed_u.tool_calls[0].name, "search");
+            assert_eq!(parsed_u.tool_calls[0].arguments, r#"{"q":"rust"}"#);
+
+            let chars: Vec<char> = utf8_raw.chars().collect();
+            for chunk_chars in [1usize, 2, 3, 5, chars.len()] {
+                let mut s_parser = StreamOutputParser::new(&cfg);
+                let mut acc = CollectedStream::default();
+                for slice in chars.chunks(chunk_chars) {
+                    let s: String = slice.iter().collect();
+                    acc.absorb(s_parser.push(&s));
+                }
+                acc.absorb(s_parser.finish());
+                assert_eq!(s_parser.tool_call_count(), 1, "raw={utf8_raw} chunk_chars={chunk_chars}");
+                assert_eq!(acc.calls.len(), 1, "raw={utf8_raw} chunk_chars={chunk_chars}");
+                assert_eq!(acc.calls[0].arguments, r#"{"q":"rust"}"#, "raw={utf8_raw} chunk_chars={chunk_chars}");
+            }
+        }
+
+        // 3. Stray text after `</function>` without `</tool_call>` must NOT swallow infinitely,
+        //    must NOT count as completed, AND if followed by a valid second tool call, non-streaming
+        //    MUST preserve the valid second tool call (not keep the unclosed first one!).
         let stray_raw = concat!(
             "<tool_call>\n<function=ping>\n<parameter=n>\n1\n</parameter>\n</function>\n",
             "Oops forgot closing tag!"
@@ -2426,5 +2509,16 @@ mod tests {
             parse_assistant_output_with_schemas(&cfg, stray_raw, false, &ToolParamSchemas::new(), Some("req2"));
         assert_eq!(non_stream.tool_calls.len(), 0);
         assert!(non_stream.content.contains("Oops forgot closing tag!"));
+
+        let stray_then_valid = concat!(
+            "<tool_call>\n<function=ping>\n<parameter=n>\n1\n</parameter>\n</function>\n",
+            "Oops!\n",
+            "<tool_call>\n<function=pong>\n<parameter=m>\n2\n</parameter>\n</function>\n</tool_call>"
+        );
+        let non_stream_2 =
+            parse_assistant_output_with_schemas(&cfg, stray_then_valid, false, &ToolParamSchemas::new(), Some("req3"));
+        assert_eq!(non_stream_2.tool_calls.len(), 1);
+        assert_eq!(non_stream_2.tool_calls[0].name, "pong", "valid second call must be kept, not unclosed first call");
+        assert_eq!(non_stream_2.tool_calls[0].arguments, r#"{"m":2}"#);
     }
 }

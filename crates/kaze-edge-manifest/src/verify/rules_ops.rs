@@ -141,8 +141,6 @@ fn verify_op_launch(
         }
     }
 
-    let mut narrowed_min = vars_min_base.clone();
-    let mut narrowed_max = vars_max_base.clone();
     if let Some(w) = when_opt {
         if let Some(vspec) = manifest.vars.get(&w.var) {
             used.vars.insert(w.var.clone());
@@ -163,16 +161,12 @@ fn verify_op_launch(
                     );
                 }
             }
-            let eff_lo = w.min.unwrap_or(1).max(1);
-            let eff_hi = w.max.unwrap_or(vspec.max).min(vspec.max);
-            if eff_lo <= eff_hi && eff_lo <= vspec.max {
-                narrowed_min.insert(w.var.clone(), eff_lo);
-                narrowed_max.insert(w.var.clone(), eff_hi);
-            }
         } else {
             report.push("E01_UNKNOWN_VAR", lloc, format!("when references unknown var `{}`", w.var));
         }
     }
+    let _ = (vars_min_base, vars_max_base);
+    let (narrowed_min, narrowed_max) = launch_var_bounds(manifest, when_opt);
 
     let interval_env = IntervalEnv {
         constants: &manifest.constants,
@@ -210,6 +204,7 @@ fn verify_op_launch(
             manifest,
             op,
             lparams_opt,
+            when_opt,
             largs,
             is_builtin,
             module_target,
@@ -1394,6 +1389,7 @@ fn verify_launch_args(
     manifest: &Manifest,
     op: &OpSpec,
     lparams_opt: Option<&Vec<ParamType>>,
+    when_opt: Option<&When>,
     largs: &[LaunchArg],
     is_builtin: bool,
     module_target: Option<ModuleTarget>,
@@ -1535,7 +1531,7 @@ fn verify_launch_args(
                         None => {}
                     }
                 }
-                if let Err(err) = PackPlan::from_pack_with_interval(pack, &op.params, manifest, interval_env) {
+                if let Err(err) = PackPlan::from_launch_pack(pack, &op.params, manifest, when_opt) {
                     report.push("E01_PACK_INVALID", &aloc, err.to_string());
                 }
                 for field in &pack.fields {

@@ -8,7 +8,8 @@ use std::time::Instant;
 
 use kaze_edge_exec::{Engine, EngineOptions, SharedMemoryManager};
 use kaze_edge_manifest::{
-    safetensors_sources_digest, verify, ArenaTier, ConstValue, KewFingerprintContext, MachineConfig, Manifest,
+    safetensors_sources_digest_with_overlays, verify, ArenaTier, ConstValue, KewFingerprintContext, MachineConfig,
+    Manifest,
 };
 use kaze_edge_mem::{
     pack_kew_from_memory_with_context, pack_kew_selective_with_context, parse_byte_size, AllocateOptions, LoadOptions,
@@ -76,7 +77,8 @@ pub fn run(opts: PackOpts<'_>) -> Result<(), String> {
     } else {
         m.calib.iter().map(|(k, v)| (k.clone(), v.default)).collect()
     };
-    let source_digest = safetensors_sources_digest(Some(opts.weights), opts.draft_weights)?;
+    let source_digest =
+        safetensors_sources_digest_with_overlays(Some(opts.weights), opts.draft_weights, opts.weight_overlays)?;
     let kew_ctx =
         KewFingerprintContext { resolved_calib: Some(&resolved_calib), source_digest: source_digest.as_deref() };
 

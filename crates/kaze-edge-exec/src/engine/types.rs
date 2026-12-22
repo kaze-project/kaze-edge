@@ -492,7 +492,33 @@ pub(super) struct CapturedGraph {
     /// `(call_idx, launch_idx, was_active)` recorded at capture time for `when`-guarded launches
     /// inside `update_on` calls so runtime transitions fail closed instead of silently mis-executing.
     pub(super) when_guards: Vec<(usize, usize, bool)>,
+    /// Maximum non-zero byte offset (`offset > 0`) captured per primary `CallArg::State { state, offset }`.
+    /// Enables selective invalidation only when VMM shrinks a state to `active_bytes <= max_off`.
+    pub(super) state_max_nonzero_offsets: BTreeMap<String, u64>,
     pub(super) last_update_vals: Option<SmallVarVals>,
+}
+
+/// Returns `true` when a captured graph recording `state_max_nonzero_offsets` becomes out of
+/// bounds after `state_name`'s active VMM byte capacity changes to `actual_active_bytes`.
+pub(super) fn state_nonzero_offsets_invalidated(
+    state_max_nonzero_offsets: &BTreeMap<String, u64>,
+    state_name: &str,
+    actual_active_bytes: u64,
+) -> bool {
+    state_max_nonzero_offsets.get(state_name).is_some_and(|&max_off| max_off > 0 && actual_active_bytes <= max_off)
+}
+
+/// Selectively removes cached graphs invalidated by `state_name` having `actual_active_bytes`,
+/// retaining all graphs with `offset == 0` or `actual_active_bytes > max_off`.
+pub(super) fn retain_graphs_for_state_active_bytes<K: Ord, V>(
+    graphs: &mut BTreeMap<K, V>,
+    mut offsets_of: impl FnMut(&V) -> &BTreeMap<String, u64>,
+    state_name: &str,
+    actual_active_bytes: u64,
+) -> usize {
+    let before = graphs.len();
+    graphs.retain(|_, v| !state_nonzero_offsets_invalidated(offsets_of(v), state_name, actual_active_bytes));
+    before - graphs.len()
 }
 
 impl Drop for CapturedGraph {

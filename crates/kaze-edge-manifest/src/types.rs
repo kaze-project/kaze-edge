@@ -1712,13 +1712,14 @@ impl PackField {
                     .vars
                     .get(v)
                     .ok_or_else(|| format!("pack field at offset {} references unknown var `{v}`", self.at))?;
-                let nat = if vspec.max > u32::MAX as u64 { 8 } else { 4 };
+                let eff_max = env.vars_max.get(v).copied().unwrap_or(vspec.max);
+                let nat = if eff_max > u32::MAX as u64 { 8 } else { 4 };
                 let w = self.width.unwrap_or(nat);
                 check_w(w)?;
-                if (w == 1 && vspec.max > u8::MAX as u64) || (w == 4 && vspec.max > u32::MAX as u64) {
+                if (w == 1 && eff_max > u8::MAX as u64) || (w == 4 && eff_max > u32::MAX as u64) {
                     return Err(format!(
-                        "pack field at offset {} width {w} is too narrow for var `{v}` (max {})",
-                        self.at, vspec.max
+                        "pack field at offset {} width {w} is too narrow for var `{v}` (max {eff_max})",
+                        self.at
                     ));
                 }
                 Ok(w)

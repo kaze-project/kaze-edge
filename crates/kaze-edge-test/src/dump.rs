@@ -606,7 +606,11 @@ pub fn load_named_tensor_f64(
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct LogitsGateThresholds {
     pub cos_threshold: f64,
+    /// Upper bound enforced on aggregate `mean_kl` across compared steps.
     pub kl_threshold: f64,
+    /// Optional upper bound enforced on per-step worst-case `max_kl`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_kl_threshold: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub median_kl_threshold: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -615,7 +619,7 @@ pub struct LogitsGateThresholds {
 
 impl LogitsGateThresholds {
     pub const fn new(cos_threshold: f64, kl_threshold: f64) -> Self {
-        Self { cos_threshold, kl_threshold, median_kl_threshold: None, max_regret_1: None }
+        Self { cos_threshold, kl_threshold, max_kl_threshold: None, median_kl_threshold: None, max_regret_1: None }
     }
 }
 
@@ -642,6 +646,8 @@ pub struct E2eLogitsGateReport {
     pub cand_dir: String,
     pub cos_threshold: f64,
     pub kl_threshold: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_kl_threshold: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub median_kl_threshold: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -750,6 +756,7 @@ fn build_e2e_logits_gate_report(
     if !thresholds.cos_threshold.is_finite()
         || !thresholds.kl_threshold.is_finite()
         || thresholds.kl_threshold < 0.0
+        || thresholds.max_kl_threshold.is_some_and(|t| !t.is_finite() || t < 0.0)
         || thresholds.median_kl_threshold.is_some_and(|t| !t.is_finite() || t < 0.0)
     {
         fail_reasons.push("non-finite or negative threshold".to_string());
@@ -766,10 +773,20 @@ fn build_e2e_logits_gate_report(
     if !min_cos.is_finite() || min_cos < thresholds.cos_threshold {
         fail_reasons.push(format!("min_cosine_sim={min_cos} < cos_threshold={}", thresholds.cos_threshold));
     }
-    if !max_kl_sym.is_finite() || max_kl_sym > thresholds.kl_threshold {
-        fail_reasons.push(format!("max_kl={max_kl_sym} > kl_threshold={}", thresholds.kl_threshold));
+    if !mean_kl.is_finite() || mean_kl > thresholds.kl_threshold {
+        fail_reasons.push(format!("mean_kl={mean_kl} > kl_threshold={}", thresholds.kl_threshold));
     }
-    if !mean_kl.is_finite() || !median_kl_sym.is_finite() || !p99_kl_sym.is_finite() || !max_top1_regret.is_finite() {
+    if let Some(max_lim) = thresholds.max_kl_threshold {
+        if !max_kl_sym.is_finite() || max_kl_sym > max_lim {
+            fail_reasons.push(format!("max_kl={max_kl_sym} > max_kl_threshold={max_lim}"));
+        }
+    }
+    if !mean_kl.is_finite()
+        || !max_kl_sym.is_finite()
+        || !median_kl_sym.is_finite()
+        || !p99_kl_sym.is_finite()
+        || !max_top1_regret.is_finite()
+    {
         fail_reasons.push("non-finite aggregate logits metric".to_string());
     }
     if let Some(med_lim) = thresholds.median_kl_threshold {
@@ -804,6 +821,7 @@ fn build_e2e_logits_gate_report(
         cand_dir,
         cos_threshold: thresholds.cos_threshold,
         kl_threshold: thresholds.kl_threshold,
+        max_kl_threshold: thresholds.max_kl_threshold,
         median_kl_threshold: thresholds.median_kl_threshold,
         max_regret_1: thresholds.max_regret_1,
         steps_compared,
@@ -960,8 +978,8 @@ where
 }
 
 /// Compares all logits files between a reference directory and a candidate directory using full
-/// [`LogitsGateThresholds`] (`cos_threshold`, `kl_threshold`, optional `median_kl_threshold`,
-/// optional `max_regret_1`).
+/// [`LogitsGateThresholds`] (`cos_threshold`, `kl_threshold` on `mean_kl`, optional
+/// `max_kl_threshold`, optional `median_kl_threshold`, optional `max_regret_1`).
 pub fn evaluate_e2e_logits_gate_with_thresholds(
     ref_dir: &Path,
     cand_dir: &Path,

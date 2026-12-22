@@ -80,8 +80,26 @@ impl Engine {
                 None
             }
         };
-        let ctx = Arc::new(CudaContext::retain(gpu_index)?);
+        let shared_mem = SharedExecMemory::new(memory);
+        let requested_devices: BTreeSet<u32> = manifest.arenas.values().filter_map(Arena::device).collect();
+        let is_multi_gpu_manifest = requested_devices.iter().any(|&d| d > 0);
+        let mem_contexts = shared_mem.device_contexts();
+        let mem_ordinals: BTreeMap<u32, u32> =
+            mem_contexts.iter().map(|(&ldev, c)| (ldev, c.device_ordinal())).collect();
+        let primary_device =
+            resolve_primary_logical_device(is_multi_gpu_manifest, gpu_index, &requested_devices, &mem_ordinals);
+        let ctx = match mem_contexts.get(&primary_device) {
+            Some(c) => {
+                c.set_current()?;
+                Arc::clone(c)
+            }
+            None => {
+                let fallback_phys = if is_multi_gpu_manifest { primary_device } else { gpu_index };
+                Arc::new(CudaContext::retain(fallback_phys)?)
+            }
+        };
         let drv = ctx.driver();
+        let primary_phys_ordinal = ctx.device_ordinal();
 
         // Resolve calib constants (machine.toml overrides -> defaults), then apply typed CalibRole overrides.
         let mut resolved_calib = if let Some(ref cfg) = machine {
@@ -129,7 +147,7 @@ impl Engine {
         let gpu_numa_node = options.numa_node_override.unwrap_or_else(|| {
             machine
                 .as_ref()
-                .and_then(|m| m.gpu_by_index(gpu_index))
+                .and_then(|m| m.gpu_by_index(primary_phys_ordinal))
                 .map(|g| g.numa_node)
                 .unwrap_or_else(|| detect_gpu_numa_node(drv, ctx.device()).map_or(-1, |n| n as i32))
         });
@@ -205,16 +223,10 @@ impl Engine {
         let step_timer = StepTimerEvents::new(drv)?;
         let wait_timer_pool = WaitTimerPool::new(drv);
 
-        let shared_mem = SharedExecMemory::new(memory);
-
         // Provision per-device execution state ONLY when secondary GPUs are declared in arenas
         // (zero extra contexts, streams, or modules on single-GPU manifests).
-        let requested_devices: BTreeSet<u32> = manifest.arenas.values().filter_map(Arena::device).collect();
-        let is_multi_gpu_manifest = requested_devices.iter().any(|&d| d > 0);
-        let primary_device = if is_multi_gpu_manifest { gpu_index } else { 0 };
         let mut secondary_devices: BTreeMap<u32, DeviceExecState> = BTreeMap::new();
         if is_multi_gpu_manifest {
-            let mem_contexts = shared_mem.device_contexts();
             let mut all_dev_ids: BTreeSet<u32> = requested_devices;
             all_dev_ids.extend(mem_contexts.keys().copied());
             for dev_id in all_dev_ids {
@@ -246,7 +258,7 @@ impl Engine {
         // Allocate op-private scratch buffers routed by their declared arena tier, device, and UMA fold.
         let uma_active = ctx.is_integrated()
             || shared_mem.is_uma_active()
-            || machine.as_ref().and_then(|m| m.gpu_by_index(gpu_index)).is_some_and(|g| g.integrated);
+            || machine.as_ref().and_then(|m| m.gpu_by_index(primary_phys_ordinal)).is_some_and(|g| g.integrated);
         let op_scratches = allocate_op_scratches(
             &ctx,
             manifest,
@@ -341,7 +353,7 @@ impl Engine {
             protocol,
             machine,
             resolved_calib,
-            gpu_index,
+            gpu_index: primary_phys_ordinal,
             primary_device,
             gpu_numa_node,
             force_eager: false,
@@ -431,6 +443,30 @@ impl Engine {
         self.direct_cpu_pool = None;
         Ok(())
     }
+}
+
+/// Resolves the **logical** manifest device ID to use as `Engine::primary_device`.
+///
+/// `MemoryManager::device_contexts()` keys contexts by logical manifest device ID (`0`, `1`, ...),
+/// where e.g. `--gpu 1,2` maps logical `0 -> phys 1` and logical `1 -> phys 2`. Confusing the
+/// caller's physical `gpu_index` with a logical manifest ID would alias primary and secondary
+/// contexts onto the same physical GPU and skip another logical GPU.
+pub(super) fn resolve_primary_logical_device(
+    is_multi_gpu_manifest: bool,
+    gpu_index: u32,
+    requested_devices: &BTreeSet<u32>,
+    mem_device_ordinals: &BTreeMap<u32, u32>,
+) -> u32 {
+    if !is_multi_gpu_manifest || mem_device_ordinals.get(&0) == Some(&gpu_index) {
+        return 0;
+    }
+    if let Some((&logical_dev, _)) = mem_device_ordinals.iter().find(|&(_, &phys)| phys == gpu_index) {
+        return logical_dev;
+    }
+    if mem_device_ordinals.contains_key(&0) || requested_devices.contains(&0) {
+        return 0;
+    }
+    gpu_index
 }
 
 /// Computes strictly read-only `BufferKind::Input` buffers (never written by any op, worker,

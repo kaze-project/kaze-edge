@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 
 use kaze_edge_exec::{sha256_hex, Engine, ExecError, ExecMemory};
 use kaze_edge_manifest::{
-    program_written_buffers, resolve_buffer_bytes, Arena, Call, ConstValue, EvalEnv, GraphMode, LogitsLayout, Manifest,
-    Protocol, StateSpec, VarRole,
+    program_written_buffers, resolve_buffer_bytes, Arena, Call, ConstValue, EvalEnv, Fill, GraphMode, LogitsLayout,
+    Manifest, Protocol, StateSpec, VarRole,
 };
 use kaze_edge_test::{
     capture_span_reference_with_setup, check_batch_isolation_invariance, check_eager_vs_graph_sequence_invariance,
@@ -272,6 +272,7 @@ pub struct TestLogitsCheckOpts {
     pub logits_buffer: Option<String>,
     pub cos_threshold: f64,
     pub kl_threshold: f64,
+    pub max_kl_threshold: Option<f64>,
     pub median_kl_threshold: Option<f64>,
     pub max_regret_1: Option<u32>,
     pub compare_all_tensors: bool,
@@ -299,6 +300,9 @@ pub struct TestInvariantsOpts {
     /// `Some(true)` = explicitly required (emits `Skipped` / exit 2 if absent); `Some(false)` = disabled.
     pub check_vmm_resize: Option<bool>,
     pub check_ram_budget_overflow: bool,
+    /// True when `--check-ram-budget-overflow` was explicitly passed (emits `Skipped` if no
+    /// `overflow_arena`); false under `--check-all` (emits `NotApplicable` when absent).
+    pub ram_budget_overflow_explicit: bool,
     pub check_spill_admissibility: bool,
     pub check_spill_odirect: bool,
     pub spill_mib: u64,
@@ -873,6 +877,7 @@ pub fn run_logits_check(opts: TestLogitsCheckOpts) -> Result<i32, String> {
     let thresholds = LogitsGateThresholds {
         cos_threshold: opts.cos_threshold,
         kl_threshold: opts.kl_threshold,
+        max_kl_threshold: opts.max_kl_threshold,
         median_kl_threshold: opts.median_kl_threshold,
         max_regret_1: opts.max_regret_1,
     };
@@ -1391,6 +1396,8 @@ pub fn run_invariants(opts: TestInvariantsOpts) -> Result<i32, String> {
 
             engine.reset_sequence_state(false).map_err(|e| e.to_string())?;
             let mut batch_fill_plan = StepFillPlan::from_engine(&engine);
+            let page_tokens = usize::try_from(kv_page_tokens(&manifest, protocol.as_ref())).unwrap_or(1).max(1);
+            let has_page_table = batch_fill_plan.has_fill(Fill::PageTable);
             for step in 0..2usize {
                 let pos = step as i32;
                 let sl = pos + 1;
@@ -1402,6 +1409,15 @@ pub fn run_invariants(opts: TestInvariantsOpts) -> Result<i32, String> {
                 let seq_lens = [sl, sl];
                 let cu_seqlens = [0i32, 1, 2];
                 let token_to_seq = [0i32, 1];
+                let pages_per_seq = (sl as usize).div_ceil(page_tokens).max(1);
+                let pt_a: Vec<u32> = if has_page_table { (0..pages_per_seq as u32).collect() } else { Vec::new() };
+                let pt_b: Vec<u32> = if has_page_table {
+                    (pages_per_seq as u32..(2 * pages_per_seq) as u32).collect()
+                } else {
+                    Vec::new()
+                };
+                let pt_slices_pair: [&[u32]; 2] = [&pt_a, &pt_b];
+                let page_tables: &[&[u32]] = if has_page_table { &pt_slices_pair } else { &[] };
                 let histories = [HistoryTail::from_full(&seq_a[..=step]), HistoryTail::from_full(&seq_b[..=step])];
                 let samplings = [SamplingParams::default()];
                 let ragged = RaggedBatchFills {
@@ -1412,7 +1428,7 @@ pub fn run_invariants(opts: TestInvariantsOpts) -> Result<i32, String> {
                     seq_lens: &seq_lens,
                     cu_seqlens: &cu_seqlens,
                     valid_mask: &[],
-                    page_tables: &[],
+                    page_tables,
                     line_tables: &slots,
                     token_to_seq: &token_to_seq,
                     histories: &histories,
@@ -1516,10 +1532,14 @@ pub fn run_invariants(opts: TestInvariantsOpts) -> Result<i32, String> {
             if let Some((sname, min_bytes)) = byte_pool_state {
                 let dtype = manifest.buffers[lbuf].dtype;
                 let cur_active = engine.memory().state(&sname).map_or(0, |s| s.active_bytes);
-                let shrink_target = (cur_active / 2).max(min_bytes);
-                if shrink_target >= cur_active {
+                let chunk_bytes = engine.memory().state_vmm_chunk_bytes(&sname).unwrap_or(1).max(1);
+                let min_aligned = min_bytes.div_ceil(chunk_bytes).saturating_mul(chunk_bytes);
+                let max_shrink_target = cur_active.saturating_sub(chunk_bytes);
+                let half_aligned = (cur_active / 2 / chunk_bytes).saturating_mul(chunk_bytes);
+                let shrink_target = half_aligned.min(max_shrink_target).max(min_aligned);
+                if cur_active < min_aligned.saturating_add(chunk_bytes) || shrink_target >= cur_active {
                     let msg = format!(
-                        "elastic state `{sname}` has no shrink headroom (active_bytes={cur_active}, min_bytes={min_bytes})"
+                        "elastic state `{sname}` has < 1 VMM chunk of shrink headroom (active_bytes={cur_active}, min_bytes={min_bytes}, chunk_bytes={chunk_bytes})"
                     );
                     if explicitly_requested {
                         report.push(InvariantResult::skipped("I5_vmm_elasticity", msg));
@@ -1593,10 +1613,12 @@ pub fn run_invariants(opts: TestInvariantsOpts) -> Result<i32, String> {
         let has_overflowable = manifest.buffers.values().any(|b| b.overflow_arena.is_some());
         if let (Some(ref dprog), Some(ref lbuf)) = (&decode_prog, &logits_buf) {
             if !has_overflowable {
-                report.push(InvariantResult::skipped(
-                    "ram_budget_overflow_invariance",
-                    "manifest declares no buffers with `overflow_arena`",
-                ));
+                let msg = "manifest declares no buffers with `overflow_arena`";
+                if opts.ram_budget_overflow_explicit {
+                    report.push(InvariantResult::skipped("ram_budget_overflow_invariance", msg));
+                } else {
+                    report.push(InvariantResult::not_applicable("ram_budget_overflow_invariance", msg));
+                }
             } else {
                 let dtype = manifest.buffers[lbuf].dtype;
                 let first_logits = match cached_baseline_logits {

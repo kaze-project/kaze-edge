@@ -102,12 +102,12 @@ Single-page machine-verified contract for `kaze-edge` (`schema_version: "{sv}"`,
 - **`verify --json`** (always valid JSON on both pass and fail):
   `{{"pass": bool, "errors": [...], "warnings": [...], "abi_mismatches": [{{"op": "...", "param_idx": 0, "manifest_bytes": 4, "binary_bytes": 8, "offset": 24}}]}}`
 - **`cpu_cabi` ABI symbol check (`--check-abi`)**: compiled `.so` modules may export `uint32_t <entry>__abi_args_size(void)` so `verify --check-abi` cross-checks packed `args_pack` byte size before execution.
-- **`test invariants --json`** (canonical IDs `I1_chunk_invariance`, `I2_program_equivalence`, `I3_graph_equivalence`, `I4_batch_isolation`, `I5_vmm_elasticity`; optional diagnostic checks enabled via `--check-device-sampling`, `--check-prefill-chunking`, `--check-kv-lifecycle`, `--check-cpu-gpu-equivalence`, or `--check-all`; status `"pass"|"not_applicable"|"fail"|"skip"`):
+- **`test invariants --json`** (canonical IDs `I1_chunk_invariance`, `I2_program_equivalence`, `I3_graph_equivalence`, `I4_batch_isolation`, `I5_vmm_elasticity`; optional flags: `--check-chunk-prefill`, `--check-lru-eviction`, `--check-vmm-resize`, `--check-ram-budget-overflow`, `--check-spill-admissibility`, `--check-spill-odirect`, `--check-all`; status `"pass"|"not_applicable"|"fail"|"skip"`):
   `{{"pass": bool, "invariants": [{{"id": "I1_chunk_invariance", "status": "pass", ...}}]}}`
   Note: `hard_constraints.byte_pool_min_bytes` (`64 MiB`) is the production `I5` elasticity floor for real models; synthetic test manifests may declare smaller `min_bytes`.
 - **`test span --json`**:
   `{{"pass": bool, "verdict": "pass"|"fail"|"inconclusive", "spans": [...]}}`
-- **`test logits check --json`**:
+- **`test logits check --json`** (`--kl` gates `mean_kl`; optional `--max-kl` gates per-step `max_kl`):
   `{{"pass": bool, "reason": "ok", "logits": {{"mean_kl": f64, "median_kl": f64, "p99_kl": f64, "max_kl": f64, "flips": u64, "regret_gt_1": u64, "max_regret": f64, "noise_floor": f64}}}}`
 - **`bench --compare --json`**:
   `{{"mode": "abba_compare", "screen_rejected": bool, "consistent_pairs": bool, "delta_pct": f64, "ref": {{"weighted": f64, "effective_context": u64, "effective_seqs": u64, "dropped": u64, "vram_static_mib": f64, "rss_mib": f64, "load_ms": f64}}, "cand": {{...}}, "scenarios": [...], "passes": [...]}}`

@@ -4910,3 +4910,449 @@ fn radix_dram_evict_component_never_silently_flips_dram_to_nvme_and_slot_table_r
     assert_eq!(slots.max_slots(), 2);
     assert_eq!(slots.free_count(), 0);
 }
+
+#[test]
+fn on_finish_tool_calls_emits_compaction_and_vmm_shrink_before_write_through() {
+    // 4 pages per 2 MiB chunk (`page_tokens = 16`, `bytes_per_kv_token = 32_768` => 512 KiB/page).
+    let vmm_cfg = VmmLedgerConfig {
+        total_vmm_bytes: 32 * MIB,
+        chunk_bytes: 2 * MIB,
+        expert_cache_min_bytes: 4 * MIB,
+        expert_cache_max_bytes: Some(32 * MIB),
+        kv_min_bytes: 0,
+        kv_initial_bytes: Some(0),
+        kv_max_bytes: Some(16 * MIB),
+        kv_state_name: Some("kv_cache".into()),
+        gdn_min_bytes: 0,
+        gdn_initial_bytes: Some(0),
+        gdn_max_bytes: Some(16 * MIB),
+        gdn_state_name: Some("gdn_rec".into()),
+        expert_cache_state_name: Some("expert_cache".into()),
+        ..VmmLedgerConfig::default()
+    };
+    let lc_cfg = LifecycleConfig {
+        bytes_per_kv_token: 32_768,
+        page_tokens: 16,
+        gdn_bytes_per_seq: 2 * MIB,
+        max_resident_slots: 4,
+        supports_device_state_demote: true,
+        stop_idle_grace_ms: 0,
+        tool_calls_ttl_ms: 20_000,
+        ..LifecycleConfig::default()
+    };
+    let mut pool = SessionPoolManager::new(vmm_cfg, lc_cfg).unwrap();
+
+    // Activate A (64 tokens -> pages [0, 1, 2, 3], slot 1) and B (32 tokens + 64 headroom -> pages [4..10], slot 2).
+    let toks_a: Vec<u32> = (1..=64).collect();
+    let toks_b: Vec<u32> = (1001..=1032).collect();
+    pool.activate_session("A", &toks_a, 10).unwrap();
+    pool.activate_session_with_headroom("B", &toks_b, 64, 20).unwrap();
+    assert_eq!(pool.session_page_table("A").unwrap(), &[0, 1, 2, 3]);
+    assert_eq!(pool.session_page_table("B").unwrap(), &[4, 5, 6, 7, 8, 9]);
+    assert_eq!(pool.session_slot("B"), Some(2));
+    assert_eq!(pool.vmm().kv_mapped_bytes(), 6 * MIB); // 12 pages
+
+    // Finish A (Stop): frees [0, 1, 2, 3] and slot 1; KV shrinks 12 -> 8 pages (compacting [8, 9] -> [0, 1]),
+    // GDN shrinks 3 -> 2 slots (compacting B slot 2 -> 1); B now holds [4, 5, 6, 7, 0, 1].
+    let fin_a = pool.on_finish("A", FinishReason::Stop, 30).unwrap();
+    let compact_slot_idx = fin_a
+        .iter()
+        .position(|a| matches!(a, PoolAction::CompactRecurrentSlots(m) if m == &vec![("B".to_string(), 2, 1)]));
+    let shrink_gdn_idx = fin_a.iter().position(|a| {
+        matches!(a, PoolAction::VmmResize(VmmResizeAction::ShrinkState { state_name, .. }) if state_name == "gdn_rec")
+    });
+    assert!(
+        compact_slot_idx.is_some() && shrink_gdn_idx.is_some() && compact_slot_idx.unwrap() < shrink_gdn_idx.unwrap(),
+        "CompactRecurrentSlots must precede ShrinkState(gdn_rec): {fin_a:?}"
+    );
+    assert_eq!(pool.session_slot("B"), Some(1));
+    assert_eq!(pool.session_page_table("B").unwrap(), &[4, 5, 6, 7, 0, 1]);
+
+    // Finish B with ToolCalls: trims headroom [6, 7, 0, 1] leaving B on [4, 5], shrinks KV 8 -> 4 pages
+    // compacting [4, 5] -> [0, 1], and schedules async DRAM write-through strictly AFTER compaction & VMM shrink!
+    let fin_b = pool.on_finish("B", FinishReason::ToolCalls, 40).unwrap();
+    let compact_kv_idx = fin_b
+        .iter()
+        .position(|a| matches!(a, PoolAction::CompactKvPages(m) if m == &vec![(4, 0), (5, 1)]))
+        .expect("expected CompactKvPages([(4, 0), (5, 1)])");
+    let shrink_kv_idx = fin_b
+        .iter()
+        .position(|a| {
+            matches!(
+                a,
+                PoolAction::VmmResize(VmmResizeAction::ShrinkState { state_name, target_bytes, .. })
+                    if state_name == "kv_cache" && *target_bytes == 2 * MIB
+            )
+        })
+        .expect("expected ShrinkState(kv_cache -> 2 MiB)");
+    let wt_idx = fin_b
+        .iter()
+        .position(|a| matches!(a, PoolAction::ScheduleDramWriteThrough { session_id, .. } if session_id == "B"))
+        .expect("expected ScheduleDramWriteThrough for B");
+    assert!(
+        compact_kv_idx < shrink_kv_idx && shrink_kv_idx < wt_idx,
+        "CompactKvPages ({compact_kv_idx}) < ShrinkState(kv) ({shrink_kv_idx}) < ScheduleDramWriteThrough ({wt_idx}) required: {fin_b:?}"
+    );
+    assert_eq!(pool.session_page_table("B").unwrap(), &[0, 1]);
+}
+
+#[test]
+fn activate_session_stale_prev_pages_across_vmm_compaction_prefix_hit_and_miss() {
+    let make_pool = || {
+        let vmm_cfg = VmmLedgerConfig {
+            total_vmm_bytes: 16 * MIB,
+            chunk_bytes: 2 * MIB,
+            expert_cache_min_bytes: 4 * MIB,
+            expert_cache_max_bytes: Some(16 * MIB),
+            kv_min_bytes: 0,
+            kv_initial_bytes: Some(2 * MIB),
+            kv_max_bytes: Some(8 * MIB),
+            kv_state_name: Some("kv_cache".into()),
+            expert_cache_state_name: Some("expert_cache".into()),
+            ..VmmLedgerConfig::default()
+        };
+        let lc_cfg = LifecycleConfig {
+            bytes_per_kv_token: 32_768, // 512 KiB/page -> 4 pages per 2 MiB chunk
+            page_tokens: 16,
+            gdn_bytes_per_seq: 0,
+            max_resident_slots: 4,
+            supports_device_state_demote: true,
+            stop_idle_grace_ms: 60_000, // Parks Stop in VramIdle
+            ..LifecycleConfig::default()
+        };
+        SessionPoolManager::new(vmm_cfg, lc_cfg).unwrap()
+    };
+
+    let toks_a: Vec<u32> = (1..=64).collect(); // 4 pages -> [0, 1, 2, 3]
+    let toks_b_t1: Vec<u32> = (1001..=1032).collect(); // 2 pages -> [4, 5]
+
+    // Case 1: Prefix-hit Turn 2 on B evicts unrelated VramIdle A [0..3], shrinks KV 8 -> 4 pages
+    // compacting B's prev_pages [4, 5] -> [0, 1], then shares/reuses compacted [0, 1] without OOB error!
+    {
+        let mut pool = make_pool();
+        pool.activate_session("A", &toks_a, 10).unwrap();
+        pool.on_finish("A", FinishReason::Stop, 20).unwrap();
+        pool.activate_session("B", &toks_b_t1, 30).unwrap();
+        pool.on_finish("B", FinishReason::Stop, 40).unwrap();
+        assert_eq!(pool.session_page_table("A").unwrap(), &[0, 1, 2, 3]);
+        assert_eq!(pool.session_page_table("B").unwrap(), &[4, 5]);
+        assert_eq!(pool.vmm().kv_mapped_bytes(), 4 * MIB);
+
+        let mut toks_b_t2 = toks_b_t1.clone();
+        toks_b_t2.extend(2001..=2016); // 48 tokens (3 pages) + 16 headroom = 4 pages
+        let act = pool.activate_session_with_headroom("B", &toks_b_t2, 16, 50).expect("prefix-hit turn 2 must succeed");
+        assert!(
+            act.actions.iter().any(|a| matches!(a, PoolAction::CompactKvPages(m) if m == &vec![(4, 0), (5, 1)])),
+            "expected compaction of B [4, 5] -> [0, 1]: {:?}",
+            act.actions
+        );
+        assert_eq!(act.binding.page_table, vec![0, 1, 2, 3]);
+        assert_eq!(pool.page_allocator().total_pages(), 4);
+        assert_eq!(pool.page_allocator().allocated_pages(), 4);
+        for pid in 0..4u32 {
+            assert_eq!(pool.page_allocator().refcount(pid), 1, "page {pid} refcount must be exactly 1");
+        }
+    }
+
+    // Case 2: Prefix-miss Turn 2 on B evicts unrelated VramIdle A [0..3], shrinks KV 8 -> 4 pages
+    // compacting B's prev_pages [4, 5] -> [0, 1], then releases live [0, 1] cleanly with ZERO leaked pages!
+    {
+        let mut pool = make_pool();
+        pool.activate_session("A", &toks_a, 10).unwrap();
+        pool.on_finish("A", FinishReason::Stop, 20).unwrap();
+        pool.activate_session("B", &toks_b_t1, 30).unwrap();
+        pool.on_finish("B", FinishReason::Stop, 40).unwrap();
+        assert_eq!(pool.session_page_table("A").unwrap(), &[0, 1, 2, 3]);
+        assert_eq!(pool.session_page_table("B").unwrap(), &[4, 5]);
+
+        let toks_b_miss: Vec<u32> = (9001..=9032).collect(); // 0 shared prefix with Turn 1 (2 pages)
+        let act = pool.activate_session("B", &toks_b_miss, 50).expect("prefix-miss turn 2 must succeed");
+        assert!(
+            act.actions.iter().any(|a| matches!(a, PoolAction::CompactKvPages(m) if m == &vec![(4, 0), (5, 1)])),
+            "expected compaction of B [4, 5] -> [0, 1]: {:?}",
+            act.actions
+        );
+        assert_eq!(act.binding.page_table, vec![0, 1]);
+        assert_eq!(pool.page_allocator().total_pages(), 4);
+        assert_eq!(pool.page_allocator().allocated_pages(), 2, "compacted old pages must be released with zero leaks");
+        assert_eq!(pool.page_allocator().free_pages(), 2);
+        assert_eq!(pool.page_allocator().refcount(0), 1);
+        assert_eq!(pool.page_allocator().refcount(1), 1);
+        assert_eq!(pool.page_allocator().refcount(2), 0);
+        assert_eq!(pool.page_allocator().refcount(3), 0);
+    }
+}
+
+#[test]
+fn resync_vmm_releases_unmapped_tail_pages_and_drop_failed_spill_and_reserved_rollback() {
+    let vmm_cfg = VmmLedgerConfig {
+        total_vmm_bytes: 16 * MIB,
+        chunk_bytes: 2 * MIB,
+        expert_cache_min_bytes: 4 * MIB,
+        expert_cache_max_bytes: Some(16 * MIB),
+        kv_min_bytes: 0,
+        kv_initial_bytes: Some(2 * MIB),
+        kv_max_bytes: Some(8 * MIB),
+        kv_state_name: Some("kv_cache".into()),
+        expert_cache_state_name: Some("expert_cache".into()),
+        ..VmmLedgerConfig::default()
+    };
+    let lc_cfg = LifecycleConfig {
+        bytes_per_kv_token: 32_768, // 512 KiB/page -> 4 pages per 2 MiB chunk
+        page_tokens: 16,
+        gdn_bytes_per_seq: 0,
+        max_resident_slots: 4,
+        supports_device_state_demote: true,
+        dram_budget_bytes: 1,
+        has_spill_arena: true,
+        spill_policy: SpillPolicy::Always,
+        ..LifecycleConfig::default()
+    };
+    let mut pool = SessionPoolManager::new(vmm_cfg, lc_cfg).unwrap();
+
+    // 1. Mid-decode `GrowState(kv)` failure: `resync_vmm_active_bytes` releases unmapped tail pages
+    //    (>= target_pages) BEFORE shrinking `page_allocator` capacity so shrink_capacity succeeds!
+    let toks_64: Vec<u32> = (1..=64).collect();
+    pool.activate_session("s1", &toks_64, 10).unwrap();
+    assert_eq!(pool.page_allocator().total_pages(), 4);
+    assert_eq!(pool.session_page_table("s1").unwrap(), &[0, 1, 2, 3]);
+
+    let grow_acts = pool.ensure_session_kv_capacity("s1", 65, 20).unwrap();
+    assert!(grow_acts.iter().any(|a| matches!(
+        a,
+        PoolAction::VmmResize(VmmResizeAction::GrowState { state_name, target_bytes, .. })
+            if state_name == "kv_cache" && *target_bytes == 4 * MIB
+    )));
+    assert_eq!(pool.page_allocator().total_pages(), 8);
+    assert_eq!(pool.session_page_table("s1").unwrap(), &[0, 1, 2, 3, 4]);
+
+    // Simulate GPU GrowState(kv) failing (actual GPU kv_active remains 2 MiB = 4 pages).
+    pool.resync_vmm_active_bytes(2 * MIB, 0, 14 * MIB);
+    assert_eq!(pool.page_allocator().total_pages(), 4, "page_allocator must shrink back to live GPU mapping");
+    assert_eq!(pool.page_allocator().allocated_pages(), 4);
+    assert_eq!(pool.session_page_table("s1").unwrap(), &[0, 1, 2, 3]);
+
+    // 2. `resync_reserved_vram_bytes` rolls back reservation cleanly after a failed ShrinkState.
+    let _ = pool.set_reserved_vram_bytes(4 * MIB, 30).unwrap();
+    assert_eq!(pool.vmm().reserved_vram_bytes(), 4 * MIB);
+    pool.resync_reserved_vram_bytes(0);
+    assert_eq!(pool.vmm().reserved_vram_bytes(), 0);
+    assert_eq!(pool.vmm().effective_total_bytes(), 16 * MIB);
+
+    // 3. `drop_failed_spill_session` removes a session stuck in `NvmeSpilled` and evicts its exclusive
+    //    NVMe Radix nodes while leaving non-NVMe sessions untouched.
+    let fin = pool.on_finish("s1", FinishReason::Stop, 40).unwrap();
+    assert!(fin.iter().any(|a| matches!(a, PoolAction::SpillToNvme { session_id, .. } if session_id == "s1")));
+    assert!(matches!(pool.session("s1").unwrap().state, SessionState::NvmeSpilled { .. }));
+    let cleanup = pool.drop_failed_spill_session("s1");
+    assert!(cleanup.iter().any(|a| matches!(a, PoolAction::DropColdSession { session_id, .. } if session_id == "s1")));
+    assert!(pool.session("s1").is_none());
+    assert_eq!(pool.radix().longest_prefix(&toks_64).matched_tokens, 0);
+    assert!(pool.drop_failed_spill_session("s1").is_empty());
+}
+
+#[test]
+fn evict_radix_components_unbinds_demoted_vram_idle_and_protects_cold_donor_chain() {
+    // Part A: When `evict_radix_components(StorageTier::Vram, ...)` demotes a shared node from
+    // Vram -> Dram (because a colder DramCold descendant exists), any unpinned `VramIdle` session
+    // sitting on that node MUST unbind its VRAM slot & KV pages and transition cleanly to `DramCold`
+    // (emitting `DemoteToDram` when `supports_device_state_demote == true`, or freeing pages without
+    // emitting `DemoteToDram` when `supports_device_state_demote == false`).
+    for supports_demote in [true, false] {
+        let mut pool = SessionPoolManager::new(
+            test_vmm_cfg(16 * GIB, 64 * MIB, 4 * GIB),
+            LifecycleConfig {
+                bytes_per_kv_token: 4096,
+                page_tokens: 16,
+                gdn_bytes_per_seq: 64 * MIB,
+                max_resident_slots: 4,
+                supports_device_state_demote: true,
+                stop_idle_grace_ms: 60_000,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let shared_p: Vec<u32> = (1..=16_384).collect(); // 64 MiB (1024 pages)
+        let mut dram_child = shared_p.clone();
+        dram_child.extend(50_000..66_384);
+
+        pool.activate_session("s_vram", &shared_p, 100).unwrap();
+        pool.activate_session("s_dram", &dram_child, 110).unwrap();
+        pool.on_tab_blur("s_dram", 120).unwrap(); // s_dram -> DramCold; shared_p stays Vram (pinned by s_vram)
+        pool.set_supports_device_state_demote(supports_demote);
+        pool.on_finish("s_vram", FinishReason::Stop, 130).unwrap(); // s_vram -> VramIdle (unpinned!)
+        assert!(matches!(pool.session("s_vram").unwrap().state, SessionState::VramIdle { .. }));
+        assert!(pool.session_slot("s_vram").is_some());
+        assert!(!pool.session_page_table("s_vram").unwrap().is_empty());
+
+        let ev = pool.evict_radix_components(StorageTier::Vram, 64 * MIB);
+        assert!(!ev.is_empty());
+        assert!(pool.session("s_dram").is_some(), "DramCold descendant MUST survive Vram eviction");
+        let sv = pool.session("s_vram").expect("s_vram must transition to DramCold, not vanish");
+        assert!(
+            matches!(sv.state, SessionState::DramCold { .. }),
+            "s_vram must transition to DramCold when leaf is demoted (supports_demote={supports_demote}): {:?}",
+            sv.state
+        );
+        assert_eq!(sv.slot_id, None, "demoted VramIdle session must release VRAM slot");
+        assert!(sv.page_table.is_empty(), "demoted VramIdle session must release VRAM KV pages");
+        assert_eq!(pool.page_allocator().allocated_pages(), 0, "all physical KV pages must be freed");
+        assert_eq!(pool.slot_table().slot_of("s_vram"), None);
+        assert_eq!(pool.live_vram_usage(), (0, 0));
+        let emitted_demote =
+            ev.iter().any(|a| matches!(a, PoolAction::DemoteToDram { session_id, .. } if session_id == "s_vram"));
+        assert_eq!(
+            emitted_demote, supports_demote,
+            "DemoteToDram emission must match supports_device_state_demote={supports_demote}: {ev:?}"
+        );
+    }
+
+    // Part B: `enforce_dram_budget_excluding` & `evict_radix_components_excluding` MUST protect
+    // `protected_sid`'s leaf and ancestor chain from being evicted during cold-donor promotion!
+    // Setup: 32 KiB/page (`page_tokens = 16`, `bytes_per_kv_token = 2048`), `dram_budget_bytes = 90 KiB`,
+    // `SpillPolicy::Always` + `has_spill_arena = true`.
+    // 1. `idle_v` holds `P (32 KiB) + mid (32 KiB) + tail_v (64 KiB)` in VRAM.
+    // 2. `donor` holds `P + mid + tail_d (64 KiB)`, blurred to `DramCold`: only `tail_d` (64 KiB <= 90 KiB)
+    //    is in Dram while `P + mid` stay in VRAM (held by `idle_v`).
+    // 3. `idle_v` finishes -> `VramIdle`.
+    // 4. `child` activates with `P` + preferred cold donor `"donor"` under VRAM pressure that demotes `idle_v`
+    //    to `DramCold` (moving `mid (32 KiB) + tail_v (64 KiB)` to Dram => total Dram = 160 KiB > 90 KiB).
+    //    `enforce_dram_budget_excluding(..., Some("donor"))` spills `idle_v`'s exclusive `tail_v` to NVMe,
+    //    leaving `mid (32 KiB) + tail_d (64 KiB) = 96 KiB > 90 KiB`, hitting `evict_radix_components(Dram)`!
+    //    `"donor"`'s leaf `tail_d` AND ancestor `mid` MUST remain protected with ZERO `DropColdSession("donor")`!
+    let vmm_cfg = VmmLedgerConfig {
+        total_vmm_bytes: 8 * MIB,
+        chunk_bytes: 2 * MIB,
+        expert_cache_min_bytes: 4 * MIB,
+        expert_cache_max_bytes: Some(8 * MIB),
+        kv_min_bytes: 0,
+        kv_initial_bytes: Some(2 * MIB),
+        kv_max_bytes: Some(4 * MIB),
+        kv_state_name: Some("kv_cache".into()),
+        gdn_min_bytes: 0,
+        gdn_initial_bytes: Some(0),
+        gdn_max_bytes: Some(4 * MIB),
+        gdn_state_name: Some("gdn_rec".into()),
+        expert_cache_state_name: Some("expert_cache".into()),
+        ..VmmLedgerConfig::default()
+    };
+    let lc_cfg = LifecycleConfig {
+        bytes_per_kv_token: 2048, // 32 KiB/page
+        page_tokens: 16,
+        gdn_bytes_per_seq: 0,
+        max_resident_slots: 2,
+        supports_device_state_demote: true,
+        stop_idle_grace_ms: 60_000,
+        dram_budget_bytes: 90 * 1024,
+        has_spill_arena: true,
+        spill_policy: SpillPolicy::Always,
+        ..LifecycleConfig::default()
+    };
+    let mut pool = SessionPoolManager::new(vmm_cfg, lc_cfg).unwrap();
+
+    let p_toks: Vec<u32> = (1..=16).collect(); // 32 KiB
+    let mut mid_toks = p_toks.clone();
+    mid_toks.extend(101..=116); // +32 KiB
+    let mut idle_v_toks = mid_toks.clone();
+    idle_v_toks.extend(201..=232); // +64 KiB
+    let mut donor_toks = mid_toks.clone();
+    donor_toks.extend(301..=332); // +64 KiB
+
+    pool.activate_session("idle_v", &idle_v_toks, 10).unwrap();
+    pool.activate_session("donor", &donor_toks, 20).unwrap();
+    pool.on_tab_blur("donor", 30).unwrap(); // Only tail_d (64 KiB <= 90 KiB) moves to Dram!
+    pool.on_finish("idle_v", FinishReason::Stop, 40).unwrap(); // idle_v -> VramIdle
+    assert_eq!(pool.live_dram_usage(), 64 * 1024);
+
+    // Activate `child` with preferred cold donor `"donor"` + enough headroom to require demoting `idle_v`
+    // (exceeds 2 MiB chunk? Use `max_resident_slots: 2` + a 2nd active session `blocker` to force slot
+    // reclamation of `idle_v`, or activate `child` directly!).
+    let mut blocker_toks: Vec<u32> = (5001..=5016).collect();
+    blocker_toks.push(5017);
+    pool.activate_session("blocker", &blocker_toks, 45).unwrap(); // Occupies slot 2; idle_v holds slot 1!
+
+    let mut child_keys: Vec<PrefixKey> = p_toks.iter().copied().map(PrefixKey::text).collect();
+    child_keys.push(PrefixKey::text(9999));
+    // Slot table has max_resident_slots = 2 (idle_v=1, blocker=2) -> activating `child` MUST reclaim `idle_v`
+    // (demoting `mid (32 KiB) + tail_v (64 KiB)` to Dram -> 160 KiB > 90 KiB!), spilling `idle_v`'s tail_v
+    // to NVMe and leaving `mid + tail_d = 96 KiB > 90 KiB`, exercising `evict_radix_components(Dram)`!
+    let act_child = pool
+        .activate_session_keys_for_prefill_with_reusable_and_donor(
+            "child",
+            &child_keys,
+            0,
+            Some(p_toks.len()),
+            Some("donor"),
+            50,
+        )
+        .expect("child activation with protected cold donor must succeed");
+
+    assert!(
+        act_child
+            .actions
+            .iter()
+            .any(|a| matches!(a, PoolAction::PromoteFromDram { session_id, .. } if session_id == "child")),
+        "expected PromoteFromDram for child: {:?}",
+        act_child.actions
+    );
+    assert!(
+        !act_child
+            .actions
+            .iter()
+            .any(|a| matches!(a, PoolAction::DropColdSession { session_id, .. } if session_id == "donor")),
+        "protected cold donor MUST NOT be dropped by enforce_dram_budget_excluding / evict_radix_components: {:?}",
+        act_child.actions
+    );
+    assert!(
+        !act_child
+            .actions
+            .iter()
+            .any(|a| matches!(a, PoolAction::SpillToNvme { session_id, .. } if session_id == "donor")),
+        "protected DramCold donor MUST NOT be spilled to NVMe during promotion: {:?}",
+        act_child.actions
+    );
+    let donor_entry = pool.session("donor").expect("protected cold donor must remain tracked in pool");
+    assert!(
+        matches!(donor_entry.state, SessionState::DramCold { .. }),
+        "protected DramCold donor must stay DramCold across activation: {:?}",
+        donor_entry.state
+    );
+    assert!(pool.radix().contains_node(donor_entry.leaf_node), "donor leaf node must remain intact in Radix");
+    assert_eq!(pool.radix().longest_prefix(&donor_toks).matched_tokens, donor_toks.len());
+
+    // Also verify direct `evict_radix_components_excluding(StorageTier::Dram, ..., Some("donor"))`
+    // protects `donor`'s leaf and ancestor chain while still evicting unprotected sibling subtrees!
+    let mut unprot_pool = SessionPoolManager::new(
+        test_vmm_cfg(16 * GIB, 64 * MIB, 4 * GIB),
+        LifecycleConfig {
+            bytes_per_kv_token: 4096,
+            page_tokens: 16,
+            gdn_bytes_per_seq: 0,
+            supports_device_state_demote: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let shared: Vec<u32> = (1..=16_384).collect();
+    let mut a_toks = shared.clone();
+    a_toks.extend(40_000..48_192);
+    let mut b_toks = shared.clone();
+    b_toks.extend(60_000..68_192);
+    unprot_pool.activate_session("donor_a", &a_toks, 10).unwrap();
+    unprot_pool.on_finish("donor_a", FinishReason::Stop, 20).unwrap();
+    unprot_pool.activate_session("other_b", &b_toks, 30).unwrap();
+    unprot_pool.on_finish("other_b", FinishReason::Stop, 40).unwrap();
+
+    let ev_dram = unprot_pool.evict_radix_components_excluding(StorageTier::Dram, 256 * MIB, Some("donor_a"));
+    assert!(
+        ev_dram.iter().any(|a| matches!(a, PoolAction::DropColdSession { session_id, .. } if session_id == "other_b")),
+        "unprotected sibling other_b should be evicted: {ev_dram:?}"
+    );
+    assert!(
+        !ev_dram.iter().any(|a| matches!(a, PoolAction::DropColdSession { session_id, .. } if session_id == "donor_a")),
+        "protected donor_a must NOT be evicted: {ev_dram:?}"
+    );
+    assert!(unprot_pool.session("donor_a").is_some());
+    assert_eq!(unprot_pool.radix().longest_prefix(&a_toks).matched_tokens, a_toks.len());
+}

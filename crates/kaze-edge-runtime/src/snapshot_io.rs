@@ -2226,7 +2226,12 @@ impl SnapshotCatalog {
         }
         cur.token_history = restored_tokens;
         cur.prompt_len = prompt_len.min(restored_len);
-        cur.positions_3d = positions_3d;
+        // Preserve newly staged Turn-N vision metadata if `encode_vision` already ran for the
+        // upcoming turn before cold snapshot promotion, while restoring the prior turn's baseline
+        // `mrope_pos_delta`.
+        if !cur.vision_fresh_for_next_prefill {
+            cur.positions_3d = positions_3d;
+        }
         cur.mrope_pos_delta = mrope_pos_delta;
         cur.resident = true;
         cur.resident_tokens = restored_len;
@@ -2589,6 +2594,7 @@ pub(crate) fn build_chunk_positions_3d(
     slice_len: usize,
     media_mask: Option<&[u8]>,
     prior_media_tokens: usize,
+    pos_delta: i32,
 ) -> Vec<[i32; 3]> {
     match stored_p3 {
         MropePositions::FullPrompt(coords) => {
@@ -2598,7 +2604,7 @@ pub(crate) fn build_chunk_positions_3d(
                 if let Some(&c) = coords.get(abs) {
                     out.push(c);
                 } else {
-                    let p = abs as i32;
+                    let p = (abs as i32).saturating_add(pos_delta);
                     out.push([p, p, p]);
                 }
             }
@@ -2608,7 +2614,7 @@ pub(crate) fn build_chunk_positions_3d(
             let mut out = Vec::with_capacity(slice_len);
             let mut media_cursor = prior_media_tokens;
             for i in 0..slice_len {
-                let abs_pos = (abs_start + i) as i32;
+                let abs_pos = ((abs_start + i) as i32).saturating_add(pos_delta);
                 let is_media = media_mask.and_then(|m| m.get(i)).is_some_and(|&v| v != 0);
                 if is_media && media_cursor < coords.len() {
                     let [dt, dh, dw] = coords[media_cursor];

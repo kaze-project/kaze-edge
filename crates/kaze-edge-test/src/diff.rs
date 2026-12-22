@@ -393,38 +393,50 @@ pub fn frontier_inputs(m: &Manifest, prog: &str, range: Range<usize>) -> BTreeSe
     inputs
 }
 
+fn buffer_escapes_after(m: &Manifest, calls: &[Call], after_idx: usize, buf: &str) -> bool {
+    let is_workspace = m.buffers.get(buf).is_some_and(|spec| spec.kind == BufferKind::Workspace);
+    if !is_workspace {
+        return true;
+    }
+    for idx in (after_idx + 1)..calls.len() {
+        let c_acc = calls_access(m, &calls[idx..idx + 1]);
+        if c_acc.reads.contains(buf) {
+            return true;
+        }
+        if c_acc.writes.contains(buf) {
+            // Pure overwrite without reading kills prior definition.
+            return false;
+        }
+    }
+    false
+}
+
+fn frontier_outputs_in_calls(m: &Manifest, calls: &[Call], range: Range<usize>) -> BTreeSet<String> {
+    let mut outputs = BTreeSet::new();
+    let end = range.end.min(calls.len());
+    let start = range.start.min(end);
+    if start == end {
+        return outputs;
+    }
+    let acc = calls_access(m, &calls[start..end]);
+    for buf in acc.writes {
+        if buffer_escapes_after(m, calls, end - 1, &buf) {
+            outputs.insert(buf);
+        }
+    }
+    outputs
+}
+
 /// Computes the live (escaping) frontier output buffers written inside `prog[range]`:
 /// includes every non-`Workspace` buffer written inside the range (e.g. `Output`, `Carry`),
 /// plus any `Workspace` buffer written inside the range that may be read by a subsequent call
 /// in `prog[range.end..]` before being unconditionally overwritten. Purely span-internal
 /// `Workspace` intermediates (such as buffers eliminated by 2->1 kernel fusion) are excluded.
 pub fn frontier_outputs(m: &Manifest, prog: &str, range: Range<usize>) -> BTreeSet<String> {
-    let mut outputs = BTreeSet::new();
     let Some(p) = m.programs.get(prog) else {
-        return outputs;
+        return BTreeSet::new();
     };
-    let end = range.end.min(p.calls.len());
-    let start = range.start.min(end);
-    let acc = calls_access(m, &p.calls[start..end]);
-    for buf in acc.writes {
-        let is_workspace = m.buffers.get(&buf).is_some_and(|spec| spec.kind == BufferKind::Workspace);
-        if !is_workspace {
-            outputs.insert(buf);
-            continue;
-        }
-        for idx in end..p.calls.len() {
-            let c_acc = calls_access(m, &p.calls[idx..idx + 1]);
-            if c_acc.reads.contains(&buf) {
-                outputs.insert(buf);
-                break;
-            }
-            if c_acc.writes.contains(&buf) {
-                // Pure overwrite without reading kills prior definition.
-                break;
-            }
-        }
-    }
-    outputs
+    frontier_outputs_in_calls(m, &p.calls, range)
 }
 
 /// Returns the deterministic set of worker synchronization mailbox buffers (`watch.buf`,
@@ -586,20 +598,22 @@ pub fn align_calls(pa: &[Call], pb: &[Call], changed: &BTreeMap<String, &str>) -
     align_calls_with_taints(pa, pb, changed, &[], &[])
 }
 
-fn call_writes_observable_buffer(m: &Manifest, call: &Call) -> bool {
+fn call_non_doorbell_writes(m: &Manifest, call: &Call) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
     let worker_doorbells = call
         .triggers_worker
         .as_deref()
         .and_then(|wname| m.workers.get(wname))
         .map(|w| (w.watch.buf.as_str(), w.signal.buf.as_str()));
+    let is_doorbell = |buf: &str| worker_doorbells.is_some_and(|(watch, sig)| buf == watch || buf == sig);
 
     let pure_peer_copy = m.ops.get(&call.op).is_some_and(is_pure_peer_copy_op);
     if !pure_peer_copy {
         if let Some(op) = m.ops.get(&call.op) {
             for (arg, param) in call.args.iter().zip(&op.params) {
                 if let (CallArg::Buf { buf, .. }, ParamType::Buf { dir: Dir::Out | Dir::InOut, .. }) = (arg, param) {
-                    if worker_doorbells.is_none_or(|(watch, sig)| buf != watch && buf != sig) {
-                        return true;
+                    if !is_doorbell(buf) {
+                        out.insert(buf.clone());
                     }
                 }
             }
@@ -607,21 +621,22 @@ fn call_writes_observable_buffer(m: &Manifest, call: &Call) -> bool {
     }
     for (_, dst) in peer_copy_call_args(m, call) {
         if let Some(CallArg::Buf { buf, .. }) = dst {
-            if worker_doorbells.is_none_or(|(watch, sig)| buf != watch && buf != sig) {
-                return true;
+            if !is_doorbell(buf) {
+                out.insert(buf.clone());
             }
         }
     }
     if let Some(wname) = call.triggers_worker.as_deref() {
         if let Some(w) = m.workers.get(wname) {
-            if w.writes.iter().any(|name| name != &w.watch.buf && name != &w.signal.buf && !m.states.contains_key(name))
-            {
-                return true;
+            for name in &w.writes {
+                if name != &w.watch.buf && name != &w.signal.buf && !m.states.contains_key(name) {
+                    out.insert(name.clone());
+                }
             }
             if w.op == "extern:peer_copy" {
                 if let Some(WorkerArg::Call(CallArg::Buf { buf, .. })) = w.args.get(1) {
                     if buf != &w.watch.buf && buf != &w.signal.buf {
-                        return true;
+                        out.insert(buf.clone());
                     }
                 }
             } else if let Some(wop) = m.ops.get(&w.op) {
@@ -632,32 +647,73 @@ fn call_writes_observable_buffer(m: &Manifest, call: &Call) -> bool {
                     ) = (warg, param)
                     {
                         if buf != &w.watch.buf && buf != &w.signal.buf {
-                            return true;
+                            out.insert(buf.clone());
                         }
                     }
                 }
             }
         }
     }
-    false
+    out
+}
+
+/// Exact O(N) backward liveness over `calls` against `frontier_outs`: returns `reaches[i] == true`
+/// iff at least one non-doorbell buffer written by `calls[i]` reaches `frontier_outs` (either
+/// directly or via a live, non-overwritten intra-span read -> write buffer chain).
+fn call_reaches_frontier_outputs(m: &Manifest, calls: &[Call], frontier_outs: &BTreeSet<String>) -> Vec<bool> {
+    let mut reaches = vec![false; calls.len()];
+    let mut live: BTreeSet<String> = frontier_outs.clone();
+    for i in (0..calls.len()).rev() {
+        let call = &calls[i];
+        let writes_nd = call_non_doorbell_writes(m, call);
+        let c_acc = calls_access(m, &calls[i..i + 1]);
+        let hits_live = writes_nd.iter().any(|b| live.contains(b));
+        reaches[i] = hits_live;
+        // Pure overwrite (`writes` without reading) kills prior definitions of that buffer.
+        for w in &c_acc.writes {
+            if !c_acc.reads.contains(w) {
+                live.remove(w);
+            }
+        }
+        if hits_live {
+            let doorbells = call
+                .triggers_worker
+                .as_deref()
+                .and_then(|wname| m.workers.get(wname))
+                .map(|w| (w.watch.buf.as_str(), w.signal.buf.as_str()));
+            for r in c_acc.reads {
+                if doorbells.is_none_or(|(watch, sig)| r != watch && r != sig) {
+                    live.insert(r);
+                }
+            }
+        }
+    }
+    reaches
+}
+
+fn call_writes_escaping_buffer(m: &Manifest, calls: &[Call], idx: usize) -> bool {
+    call_non_doorbell_writes(m, &calls[idx]).iter().any(|buf| buffer_escapes_after(m, calls, idx, buf))
 }
 
 /// Returns the set of `State` names written inside `calls` whose mutations are NOT subsequently
-/// observed by an observable-buffer-writing consumer (either `In` or `InOut`) within `calls`.
+/// observed by a consumer (either `In` or `InOut`) within `calls` whose non-doorbell buffer write
+/// reaches `frontier_outs`.
 ///
 /// When `is_changed` marks a call as modified across manifests, its own `InOut` state write
 /// still needs downstream verification (so two adjacent changed `InOut` calls never mask a bug
 /// in the second call's state write). An unchanged downstream `InOut` consumer that reads an
-/// already-unverified state and writes an observable buffer verifies that prior write.
+/// already-unverified state and writes a buffer reaching `frontier_outs` verifies that prior write.
 pub(crate) fn unverified_state_writes_in_calls_checked(
     m: &Manifest,
     calls: &[Call],
+    frontier_outs: &BTreeSet<String>,
     mut is_changed: impl FnMut(&Call) -> bool,
 ) -> BTreeSet<String> {
+    let reaches_frontier = call_reaches_frontier_outputs(m, calls, frontier_outs);
     let mut unverified = BTreeSet::new();
     for (i, call) in calls.iter().enumerate() {
         let c_acc = calls_access(m, &calls[i..i + 1]);
-        let writes_obs = call_writes_observable_buffer(m, call);
+        let writes_obs = reaches_frontier[i];
         let call_changed = is_changed(call);
         let mut observed_unchanged_inout = BTreeSet::new();
         if writes_obs {
@@ -676,26 +732,23 @@ pub(crate) fn unverified_state_writes_in_calls_checked(
     unverified
 }
 
-fn unverified_state_writes_in_calls(m: &Manifest, calls: &[Call]) -> BTreeSet<String> {
-    unverified_state_writes_in_calls_checked(m, calls, |_| false)
-}
-
 /// Returns the set of `State` names written inside `prog[range]` that are not subsequently
-/// observed by an observable-buffer-writing consumer inside `prog[range]`.
+/// observed by a frontier-reaching buffer-writing consumer inside `prog[range]`.
 pub fn unverified_state_writes(m: &Manifest, prog: &str, range: Range<usize>) -> BTreeSet<String> {
     let Some(p) = m.programs.get(prog) else {
         return BTreeSet::new();
     };
     let end = range.end.min(p.calls.len());
     let start = range.start.min(end);
-    unverified_state_writes_in_calls(m, &p.calls[start..end])
+    let frontier_outs = frontier_outputs_in_calls(m, &p.calls, start..end);
+    unverified_state_writes_in_calls_checked(m, &p.calls[start..end], &frontier_outs, |_| false)
 }
 
 /// Scans forward from `after_idx` propagating state dependencies across intermediate state-only
-/// calls until it finds the earliest call that reads `written_state` (via `In` or `InOut`) AND
-/// writes at least one observable (non-doorbell) output buffer. Returns `None` if no such consumer
-/// exists, so the caller keeps the span tight and verifies the state directly or fails closed as
-/// `Inconclusive`.
+/// (or dead-workspace-only) calls until it finds the earliest call that reads `written_state`
+/// (via `In` or `InOut`) AND writes at least one escaping (non-doorbell, non-dead-workspace)
+/// buffer. Returns `None` if no such consumer exists, so the caller keeps the span tight and
+/// verifies the state directly or fails closed as `Inconclusive`.
 fn find_state_consumer(m: &Manifest, calls: &[Call], after_idx: usize, written_state: &str) -> Option<usize> {
     if after_idx >= calls.len() {
         return None;
@@ -705,7 +758,7 @@ fn find_state_consumer(m: &Manifest, calls: &[Call], after_idx: usize, written_s
     for idx in after_idx..calls.len() {
         let c_acc = calls_access(m, &calls[idx..idx + 1]);
         if !c_acc.state_reads.is_disjoint(&tainted_states) {
-            let writes_obs = call_writes_observable_buffer(m, &calls[idx]);
+            let writes_obs = call_writes_escaping_buffer(m, calls, idx);
             if writes_obs {
                 return Some(idx);
             }
@@ -790,7 +843,8 @@ pub fn align_program_calls(
             // buffer+`State` spans) forward to the earliest observable downstream reader of each
             // mutated state so KV/GDN/cache mutations are never left silently unverified.
             if !ra.is_empty() {
-                let unv_a = unverified_state_writes_in_calls_checked(ma, &pa[ra.clone()], |c| {
+                let f_outs_a = frontier_outputs_in_calls(ma, pa, ra.clone());
+                let unv_a = unverified_state_writes_in_calls_checked(ma, &pa[ra.clone()], &f_outs_a, |c| {
                     changed_ops.contains_key(&c.op)
                         || c.triggers_worker.as_deref().is_some_and(|w| changed_workers.contains_key(w))
                 });
@@ -806,7 +860,8 @@ pub fn align_program_calls(
                 }
             }
             if !rb.is_empty() {
-                let unv_b = unverified_state_writes_in_calls_checked(mb, &pb[rb.clone()], |c| {
+                let f_outs_b = frontier_outputs_in_calls(mb, pb, rb.clone());
+                let unv_b = unverified_state_writes_in_calls_checked(mb, &pb[rb.clone()], &f_outs_b, |c| {
                     changed_ops.contains_key(&c.op)
                         || c.triggers_worker.as_deref().is_some_and(|w| changed_workers.contains_key(w))
                 });

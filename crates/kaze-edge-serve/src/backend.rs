@@ -522,7 +522,9 @@ pub struct SimTrace {
     pub restore_bindings: Vec<(String, Option<SessionPhysicalBinding>)>,
     /// Recorded `(session_id, attachments)` passed to `encode_vision`.
     pub vision_encodes: Vec<(String, Vec<MediaAttachment>)>,
-    /// Recorded `(session_id, positions_3d)` passed to `set_session_positions_3d`.
+    /// Recorded `positions_3d` stored directly on session state by `encode_vision`.
+    pub vision_positions_3d: BTreeMap<String, Vec<[i32; 3]>>,
+    /// Recorded `(session_id, positions_3d)` passed to `SessionControlOp::SetPositions3d`.
     pub positions_3d_calls: Vec<(String, Option<Vec<[i32; 3]>>)>,
 }
 
@@ -686,8 +688,12 @@ impl ServeBackend for SimBackend {
         if !self.capabilities.supports_vision {
             return Err(ServeError::Backend("vision encoding unsupported".into()));
         }
-        self.trace.lock().expect("trace mutex").vision_encodes.push((session_id.to_string(), attachments.to_vec()));
         let positions_3d: Vec<[i32; 3]> = (0..attachments.len()).map(|i| [0, i as i32, 0]).collect();
+        {
+            let mut trace = self.trace.lock().expect("trace mutex");
+            trace.vision_encodes.push((session_id.to_string(), attachments.to_vec()));
+            trace.vision_positions_3d.insert(session_id.to_string(), positions_3d.clone());
+        }
         Ok(VisionEncodeOutput { media_tokens: attachments.len(), positions_3d: Some(positions_3d) })
     }
 

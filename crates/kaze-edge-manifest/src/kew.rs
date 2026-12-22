@@ -158,11 +158,27 @@ pub fn safetensors_sources_digest(
     weights_dir: Option<&Path>,
     draft_weights_dir: Option<&Path>,
 ) -> Result<Option<String>, String> {
+    safetensors_sources_digest_with_overlays(weights_dir, draft_weights_dir, &[])
+}
+
+/// Computes a deterministic SHA-256 hex digest over the filenames, file sizes, and raw JSON
+/// headers of all `.safetensors` shards in `weights_dir`, optional `draft_weights_dir`, and
+/// optional prefixed `weight_overlays` (`(prefix, dir)` pairs sorted deterministically).
+///
+/// Each source class is domain-separated (`base\0`, `draft\0`, and `overlay\0{prefix}\0`) so
+/// cross-source collisions or overlay renamings invalidate stale `.kew` caches fail-closed.
+/// Reads only 8-byte header lengths and JSON headers (zero bulk tensor I/O; headers capped at
+/// [`MAX_SAFETENSORS_HEADER_BYTES`]). Returns `Ok(None)` when no path contains `.safetensors`
+/// shards.
+pub fn safetensors_sources_digest_with_overlays(
+    weights_dir: Option<&Path>,
+    draft_weights_dir: Option<&Path>,
+    weight_overlays: &[(String, PathBuf)],
+) -> Result<Option<String>, String> {
     let mut hasher = Sha256::new();
     let mut shard_count = 0usize;
 
-    for (tag, dir_opt) in [(b"base\0".as_slice(), weights_dir), (b"draft\0".as_slice(), draft_weights_dir)] {
-        let Some(path) = dir_opt else { continue };
+    let mut hash_dir = |tag: &[u8], path: &Path| -> Result<(), String> {
         let files = collect_safetensors_files(path)?;
         for fpath in files {
             let mut f = File::open(&fpath).map_err(|e| format!("{}: {e}", fpath.display()))?;
@@ -187,6 +203,27 @@ pub fn safetensors_sources_digest(
             hasher.update(&hdr_len.to_le_bytes());
             hasher.update(&hdr_buf);
             shard_count += 1;
+        }
+        Ok(())
+    };
+
+    if let Some(path) = weights_dir {
+        hash_dir(b"base\0", path)?;
+    }
+    if let Some(path) = draft_weights_dir {
+        hash_dir(b"draft\0", path)?;
+    }
+
+    if !weight_overlays.is_empty() {
+        let mut sorted_overlays: Vec<(&str, &Path)> =
+            weight_overlays.iter().map(|(prefix, dir)| (prefix.as_str(), dir.as_path())).collect();
+        sorted_overlays.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.as_os_str().cmp(b.1.as_os_str())));
+        for (prefix, dir) in sorted_overlays {
+            let mut tag = Vec::with_capacity(8 + prefix.len() + 1);
+            tag.extend_from_slice(b"overlay\0");
+            tag.extend_from_slice(prefix.as_bytes());
+            tag.push(0);
+            hash_dir(&tag, dir)?;
         }
     }
 

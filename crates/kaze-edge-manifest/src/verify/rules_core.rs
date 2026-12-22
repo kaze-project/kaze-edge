@@ -762,6 +762,13 @@ pub(super) fn verify_rule1_buffers(ctx: &mut VerifyCtx<'_>) {
     let env_min = EvalEnv { constants: &manifest.constants, vars: &ctx.vars_min, calib: &ctx.calib_min };
     // Minimum allocated buffer extent across all valid machine calibrations (vars at max, calib at min).
     let env_min_alloc = EvalEnv { constants: &manifest.constants, vars: &ctx.vars_max, calib: &ctx.calib_min };
+    let interval_env = IntervalEnv {
+        constants: &manifest.constants,
+        vars_min: &ctx.vars_min,
+        vars_max: &ctx.vars_max,
+        calib_min: &ctx.calib_min,
+        calib_max: &ctx.calib_max,
+    };
     let derive_written = derive_written_buffers(manifest);
 
     let max_tokens =
@@ -971,7 +978,7 @@ pub(super) fn verify_rule1_buffers(ctx: &mut VerifyCtx<'_>) {
 
         // Domain validation
         if let Some(dom) = &buf.domain {
-            verify_buffer_domain(buf, dom, manifest, &env_min, &env_max, &mut ctx.used, &loc, &mut ctx.report);
+            verify_buffer_domain(buf, dom, manifest, &interval_env, &mut ctx.used, &loc, &mut ctx.report);
         }
 
         // Bind validation
@@ -1508,8 +1515,7 @@ fn verify_buffer_domain(
     buf: &BufferSpec,
     dom: &Domain,
     manifest: &Manifest,
-    env_min: &EvalEnv<'_>,
-    env_max: &EvalEnv<'_>,
+    interval_env: &IntervalEnv<'_>,
     used: &mut UsageTracker,
     loc: &str,
     report: &mut VerifyReport,
@@ -1560,33 +1566,137 @@ fn verify_buffer_domain(
         mark_bound(b, used);
     }
 
-    let eval_bound = |b: &Bound, env: &EvalEnv<'_>, tag: &str, rep: &mut VerifyReport| -> Option<ConstValue> {
-        match b.eval(env) {
-            Ok(ConstValue::Float(v)) if !v.is_finite() => {
-                rep.push("E01_DOMAIN_BOUND", loc, format!("domain {tag} bound must be finite"));
-                None
-            }
-            Ok(val) => Some(val),
-            Err(err) => {
-                rep.push("E01_DOMAIN_BOUND", loc, format!("domain {tag} bound expr error: {err}"));
-                None
-            }
-        }
-    };
+    enum EvalDomainBound<'a> {
+        Const(ConstValue),
+        Expr { expr: &'a Expr, min: u64, max: u64 },
+    }
 
-    let lo_min = dom.min.as_ref().and_then(|b| eval_bound(b, env_min, "min (lower)", report));
-    let lo_max = dom.min.as_ref().and_then(|b| eval_bound(b, env_max, "min (upper)", report));
-    let hi_min = dom.max.as_ref().and_then(|b| eval_bound(b, env_min, "max (lower)", report));
-    let hi_max = dom.max.as_ref().and_then(|b| eval_bound(b, env_max, "max (upper)", report));
-
-    if let (Some(l), Some(h)) = (lo_min, hi_min) {
-        if l.cmp_num(h) == Some(std::cmp::Ordering::Greater) {
-            report.push("E01_DOMAIN_RANGE", loc, format!("domain min ({l}) exceeds max ({h}) at lower bounds"));
+    fn eval_bound<'a>(
+        b: &'a Bound,
+        tag: &str,
+        loc: &str,
+        interval_env: &IntervalEnv<'_>,
+        rep: &mut VerifyReport,
+    ) -> Option<EvalDomainBound<'a>> {
+        match b {
+            Bound::Int(v) => Some(EvalDomainBound::Const(ConstValue::Int(*v))),
+            Bound::Float(v) => {
+                if !v.is_finite() {
+                    rep.push("E01_DOMAIN_BOUND", loc, format!("domain {tag} bound must be finite"));
+                    None
+                } else {
+                    Some(EvalDomainBound::Const(ConstValue::Float(*v)))
+                }
+            }
+            Bound::Expr(e) => match e.eval_interval(interval_env) {
+                Ok((lo, hi)) => Some(EvalDomainBound::Expr { expr: e, min: lo, max: hi }),
+                Err(err) => {
+                    rep.push("E01_DOMAIN_BOUND", loc, format!("domain {tag} bound expr error: {err}"));
+                    None
+                }
+            },
         }
     }
-    if let (Some(l), Some(h)) = (lo_max, hi_max) {
-        if l.cmp_num(h) == Some(std::cmp::Ordering::Greater) {
-            report.push("E01_DOMAIN_RANGE", loc, format!("domain min ({l}) exceeds max ({h}) at upper bounds"));
+
+    let min_b = dom.min.as_ref().and_then(|b| eval_bound(b, "min", loc, interval_env, report));
+    let max_b = dom.max.as_ref().and_then(|b| eval_bound(b, "max", loc, interval_env, report));
+
+    if let (Some(lo_b), Some(hi_b)) = (min_b, max_b) {
+        match (lo_b, hi_b) {
+            (EvalDomainBound::Const(l), EvalDomainBound::Const(h)) => {
+                if l.cmp_num(h) == Some(std::cmp::Ordering::Greater) {
+                    report.push("E01_DOMAIN_RANGE", loc, format!("domain min ({l}) exceeds max ({h})"));
+                }
+            }
+            (EvalDomainBound::Expr { max: min_hi, .. }, EvalDomainBound::Const(c)) => {
+                if ConstValue::Uint(min_hi).cmp_num(c) == Some(std::cmp::Ordering::Greater) {
+                    report.push(
+                        "E01_DOMAIN_RANGE",
+                        loc,
+                        format!("domain min upper bound ({min_hi}) exceeds constant max ({c})"),
+                    );
+                }
+            }
+            (EvalDomainBound::Const(c), EvalDomainBound::Expr { min: max_lo, .. }) => {
+                if c.cmp_num(ConstValue::Uint(max_lo)) == Some(std::cmp::Ordering::Greater) {
+                    report.push(
+                        "E01_DOMAIN_RANGE",
+                        loc,
+                        format!("domain constant min ({c}) exceeds max lower bound ({max_lo})"),
+                    );
+                }
+            }
+            (
+                EvalDomainBound::Expr { expr: e_min, min: min_lo, max: min_hi },
+                EvalDomainBound::Expr { expr: e_max, min: max_lo, max: max_hi },
+            ) => {
+                if min_lo > max_hi {
+                    report.push(
+                        "E01_DOMAIN_RANGE",
+                        loc,
+                        format!("domain min lower bound ({min_lo}) exceeds max upper bound ({max_hi})"),
+                    );
+                } else if max_lo == max_hi && min_hi > max_lo {
+                    report.push(
+                        "E01_DOMAIN_RANGE",
+                        loc,
+                        format!("domain min upper bound ({min_hi}) exceeds constant max ({max_lo})"),
+                    );
+                } else if min_lo == min_hi && min_lo > max_lo {
+                    report.push(
+                        "E01_DOMAIN_RANGE",
+                        loc,
+                        format!("domain constant min ({min_lo}) exceeds max lower bound ({max_lo})"),
+                    );
+                } else {
+                    let corners = [
+                        (
+                            "lower",
+                            EvalEnv {
+                                constants: interval_env.constants,
+                                vars: interval_env.vars_min,
+                                calib: interval_env.calib_min,
+                            },
+                        ),
+                        (
+                            "upper",
+                            EvalEnv {
+                                constants: interval_env.constants,
+                                vars: interval_env.vars_max,
+                                calib: interval_env.calib_max,
+                            },
+                        ),
+                        (
+                            "vars_min/calib_max",
+                            EvalEnv {
+                                constants: interval_env.constants,
+                                vars: interval_env.vars_min,
+                                calib: interval_env.calib_max,
+                            },
+                        ),
+                        (
+                            "vars_max/calib_min",
+                            EvalEnv {
+                                constants: interval_env.constants,
+                                vars: interval_env.vars_max,
+                                calib: interval_env.calib_min,
+                            },
+                        ),
+                    ];
+                    for (tag, env) in corners {
+                        if let (Ok(l), Ok(h)) = (e_min.eval(&env), e_max.eval(&env)) {
+                            if l > h {
+                                report.push(
+                                    "E01_DOMAIN_RANGE",
+                                    loc,
+                                    format!("domain min ({l}) exceeds max ({h}) at {tag} bounds"),
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

@@ -737,9 +737,12 @@ enum TestLogitsCommand {
         logits_buffer: Option<String>,
         #[arg(long, default_value_t = 0.985)]
         cos_threshold: f64,
-        /// Maximum allowed symmetric KL divergence (nats).
+        /// Maximum allowed mean symmetric KL divergence (nats).
         #[arg(long = "kl", alias = "kl-threshold", default_value_t = 0.05)]
         kl_threshold: f64,
+        /// Optional maximum allowed per-step symmetric KL divergence (nats).
+        #[arg(long = "max-kl")]
+        max_kl: Option<f64>,
         /// Optional maximum allowed median symmetric KL divergence (nats).
         #[arg(long)]
         median_kl: Option<f64>,
@@ -848,6 +851,7 @@ fn dispatch(cli: Cli) -> Result<i32, String> {
                 kernels: resolved.kernels.as_deref(),
                 weights: resolved.weights.as_deref(),
                 draft_weights: resolved.draft_weights.as_deref(),
+                weight_overlays: &resolved.weight_overlays,
                 kew_cache: resolved.kew_cache.as_deref(),
                 check_abi,
                 no_protocol,
@@ -1359,6 +1363,7 @@ fn dispatch_test(sub: TestCommand, target_cfg: &TargetConfig) -> Result<i32, Str
                 logits_buffer,
                 cos_threshold,
                 kl_threshold,
+                max_kl,
                 median_kl,
                 max_regret_1,
                 compare_all_tensors,
@@ -1389,6 +1394,7 @@ fn dispatch_test(sub: TestCommand, target_cfg: &TargetConfig) -> Result<i32, Str
                     logits_buffer,
                     cos_threshold,
                     kl_threshold,
+                    max_kl_threshold: max_kl,
                     median_kl_threshold: median_kl,
                     max_regret_1,
                     compare_all_tensors,
@@ -1431,6 +1437,7 @@ fn dispatch_test(sub: TestCommand, target_cfg: &TargetConfig) -> Result<i32, Str
                 check_lru_eviction: check_lru_eviction || check_all,
                 check_vmm_resize,
                 check_ram_budget_overflow: check_ram_budget_overflow || check_all,
+                ram_budget_overflow_explicit: check_ram_budget_overflow,
                 check_spill_admissibility: check_spill_admissibility || check_all,
                 check_spill_odirect: check_spill_odirect || check_all,
                 spill_mib,

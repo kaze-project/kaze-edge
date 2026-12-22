@@ -807,6 +807,10 @@ impl Engine {
         use_graph: bool,
     ) -> Result<(), ExecError> {
         self.sync_if_layout_epoch_changed()?;
+        if self.memory_mut_touched {
+            self.refresh_state_active_bytes_from_memory()?;
+            self.memory_mut_touched = false;
+        }
         let graph_key = self.make_graph_key(prog_id, vars);
         let update_vals = self.extract_update_vals(vars);
         let mut cached_effective_vars: Option<BTreeMap<String, u64>> = None;
@@ -1503,7 +1507,16 @@ impl Engine {
             return Err(e.into());
         }
 
-        Ok(CapturedGraph { drv, graph, exec, updatable, when_guards, last_update_vals: Some(update_vals.clone()) })
+        let state_max_nonzero_offsets = collect_captured_state_nonzero_offsets(self.verified.manifest(), prog, vars);
+        Ok(CapturedGraph {
+            drv,
+            graph,
+            exec,
+            updatable,
+            when_guards,
+            state_max_nonzero_offsets,
+            last_update_vals: Some(update_vals.clone()),
+        })
     }
 
     /// Updates ONLY `update_on` kernel nodes whose declared `update_on` variables changed via

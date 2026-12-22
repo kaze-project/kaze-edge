@@ -477,3 +477,395 @@ SCALE = 1e300
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn redteam_3_3_and_4_2_weight_overlays_digest_and_standalone_kew_verification() {
+    let dir = make_temp_dir("rt_3_3_4_2_overlays");
+    let base_st = dir.join("base_st");
+    let draft_st = dir.join("draft_st");
+    let vis_st = dir.join("vis_st");
+    let aux_st = dir.join("aux_st");
+    let base_kew = dir.join("base_kew");
+    let paired_kew = dir.join("paired_kew");
+    for d in [&base_st, &draft_st, &vis_st, &aux_st, &base_kew, &paired_kew] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    let write_st = |dir: &Path, fname: &str, hdr: &[u8], payload_len: usize| {
+        let mut f = fs::File::create(dir.join(fname)).unwrap();
+        f.write_all(&(hdr.len() as u64).to_le_bytes()).unwrap();
+        f.write_all(hdr).unwrap();
+        f.write_all(&vec![0u8; payload_len]).unwrap();
+    };
+
+    write_st(
+        &base_st,
+        "model.safetensors",
+        br#"{"base.w":{"dtype":"U8","shape":[4096],"data_offsets":[0,4096]}}"#,
+        4096,
+    );
+    write_st(&draft_st, "draft.safetensors", br#"{"head.w":{"dtype":"U8","shape":[64],"data_offsets":[0,64]}}"#, 64);
+    write_st(&vis_st, "vision.safetensors", br#"{"patch.w":{"dtype":"U8","shape":[128],"data_offsets":[0,128]}}"#, 128);
+    write_st(&aux_st, "aux.safetensors", br#"{"patch.w":{"dtype":"U8","shape":[128],"data_offsets":[0,128]}}"#, 128);
+
+    // 1. Digest order invariance, backward compatibility, and domain separation.
+    let d_compat = safetensors_sources_digest(Some(&base_st), Some(&draft_st)).unwrap().expect("compat digest");
+    let d_empty = safetensors_sources_digest_with_overlays(Some(&base_st), Some(&draft_st), &[])
+        .unwrap()
+        .expect("empty overlays");
+    assert_eq!(d_compat, d_empty, "safetensors_sources_digest must delegate identically to _with_overlays(&[])");
+
+    let ov_ab = vec![("vision::".to_string(), vis_st.clone()), ("aux::".to_string(), aux_st.clone())];
+    let ov_ba = vec![("aux::".to_string(), aux_st.clone()), ("vision::".to_string(), vis_st.clone())];
+    let d_ab = safetensors_sources_digest_with_overlays(Some(&base_st), Some(&draft_st), &ov_ab).unwrap().expect("ab");
+    let d_ba = safetensors_sources_digest_with_overlays(Some(&base_st), Some(&draft_st), &ov_ba).unwrap().expect("ba");
+    assert_eq!(d_ab, d_ba, "overlay order must not affect digest");
+    assert_ne!(d_ab, d_compat, "adding overlays must change source digest");
+
+    // Same file contents under a different overlay prefix must hash differently (domain separation).
+    let d_pref_a =
+        safetensors_sources_digest_with_overlays(None, None, &[("vision::".into(), vis_st.clone())]).unwrap();
+    let d_pref_b = safetensors_sources_digest_with_overlays(None, None, &[("audio::".into(), vis_st.clone())]).unwrap();
+    let d_draft_only = safetensors_sources_digest_with_overlays(None, Some(&vis_st), &[]).unwrap();
+    assert_ne!(d_pref_a, d_pref_b, "distinct overlay prefixes must be domain-separated");
+    assert_ne!(d_pref_a, d_draft_only, "overlay prefix must be domain-separated from draft");
+
+    // Build manifest binding base + draft:: + vision:: weights.
+    let json = r#"{
+      "schema_version": "edge-1",
+      "model": "overlay-kew-test",
+      "arenas": {
+        "vram": { "tier": "vram_static" }
+      },
+      "buffers": {
+        "base_w": { "arena": "vram", "dtype": "u8", "shape": [4096], "kind": "weight", "bind": ["base.w"] },
+        "draft_w": { "arena": "vram", "dtype": "u8", "shape": [64], "kind": "weight", "bind": ["draft::head.w"] },
+        "vis_w": { "arena": "vram", "dtype": "u8", "shape": [128], "kind": "weight", "bind": ["vision::patch.w"] },
+        "out": { "arena": "vram", "dtype": "f32", "shape": [4], "kind": "output" }
+      },
+      "modules": {
+        "g": { "target": "cubin", "source": "g.cubin", "sha256": "0000000000000000000000000000000000000000000000000000000000000000" }
+      },
+      "ops": {
+        "k": {
+          "params": ["in buffer<u8>@vram", "in buffer<u8>@vram", "in buffer<u8>@vram", "out buffer<f32>@vram"],
+          "impl": { "launches": [{ "module": "g", "entry": "k", "grid": [1,1,1], "block": [32,1,1] }] }
+        }
+      },
+      "programs": {
+        "p": { "calls": [{ "op": "k", "args": [{ "buf": "base_w" }, { "buf": "draft_w" }, { "buf": "vis_w" }, { "buf": "out" }] }] }
+      }
+    }"#;
+    let verified = Verified::from_json_str(json, None).expect("manifest verifies");
+    let m = verified.manifest();
+
+    // 2. Standalone base `.kew` (stamped with base_st digest, containing only `base_w`) + draft & vision overlays.
+    fs::write(base_kew.join("shard_0000.kew"), vec![0u8; 4096]).unwrap();
+    let mut base_kew_bufs = BTreeMap::new();
+    base_kew_bufs.insert(
+        "base_w".to_string(),
+        KewBufferEntry { shard: 0, offset: 0, logical_bytes: 4096, disk_bytes: 4096, dtype: DType::U8, sha256: None },
+    );
+    let base_only_digest = safetensors_sources_digest(Some(&base_st), None).unwrap();
+    let base_idx = KewIndex {
+        format_version: KEW_FORMAT_VERSION,
+        model: m.model.clone(),
+        align_bytes: KEW_ALIGN_BYTES,
+        partial: false,
+        derive_completed: false,
+        manifest_sha256: Some(kew_weights_fingerprint(m, ["base_w"], false)),
+        source_digest: base_only_digest,
+        shards: vec![KewShardMeta { file: "shard_0000.kew".into(), total_bytes: 4096 }],
+        buffers: base_kew_bufs.clone(),
+    };
+    fs::write(base_kew.join(KEW_INDEX_FILENAME), base_idx.to_json_pretty().unwrap()).unwrap();
+
+    let vis_overlay = vec![("vision::".to_string(), vis_st.clone())];
+    // [3.3] Standalone `--weights base_kew --draft-weights draft_st --weight-overlay vision::=vis_st` MUST PASS
+    // even if a caller computed a draft/overlay safetensors digest in `KewFingerprintContext`!
+    let overlay_only_digest =
+        safetensors_sources_digest_with_overlays(Some(&base_kew), Some(&draft_st), &vis_overlay).unwrap();
+    assert!(overlay_only_digest.is_some());
+    verify_artifacts_with_context(
+        &verified,
+        &ArtifactCheckOptions {
+            weights_dir: Some(&base_kew),
+            draft_weights_dir: Some(&draft_st),
+            weight_overlays: &vis_overlay,
+            ..Default::default()
+        },
+        &KewFingerprintContext { resolved_calib: None, source_digest: overlay_only_digest.as_deref() },
+    )
+    .expect("standalone .kew + draft/vision overlays must not compare base .kew against overlay digest");
+
+    // Omitting `vision::` overlay fails closed with E08_KEW_BUFFER_MISSING on standalone `.kew` (or E08_TENSOR_MISSING).
+    let err_no_vis = verify_artifacts_with_options(
+        &verified,
+        &ArtifactCheckOptions {
+            weights_dir: Some(&base_kew),
+            draft_weights_dir: Some(&draft_st),
+            ..Default::default()
+        },
+    )
+    .expect_err("omitting vision overlay must fail closed");
+    assert!(
+        err_no_vis.has_code("E08_KEW_BUFFER_MISSING") || err_no_vis.has_code("E08_TENSOR_MISSING"),
+        "got: {err_no_vis}"
+    );
+
+    // 3. Paired `--weights base_st --draft-weights draft_st --weight-overlay vision::=vis_st --kew-cache paired_kew`:
+    fs::write(paired_kew.join("shard_0000.kew"), vec![0u8; 4096]).unwrap();
+    let paired_digest =
+        safetensors_sources_digest_with_overlays(Some(&base_st), Some(&draft_st), &vis_overlay).unwrap();
+    let paired_idx = KewIndex {
+        format_version: KEW_FORMAT_VERSION,
+        model: m.model.clone(),
+        align_bytes: KEW_ALIGN_BYTES,
+        partial: true,
+        derive_completed: false,
+        manifest_sha256: Some(kew_weights_fingerprint(m, ["base_w"], false)),
+        source_digest: paired_digest,
+        shards: vec![KewShardMeta { file: "shard_0000.kew".into(), total_bytes: 4096 }],
+        buffers: base_kew_bufs,
+    };
+    fs::write(paired_kew.join(KEW_INDEX_FILENAME), paired_idx.to_json_pretty().unwrap()).unwrap();
+
+    verify_artifacts_with_options(
+        &verified,
+        &ArtifactCheckOptions {
+            weights_dir: Some(&base_st),
+            draft_weights_dir: Some(&draft_st),
+            weight_overlays: &vis_overlay,
+            kew_cache_dir: Some(&paired_kew),
+            ..Default::default()
+        },
+    )
+    .expect("paired safetensors + overlays + fresh kew cache must pass");
+
+    // Mutating the vision overlay safetensors header invalidates the paired `.kew` cache fail-closed!
+    write_st(
+        &vis_st,
+        "vision.safetensors",
+        br#"{"patch.w":{"dtype":"U8","shape":[128],"data_offsets":[0,128]},"extra":{"dtype":"U8","shape":[8],"data_offsets":[128,136]}}"#,
+        136,
+    );
+    let err_stale_ov = verify_artifacts_with_options(
+        &verified,
+        &ArtifactCheckOptions {
+            weights_dir: Some(&base_st),
+            draft_weights_dir: Some(&draft_st),
+            weight_overlays: &vis_overlay,
+            kew_cache_dir: Some(&paired_kew),
+            ..Default::default()
+        },
+    )
+    .expect_err("mutating overlay safetensors must invalidate stale paired .kew cache");
+    assert!(err_stale_ov.has_code("E08_KEW_MANIFEST_MISMATCH"), "got: {err_stale_ov}");
+
+    // Wrong tensor size inside vision overlay fails E08_TENSOR_SIZE on raw safetensors verification.
+    write_st(&vis_st, "vision.safetensors", br#"{"patch.w":{"dtype":"U8","shape":[64],"data_offsets":[0,64]}}"#, 64);
+    let err_vis_sz = verify_artifacts_with_options(
+        &verified,
+        &ArtifactCheckOptions {
+            weights_dir: Some(&base_kew),
+            draft_weights_dir: Some(&draft_st),
+            weight_overlays: &vis_overlay,
+            ..Default::default()
+        },
+    )
+    .expect_err("wrong vision overlay tensor size must fail E08_TENSOR_SIZE");
+    assert!(err_vis_sz.has_code("E08_TENSOR_SIZE"), "got: {err_vis_sz}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn redteam_3_5_pack_plan_from_launch_pack_matches_when_narrowing() {
+    let json = r#"{
+      "schema_version": "edge-1",
+      "model": "launch-pack-when-test",
+      "vars": {
+        "tokens": { "max": 10000, "role": "total_tokens" }
+      },
+      "arenas": { "vram": { "tier": "vram_static" } },
+      "buffers": {
+        "x": { "arena": "vram", "dtype": "i64", "shape": ["tokens"], "kind": "input", "fill": "input_tokens" },
+        "y": { "arena": "vram", "dtype": "f32", "shape": [4], "kind": "output" }
+      },
+      "modules": {
+        "g": { "target": "cubin", "source": "g.cubin", "sha256": "0000000000000000000000000000000000000000000000000000000000000000" }
+      },
+      "ops": {
+        "k": {
+          "params": ["in buffer<i64>@vram", "out buffer<f32>@vram"],
+          "impl": {
+            "launches": [
+              {
+                "module": "g",
+                "entry": "k_small",
+                "params": ["bytes<20>"],
+                "grid": [1, 1, 1],
+                "block": [32, 1, 1],
+                "when": { "var": "tokens", "min": 1, "max": 64 },
+                "args": [
+                  {
+                    "pack": {
+                      "size": 20,
+                      "fields": [
+                        { "at": 0, "param": 0 },
+                        { "at": 8, "param": 1 },
+                        { "at": 16, "expr": { "mul": ["tokens", 1000000] } }
+                      ]
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "programs": {
+        "p": { "calls": [{ "op": "k", "args": [{ "buf": "x" }, { "buf": "y" }] }] }
+      }
+    }"#;
+    let m = Manifest::from_json_str(json).unwrap();
+    verify(&m, None).expect("when-narrowed pack field fits 4 bytes and must verify");
+
+    let op = &m.ops["k"];
+    let Launch::Module(ref ml) = op.implementation.launches[0] else {
+        panic!("expected module launch");
+    };
+    let LaunchArg::Pack { ref pack } = ml.args.as_ref().unwrap()[0] else {
+        panic!("expected pack arg");
+    };
+
+    // Without `when`, tokens.max * 1_000_000 = 10_000_000_000 > u32::MAX -> width 8 -> exceeds size 20!
+    assert!(
+        PackPlan::from_pack_with_manifest(pack, &op.params, &m).is_err(),
+        "un-narrowed PackPlan must require 8 bytes and fail pack size 20"
+    );
+    // With `when` (`tokens in [1, 64]`), max is 64_000_000 <= u32::MAX -> width 4 -> succeeds identically to `verify`!
+    let plan = PackPlan::from_launch_pack(pack, &op.params, &m, ml.when.as_ref())
+        .expect("when-narrowed PackPlan::from_launch_pack must match verify");
+    assert_eq!(plan.size, 20);
+    assert_eq!(plan.fields[2].offset, 16);
+    assert_eq!(plan.fields[2].width, 4);
+
+    // Widening `when.max` above `u32::MAX / 1_000_000` must fail identically in both `from_launch_pack` and `verify`!
+    let wide_when = When { var: "tokens".into(), min: Some(1), max: Some(5000) };
+    assert!(PackPlan::from_launch_pack(pack, &op.params, &m, Some(&wide_when)).is_err());
+    let mut m_bad = m.clone();
+    if let Launch::Module(ref mut ml_bad) = m_bad.ops.get_mut("k").unwrap().implementation.launches[0] {
+        ml_bad.when = Some(wide_when);
+    }
+    let err = verify(&m_bad, None).expect_err("widened when must fail E01_PACK_INVALID");
+    assert!(err.has_code("E01_PACK_INVALID"), "got: {err}");
+}
+
+#[test]
+fn redteam_3_7_buffer_domain_interval_divzero_and_min_max_soundness() {
+    let base_manifest = |domain_json: &str| {
+        format!(
+            r#"{{
+              "schema_version": "edge-1",
+              "model": "domain-interval-test",
+              "vars": {{
+                "n": {{ "max": 1000 }}
+              }},
+              "calib": {{
+                "D": {{ "dtype": "u32", "default": 10, "min": 1, "max": 100 }},
+                "S": {{ "dtype": "u32", "default": 0,  "min": 0, "max": 50 }}
+              }},
+              "arenas": {{ "vram": {{ "tier": "vram_static" }} }},
+              "buffers": {{
+                "x": {{
+                  "arena": "vram",
+                  "dtype": "i32",
+                  "shape": [16],
+                  "kind": "input",
+                  "domain": {domain_json}
+                }},
+                "y": {{ "arena": "vram", "dtype": "f32", "shape": [4], "kind": "output" }}
+              }},
+              "modules": {{
+                "g": {{ "target": "cubin", "source": "g.cubin", "sha256": "0000000000000000000000000000000000000000000000000000000000000000" }}
+              }},
+              "ops": {{
+                "k": {{
+                  "params": ["in buffer<i32>@vram", "out buffer<f32>@vram", "u32", "u32", "u32"],
+                  "impl": {{ "launches": [{{ "module": "g", "entry": "k", "grid": [1,1,1], "block": [32,1,1] }}] }}
+                }}
+              }},
+              "programs": {{
+                "p": {{
+                  "calls": [{{
+                    "op": "k",
+                    "args": [{{ "buf": "x" }}, {{ "buf": "y" }}, {{ "var": "n" }}, {{ "calib": "D" }}, {{ "calib": "S" }}]
+                  }}]
+                }}
+              }}
+            }}"#
+        )
+    };
+
+    // 1. Interior div-by-zero: `window(n, S, 10)` is non-zero at BOTH env_min (n=1,S=0 -> 1) and
+    //    env_max (n=1000,S=50 -> 10), but equals 0 at interior point (n=10, S=50)! Must fail closed!
+    let m_div0 = Manifest::from_json_str(&base_manifest(
+        r#"{ "min": 0, "max": { "ceil_div": [100, { "window": ["n", { "calib": "S" }, 10] }] } }"#,
+    ))
+    .unwrap();
+    let err_div0 = verify(&m_div0, None).expect_err("interior div-by-zero in domain bound must fail");
+    assert!(err_div0.has_code("E01_DOMAIN_BOUND"), "got: {err_div0}");
+
+    // 2. `min = ceil_div(n, D), max = 50`: passes env_min (1 <= 50) and env_max (10 <= 50),
+    //    but violates min <= max at (n=1000, D=1) where min = 1000 > 50! Must fail E01_DOMAIN_RANGE!
+    let m_min_gt_const =
+        Manifest::from_json_str(&base_manifest(r#"{ "min": { "ceil_div": ["n", { "calib": "D" }] }, "max": 50 }"#))
+            .unwrap();
+    let err_range = verify(&m_min_gt_const, None).expect_err("min_iv.max > const max must fail");
+    assert!(err_range.has_code("E01_DOMAIN_RANGE"), "got: {err_range}");
+
+    // 3. `min = 5 (const), max = ceil_div(mul(n, 10), D)`: passes env_min (5 <= 10) and env_max (5 <= 100),
+    //    but violates min <= max at (n=1, D=100) where max = 1 < 5! Must fail E01_DOMAIN_RANGE!
+    let m_const_gt_max = Manifest::from_json_str(&base_manifest(
+        r#"{ "min": 5, "max": { "ceil_div": [{ "mul": ["n", 10] }, { "calib": "D" }] } }"#,
+    ))
+    .unwrap();
+    let err_range2 = verify(&m_const_gt_max, None).expect_err("const min > max_iv.min must fail");
+    assert!(err_range2.has_code("E01_DOMAIN_RANGE"), "got: {err_range2}");
+
+    // 4. Both Expr with corner violation at (vars_max, calib_min): min=ceil_div(n, D), max=add(D, 10).
+    let m_corner = Manifest::from_json_str(&base_manifest(
+        r#"{ "min": { "ceil_div": ["n", { "calib": "D" }] }, "max": { "add": [{ "calib": "D" }, 10] } }"#,
+    ))
+    .unwrap();
+    let err_corner = verify(&m_corner, None).expect_err("expr-vs-expr corner violation must fail");
+    assert!(err_corner.has_code("E01_DOMAIN_RANGE"), "got: {err_corner}");
+
+    // 5. Correlated valid bounds `min = n, max = n + 1` MUST STILL PASS (zero false positives)!
+    let m_corr = Manifest::from_json_str(&base_manifest(r#"{ "min": "n", "max": { "add": ["n", 1] } }"#)).unwrap();
+    verify(&m_corr, None).expect("correlated domain bounds min=n, max=n+1 must pass");
+}
+
+#[test]
+fn redteam_4_5_contract_lists_real_invariants_flags_and_kl_semantics() {
+    let md = render_contract_markdown();
+    for flag in [
+        "--check-chunk-prefill",
+        "--check-lru-eviction",
+        "--check-vmm-resize",
+        "--check-ram-budget-overflow",
+        "--check-spill-admissibility",
+        "--check-spill-odirect",
+        "--check-all",
+    ] {
+        assert!(md.contains(flag), "CONTRACT.md must document actual CLI flag `{flag}`");
+    }
+    for phantom in
+        ["--check-device-sampling", "--check-prefill-chunking", "--check-kv-lifecycle", "--check-cpu-gpu-equivalence"]
+    {
+        assert!(!md.contains(phantom), "CONTRACT.md must NOT list removed non-existent flag `{phantom}`");
+    }
+    assert!(md.contains("`--kl` gates `mean_kl`"), "CONTRACT.md must document --kl gating mean_kl");
+    assert!(md.contains("--max-kl"), "CONTRACT.md must document optional --max-kl flag");
+}

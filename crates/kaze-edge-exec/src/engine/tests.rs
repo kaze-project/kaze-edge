@@ -1,5 +1,7 @@
 mod reset_tests {
-    use super::super::init::{compute_readonly_input_buffers, plan_cpu_worker_pool_groups};
+    use super::super::init::{
+        compute_readonly_input_buffers, plan_cpu_worker_pool_groups, resolve_primary_logical_device,
+    };
     use super::super::*;
     use kaze_edge_manifest::{verify, ArenaTier};
 
@@ -281,7 +283,7 @@ mod reset_tests {
         let rvals =
             [RVal::Ptr { dev_ptr: 0x0000_7FFF_1122_3344, host_ptr: None, bytes: 64, allow_null_dev_ptr: false }];
 
-        let img = materialize_pack_with(&m, &BTreeMap::new(), "pack_op", op, pack, &rvals, &env, false)
+        let img = materialize_pack_with(&m, &BTreeMap::new(), "pack_op", op, None, pack, &rvals, &env, false)
             .expect("materialize 64-bit pack");
         assert_eq!(img.len(), 48);
         assert_eq!(u64::from_ne_bytes(img[0..8].try_into().unwrap()), 0x0000_7FFF_1122_3344);
@@ -295,7 +297,9 @@ mod reset_tests {
         // Explicitly narrowing a pointer field to width 4 must fail closed.
         let mut bad_pack = pack.clone();
         bad_pack.fields[0].width = Some(4);
-        assert!(materialize_pack_with(&m, &BTreeMap::new(), "pack_op", op, &bad_pack, &rvals, &env, false).is_err());
+        assert!(
+            materialize_pack_with(&m, &BTreeMap::new(), "pack_op", op, None, &bad_pack, &rvals, &env, false).is_err()
+        );
     }
 
     #[test]
@@ -1328,5 +1332,177 @@ extern "C" __global__ void dev1_mul(const uint32_t* h, uint32_t* y) {
         let groups = plan_cpu_worker_pool_groups(&m, &specs);
         assert_eq!(groups[0], groups[1], "mutually exclusive w_prefill and w_decode must share one CpuThreadPool");
         assert_ne!(groups[1], groups[2], "concurrent w_decode and w_aux_cpu in decode must stay disjoint");
+    }
+
+    #[test]
+    fn resolve_primary_logical_device_handles_all_gpu_ordinal_mappings() {
+        let requested = BTreeSet::from([0u32, 1u32]);
+
+        // Explicit `--gpu` mappings on a `{0, 1}` multi-GPU manifest:
+        // logical 0 -> gpu_ordinals[0], logical 1 -> gpu_ordinals[1], with `gpu_index = gpu_ordinals[0]`.
+        for [phys0, phys1] in [[0u32, 1], [1, 2], [1, 0], [2, 3]] {
+            let mem_ordinals = BTreeMap::from([(0u32, phys0), (1u32, phys1)]);
+            let primary_logical = resolve_primary_logical_device(true, phys0, &requested, &mem_ordinals);
+            assert_eq!(primary_logical, 0, "primary must resolve to logical 0 for --gpu {phys0},{phys1}");
+
+            let mut all_logical: BTreeSet<u32> = requested.clone();
+            all_logical.extend(mem_ordinals.keys().copied());
+            let secondary_logical: BTreeSet<u32> =
+                all_logical.iter().copied().filter(|&d| d != primary_logical).collect();
+            assert_eq!(
+                secondary_logical,
+                BTreeSet::from([1u32]),
+                "logical 1 must never be skipped for --gpu {phys0},{phys1}"
+            );
+
+            let primary_phys = mem_ordinals[&primary_logical];
+            let secondary_phys: BTreeSet<u32> = secondary_logical.iter().map(|d| mem_ordinals[d]).collect();
+            assert_eq!(primary_phys, phys0);
+            assert_eq!(secondary_phys, BTreeSet::from([phys1]));
+            assert!(
+                !secondary_phys.contains(&primary_phys),
+                "primary and secondary contexts must never alias physical GPU {primary_phys}"
+            );
+        }
+
+        // Legacy `allocate_on_gpu(1)` without explicit `gpu_ordinals`: logical `{0->0, 1->1}`, `gpu_index=1`.
+        let identity_ordinals = BTreeMap::from([(0u32, 0), (1u32, 1)]);
+        assert_eq!(resolve_primary_logical_device(true, 1, &requested, &identity_ordinals), 1);
+
+        // Mismatched caller `gpu_index` still prefers logical 0 present in `mem_ordinals`.
+        let shifted = BTreeMap::from([(0u32, 1), (1u32, 2)]);
+        assert_eq!(resolve_primary_logical_device(true, 0, &requested, &shifted), 0);
+
+        // Empty `mem_ordinals` falls back to logical 0 if requested, else `gpu_index`.
+        assert_eq!(resolve_primary_logical_device(true, 2, &requested, &BTreeMap::new()), 0);
+        assert_eq!(resolve_primary_logical_device(true, 2, &BTreeSet::from([1u32, 2u32]), &BTreeMap::new()), 2);
+
+        // Single-GPU manifest always resolves primary logical device to 0 regardless of physical `gpu_index`.
+        assert_eq!(resolve_primary_logical_device(false, 2, &BTreeSet::from([0u32]), &BTreeMap::from([(0u32, 2)])), 0);
+    }
+
+    #[test]
+    fn captured_graph_state_nonzero_offset_tracking_and_selective_invalidation() {
+        let json = r#"{
+            "schema_version": "edge-1",
+            "model": "state-offset-graph-invalidation",
+            "vars": {
+                "mode": { "max": 2, "graph_mode": "bucket", "buckets": [1, 2] }
+            },
+            "arenas": {
+                "vram":     { "tier": "vram_vmm", "chunk_mib": 2 },
+                "ram_back": { "tier": "host_pinned" }
+            },
+            "states": {
+                "kv": {
+                    "arena": "vram",
+                    "kind": "paged_tokens",
+                    "page_tokens": 16,
+                    "bytes_per_token": 64,
+                    "initial_pages": 4,
+                    "backing_arena": "ram_back",
+                    "backing_pages": 4
+                },
+                "other": {
+                    "arena": "vram",
+                    "kind": "byte_pool",
+                    "min_bytes": 0,
+                    "max_bytes": 65536
+                }
+            },
+            "buffers": {},
+            "modules": {
+                "m": { "target": "cubin", "source": "m.cubin", "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+            },
+            "ops": {
+                "use_primary": {
+                    "params": ["inout state@vram"],
+                    "impl": { "launches": [{ "module": "m", "entry": "k", "grid": [1,1,1], "block": [32,1,1] }] }
+                },
+                "use_backing": {
+                    "params": ["inout state@ram_back"],
+                    "impl": { "launches": [{ "module": "m", "entry": "kb", "grid": [1,1,1], "block": [32,1,1] }] }
+                },
+                "guarded_primary": {
+                    "params": ["inout state@vram"],
+                    "impl": { "launches": [{ "module": "m", "entry": "kg", "grid": [1,1,1], "block": [32,1,1], "when": { "var": "mode", "min": 2, "max": 2 } }] }
+                }
+            },
+            "programs": {
+                "p_zero": {
+                    "calls": [
+                        { "op": "use_primary", "args": [{ "state": "kv", "offset": 0 }] },
+                        { "op": "use_backing", "args": [{ "state": "kv", "offset": 16384 }] }
+                    ]
+                },
+                "p_off_4k": {
+                    "calls": [
+                        { "op": "use_primary", "args": [{ "state": "kv", "offset": 4096 }] },
+                        { "op": "guarded_primary", "args": [{ "state": "kv", "offset": 32768 }] }
+                    ]
+                },
+                "p_off_8k": {
+                    "calls": [
+                        { "op": "use_primary", "args": [{ "state": "kv", "offset": 2048 }] },
+                        { "op": "use_primary", "args": [{ "state": "kv", "offset": 8192 }] }
+                    ]
+                },
+                "p_other": {
+                    "calls": [
+                        { "op": "use_primary", "args": [{ "state": "other", "offset": 4096 }] }
+                    ]
+                }
+            }
+        }"#;
+        let m = Manifest::from_json_str(json).expect("parse manifest");
+        let vars_mode1 = BTreeMap::from([("mode".to_string(), 1u64)]);
+        let vars_mode2 = BTreeMap::from([("mode".to_string(), 2u64)]);
+
+        let off_zero = collect_captured_state_nonzero_offsets(&m, &m.programs["p_zero"], &vars_mode1);
+        assert!(
+            off_zero.is_empty(),
+            "offset == 0 and host backing_arena offsets must NOT trigger VMM shrink invalidation"
+        );
+
+        let off_4k = collect_captured_state_nonzero_offsets(&m, &m.programs["p_off_4k"], &vars_mode1);
+        assert_eq!(
+            off_4k,
+            BTreeMap::from([("kv".to_string(), 4096u64)]),
+            "when-disabled launch must not raise recorded max offset"
+        );
+        let off_4k_mode2 = collect_captured_state_nonzero_offsets(&m, &m.programs["p_off_4k"], &vars_mode2);
+        assert_eq!(off_4k_mode2, BTreeMap::from([("kv".to_string(), 32768u64)]));
+
+        let off_8k = collect_captured_state_nonzero_offsets(&m, &m.programs["p_off_8k"], &vars_mode1);
+        assert_eq!(off_8k, BTreeMap::from([("kv".to_string(), 8192u64)]));
+
+        let off_other = collect_captured_state_nonzero_offsets(&m, &m.programs["p_other"], &vars_mode1);
+        assert_eq!(off_other, BTreeMap::from([("other".to_string(), 4096u64)]));
+
+        let mut cache: BTreeMap<&str, BTreeMap<String, u64>> =
+            BTreeMap::from([("p_zero", off_zero), ("p_off_4k", off_4k), ("p_off_8k", off_8k), ("p_other", off_other)]);
+
+        // 1. Shrink `kv` to 16384 (`actual > max_off` for all): zero invalidations.
+        assert_eq!(retain_graphs_for_state_active_bytes(&mut cache, |v| v, "kv", 16384), 0);
+        assert_eq!(cache.len(), 4);
+
+        // 2. Shrink `kv` to 8192 (`actual == max_off` for `p_off_8k`, `actual > 4096` for `p_off_4k`):
+        //    ONLY `p_off_8k` is invalidated!
+        assert_eq!(retain_graphs_for_state_active_bytes(&mut cache, |v| v, "kv", 8192), 1);
+        assert!(!cache.contains_key("p_off_8k"));
+        assert!(cache.contains_key("p_off_4k"));
+        assert!(cache.contains_key("p_zero"));
+        assert!(cache.contains_key("p_other"));
+
+        // 3. Shrink `kv` to 2048 (`actual < max_off` for `p_off_4k`): ONLY `p_off_4k` is invalidated!
+        assert_eq!(retain_graphs_for_state_active_bytes(&mut cache, |v| v, "kv", 2048), 1);
+        assert!(!cache.contains_key("p_off_4k"));
+        assert!(cache.contains_key("p_zero"));
+        assert!(cache.contains_key("p_other"));
+
+        // 4. Shrink `kv` to 0: `p_zero` (`offset == 0`) and `p_other` remain cached!
+        assert_eq!(retain_graphs_for_state_active_bytes(&mut cache, |v| v, "kv", 0), 0);
+        assert!(cache.contains_key("p_zero"));
+        assert!(cache.contains_key("p_other"));
     }
 }

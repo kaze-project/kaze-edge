@@ -15,12 +15,12 @@
 
 use crate::expr::{ConstValue, Dim, EvalEnv, Expr, IntervalEnv};
 use crate::kew::{
-    kew_fingerprint_matches_with_context, KewFingerprintContext, KewIndex, KEW_ALIGN_BYTES, KEW_INDEX_FILENAME,
-    MAX_SAFETENSORS_HEADER_BYTES,
+    kew_fingerprint_matches_with_context, safetensors_sources_digest_with_overlays, KewFingerprintContext, KewIndex,
+    KEW_ALIGN_BYTES, KEW_INDEX_FILENAME, MAX_SAFETENSORS_HEADER_BYTES,
 };
 use crate::layout::{
-    build_eval_maps, compute_layout_raw, resolve_buffer_bytes, resolve_scratch_bytes, LayoutError, PackPlan,
-    MAILBOX_CACHE_LINE_BYTES,
+    build_eval_maps, compute_layout_raw, launch_var_bounds, resolve_buffer_bytes, resolve_scratch_bytes, LayoutError,
+    PackPlan, MAILBOX_CACHE_LINE_BYTES,
 };
 use crate::machine::{self, MachineConfig};
 use crate::protocol::{derive_written_buffers, launch_references_param, Verified};
@@ -30,7 +30,7 @@ use crate::VerifyReport;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 const MAX_GRID_X: u64 = (1 << 31) - 1;
 const MAX_GRID_YZ: u64 = 65_535;

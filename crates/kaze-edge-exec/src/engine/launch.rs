@@ -976,9 +976,15 @@ impl Engine {
         let call_rvals = self.resolve_call_args(&call.args, &op.params, &env)?;
         let pack_buf = match ml.args.as_deref() {
             None => pack_rvals_c_struct(&call_rvals, &op.params, true)?,
-            Some([LaunchArg::Pack { pack }]) => {
-                AlignedPackBuf::from_bytes(&self.materialize_pack(&call.op, op, pack, &call_rvals, &env, true)?)
-            }
+            Some([LaunchArg::Pack { pack }]) => AlignedPackBuf::from_bytes(&self.materialize_pack(
+                &call.op,
+                op,
+                ml.when.as_ref(),
+                pack,
+                &call_rvals,
+                &env,
+                true,
+            )?),
             Some(_) => {
                 return Err(ExecError::InvalidArg(format!(
                     "cpu_cabi op `{}` launch args must be omitted or a single `pack` object",
@@ -1040,10 +1046,12 @@ impl Engine {
         Ok(out)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn materialize_pack(
         &self,
         op_name: &str,
         op: &OpSpec,
+        when: Option<&When>,
         pack: &Pack,
         call_rvals: &[RVal],
         env: &EvalEnv<'_>,
@@ -1054,6 +1062,7 @@ impl Engine {
             &self.op_scratches,
             op_name,
             op,
+            when,
             pack,
             call_rvals,
             env,

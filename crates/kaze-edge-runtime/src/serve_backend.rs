@@ -140,6 +140,7 @@ struct FinishPrefillCtx<'a> {
 #[derive(Debug, Clone)]
 struct ProgramSamplingCaps {
     output_tokens_buf: Option<String>,
+    output_tokens_stride: usize,
     reads_temp_and_seed: bool,
     reads_top_k: bool,
     reads_top_p: bool,
@@ -152,6 +153,9 @@ impl ProgramSamplingCaps {
         let greedy = SamplingParams { temperature: 0.0, ..Default::default() };
         let output_tokens_buf =
             find_device_output_tokens_buffer(manifest, protocol, prog_name, greedy, true).ok().flatten();
+        let output_tokens_stride = output_tokens_buf
+            .as_deref()
+            .map_or(1, |obuf| crate::engine_load::output_tokens_row_stride(manifest, protocol, obuf).max(1));
         let reads_temp_and_seed = program_supports_device_sampling(
             manifest,
             protocol,
@@ -187,7 +191,15 @@ impl ProgramSamplingCaps {
                 true,
             )
             .unwrap_or(false);
-        Self { output_tokens_buf, reads_temp_and_seed, reads_top_k, reads_top_p, reads_min_p, supports_multislot }
+        Self {
+            output_tokens_buf,
+            output_tokens_stride,
+            reads_temp_and_seed,
+            reads_top_k,
+            reads_top_p,
+            reads_min_p,
+            supports_multislot,
+        }
     }
 
     #[inline]
@@ -1300,13 +1312,16 @@ impl EngineServeBackend {
         let Some(ref prefill_prog) = self.prefill_prog else {
             return Ok(PrefillRunOutcome::Completed { last_chunk_len: ctx.tokens.len().max(1) });
         };
-        let (slot_id, page_table, stored_pos3d, media_tokens) = {
+        let (slot_id, page_table, stored_pos3d, media_tokens, base_mrope_delta) = {
             let cat = self.read_catalog()?;
             cat.active_slots
                 .get(ctx.session_id)
-                .map(|c| (c.slot_id.max(1), c.page_table.clone(), c.positions_3d.clone(), c.media_tokens))
-                .unwrap_or_else(|| (1, Vec::new(), None, 0))
+                .map(|c| {
+                    (c.slot_id.max(1), c.page_table.clone(), c.positions_3d.clone(), c.media_tokens, c.mrope_pos_delta)
+                })
+                .unwrap_or_else(|| (1, Vec::new(), None, 0, 0))
         };
+        let pos_delta = if ctx.start_offset > 0 { base_mrope_delta } else { 0 };
 
         let mut local_off = 0usize;
         let mut last_chunk_len = 1usize;
@@ -1327,7 +1342,7 @@ impl EngineServeBackend {
             gpu.positions_scratch.clear();
             gpu.positions_scratch.reserve(slice.len());
             for i in 0..slice.len() {
-                gpu.positions_scratch.push((abs_start + i) as i32);
+                gpu.positions_scratch.push(((abs_start + i) as i32).saturating_add(pos_delta));
             }
             let seq_len = (abs_start + slice.len()) as i32;
 
@@ -1366,7 +1381,14 @@ impl EngineServeBackend {
                 None
             };
             let chunk_pos3d: Option<Vec<[i32; 3]>> = stored_pos3d.as_ref().map(|p3| {
-                build_chunk_positions_3d(p3, abs_start, slice.len(), media_mask_opt.as_deref(), prior_media_tokens)
+                build_chunk_positions_3d(
+                    p3,
+                    abs_start,
+                    slice.len(),
+                    media_mask_opt.as_deref(),
+                    prior_media_tokens,
+                    pos_delta,
+                )
             });
             if let Some(ref c3) = chunk_pos3d {
                 let chunk_max = c3.iter().flat_map(|v| v.iter().copied()).max().unwrap_or(0);
@@ -2965,7 +2987,6 @@ impl ServeBackend for EngineServeBackend {
         cur.positions_3d = positions_3d
             .as_ref()
             .map(|coords| MropePositions::VisionSpan { coords: coords.clone(), max_applied_coord: 0 });
-        cur.mrope_pos_delta = 0;
         cur.vision_fresh_for_next_prefill = true;
 
         Ok(VisionEncodeOutput { media_tokens, positions_3d })
@@ -3036,6 +3057,18 @@ impl ServeBackend for EngineServeBackend {
                 cur.active_seed = validated_params.seed;
                 cur.rng = Rng::new(validated_params.seed);
                 cur.stream_decoder = self.tokenizer.as_ref().map(|t| StreamDecoder::new(Arc::clone(t)));
+                if token_offset == 0 {
+                    cur.mrope_pos_delta = 0;
+                }
+                if cur.vision_fresh_for_next_prefill {
+                    cur.vision_fresh_for_next_prefill = false;
+                    if let Some(MropePositions::VisionSpan { ref mut max_applied_coord, .. }) = cur.positions_3d {
+                        *max_applied_coord = 0;
+                    }
+                } else {
+                    cur.positions_3d = None;
+                    cur.media_tokens = 0;
+                }
             }
             let out = (validated_params, cur.slot_id.max(1), cur.resident_tokens);
             cat.enforce_session_cap();
@@ -3072,15 +3105,6 @@ impl ServeBackend for EngineServeBackend {
                 cur.resident = true;
                 cur.resident_tokens = 0;
                 cur.mrope_pos_delta = 0;
-                if cur.vision_fresh_for_next_prefill {
-                    cur.vision_fresh_for_next_prefill = false;
-                    if let Some(MropePositions::VisionSpan { ref mut max_applied_coord, .. }) = cur.positions_3d {
-                        *max_applied_coord = 0;
-                    }
-                } else {
-                    cur.positions_3d = None;
-                    cur.media_tokens = 0;
-                }
             }
         } else {
             let resolution = {
@@ -3786,8 +3810,12 @@ impl ServeBackend for EngineServeBackend {
                     .map_err(ServeError::Http)?,
                 (Some(_p), Some(caps))
                     if caps.output_tokens_buf.as_ref().is_some_and(|obuf| {
+                        let required_elems =
+                            (batch_b - 1).saturating_mul(caps.output_tokens_stride.max(1)).saturating_add(1);
                         self.manifest.buffers.get(obuf).zip(gpu.engine.memory().buffer(obuf)).is_some_and(
-                            |(spec, addr)| crate::engine_load::dtype_elems_for_bytes(spec.dtype, addr.bytes) >= batch_b,
+                            |(spec, addr)| {
+                                crate::engine_load::dtype_elems_for_bytes(spec.dtype, addr.bytes) >= required_elems
+                            },
                         )
                     }) && (self.protocol.per_seq_sampling || step_samplings.iter().all(|s| s.is_greedy()))
                         && step_samplings.iter().all(|&sp| caps.fast_supports_device_sampling(sp)) =>
@@ -4203,7 +4231,7 @@ impl EngineServeBackend {
                 if let Some(cur) = cat.active_slots.get_mut(ctx.session_id) {
                     cur.prompt_len = cur.token_history.len();
                     if let Some(ref p3) = cur.positions_3d {
-                        cur.mrope_pos_delta = compute_mrope_pos_delta(p3, cur.prompt_len);
+                        cur.mrope_pos_delta = cur.mrope_pos_delta.max(compute_mrope_pos_delta(p3, cur.prompt_len));
                     }
                 }
             }
@@ -4541,18 +4569,43 @@ mod tests {
 
         // Align 2 visual coords inside a 4-token chunk (`text, media, media, text`) via explicit `VisionSpan`.
         let vision_p3 = MropePositions::VisionSpan { coords: vec![[0, 0, 0], [0, 0, 1]], max_applied_coord: 0 };
-        let aligned = build_chunk_positions_3d(&vision_p3, 10, 4, Some(&[0, 1, 1, 0]), 0);
+        let aligned = build_chunk_positions_3d(&vision_p3, 10, 4, Some(&[0, 1, 1, 0]), 0, 0);
         assert_eq!(aligned, vec![[10, 10, 10], [11, 0, 0], [12, 0, 1], [13, 13, 13]]);
+        // Non-zero prior turn `pos_delta` shifts subsequent turn coordinates monotonically without stepping backward.
+        let aligned_turn2 = build_chunk_positions_3d(&vision_p3, 10, 4, Some(&[0, 1, 1, 0]), 0, 5);
+        assert_eq!(aligned_turn2, vec![[15, 15, 15], [16, 0, 0], [17, 0, 1], [18, 18, 18]]);
         // Even when `vision_coords.len() >= abs_start + slice_len`, `VisionSpan` MUST NOT be misread as `FullPrompt`!
         let vision_p3_large = MropePositions::VisionSpan { coords: pos3d, max_applied_coord: 13 };
-        let aligned0 = build_chunk_positions_3d(&vision_p3_large, 0, 3, Some(&[0, 1, 0]), 0);
+        let aligned0 = build_chunk_positions_3d(&vision_p3_large, 0, 3, Some(&[0, 1, 0]), 0, 0);
         assert_eq!(aligned0, vec![[0, 0, 0], [1, 0, 0], [2, 2, 2]]);
         assert_eq!(compute_mrope_pos_delta(&vision_p3_large, 4), 10);
 
         // Full-prompt explicit `positions_3d` slices directly by `[abs_start..abs_start + slice_len]`.
         let full_p3 = MropePositions::FullPrompt(vec![[0, 0, 0], [1, 2, 3], [4, 5, 6], [7, 7, 7]]);
-        assert_eq!(build_chunk_positions_3d(&full_p3, 1, 2, None, 0), vec![[1, 2, 3], [4, 5, 6]]);
+        assert_eq!(build_chunk_positions_3d(&full_p3, 1, 2, None, 0, 0), vec![[1, 2, 3], [4, 5, 6]]);
         assert_eq!(compute_mrope_pos_delta(&full_p3, 4), 4);
+
+        // `mark_restored` preserves freshly staged Turn-2 `VisionSpan` while restoring Turn-1 `mrope_pos_delta`.
+        let mut cat = SnapshotCatalog::new(1024, None, true, true);
+        let cur = cat.ensure_slot_entry("mm_s", 42, None);
+        cur.positions_3d = Some(vision_p3.clone());
+        cur.media_tokens = 2;
+        cur.vision_fresh_for_next_prefill = true;
+        cat.mark_restored(
+            "mm_s",
+            MarkRestoredParams {
+                slot_id: 1,
+                page_table: vec![0],
+                restored_tokens: vec![1, 2, 3],
+                prompt_len: 3,
+                positions_3d: None,
+                mrope_pos_delta: 7,
+            },
+        );
+        let restored = &cat.active_slots["mm_s"];
+        assert!(matches!(restored.positions_3d, Some(MropePositions::VisionSpan { .. })));
+        assert_eq!(restored.media_tokens, 2);
+        assert_eq!(restored.mrope_pos_delta, 7);
     }
 
     #[test]

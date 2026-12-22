@@ -67,6 +67,7 @@ pub(super) fn prepare_cubin_launch_params_into(
                 op_scratches,
                 op_name,
                 op,
+                ml.when.as_ref(),
                 larg,
                 expected_pt,
                 rvals_scratch,
@@ -172,6 +173,7 @@ pub(super) fn materialize_launch_arg_into(
     op_scratches: &BTreeMap<(String, String), OwnedScratch>,
     op_name: &str,
     op: &OpSpec,
+    when: Option<&When>,
     larg: &LaunchArg,
     expected_pt: &ParamType,
     call_rvals: &[RVal],
@@ -180,7 +182,18 @@ pub(super) fn materialize_launch_arg_into(
     dst: &mut Vec<u8>,
 ) -> Result<(), ExecError> {
     if let LaunchArg::Pack { pack } = larg {
-        return materialize_pack_into(manifest, op_scratches, op_name, op, pack, call_rvals, env, use_host_ptr, dst);
+        return materialize_pack_into(
+            manifest,
+            op_scratches,
+            op_name,
+            op,
+            when,
+            pack,
+            call_rvals,
+            env,
+            use_host_ptr,
+            dst,
+        );
     }
     let rval = resolve_scalar_or_ptr_launch_arg_with(op_scratches, op_name, larg, call_rvals, env)?;
     let width = expected_pt.size_bytes() as usize;
@@ -196,13 +209,14 @@ pub(super) fn materialize_pack_into(
     op_scratches: &BTreeMap<(String, String), OwnedScratch>,
     op_name: &str,
     op: &OpSpec,
+    when: Option<&When>,
     pack: &Pack,
     call_rvals: &[RVal],
     env: &EvalEnv<'_>,
     use_host_ptr: bool,
     img: &mut Vec<u8>,
 ) -> Result<(), ExecError> {
-    let plan = PackPlan::from_pack_with_manifest(pack, &op.params, manifest)
+    let plan = PackPlan::from_launch_pack(pack, &op.params, manifest, when)
         .map_err(|e| ExecError::InvalidArg(format!("op `{op_name}` pack plan error: {e}")))?;
     let need = plan.size as usize;
     if img.len() != need {
@@ -271,13 +285,14 @@ pub(super) fn materialize_pack_with(
     op_scratches: &BTreeMap<(String, String), OwnedScratch>,
     op_name: &str,
     op: &OpSpec,
+    when: Option<&When>,
     pack: &Pack,
     call_rvals: &[RVal],
     env: &EvalEnv<'_>,
     use_host_ptr: bool,
 ) -> Result<Vec<u8>, ExecError> {
     let mut img = Vec::new();
-    materialize_pack_into(manifest, op_scratches, op_name, op, pack, call_rvals, env, use_host_ptr, &mut img)?;
+    materialize_pack_into(manifest, op_scratches, op_name, op, when, pack, call_rvals, env, use_host_ptr, &mut img)?;
     Ok(img)
 }
 
@@ -346,6 +361,52 @@ pub(super) fn program_uses_state_backing_in_builtin(
     false
 }
 
+/// Returns `true` when a `CallArg::State` bound to `ptype` routes to the state's host
+/// `backing_arena` rather than its primary VRAM arena.
+pub(super) fn state_arg_uses_backing(manifest: &Manifest, state: &str, ptype: Option<&ParamType>) -> bool {
+    match (ptype, manifest.states.get(state)) {
+        (Some(ParamType::State { arena: Some(req), .. }), Some(sspec)) => sspec.backing_arena().is_some_and(|ba| {
+            !arena_matches_constraint(manifest, sspec.arena(), req) && arena_matches_constraint(manifest, ba, req)
+        }),
+        _ => false,
+    }
+}
+
+/// Collects the maximum non-zero byte offset (`offset > 0`) for every primary
+/// `CallArg::State { state, offset }` executed during capture of `prog` under `vars`
+/// (skipping launches disabled by `when` guards and excluding host `backing_arena` bindings).
+pub(super) fn collect_captured_state_nonzero_offsets(
+    manifest: &Manifest,
+    prog: &ProgramSpec,
+    vars: &BTreeMap<String, u64>,
+) -> BTreeMap<String, u64> {
+    let mut max_offsets: BTreeMap<String, u64> = BTreeMap::new();
+    for call in &prog.calls {
+        let Some(op) = manifest.ops.get(&call.op) else {
+            continue;
+        };
+        let any_active_launch = op
+            .implementation
+            .launches
+            .iter()
+            .any(|l| l.when().is_none_or(|w| w.holds(vars.get(&w.var).copied().unwrap_or(0))));
+        if !any_active_launch {
+            continue;
+        }
+        for (i, arg) in call.args.iter().enumerate() {
+            if let CallArg::State { state, offset } = arg {
+                if *offset > 0 && !state_arg_uses_backing(manifest, state, op.params.get(i)) {
+                    let entry = max_offsets.entry(state.clone()).or_insert(0);
+                    if *offset > *entry {
+                        *entry = *offset;
+                    }
+                }
+            }
+        }
+    }
+    max_offsets
+}
+
 pub(super) fn resolve_one_call_arg(
     manifest: &Manifest,
     mem: &dyn ExecMemory,
@@ -379,15 +440,7 @@ pub(super) fn resolve_one_call_arg(
             let st = mem.state(state).ok_or_else(|| ExecError::InvalidArg(format!("unknown state `{state}`")))?;
             // Route to the state's host backing arena when the param explicitly constrains `@<arena_or_tier>`
             // to a target that does NOT match the state's primary arena but DOES match `backing_arena` by name or tier.
-            let use_backing = match (ptype, manifest.states.get(state)) {
-                (Some(ParamType::State { arena: Some(req), .. }), Some(sspec)) => {
-                    sspec.backing_arena().is_some_and(|ba| {
-                        !arena_matches_constraint(manifest, sspec.arena(), req)
-                            && arena_matches_constraint(manifest, ba, req)
-                    })
-                }
-                _ => false,
-            };
+            let use_backing = state_arg_uses_backing(manifest, state, ptype);
             if use_backing {
                 let base_host_ptr = st.backing_host_ptr.filter(|p| !p.is_null()).ok_or_else(|| {
                     ExecError::InvalidArg(format!(
@@ -537,7 +590,7 @@ pub(super) fn compile_worker_pack_template(
     // Case A: explicit Pack in `launch.args` (fail closed on any other launch.args for cpu_cabi)
     match ml.args.as_deref() {
         Some([LaunchArg::Pack { pack }]) => {
-            let plan = PackPlan::from_pack_with_manifest(pack, &op.params, manifest)
+            let plan = PackPlan::from_launch_pack(pack, &op.params, manifest, ml.when.as_ref())
                 .map_err(|e| ExecError::InvalidArg(format!("worker `{}` pack plan error: {e}", worker.op)))?;
             let mut bytes = AlignedPackBuf::zeroed(plan.size as usize);
             let mut patches = Vec::new();

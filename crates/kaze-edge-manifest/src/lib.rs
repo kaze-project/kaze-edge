@@ -27,12 +27,13 @@ pub use cubin_abi::{
 pub use expr::{ConstValue, Dim, EvalEnv, EvalError, Expr, IntervalEnv};
 pub use kew::{
     canonical_manifest_sha256, kew_fingerprint_matches, kew_fingerprint_matches_with_context, kew_weights_fingerprint,
-    kew_weights_fingerprint_with_context, safetensors_sources_digest, KewBufferEntry, KewFingerprintContext, KewIndex,
-    KewShardMeta, KEW_ALIGN_BYTES, KEW_FORMAT_VERSION, KEW_INDEX_FILENAME, MAX_SAFETENSORS_HEADER_BYTES,
+    kew_weights_fingerprint_with_context, safetensors_sources_digest, safetensors_sources_digest_with_overlays,
+    KewBufferEntry, KewFingerprintContext, KewIndex, KewShardMeta, KEW_ALIGN_BYTES, KEW_FORMAT_VERSION,
+    KEW_INDEX_FILENAME, MAX_SAFETENSORS_HEADER_BYTES,
 };
 pub use layout::{
     abi_param_descriptors, abi_param_sizes, align_up, buffer_allocation_order_key, build_eval_maps, compute_layout,
-    compute_layout_with_calib, effective_buffer_align, resolve_buffer_bytes, resolve_scratch_bytes,
+    compute_layout_with_calib, effective_buffer_align, launch_var_bounds, resolve_buffer_bytes, resolve_scratch_bytes,
     resolve_shape_bytes, AbiParamDesc, ArenaLayout, BufferLayout, LayoutError, MemoryLayout, PackFieldPlan, PackPlan,
     DEFAULT_BUFFER_ALIGN, MAILBOX_CACHE_LINE_BYTES, NVME_DIRECT_ALIGN_BYTES,
 };

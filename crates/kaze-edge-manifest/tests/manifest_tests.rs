@@ -1607,7 +1607,7 @@ fn rule8_partial_and_post_derive_kew_verification() {
         partial: true,
         derive_completed: false,
         manifest_sha256: Some(kew_weights_fingerprint(m, ["cold_w"], false)),
-        source_digest: None,
+        source_digest: safetensors_sources_digest(Some(&wdir_st), None).unwrap(),
         shards: vec![KewShardMeta { file: "shard_0000.kew".into(), total_bytes: 4096 }],
         buffers: partial_bufs,
     };
@@ -2159,7 +2159,7 @@ fn rule8_verify_artifacts_with_options_selective_kew_cache_and_draft_overlay() {
         partial: true,
         derive_completed: false,
         manifest_sha256: Some(kew_fp),
-        source_digest: None,
+        source_digest: safetensors_sources_digest(Some(&weights_dir), Some(&draft_dir)).unwrap(),
         shards: vec![KewShardMeta { file: "shard_0000.kew".into(), total_bytes: 4096 }],
         buffers: kew_bufs,
     };

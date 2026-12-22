@@ -6,7 +6,7 @@ use crate::machine::MachineConfig;
 use crate::protocol::Verified;
 use crate::types::{
     Arena, ArenaTier, BufferKind, BufferSpec, DType, Fill, Launch, Manifest, OpSpec, Pack, PackFieldSrc, ParamType,
-    ScratchSpec,
+    ScratchSpec, When,
 };
 use std::collections::BTreeMap;
 use thiserror::Error;
@@ -297,6 +297,25 @@ pub struct PackPlan {
     pub fields: Vec<PackFieldPlan>,
 }
 
+/// Builds `(vars_min, vars_max)` interval bounds for a launch, narrowing `when.var` to the
+/// launch guard's effective `[eff_lo, eff_hi]` range identically across static verification
+/// (`verify`), execution (`exec`), and CLI ABI checks (`cli`).
+pub fn launch_var_bounds(manifest: &Manifest, when: Option<&When>) -> (BTreeMap<String, u64>, BTreeMap<String, u64>) {
+    let mut vars_min: BTreeMap<String, u64> = manifest.vars.keys().map(|k| (k.clone(), 1)).collect();
+    let mut vars_max: BTreeMap<String, u64> = manifest.vars.iter().map(|(k, v)| (k.clone(), v.max.max(1))).collect();
+    if let Some(w) = when {
+        if let Some(vspec) = manifest.vars.get(&w.var) {
+            let eff_lo = w.min.unwrap_or(1).max(1);
+            let eff_hi = w.max.unwrap_or(vspec.max).min(vspec.max);
+            if eff_lo <= eff_hi && eff_lo <= vspec.max {
+                vars_min.insert(w.var.clone(), eff_lo);
+                vars_max.insert(w.var.clone(), eff_hi);
+            }
+        }
+    }
+    (vars_min, vars_max)
+}
+
 impl PackPlan {
     /// Lowers and validates a manifest [`Pack`] using full manifest type/range context via
     /// interval bounds, ensuring 64-bit `calib`/`constant`/`var`/`expr` fields resolve to width `8`
@@ -306,8 +325,19 @@ impl PackPlan {
         op_params: &[ParamType],
         manifest: &Manifest,
     ) -> Result<Self, LayoutError> {
-        let vars_min: BTreeMap<String, u64> = manifest.vars.keys().map(|k| (k.clone(), 1)).collect();
-        let vars_max: BTreeMap<String, u64> = manifest.vars.iter().map(|(k, v)| (k.clone(), v.max.max(1))).collect();
+        Self::from_launch_pack(pack, op_params, manifest, None)
+    }
+
+    /// Lowers and validates a launch [`Pack`] using manifest type/range context narrowed by the
+    /// launch's optional [`When`] guard (`when`), ensuring `verify`, `exec`, and `cli` resolve
+    /// identical field widths even when `when` narrows a variable's range.
+    pub fn from_launch_pack(
+        pack: &Pack,
+        op_params: &[ParamType],
+        manifest: &Manifest,
+        when: Option<&When>,
+    ) -> Result<Self, LayoutError> {
+        let (vars_min, vars_max) = launch_var_bounds(manifest, when);
         let calib_min: BTreeMap<String, ConstValue> = manifest.calib.iter().map(|(k, v)| (k.clone(), v.min)).collect();
         let calib_max: BTreeMap<String, ConstValue> = manifest.calib.iter().map(|(k, v)| (k.clone(), v.max)).collect();
         let env = IntervalEnv {

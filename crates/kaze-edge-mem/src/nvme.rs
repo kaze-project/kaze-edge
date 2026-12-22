@@ -49,6 +49,7 @@ static LEAKED_IN_FLIGHT_DMA_BUFS: std::sync::Mutex<Vec<AlignedBuf>> = std::sync:
 /// Retains an [`AlignedBuf`] whose in-flight `io_uring` DMA could not be confirmed completed
 /// after a fatal ring error so `free()` is never called while kernel NVMe DMA may still touch it.
 pub fn retain_in_flight_dma_buf(buf: AlignedBuf) {
+    buf.mark_dma_poisoned();
     let mut guard = LEAKED_IN_FLIGHT_DMA_BUFS.lock().unwrap_or_else(|e| e.into_inner());
     guard.push(buf);
 }
@@ -122,11 +123,13 @@ pub struct AlignedBuf {
     ptr: *mut u8,
     len: usize,
     align: usize,
+    dma_poisoned: AtomicBool,
 }
 
 // SAFETY: `AlignedBuf` exclusively owns its `posix_memalign` allocation.
 unsafe impl Send for AlignedBuf {}
-// SAFETY: Shared references only allow immutable slice reads; mutations require `&mut self`.
+// SAFETY: Shared references only allow immutable slice reads and atomic poison-state access;
+// payload mutations require `&mut self`.
 unsafe impl Sync for AlignedBuf {}
 
 impl AlignedBuf {
@@ -148,12 +151,24 @@ impl AlignedBuf {
         unsafe {
             std::ptr::write_bytes(raw.cast::<u8>(), 0, len);
         }
-        Ok(Self { ptr: raw.cast::<u8>(), len, align })
+        Ok(Self { ptr: raw.cast::<u8>(), len, align, dma_poisoned: AtomicBool::new(false) })
     }
 
     /// Alias of [`AlignedBuf::new`] (which always zero-initializes the buffer).
     pub fn new_zeroed(len: usize, align: usize) -> Result<Self, MemError> {
         Self::new(len, align)
+    }
+
+    /// Marks this buffer as potentially still targeted by unconfirmed in-flight kernel DMA
+    /// (e.g. after a fatal `io_uring` ring error), causing [`Drop`] to intentionally leak the
+    /// raw allocation rather than calling `free()` and triggering a UAF.
+    pub fn mark_dma_poisoned(&self) {
+        self.dma_poisoned.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` if this buffer was marked poisoned by an unconfirmed in-flight DMA error.
+    pub fn is_dma_poisoned(&self) -> bool {
+        self.dma_poisoned.load(Ordering::Acquire)
     }
 
     pub fn as_ptr(&self) -> *const u8 {
@@ -189,8 +204,9 @@ impl AlignedBuf {
 
 impl Drop for AlignedBuf {
     fn drop(&mut self) {
-        if !self.ptr.is_null() {
-            // SAFETY: `self.ptr` came from `posix_memalign` and is freed once on drop.
+        if !self.ptr.is_null() && !self.dma_poisoned.load(Ordering::Acquire) {
+            // SAFETY: `self.ptr` came from `posix_memalign` and is freed once on drop
+            // when no unconfirmed kernel DMA can still target it.
             unsafe { free_raw(self.ptr.cast::<c_void>()) };
         }
     }
@@ -250,7 +266,7 @@ impl UninitAlignedAlloc {
         let len = self.len;
         let align = self.align;
         self.ptr = std::ptr::null_mut();
-        AlignedBuf { ptr, len, align }
+        AlignedBuf { ptr, len, align, dma_poisoned: AtomicBool::new(false) }
     }
 }
 
@@ -1421,13 +1437,21 @@ impl NvmeDirectEngine {
     /// Reads 4096B-aligned bytes directly from `file` into `dst` (bypassing Linux Page Cache).
     pub fn read_at(&self, file: &DirectFile, file_offset: u64, dst: &mut AlignedBuf) -> Result<(), MemError> {
         // SAFETY: `dst` is an owned `AlignedBuf` aligned to >= 4096B with length `dst.len()`.
-        unsafe { self.read_raw_aligned(file, file_offset, dst.as_mut_ptr(), dst.len()) }
+        let res = unsafe { self.read_raw_aligned(file, file_offset, dst.as_mut_ptr(), dst.len()) };
+        if res.is_err() && self.is_poisoned() {
+            dst.mark_dma_poisoned();
+        }
+        res
     }
 
     /// Writes 4096B-aligned bytes directly from `src` into `file` (bypassing Linux Page Cache).
     pub fn write_at(&self, file: &DirectFile, file_offset: u64, src: &AlignedBuf) -> Result<(), MemError> {
         // SAFETY: `src` is an owned `AlignedBuf` aligned to >= 4096B with length `src.len()`.
-        unsafe { self.write_raw_aligned(file, file_offset, src.as_ptr(), src.len()) }
+        let res = unsafe { self.write_raw_aligned(file, file_offset, src.as_ptr(), src.len()) };
+        if res.is_err() && self.is_poisoned() {
+            src.mark_dma_poisoned();
+        }
+        res
     }
 
     /// Zero-copy `O_DIRECT` read directly into any 4096B-aligned memory pointer
@@ -2674,13 +2698,21 @@ pub unsafe fn restore_region_odirect(
 /// Safe wrapper over [`spill_region_odirect`] for a 4096B-aligned [`AlignedBuf`].
 pub fn spill_aligned_buf(engine: &NvmeDirectEngine, path: &Path, buf: &AlignedBuf) -> Result<u64, MemError> {
     // SAFETY: `buf.as_ptr()` is valid and readable for `buf.len()` bytes.
-    unsafe { spill_region_odirect(engine, path, buf.as_ptr(), buf.len() as u64) }
+    let res = unsafe { spill_region_odirect(engine, path, buf.as_ptr(), buf.len() as u64) };
+    if res.is_err() && engine.is_poisoned() {
+        buf.mark_dma_poisoned();
+    }
+    res
 }
 
 /// Safe wrapper over [`restore_region_odirect`] for a 4096B-aligned [`AlignedBuf`].
 pub fn restore_aligned_buf(engine: &NvmeDirectEngine, path: &Path, buf: &mut AlignedBuf) -> Result<u64, MemError> {
     // SAFETY: `buf.as_mut_ptr()` is valid and writable for `buf.len()` bytes.
-    unsafe { restore_region_odirect(engine, path, buf.as_mut_ptr(), buf.len() as u64) }
+    let res = unsafe { restore_region_odirect(engine, path, buf.as_mut_ptr(), buf.len() as u64) };
+    if res.is_err() && engine.is_poisoned() {
+        buf.mark_dma_poisoned();
+    }
+    res
 }
 
 fn pwrite_all_odirect(file: &DirectFile, file_offset: u64, src: *const u8, len: usize) -> Result<(), MemError> {

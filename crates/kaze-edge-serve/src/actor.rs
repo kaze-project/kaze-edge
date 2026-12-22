@@ -308,7 +308,12 @@ struct DrainingClient {
 enum SendOutcome {
     Delivered,
     Buffered,
+    Overflow,
     Closed,
+}
+
+fn is_terminal_stream_event(ev: &StreamEvent) -> bool {
+    matches!(ev, StreamEvent::Done { .. } | StreamEvent::Error(_))
 }
 
 fn enqueue_stream_event(
@@ -330,8 +335,8 @@ fn enqueue_stream_event(
     } else if tx.is_closed() {
         SendOutcome::Closed
     } else {
-        if pending_events.len() >= MAX_PENDING_EVENTS_PER_REQUEST {
-            return SendOutcome::Buffered;
+        if !is_terminal_stream_event(&ev) && pending_events.len() >= MAX_PENDING_EVENTS_PER_REQUEST {
+            return SendOutcome::Overflow;
         }
         pending_events.push_back(ev);
         if backpressure_since.is_none() {
@@ -787,6 +792,8 @@ impl SchedulerActor {
                     self.dec_pending_io(&session_id);
                     if result.is_err() {
                         self.stats.pool_action_errors += 1;
+                        let cleanup_acts = self.pool.drop_failed_spill_session(&session_id);
+                        self.run_pool_actions_checked(&cleanup_acts);
                     }
                 }
                 IoCompletion::Promote { session_id, promote_gen, then_promote_dram, result } => {
@@ -983,9 +990,16 @@ impl SchedulerActor {
                 StreamEvent::Started { prompt_tokens, cached_tokens },
             )
         };
-        if matches!(send_outcome, SendOutcome::Closed) {
-            self.cancel_prefill_session(session_id, now);
-            return;
+        match send_outcome {
+            SendOutcome::Closed => {
+                self.cancel_prefill_session(session_id, now);
+                return;
+            }
+            SendOutcome::Overflow => {
+                self.abort_prefill_backpressure_timeout(session_id, now);
+                return;
+            }
+            SendOutcome::Delivered | SendOutcome::Buffered => {}
         }
 
         let unmatched_len = prompt_tokens.saturating_sub(cached_tokens);
@@ -1327,11 +1341,22 @@ impl SchedulerActor {
 
     /// Synchronizes any retained VRAM binding (after `on_finish` / `abort_prefill_session` trims
     /// trailing decode headroom pages for `VramIdle` / `ToolCallsPinned` sessions) into `backend`
-    /// BEFORE executing `acts`, so `VmmResize(ShrinkState)` never falsely invalidates a warm
-    /// session due to stale headroom pages.
+    /// in strict causal order: AFTER any `CompactKvPages` / `CompactRecurrentSlots` /
+    /// `CowCopyKvPages` and BEFORE any `VmmResize(ShrinkState)` or `ScheduleDramWriteThrough`.
     fn finish_and_run_pool_actions(&mut self, sid: &str, acts: &[PoolAction]) {
-        if let Some(binding) = self.pool.session_binding(sid) {
-            if binding.slot_id.is_some() || !binding.page_table.is_empty() {
+        let retained_binding =
+            self.pool.session_binding(sid).filter(|b| b.slot_id.is_some() || !b.page_table.is_empty());
+        let mut bound = false;
+        let ok = if !acts.is_empty() {
+            let pending_bind = retained_binding.as_ref().map(|b| (sid, b, &mut bound));
+            self.execute_pool_actions_with_resync_and_bind(acts, pending_bind).is_ok()
+        } else {
+            true
+        };
+        if ok && !bound {
+            if let Some(binding) =
+                self.pool.session_binding(sid).filter(|b| b.slot_id.is_some() || !b.page_table.is_empty())
+            {
                 let _ = self.backend.apply_physical_op(PhysicalLayoutOp::BindSession {
                     session_id: sid,
                     binding: &binding,
@@ -1339,7 +1364,6 @@ impl SchedulerActor {
                 });
             }
         }
-        self.run_pool_actions_checked(acts);
     }
 
     fn handoff_draining_if_needed(&mut self, req: InFlightRequest) {
@@ -1470,11 +1494,14 @@ impl SchedulerActor {
 
     fn handle_vram_resize(&mut self, reserve_mib: u64, now: u64) -> Result<VramControlResponse, ServeError> {
         let reserve_bytes = reserve_mib.saturating_mul(1024 * 1024);
+        let prev_reserved_bytes = self.pool.vmm().reserved_vram_bytes();
         let rollback_pool = self.pool.clone();
         let actions = self.pool.set_reserved_vram_bytes(reserve_bytes, now)?;
         if let Err((e, mutated_backend)) = self.execute_pool_actions_inner(&actions, None) {
             if !mutated_backend {
                 self.pool = rollback_pool;
+            } else {
+                self.pool.resync_reserved_vram_bytes(prev_reserved_bytes);
             }
             self.stats.pool_action_errors += 1;
             self.resync_vmm_after_action_error();
@@ -1537,7 +1564,9 @@ impl SchedulerActor {
     }
 
     fn handle_generate(&mut self, cmd: GenerateCommand, now: u64) -> Result<(), ServeError> {
-        // Reap any already-disconnected requests before checking for duplicate active sessions.
+        // Drain already-completed background I/O and reap disconnected requests before
+        // checking for duplicate active sessions or in-flight background I/O.
+        self.drain_io_completions();
         self.sweep_cancelled_requests();
 
         if cmd.cancel.load(Ordering::Relaxed) || cmd.stream_tx.is_closed() {
@@ -1548,7 +1577,8 @@ impl SchedulerActor {
         if self.prefill_reqs.contains_key(&cmd.session_id)
             || self.decode_reqs.contains_key(&cmd.session_id)
             || self.waiting_queue.iter().any(|w| w.session_id == cmd.session_id)
-            || (self.pending_promote_counts.contains_key(&cmd.session_id)
+            || ((self.pending_promote_counts.contains_key(&cmd.session_id)
+                || self.pending_io_counts.contains_key(&cmd.session_id))
                 && !self.sessions_awaiting_promote.contains(&cmd.session_id))
         {
             return Err(ServeError::Conflict(format!(
@@ -1725,16 +1755,12 @@ impl SchedulerActor {
         let max_prefix_cap = prompt_tokens.saturating_sub(1);
 
         if !req.media_attachments.is_empty() {
-            let vis = self.backend.encode_vision(&req.session_id, &req.media_attachments)?;
+            let _vis = self.backend.encode_vision(&req.session_id, &req.media_attachments)?;
             if let Some(ref sink) = self.trace_sink {
                 while let Some(sample) = self.backend.take_last_step_trace() {
                     sink.record_step(&sample);
                 }
             }
-            self.backend.session_control(SessionControlOp::SetPositions3d {
-                session_id: &req.session_id,
-                positions_3d: vis.positions_3d,
-            })?;
         }
 
         // Query physical residency BEFORE pool activation in ONE call so `token_count`,
@@ -1872,7 +1898,7 @@ impl SchedulerActor {
                 &req.stream_tx,
                 StreamEvent::Started { prompt_tokens, cached_tokens },
             ) {
-                SendOutcome::Closed => {
+                SendOutcome::Closed | SendOutcome::Overflow => {
                     self.stats.requests_cancelled += 1;
                     if let Ok(rollback_acts) = self.pool.abort_prefill_session(&req.session_id, now) {
                         self.run_pool_actions_checked(&rollback_acts);
@@ -2157,9 +2183,14 @@ impl SchedulerActor {
                     let report = if grow_acts.is_empty() {
                         ActionExecReport::default()
                     } else {
-                        match self.execute_pool_actions_with_resync(&grow_acts) {
+                        match self.execute_pool_actions_inner(&grow_acts, None) {
                             Ok(rep) => rep,
-                            Err(e) => {
+                            Err((e, _mutated)) => {
+                                self.stats.pool_action_errors += 1;
+                                if let Some(prev_len) = prev_pt_len {
+                                    self.pool.trim_session_pages_to(&sid, prev_len);
+                                }
+                                self.resync_vmm_after_action_error();
                                 self.abort_decode_with_error(&sid, e.to_string(), now);
                                 continue;
                             }
@@ -2320,7 +2351,7 @@ impl SchedulerActor {
     fn process_decode_outputs(&mut self, sid: &str, outputs: Vec<DecodeStepOutput>, _now: u64) {
         let total_emitted = outputs.len();
         let mut consumed = 0usize;
-        let mut finish_outcome: Option<(FinishReason, Option<String>, bool)> = None;
+        let mut finish_outcome: Option<(FinishReason, Option<String>, bool, bool)> = None;
 
         for out in outputs {
             consumed += 1;
@@ -2393,29 +2424,34 @@ impl SchedulerActor {
                 emit_text.push_str(&tail);
             }
 
-            if !client_disconnected
-                && (!emit_text.is_empty() || logprob.is_some())
-                && matches!(
-                    enqueue_stream_event(
-                        &mut req.pending_events,
-                        &mut req.backpressure_since,
-                        &req.stream_tx,
-                        StreamEvent::Token { token_id, text: emit_text, logprob },
-                    ),
-                    SendOutcome::Closed
-                )
-            {
-                client_disconnected = true;
-                final_reason = Some(FinishReason::Cancelled);
+            let mut backpressure_overflow = false;
+            if !client_disconnected && (!emit_text.is_empty() || logprob.is_some()) {
+                match enqueue_stream_event(
+                    &mut req.pending_events,
+                    &mut req.backpressure_since,
+                    &req.stream_tx,
+                    StreamEvent::Token { token_id, text: emit_text, logprob },
+                ) {
+                    SendOutcome::Closed => {
+                        client_disconnected = true;
+                        final_reason = Some(FinishReason::Cancelled);
+                    }
+                    SendOutcome::Overflow => {
+                        req.backpressure_timed_out.store(true, Ordering::Release);
+                        backpressure_overflow = true;
+                        final_reason = Some(FinishReason::Cancelled);
+                    }
+                    SendOutcome::Delivered | SendOutcome::Buffered => {}
+                }
             }
 
             if let Some(reason) = final_reason {
-                finish_outcome = Some((reason, matched_stop, client_disconnected));
+                finish_outcome = Some((reason, matched_stop, client_disconnected, backpressure_overflow));
                 break;
             }
         }
 
-        if let Some((mut reason, matched_stop, client_disconnected)) = finish_outcome {
+        if let Some((mut reason, matched_stop, client_disconnected, backpressure_overflow)) = finish_outcome {
             if consumed < total_emitted {
                 // Pass exact `discarded_tokens = total_emitted - consumed`!
                 let discarded_tokens = total_emitted.saturating_sub(consumed);
@@ -2480,7 +2516,15 @@ impl SchedulerActor {
                 parsed: parsed_for_done,
                 mean_accept_len,
             };
-            if client_disconnected || reason == FinishReason::Cancelled {
+            if backpressure_overflow {
+                let _ = enqueue_stream_event(
+                    &mut done_req.pending_events,
+                    &mut done_req.backpressure_since,
+                    &done_req.stream_tx,
+                    StreamEvent::Error("stream backpressure queue limit exceeded".into()),
+                );
+                self.handoff_draining_if_needed(done_req);
+            } else if client_disconnected || reason == FinishReason::Cancelled {
                 let _ = done_req.stream_tx.try_send(done_ev);
             } else {
                 let _ = enqueue_stream_event(
@@ -2504,6 +2548,7 @@ impl SchedulerActor {
         mut pending_bind: Option<(&str, &SessionPhysicalBinding, &mut bool)>,
     ) -> Result<ActionExecReport, (ServeError, bool)> {
         let kv_state_name = self.pool.vmm().config().kv_state_name.clone();
+        let gdn_state_name = self.pool.vmm().config().gdn_state_name.clone();
         let expert_state_name = self.pool.vmm().config().expert_cache_state_name.clone();
         let offload_async_io = self.pool.supports_device_state_demote();
         let mut expert_changed = false;
@@ -2547,12 +2592,18 @@ impl SchedulerActor {
                     self.stats.vmm_resizes += 1;
                     match r {
                         VmmResizeAction::ShrinkState { state_name, target_bytes, shrink_tail_first, .. } => {
-                            if kv_state_name.as_deref() == Some(state_name.as_str()) {
+                            if kv_state_name.as_deref() == Some(state_name.as_str())
+                                || gdn_state_name.as_deref() == Some(state_name.as_str())
+                            {
                                 if let Some((psid, pbind, bound_flag)) = pending_bind.as_mut() {
-                                    let cow_pending_later = actions[i + 1..].iter().any(|a| {
+                                    let layout_pending_later = actions[i + 1..].iter().any(|a| {
                                         matches!(a, PoolAction::CowCopyKvPages { session_id, .. } if session_id == *psid)
+                                            || matches!(
+                                                a,
+                                                PoolAction::CompactKvPages(_) | PoolAction::CompactRecurrentSlots(_)
+                                            )
                                     });
-                                    if !**bound_flag && !cow_pending_later {
+                                    if !**bound_flag && !layout_pending_later {
                                         let cur_bind =
                                             self.pool.session_binding(psid).unwrap_or_else(|| (*pbind).clone());
                                         let cow_slice =
@@ -2625,6 +2676,27 @@ impl SchedulerActor {
                     }
                 }
                 PoolAction::ScheduleDramWriteThrough { session_id, kv_bytes, gdn_bytes } => {
+                    if let Some((psid, pbind, bound_flag)) = pending_bind.as_mut() {
+                        if !**bound_flag && *psid == session_id.as_str() {
+                            let layout_pending_later = actions[i + 1..].iter().any(|a| {
+                                matches!(a, PoolAction::CowCopyKvPages { session_id: s, .. } if s == *psid)
+                                    || matches!(a, PoolAction::CompactKvPages(_) | PoolAction::CompactRecurrentSlots(_))
+                            });
+                            if !layout_pending_later {
+                                let cur_bind = self.pool.session_binding(psid).unwrap_or_else(|| (*pbind).clone());
+                                let cow_slice = report.cow_heritage.get(*psid).map(Vec::as_slice).unwrap_or(&[]);
+                                self.backend
+                                    .apply_physical_op(PhysicalLayoutOp::BindSession {
+                                        session_id: psid,
+                                        binding: &cur_bind,
+                                        cow_copies: cow_slice,
+                                    })
+                                    .map_err(|e| (e, report.mutated_backend))?;
+                                report.mutated_backend = true;
+                                **bound_flag = true;
+                            }
+                        }
+                    }
                     let binding = self.pool.session_binding(session_id);
                     if offload_async_io {
                         self.dispatch_io_job(
@@ -2991,5 +3063,75 @@ mod tests {
         // Unblock `prefill_chunk` and confirm the actor observes `shutdown_flag` and exits cleanly.
         release.wait();
         join.join().expect("actor joined cleanly");
+    }
+
+    #[test]
+    fn enqueue_stream_event_never_drops_terminal_events_and_overflows_non_terminal() {
+        let (tx, mut rx) = tokio_mpsc::channel(1);
+        let mut pending = VecDeque::new();
+        let mut since = None;
+
+        // Fill the 1-slot channel so subsequent events enter `pending`.
+        assert!(matches!(
+            enqueue_stream_event(
+                &mut pending,
+                &mut since,
+                &tx,
+                StreamEvent::Started { prompt_tokens: 4, cached_tokens: 0 },
+            ),
+            SendOutcome::Delivered
+        ));
+        assert!(pending.is_empty());
+
+        // Fill `pending` up to `MAX_PENDING_EVENTS_PER_REQUEST`.
+        for i in 0..MAX_PENDING_EVENTS_PER_REQUEST {
+            let out = enqueue_stream_event(
+                &mut pending,
+                &mut since,
+                &tx,
+                StreamEvent::Token { token_id: i as u32, text: format!("t{i}"), logprob: None },
+            );
+            assert!(matches!(out, SendOutcome::Buffered), "token {i} must buffer cleanly");
+        }
+        assert_eq!(pending.len(), MAX_PENDING_EVENTS_PER_REQUEST);
+
+        // Next non-terminal `Token` MUST return `SendOutcome::Overflow` (never silently drop!).
+        let overflow_out = enqueue_stream_event(
+            &mut pending,
+            &mut since,
+            &tx,
+            StreamEvent::Token { token_id: 9999, text: "overflow".into(), logprob: None },
+        );
+        assert!(
+            matches!(overflow_out, SendOutcome::Overflow),
+            "non-terminal event past MAX_PENDING_EVENTS_PER_REQUEST must return Overflow"
+        );
+        assert_eq!(pending.len(), MAX_PENDING_EVENTS_PER_REQUEST);
+
+        // Terminal `Error` and `Done` events MUST NEVER be dropped even when at/above capacity!
+        let err_out = enqueue_stream_event(&mut pending, &mut since, &tx, StreamEvent::Error("backpressure".into()));
+        assert!(matches!(err_out, SendOutcome::Buffered));
+        assert_eq!(pending.len(), MAX_PENDING_EVENTS_PER_REQUEST + 1);
+        assert!(matches!(pending.back(), Some(StreamEvent::Error(m)) if m == "backpressure"));
+
+        let done_out = enqueue_stream_event(
+            &mut pending,
+            &mut since,
+            &tx,
+            StreamEvent::Done {
+                finish_reason: FinishReason::Stop,
+                stop_sequence: None,
+                prompt_tokens: 4,
+                completion_tokens: 512,
+                parsed: None,
+                mean_accept_len: None,
+            },
+        );
+        assert!(matches!(done_out, SendOutcome::Buffered));
+        assert_eq!(pending.len(), MAX_PENDING_EVENTS_PER_REQUEST + 2);
+        assert!(matches!(pending.back(), Some(StreamEvent::Done { finish_reason: FinishReason::Stop, .. })));
+
+        // Drain channel slot + verify receiver can still receive everything cleanly.
+        assert!(matches!(rx.try_recv(), Ok(StreamEvent::Started { .. })));
     }
 }

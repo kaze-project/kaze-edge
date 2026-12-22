@@ -5210,3 +5210,121 @@ fn gpu_pass_a_uses_arena_chunk_mib_and_skips_zero_on_grow_for_byte_pools() {
         "BytePool caches skip cuMemsetD8_v2 + null-stream sync on grow"
     );
 }
+
+#[test]
+fn cpu_aligned_buf_mark_dma_poisoned_skips_free_on_drop() {
+    let normal = AlignedBuf::new(4096, 4096).expect("alloc normal AlignedBuf");
+    assert!(!normal.is_dma_poisoned());
+    drop(normal);
+
+    let mut poisoned = AlignedBuf::new(4096, 4096).expect("alloc poisoned AlignedBuf");
+    assert!(!poisoned.is_dma_poisoned());
+    poisoned.as_mut_slice()[..8].copy_from_slice(&0xDEAD_BEEF_CAFE_BABEu64.to_ne_bytes());
+    let raw_ptr = poisoned.as_ptr();
+    poisoned.mark_dma_poisoned();
+    assert!(poisoned.is_dma_poisoned());
+    // Dropping a DMA-poisoned AlignedBuf must intentionally skip `free()` so in-flight kernel
+    // DMA never triggers a UAF, leaving the allocation safely readable rather than unmapped/corrupted.
+    drop(poisoned);
+    // SAFETY: `poisoned` was marked `dma_poisoned`, so its `Drop` intentionally kept `[raw_ptr, +4096)`
+    // allocated and valid for the process lifetime.
+    let readback = unsafe { std::slice::from_raw_parts(raw_ptr, 8) };
+    assert_eq!(readback, &0xDEAD_BEEF_CAFE_BABEu64.to_ne_bytes());
+}
+
+#[test]
+fn cpu_kew_load_buffer_into_slice_handles_zero_bytes_and_large_align() {
+    use kaze_edge_manifest::{DType, KewBufferEntry, KewShardMeta, KEW_FORMAT_VERSION};
+
+    let dir = spill_test_dir("kew_zero_and_large_align_slice");
+
+    // 1. Zero-byte buffer (`logical_bytes == 0, disk_bytes == 0`) must return `Ok(0)` without
+    //    failing inside `AlignedBuf::new(0, ...)`.
+    let zero_dir = dir.join("zero");
+    fs::create_dir_all(&zero_dir).unwrap();
+    let payload: Vec<u8> = (0u8..32).map(|i| i.wrapping_mul(7).wrapping_add(3)).collect();
+    let mut shard_bytes = vec![0u8; 4096];
+    shard_bytes[..payload.len()].copy_from_slice(&payload);
+    fs::write(zero_dir.join("shard_0000.kew"), &shard_bytes).unwrap();
+    let idx_zero = KewIndex {
+        format_version: KEW_FORMAT_VERSION,
+        model: "zero-slice-unit".to_string(),
+        align_bytes: 4096,
+        partial: false,
+        derive_completed: false,
+        manifest_sha256: None,
+        source_digest: None,
+        shards: vec![KewShardMeta { file: "shard_0000.kew".to_string(), total_bytes: 4096 }],
+        buffers: BTreeMap::from([
+            (
+                "empty_buf".to_string(),
+                KewBufferEntry { shard: 0, offset: 0, logical_bytes: 0, disk_bytes: 0, dtype: DType::U8, sha256: None },
+            ),
+            (
+                "small_buf".to_string(),
+                KewBufferEntry {
+                    shard: 0,
+                    offset: 0,
+                    logical_bytes: payload.len() as u64,
+                    disk_bytes: 4096,
+                    dtype: DType::U8,
+                    sha256: None,
+                },
+            ),
+        ]),
+    };
+    fs::write(zero_dir.join(KEW_INDEX_FILENAME), idx_zero.to_json_pretty().unwrap()).unwrap();
+
+    let reader = KewReader::open(&zero_dir, IoEngine::Auto).expect("open zero-byte .kew");
+    let ns_zero = reader
+        .load_buffer_into_slice("empty_buf", Some(DType::U8), &mut [])
+        .expect("0-byte load_buffer_into_slice must succeed");
+    assert_eq!(ns_zero, 0);
+
+    let mut dst = vec![0u8; payload.len()];
+    reader.load_buffer_into_slice("small_buf", Some(DType::U8), &mut dst).expect("load non-empty slice");
+    assert_eq!(dst, payload);
+
+    // 2. Large `align_bytes` exceeding `KEW_VRAM_HALF_STAGE_BYTES` (16 MiB): stage cap must
+    //    align up to `align_bytes` (32 MiB) instead of truncating to an unaligned 16 MiB.
+    let large_dir = dir.join("large_align");
+    fs::create_dir_all(&large_dir).unwrap();
+    let large_align: u64 = 32 * 1024 * 1024;
+    let shard_path = large_dir.join("shard_0000.kew");
+    {
+        let mut f = fs::File::create(&shard_path).unwrap();
+        f.write_all(&payload).unwrap();
+        f.set_len(large_align).unwrap();
+    }
+    let idx_large = KewIndex {
+        format_version: KEW_FORMAT_VERSION,
+        model: "large-align-slice-unit".to_string(),
+        align_bytes: large_align,
+        partial: false,
+        derive_completed: false,
+        manifest_sha256: None,
+        source_digest: None,
+        shards: vec![KewShardMeta { file: "shard_0000.kew".to_string(), total_bytes: large_align }],
+        buffers: BTreeMap::from([(
+            "big_align_buf".to_string(),
+            KewBufferEntry {
+                shard: 0,
+                offset: 0,
+                logical_bytes: payload.len() as u64,
+                disk_bytes: large_align,
+                dtype: DType::U8,
+                sha256: None,
+            },
+        )]),
+    };
+    fs::write(large_dir.join(KEW_INDEX_FILENAME), idx_large.to_json_pretty().unwrap()).unwrap();
+
+    let large_reader = KewReader::open(&large_dir, IoEngine::Auto).expect("open 32 MiB-aligned .kew");
+    let mut dst_large = vec![0u8; payload.len()];
+    large_reader
+        .load_buffer_into_slice("big_align_buf", Some(DType::U8), &mut dst_large)
+        .expect("large align_bytes load_buffer_into_slice must succeed");
+    assert_eq!(dst_large, payload);
+
+    let _ = fs::remove_dir_all(&dir);
+}

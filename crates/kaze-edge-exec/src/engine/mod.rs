@@ -13,7 +13,7 @@ use kaze_edge_manifest::{
     validate_graph_bucket_vars, Arena, BufferKind, BuiltinLaunch, CalibRole, Call, CallArg, ConstValue, DType, Dir,
     EvalEnv, Fill, GraphMode, Launch, LaunchArg, MachineConfig, Manifest, MemOpInfo, ModuleLaunch, ModuleTarget,
     NumaPolicy, OpSpec, Pack, PackFieldSrc, PackPlan, ParamType, PinStrategy, ProgramSpec, Protocol, ScalarType,
-    StateSpec, VarRole, Verified, WorkerArg, WorkerDevice, WorkerSpec,
+    StateSpec, VarRole, Verified, When, WorkerArg, WorkerDevice, WorkerSpec,
 };
 use kaze_edge_mem::cuda_driver::{
     CUdeviceptr, CUevent, CUgraph, CUgraphExec, CUgraphNode, CUstream, CudaContext, CudaContextGuard, CudaDriver,
@@ -365,6 +365,8 @@ impl Engine {
             self.mark_lazy_backing_pinned(state_name);
             self.sync_all_lanes_and_invalidate_graphs()?;
             self.last_layout_epoch = self.memory.layout_epoch();
+        } else {
+            self.invalidate_graphs_for_state_active_bytes(state_name, actual)?;
         }
         if let Some(atom) = self.state_active_bytes.get(state_name) {
             atom.store(actual, Ordering::Release);
@@ -411,6 +413,25 @@ impl Engine {
         self.graphs.clear();
         self.prewarmed_configs.clear();
         self.cached_rss_hwm_bytes = kaze_edge_mem::read_proc_mem_status().peak_rss_bytes;
+        Ok(())
+    }
+
+    /// Selectively invalidates ONLY cached CUDA Graphs that captured a primary
+    /// `CallArg::State { state, offset }` with `offset > 0` where `actual <= max_off`.
+    fn invalidate_graphs_for_state_active_bytes(&mut self, state_name: &str, actual: u64) -> Result<(), ExecError> {
+        let any_stale = self
+            .graphs
+            .values()
+            .any(|cg| state_nonzero_offsets_invalidated(&cg.state_max_nonzero_offsets, state_name, actual));
+        if any_stale {
+            self.sync_all_lanes()?;
+            retain_graphs_for_state_active_bytes(
+                &mut self.graphs,
+                |cg| &cg.state_max_nonzero_offsets,
+                state_name,
+                actual,
+            );
+        }
         Ok(())
     }
 
@@ -637,11 +658,19 @@ impl Engine {
     }
 
     fn refresh_state_active_bytes_from_memory(&mut self) -> Result<(), ExecError> {
+        let mut any_graph_stale = false;
         for (sname, atom) in &self.state_active_bytes {
             if let Some(st) = self.memory.state(sname) {
                 atom.store(st.active_bytes, Ordering::Release);
                 if self.last_synced_state_bytes.get(sname).copied() != Some(st.active_bytes) {
                     self.state_capacity_dirty = true;
+                }
+                if !any_graph_stale
+                    && self.graphs.values().any(|cg| {
+                        state_nonzero_offsets_invalidated(&cg.state_max_nonzero_offsets, sname, st.active_bytes)
+                    })
+                {
+                    any_graph_stale = true;
                 }
             }
         }
@@ -666,7 +695,17 @@ impl Engine {
             if newly_pinned {
                 self.sync_all_lanes_and_invalidate_graphs()?;
                 self.last_layout_epoch = self.memory.layout_epoch();
+                any_graph_stale = false;
             }
+        }
+        if any_graph_stale && !self.graphs.is_empty() {
+            self.sync_all_lanes()?;
+            let mem = &self.memory;
+            self.graphs.retain(|_, cg| {
+                !cg.state_max_nonzero_offsets.iter().any(|(sname, &max_off)| {
+                    max_off > 0 && mem.state(sname).is_some_and(|st| st.active_bytes <= max_off)
+                })
+            });
         }
         self.cached_vram_vmm_bytes = self.memory.vram_vmm_active_bytes();
         Ok(())

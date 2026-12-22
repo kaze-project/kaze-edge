@@ -10,9 +10,9 @@ use std::time::Instant;
 
 use kaze_edge_exec::{Engine, EngineOptions, ExecMemory};
 use kaze_edge_manifest::{
-    normalize_vars, program_reads_buffer_unconditional, safetensors_sources_digest, verify, BufferKind, CalibRole,
-    ConstValue, DType, EvalEnv, Fill, IoEngine, KewFingerprintContext, LogitsLayout, MachineConfig, Manifest,
-    ProgramRole, Protocol, StateSpec, TokensPerSeq, VarRole, Verified, KEW_ALIGN_BYTES,
+    normalize_vars, program_reads_buffer_unconditional, safetensors_sources_digest_with_overlays, verify, BufferKind,
+    CalibRole, ConstValue, DType, EvalEnv, Fill, IoEngine, KewFingerprintContext, LogitsLayout, MachineConfig,
+    Manifest, ProgramRole, Protocol, StateSpec, TokensPerSeq, VarRole, Verified, KEW_ALIGN_BYTES,
 };
 use kaze_edge_mem::{
     parse_byte_size, peek_kew_derive_completed, plan_staged_derive_deferred_weights, read_proc_mem_status,
@@ -358,7 +358,15 @@ pub fn build_engine_from_verified(
 
     // Build full `KewFingerprintContext` and peek post-`derive` `.kew` BEFORE allocation
     // so `BufferKind::Source` allocations are skipped upfront when loading a post-`derive` cache.
-    let source_digest = safetensors_sources_digest(opts.weights_dir, opts.draft_weights_dir)?;
+    // When `--weights` is itself a standalone `.kew` directory (with no paired `--kew-cache`),
+    // skip `source_digest` comparison so standalone `.kew` + `.safetensors` draft/overlays load cleanly.
+    let standalone_base_kew =
+        opts.kew_cache_dir.is_none() && opts.weights_dir.is_some_and(|w| w.join("index.json").is_file());
+    let source_digest = if standalone_base_kew {
+        None
+    } else {
+        safetensors_sources_digest_with_overlays(opts.weights_dir, opts.draft_weights_dir, &opts.weight_overlays)?
+    };
     let kew_ctx =
         KewFingerprintContext { resolved_calib: Some(&resolved_calib), source_digest: source_digest.as_deref() };
     let skip_source_buffers = if opts.weights_dir.is_some() || opts.kew_cache_dir.is_some() {
@@ -1056,7 +1064,11 @@ pub fn find_device_output_tokens_buffer_for_batch(
     Ok(Some(out_buf))
 }
 
-fn output_tokens_row_stride(manifest: &Manifest, protocol: Option<&Protocol>, output_tokens_buf: &str) -> usize {
+pub(crate) fn output_tokens_row_stride(
+    manifest: &Manifest,
+    protocol: Option<&Protocol>,
+    output_tokens_buf: &str,
+) -> usize {
     let Some(bspec) = manifest.buffers.get(output_tokens_buf) else {
         return 1;
     };

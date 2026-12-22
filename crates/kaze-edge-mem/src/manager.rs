@@ -3258,35 +3258,38 @@ impl MemoryManager {
     /// unfaulted at 0 B RSS until Phase 2). Also pins any lazily unpinned `UmaFolded` VRAM buffers.
     pub fn pin_host_pinned_excluding(&mut self, excluded: &BTreeSet<String>) -> Result<(), MemError> {
         let mut any_changed = false;
-        for (name, reg) in &mut self.host_pinned_buffers {
-            if excluded.contains(name) {
-                continue;
-            }
-            if reg.allows_pin() && !reg.is_pinned() {
-                reg.touch_pages_zero();
-                let dp = reg.pin()?;
-                if let Some(addr) = self.buffers.get_mut(name) {
-                    addr.dev_ptr = dp;
+        let res = (|| -> Result<(), MemError> {
+            for (name, reg) in &mut self.host_pinned_buffers {
+                if excluded.contains(name) {
+                    continue;
                 }
-                any_changed = true;
-            }
-        }
-        for (name, vbuf) in &mut self.vram_buffers {
-            if excluded.contains(name) {
-                continue;
-            }
-            if vbuf.is_uma_folded() && !vbuf.is_pinned() {
-                let (dp, _) = vbuf.pin_zeroed()?;
-                if let Some(addr) = self.buffers.get_mut(name) {
-                    addr.dev_ptr = dp;
+                if reg.allows_pin() && !reg.is_pinned() {
+                    reg.touch_pages_zero();
+                    let dp = reg.pin()?;
+                    if let Some(addr) = self.buffers.get_mut(name) {
+                        addr.dev_ptr = dp;
+                    }
+                    any_changed = true;
                 }
-                any_changed = true;
             }
-        }
+            for (name, vbuf) in &mut self.vram_buffers {
+                if excluded.contains(name) {
+                    continue;
+                }
+                if vbuf.is_uma_folded() && !vbuf.is_pinned() {
+                    let (dp, _) = vbuf.pin_zeroed()?;
+                    if let Some(addr) = self.buffers.get_mut(name) {
+                        addr.dev_ptr = dp;
+                    }
+                    any_changed = true;
+                }
+            }
+            Ok(())
+        })();
         if any_changed {
             self.bump_layout_epoch();
         }
-        Ok(())
+        res
     }
 
     /// Releases all `BufferKind::Source` allocations across all tiers (`vram_static`,
@@ -3755,6 +3758,7 @@ impl MemoryManager {
                         addr.dev_ptr = 0;
                     }
                     self.host_pinned_buffers.insert(bname.clone(), reg);
+                    self.bump_layout_epoch();
                 }
                 let req_align = required_mmap_align(bspec);
                 let eligible_mmap = bspec.kind == BufferKind::Weight
@@ -4634,8 +4638,13 @@ impl MemoryManager {
                     .ok_or_else(|| MemError::InvalidArgument("nvme pack window file offset overflow".into()))?;
                 // SAFETY: `stage` is `align`-aligned with `disk_len <= stage.len()`, and `file_off`
                 // and `disk_len` are multiples of `align` within `backing.disk_bytes`.
-                unsafe {
-                    engine.read_raw_aligned(backing.file(), file_off, stage.as_mut_ptr(), disk_len)?;
+                let read_res =
+                    unsafe { engine.read_raw_aligned(backing.file(), file_off, stage.as_mut_ptr(), disk_len) };
+                if let Err(e) = read_res {
+                    if engine.is_poisoned() {
+                        stage.mark_dma_poisoned();
+                    }
+                    return Err(e);
                 }
                 if logical_len < disk_len {
                     stage.as_mut_slice()[logical_len..disk_len].fill(0);
