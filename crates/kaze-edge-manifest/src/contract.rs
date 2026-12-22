@@ -110,6 +110,9 @@ Single-page machine-verified contract for `kaze-edge` (`schema_version: "{sv}"`,
   `{{"mode": "abba_compare", "screen_rejected": bool, "consistent_pairs": bool, "delta_pct": f64, "ref": {{"weighted": f64, "effective_context": u64, "effective_seqs": u64, "dropped": u64, "vram_static_mib": f64, "rss_mib": f64, "load_ms": f64}}, "cand": {{...}}, "scenarios": [...], "passes": [...]}}`
 - **`workload --trace --json`** (`[[scenarios]]` sorted in monotonically non-decreasing `context * seqs` order):
   `{{"pass": true, "steps": u64, "buckets": u64, "dropped": u64, "fidelity_pct": f64, "worst_bucket": "...", "out": "workloads/serve.toml"}}`
+- **HTTP Serving (`kaze-edge serve`)**:
+  - `GET /v1/models` & `GET /v1/models/{{id}}`: include `"max_model_len"` from manifest `max_context` (`null` when unbounded).
+  - `POST /tokenize`: accepts vLLM (`{{"model", "prompt", "add_special_tokens"}}`) or llama.cpp (`{{"content", "add_special"}}`) and returns `{{"tokens": [u32], "count": usize, "max_model_len": usize|null}}`.
 
 ## Runtime Contract JSON (`kaze-edge contract --json`)
 

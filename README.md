@@ -52,7 +52,7 @@ Weight offloading (`VRAM < weights`) and full-VRAM residency (`miss = 0`) execut
 
 - **Strict phase separation**: alternates single-graph `B >= 1` batched `decode` / lossless `spec_decode` with two-speed `prefill` (no mixed batches), avoiding interactive stalls during long prompts.
 - **Deterministic KV & prefix pool**: `PhysicalPageAllocator` (CoW prefix sharing + VMM shrink compaction), `SlotTable`, compressed Radix prefix tree (`PrefixKey::text` + `PrefixKey::media_patch` for VLM), and an anti-expert-union-avalanche concurrency gate.
-- **Local Agent server (`kaze-edge serve`)**: OpenAI `/v1/chat/completions` and Anthropic `/v1/messages` over HTTP/SSE, declarative `ChatConfig` tool/reasoning parsers, session DRAM/NVMe lifecycle (`tool_calls` TTL, idle/blur demotion), and local control endpoints (`/v1/kv/warm`, `/v1/kv/blur`, `/v1/vram`, `/v1/pool/status`).
+- **Local Agent server (`kaze-edge serve`)**: OpenAI `/v1/chat/completions`, `/v1/completions`, Anthropic `/v1/messages`, `/tokenize`, `/v1/models` (with `max_model_len`) over HTTP/SSE, declarative `ChatConfig` tool/reasoning parsers, session DRAM/NVMe lifecycle (`tool_calls` TTL, idle/blur demotion), and local control endpoints (`/v1/kv/warm`, `/v1/kv/blur`, `/v1/vram`, `/v1/pool/status`, `/stats`, `/kaze/trace/rotate`).
 - **Built-in verification & profiling**: static span diff, span-by-span replay, sub-byte-aware logits KL/regret checks (`test logits`), reference-free invariants (`test invariants`), and palindromic ABBA `bench --compare` with 4-engine critical-path telemetry.
 
 ---

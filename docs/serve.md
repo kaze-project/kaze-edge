@@ -27,12 +27,13 @@ To stay lean and self-contained (no `protoc`, no `libssl`, no heavy datacenter s
 | `POST /v1/completions` | OpenAI legacy text Completions (streaming SSE + non-streaming JSON, `echo`, `stop`, `logprobs`, sampling params) |
 | `POST /v1/messages` | Anthropic Messages API (streaming 6-event SSE with additive `input_tokens` + `cache_read_input_tokens` and 15s `ping` keepalive + non-streaming JSON, multimodal `image` blocks, `thinking` & `tool_use` blocks, `stop_reason: "stop_sequence"`, `speculative_draft_tokens`, `X-Session-Id`, `X-Priority`) |
 | `POST /v1/messages/count_tokens` | Anthropic token-counting endpoint returning exact rendered prompt `input_tokens` |
+| `POST /tokenize` | Pure-CPU tokenization endpoint accepting vLLM (`{"model", "prompt", "add_special_tokens"}`) or llama.cpp (`{"content", "add_special"}`) payloads and returning `{"tokens": [...], "count": N, "max_model_len": ...}` |
 | `POST /v1/kv/warm` | Frontend focus/keystroke hint: pre-stages session KV/recurrent state back into VRAM via VMM slide (`501 Not Implemented` if backend reports `supports_device_state_demote == false`; `409 Conflict` on single-slot backends if another request is actively running) |
 | `POST /v1/kv/blur` | Tab blur / hide hint: immediately demotes an idle session to DRAM (serializing its KV pages and recurrent slot while other resident slots remain active) and reclaims VMM chunks to `expert_cache` (`409 Conflict` if the session is actively running) |
 | `POST /v1/vram` | Elastic VRAM reservation (`{"reserve_mib": N}`): updates `ElasticVmmLedger` `reserved_vram_bytes` via tail-unmap (after compacting live pages/slots if needed) to share the GPU with desktop apps (`409 Conflict` on `OutOfCapacity`), or releases (`reserve_mib: 0`) to regrow |
 | `GET /v1/pool/status` & `GET /stats` | Live VMM allocations, active/demoted/spilled sessions, residency ratio, speculative `mean_accept_len`, and scheduler metrics |
 | `POST /kaze/trace/rotate` | Atomically flush and rotate active zero-privilege online trace Parquet files (`--trace --trace-dir <dir> [--trace-port <p>]`) |
-| `GET /v1/models` & `GET /v1/models/{id}` | Model list and per-model metadata from manifest |
+| `GET /v1/models` & `GET /v1/models/{id}` | Model list and per-model metadata from manifest (including `max_model_len` derived from `max_context`) |
 | `GET /health` | Liveness and schema version |
 
 - **Conflict Guards (`409 Conflict`)**: Concurrent requests reusing an already-active `session_id`, `/v1/kv/blur` targeting an active in-flight session, and `/v1/vram` reservations that violate minimum VRAM floors return HTTP `409 Conflict`.

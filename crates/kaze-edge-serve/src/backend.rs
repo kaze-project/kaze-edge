@@ -516,6 +516,7 @@ pub struct SimTrace {
 /// - `"[tool_call]"` causes generation to end with `FinishReason::ToolCalls` instead of `Stop`.
 pub struct SimBackend {
     model_name: String,
+    max_context_tokens: Option<usize>,
     total_routed_expert_bytes: Option<u64>,
     base_frac_q16: u32,
     capabilities: BackendCapabilities,
@@ -536,6 +537,7 @@ impl SimBackend {
     pub fn new(model_name: impl Into<String>) -> Self {
         Self {
             model_name: model_name.into(),
+            max_context_tokens: None,
             total_routed_expert_bytes: Some(30 * 1024 * 1024 * 1024),
             base_frac_q16: 16_384,
             capabilities: BackendCapabilities::default(),
@@ -604,6 +606,11 @@ impl SimBackend {
         self
     }
 
+    pub fn with_max_context_tokens(mut self, max_context_tokens: usize) -> Self {
+        self.max_context_tokens = (max_context_tokens > 0).then_some(max_context_tokens);
+        self
+    }
+
     /// Configures deterministic text chunks emitted across decode steps (useful for testing
     /// reasoning/tool-call SSE and JSON parsing end-to-end).
     pub fn with_reply_chunks(mut self, chunks: Vec<String>) -> Self {
@@ -644,7 +651,7 @@ impl ServeBackend for SimBackend {
             total_routed_expert_bytes: self.total_routed_expert_bytes,
             capabilities: self.capabilities,
             supports_logprobs: true,
-            max_context_tokens: None,
+            max_context_tokens: self.max_context_tokens,
             default_speculative_draft_tokens: 1,
             base_frac_q16: self.base_frac_q16,
             chat_config: self.chat_config.clone(),

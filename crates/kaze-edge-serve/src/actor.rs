@@ -32,7 +32,8 @@ use crate::{ServeConfig, ServeError};
 use kaze_edge_manifest::ToolParser;
 use kaze_edge_pool::{
     ConcurrencyGate, DecodeCandidate, FinishReason, OffloadPolicy, PoolAction, PrefillJob, PrefillTimeSlicer,
-    PrefixKey, RequestPriority, ScheduledStep, SessionPhysicalBinding, SessionPoolManager, VmmResizeAction,
+    PrefixKey, RequestPriority, ScheduledStep, SessionPhysicalBinding, SessionPoolManager, SessionState,
+    VmmResizeAction,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -120,6 +121,7 @@ pub struct GenerateCommand {
 pub enum ActorCommand {
     Generate { cmd: Box<GenerateCommand>, reply_tx: oneshot::Sender<Result<(), ServeError>> },
     CountTokens { prompt: String, reply_tx: oneshot::Sender<Result<usize, ServeError>> },
+    Tokenize { prompt: String, reply_tx: oneshot::Sender<Result<Vec<u32>, ServeError>> },
     Warm { session_id: String, reply_tx: oneshot::Sender<Result<Value, ServeError>> },
     Blur { session_id: String, reply_tx: oneshot::Sender<Result<Value, ServeError>> },
     VramResize { reserve_mib: u64, reply_tx: oneshot::Sender<Result<VramControlResponse, ServeError>> },
@@ -176,6 +178,10 @@ impl SchedulerHandle {
 
     pub async fn count_tokens_async(&self, prompt: String) -> Result<usize, ServeError> {
         self.call_async(|reply_tx| ActorCommand::CountTokens { prompt, reply_tx }).await
+    }
+
+    pub async fn tokenize_async(&self, prompt: String) -> Result<Vec<u32>, ServeError> {
+        self.call_async(|reply_tx| ActorCommand::Tokenize { prompt, reply_tx }).await
     }
 
     pub fn kv_warm(&self, session_id: String) -> Result<Value, ServeError> {
@@ -372,6 +378,7 @@ enum IoJob {
     },
     PromoteFromNvme {
         session_id: String,
+        promote_gen: u64,
         path: String,
         total_bytes: u64,
         binding: Option<SessionPhysicalBinding>,
@@ -383,10 +390,23 @@ enum IoJob {
 }
 
 enum IoCompletion {
-    WriteThrough { session_id: String, result: Result<(), ServeError> },
-    Spill { session_id: String, result: Result<u64, ServeError> },
-    Promote { session_id: String, then_promote_dram: Option<(u64, u64)>, result: Result<(), ServeError> },
-    Release { session_id: String },
+    WriteThrough {
+        session_id: String,
+        result: Result<(), ServeError>,
+    },
+    Spill {
+        session_id: String,
+        result: Result<u64, ServeError>,
+    },
+    Promote {
+        session_id: String,
+        promote_gen: u64,
+        then_promote_dram: Option<(u64, u64)>,
+        result: Result<(), ServeError>,
+    },
+    Release {
+        session_id: String,
+    },
 }
 
 struct AsyncIoWorker {
@@ -424,7 +444,14 @@ impl AsyncIoWorker {
                             });
                             let _ = done_tx.send(IoCompletion::Spill { session_id, result });
                         }
-                        IoJob::PromoteFromNvme { session_id, path, total_bytes, binding, then_promote_dram } => {
+                        IoJob::PromoteFromNvme {
+                            session_id,
+                            promote_gen,
+                            path,
+                            total_bytes,
+                            binding,
+                            then_promote_dram,
+                        } => {
                             // Perform ONLY blocking NVMe -> DRAM restore on the background I/O thread;
                             // `BindSession` + `PromoteToVram` execute back on the scheduler actor thread
                             // using a fresh live `SessionPhysicalBinding` (never a stale pre-I/O copy).
@@ -436,7 +463,12 @@ impl AsyncIoWorker {
                                     binding: binding.as_ref(),
                                 })
                                 .map(|_| ());
-                            let _ = done_tx.send(IoCompletion::Promote { session_id, then_promote_dram, result: res });
+                            let _ = done_tx.send(IoCompletion::Promote {
+                                session_id,
+                                promote_gen,
+                                then_promote_dram,
+                                result: res,
+                            });
                         }
                         IoJob::ReleaseSession { session_id } => {
                             let _ = backend.session_control(SessionControlOp::Release { session_id: &session_id });
@@ -479,7 +511,10 @@ struct SchedulerActor {
     /// Lazy background I/O thread for write-through and NVMe spill/restore.
     io_worker: Option<AsyncIoWorker>,
     pending_io_counts: BTreeMap<String, usize>,
+    pending_promote_counts: BTreeMap<String, usize>,
     sessions_awaiting_promote: BTreeSet<String>,
+    next_promote_gen: u64,
+    pending_promote_gens: BTreeMap<String, u64>,
     stats: ServeStatsSnapshot,
     trace_sink: Option<Arc<dyn StepTraceSink>>,
     active_prefill_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
@@ -563,7 +598,10 @@ pub fn spawn_scheduler_actor(
         pinned_active_session: None,
         io_worker: None,
         pending_io_counts: BTreeMap::new(),
+        pending_promote_counts: BTreeMap::new(),
         sessions_awaiting_promote: BTreeSet::new(),
+        next_promote_gen: 0,
+        pending_promote_gens: BTreeMap::new(),
         stats: ServeStatsSnapshot::default(),
         trace_sink: cfg.trace_sink.clone(),
         active_prefill_cancel: Arc::clone(&active_prefill_cancel),
@@ -741,38 +779,54 @@ impl SchedulerActor {
                         self.stats.pool_action_errors += 1;
                     }
                 }
-                IoCompletion::Promote { session_id, then_promote_dram, result } => {
+                IoCompletion::Promote { session_id, promote_gen, then_promote_dram, result } => {
                     self.dec_pending_io(&session_id);
-                    self.sessions_awaiting_promote.remove(&session_id);
+                    if let Some(cnt) = self.pending_promote_counts.get_mut(&session_id) {
+                        *cnt = cnt.saturating_sub(1);
+                        if *cnt == 0 {
+                            self.pending_promote_counts.remove(&session_id);
+                        }
+                    }
+                    let is_current_gen = self.pending_promote_gens.get(&session_id).copied() == Some(promote_gen);
+                    if is_current_gen {
+                        self.pending_promote_gens.remove(&session_id);
+                        self.sessions_awaiting_promote.remove(&session_id);
+                    }
+                    let prefill_cancelled = self
+                        .prefill_reqs
+                        .get(&session_id)
+                        .is_some_and(|req| req.cancel.load(Ordering::Relaxed) || req.stream_tx.is_closed());
+                    let pool_sess = self.pool.session(&session_id);
+                    let is_vram_target = pool_sess
+                        .as_ref()
+                        .is_some_and(|s| matches!(s.state, SessionState::Active | SessionState::Warming { .. }));
+                    let live_binding = self
+                        .pool
+                        .session_binding(&session_id)
+                        .filter(|b| b.slot_id.is_some() || !b.page_table.is_empty());
+
+                    let mut released_orphan = false;
                     let final_res = match result {
                         Ok(()) => {
-                            let prefill_cancelled = self
-                                .prefill_reqs
-                                .get(&session_id)
-                                .is_some_and(|req| req.cancel.load(Ordering::Relaxed) || req.stream_tx.is_closed());
-                            if !prefill_cancelled {
+                            if is_current_gen && !prefill_cancelled && is_vram_target {
                                 if let Some((kv_bytes, gdn_bytes)) = then_promote_dram {
-                                    if self.pool.session(&session_id).is_some() {
-                                        let live_binding = self.pool.session_binding(&session_id);
-                                        let bind_res = if let Some(ref b) = live_binding {
-                                            self.backend.apply_physical_op(PhysicalLayoutOp::BindSession {
+                                    if let Some(ref b) = live_binding {
+                                        self.backend
+                                            .apply_physical_op(PhysicalLayoutOp::BindSession {
                                                 session_id: &session_id,
                                                 binding: b,
                                                 cow_copies: &[],
                                             })
-                                        } else {
-                                            Ok(())
-                                        };
-                                        bind_res.and_then(|()| {
-                                            self.backend
-                                                .transfer_session(SessionTransferOp::PromoteToVram {
-                                                    session_id: &session_id,
-                                                    kv_bytes,
-                                                    gdn_bytes,
-                                                    binding: live_binding.as_ref(),
-                                                })
-                                                .map(|_| ())
-                                        })
+                                            .and_then(|()| {
+                                                self.backend
+                                                    .transfer_session(SessionTransferOp::PromoteToVram {
+                                                        session_id: &session_id,
+                                                        kv_bytes,
+                                                        gdn_bytes,
+                                                        binding: Some(b),
+                                                    })
+                                                    .map(|_| ())
+                                            })
                                     } else {
                                         Ok(())
                                     }
@@ -780,6 +834,18 @@ impl SchedulerActor {
                                     Ok(())
                                 }
                             } else {
+                                // Session was cancelled, blurred, expired, or preempted while
+                                // `RestoreFromNvme` ran off-thread: NEVER bind or upload into
+                                // VRAM (which could clobber another session's slot/KV pages!).
+                                // If the session is gone from `pool`, release the restored DRAM
+                                // snapshot immediately so `RamBudgetGuard` is never leaked; if it
+                                // transitioned to `DramCold`, keep the restored DRAM snapshot.
+                                if pool_sess.is_none() {
+                                    let _ = self
+                                        .backend
+                                        .session_control(SessionControlOp::Release { session_id: &session_id });
+                                    released_orphan = true;
+                                }
                                 Ok(())
                             }
                         }
@@ -787,23 +853,33 @@ impl SchedulerActor {
                     };
                     match final_res {
                         Ok(()) => {
-                            self.on_promote_complete(&session_id, now);
+                            if is_current_gen {
+                                self.on_promote_complete(&session_id, now);
+                                if !released_orphan && self.pool.session(&session_id).is_none() {
+                                    let _ = self
+                                        .backend
+                                        .session_control(SessionControlOp::Release { session_id: &session_id });
+                                }
+                            }
                         }
                         Err(e) => {
                             self.stats.pool_action_errors += 1;
                             let msg = e.to_string();
-                            if self.prefill_reqs.contains_key(&session_id) {
+                            if is_current_gen && self.prefill_reqs.contains_key(&session_id) {
                                 let _ = self.pool.downgrade_session_prefix(&session_id, &[], now);
                                 self.abort_prefill_with_error(&session_id, msg, now);
                                 let _ =
                                     self.backend.session_control(SessionControlOp::Release { session_id: &session_id });
-                            } else if self.decode_reqs.contains_key(&session_id) {
+                            } else if is_current_gen && self.decode_reqs.contains_key(&session_id) {
                                 self.abort_decode_with_error(&session_id, msg, now);
-                            } else {
+                            } else if self.pool.session(&session_id).is_some() {
                                 let _ = self.pool.downgrade_session_prefix(&session_id, &[], now);
                                 if let Ok(acts) = self.pool.abort_prefill_session(&session_id, now) {
                                     self.finish_and_run_pool_actions(&session_id, &acts);
                                 }
+                                let _ =
+                                    self.backend.session_control(SessionControlOp::Release { session_id: &session_id });
+                            } else {
                                 let _ =
                                     self.backend.session_control(SessionControlOp::Release { session_id: &session_id });
                             }
@@ -1102,6 +1178,7 @@ impl SchedulerActor {
         if let Some(req) = self.prefill_reqs.remove(sid) {
             self.clear_pinned_if_matches(sid);
             self.sessions_awaiting_promote.remove(sid);
+            self.pending_promote_gens.remove(sid);
             let _ = self.backend.session_control(SessionControlOp::ClearPendingPrefixHint { session_id: sid });
             self.slicer.cancel_prefill(sid);
             let _ = self.backend.session_control(SessionControlOp::AbortPrefill { session_id: sid });
@@ -1147,6 +1224,7 @@ impl SchedulerActor {
         if let Some(req) = self.prefill_reqs.remove(sid) {
             self.clear_pinned_if_matches(sid);
             self.sessions_awaiting_promote.remove(sid);
+            self.pending_promote_gens.remove(sid);
             let _ = self.backend.session_control(SessionControlOp::ClearPendingPrefixHint { session_id: sid });
             self.slicer.cancel_prefill(sid);
             let _ = self.backend.session_control(SessionControlOp::AbortPrefill { session_id: sid });
@@ -1256,6 +1334,10 @@ impl SchedulerActor {
                 let res = self.backend.tokenize(&prompt).map(|t| t.len());
                 let _ = reply_tx.send(res);
             }
+            ActorCommand::Tokenize { prompt, reply_tx } => {
+                let res = self.backend.tokenize(&prompt);
+                let _ = reply_tx.send(res);
+            }
             ActorCommand::Warm { session_id, reply_tx } => {
                 let t0 = Instant::now();
                 self.stats.kv_warm_calls += 1;
@@ -1280,9 +1362,11 @@ impl SchedulerActor {
                 if self.prefill_reqs.contains_key(&session_id)
                     || self.decode_reqs.contains_key(&session_id)
                     || self.waiting_queue.iter().any(|w| w.session_id == session_id)
+                    || self.sessions_awaiting_promote.contains(&session_id)
+                    || self.pending_promote_counts.contains_key(&session_id)
                 {
                     let _ = reply_tx.send(Err(ServeError::Conflict(format!(
-                        "cannot blur active session `{session_id}` while generation is in flight"
+                        "cannot blur active session `{session_id}` while generation or background I/O is in flight"
                     ))));
                     return;
                 }
@@ -1410,8 +1494,13 @@ impl SchedulerActor {
         if self.prefill_reqs.contains_key(&cmd.session_id)
             || self.decode_reqs.contains_key(&cmd.session_id)
             || self.waiting_queue.iter().any(|w| w.session_id == cmd.session_id)
+            || (self.pending_promote_counts.contains_key(&cmd.session_id)
+                && !self.sessions_awaiting_promote.contains(&cmd.session_id))
         {
-            return Err(ServeError::Conflict(format!("session `{}` already has an active request", cmd.session_id)));
+            return Err(ServeError::Conflict(format!(
+                "session `{}` already has an active request or pending background I/O",
+                cmd.session_id
+            )));
         }
 
         if cmd.max_tokens == Some(0) {
@@ -2443,6 +2532,14 @@ impl SchedulerActor {
                     if let Some(ref b) = binding {
                         batch_released_bindings.insert(session_id.clone(), b.clone());
                     }
+                    // If `session_id` is still awaiting async `RestoreFromNvme`, its VRAM slot has
+                    // never been populated yet; skip copying empty VRAM over the cold snapshot and
+                    // invalidate the pending promote generation so `IoCompletion::Promote` leaves
+                    // the restored snapshot intact in DRAM (matching `SessionState::DramCold`).
+                    if self.sessions_awaiting_promote.remove(session_id) {
+                        self.pending_promote_gens.remove(session_id);
+                        continue;
+                    }
                     let _ = self.backend.transfer_session(SessionTransferOp::DemoteToDram {
                         session_id,
                         kv_bytes: *kv_bytes,
@@ -2501,17 +2598,22 @@ impl SchedulerActor {
                             }
                             _ => None,
                         };
+                        self.next_promote_gen = self.next_promote_gen.wrapping_add(1).max(1);
+                        let promote_gen = self.next_promote_gen;
                         self.dispatch_io_job(
                             session_id,
                             IoJob::PromoteFromNvme {
                                 session_id: session_id.clone(),
+                                promote_gen,
                                 path: path.clone(),
                                 total_bytes: *total_bytes,
                                 binding,
                                 then_promote_dram,
                             },
                         )?;
+                        *self.pending_promote_counts.entry(session_id.clone()).or_insert(0) += 1;
                         self.sessions_awaiting_promote.insert(session_id.clone());
+                        self.pending_promote_gens.insert(session_id.clone(), promote_gen);
                     } else {
                         let _ = self.backend.transfer_session(SessionTransferOp::RestoreFromNvme {
                             session_id,

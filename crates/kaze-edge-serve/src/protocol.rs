@@ -322,6 +322,22 @@ pub struct AnthropicCountTokensRequest {
     pub thinking: Option<Value>,
 }
 
+/// Request payload for `POST /tokenize` (accepts both vLLM/RigMark `prompt` + `add_special_tokens`
+/// and llama.cpp `content` + `add_special` payloads).
+#[derive(Debug, Clone, Deserialize)]
+pub struct TokenizeRequest {
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub prompt: Option<String>,
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub add_special_tokens: Option<bool>,
+    #[serde(default)]
+    pub add_special: Option<bool>,
+}
+
 /// Request payload for `POST /v1/kv/warm` and `POST /v1/kv/blur`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct KvControlRequest {

@@ -5,6 +5,7 @@
 //! - `POST /v1/completions` (OpenAI legacy text completions for eval harnesses, `logprobs`, `echo`)
 //! - `POST /v1/messages` (Anthropic-compatible 6-event SSE + JSON, `thinking` + `signature_delta`, `tool_use`)
 //! - `POST /v1/messages/count_tokens` (Anthropic context pre-flight token counting)
+//! - `POST /tokenize` (vLLM/RigMark `prompt` and llama.cpp `content` pure-CPU tokenization)
 //! - `POST /v1/kv/warm` (frontend focus/keystroke KV/GDN promotion oracle)
 //! - `POST /v1/kv/blur` (tab blur immediate DRAM demotion + `expert_cache` reclaim)
 //! - `POST /v1/vram` (`{"reserve_mib": N}` elastic CUDA VMM shrink/grow + dynamic `offload_policy`)
@@ -39,7 +40,7 @@ use crate::protocol::{
     format_openai_sse_tool_call_args_delta_payload, format_openai_sse_tool_call_payload,
     format_openai_sse_tool_call_start_payload, format_openai_sse_usage_payload, parse_request_priority,
     AnthropicCountTokensRequest, AnthropicMessagesRequest, CompletionPrompt, KvControlRequest, OpenAiChatRequest,
-    OpenAiCompletionRequest, VramControlRequest,
+    OpenAiCompletionRequest, TokenizeRequest, VramControlRequest,
 };
 use crate::tokenizer::{longest_common_byte_prefix, EdgeTokenizer, SpecialTokenBoundary};
 use crate::{ServeConfig, ServeError};
@@ -174,6 +175,7 @@ impl PromptTokenCache {
 #[derive(Clone)]
 pub struct PromptFrontend {
     pub model_name: String,
+    pub max_context_tokens: Option<usize>,
     pub chat_config: ChatConfig,
     pub chat_renderer: Option<Arc<ChatRenderer>>,
     fallback_renderer: Arc<ChatRenderer>,
@@ -191,6 +193,7 @@ impl PromptFrontend {
         let fallback_renderer = Arc::new(ChatRenderer::fallback_chatml_for_config(&desc.chat_config));
         Self {
             model_name: desc.model_name,
+            max_context_tokens: desc.max_context_tokens,
             chat_config: desc.chat_config,
             chat_renderer: desc.chat_renderer,
             fallback_renderer,
@@ -273,6 +276,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/completions", post(handle_openai_completions))
         .route("/v1/messages", post(handle_anthropic_messages))
         .route("/v1/messages/count_tokens", post(handle_anthropic_count_tokens))
+        .route("/tokenize", post(handle_tokenize))
         .route("/v1/kv/warm", post(handle_kv_warm))
         .route("/v1/kv/blur", post(handle_kv_blur))
         .route("/v1/vram", post(handle_vram_control))
@@ -845,6 +849,7 @@ async fn handle_models(State(state): State<AppState>) -> impl IntoResponse {
             "object": "model",
             "created": unix_timestamp_secs(),
             "owned_by": "kaze-edge",
+            "max_model_len": state.frontend.max_context_tokens,
         }]
     }))
 }
@@ -856,11 +861,73 @@ async fn handle_model_by_id(State(state): State<AppState>, AxumPath(id): AxumPat
             "object": "model",
             "created": unix_timestamp_secs(),
             "owned_by": "kaze-edge",
+            "max_model_len": state.frontend.max_context_tokens,
         }))
         .into_response()
     } else {
         openai_error_response(StatusCode::NOT_FOUND, "not_found_error", format!("model `{id}` not found"))
     }
+}
+
+async fn handle_tokenize(State(state): State<AppState>, body: Bytes) -> Response {
+    let parsed: TokenizeRequest = match serde_json::from_slice(&body) {
+        Ok(p) => p,
+        Err(e) => {
+            return openai_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                format!("invalid tokenize request: {e}"),
+            );
+        }
+    };
+    let (text, default_add_special) = match (parsed.prompt, parsed.content) {
+        (Some(prompt), None) => (prompt, true),
+        (None, Some(content)) => (content, false),
+        (Some(_), Some(_)) => {
+            return openai_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "specify only one of `prompt` or `content`",
+            );
+        }
+        (None, None) => {
+            return openai_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "either `prompt` or `content` is required",
+            );
+        }
+    };
+    let add_special_tokens = parsed.add_special_tokens.or(parsed.add_special).unwrap_or(default_add_special);
+
+    let tokens = if let Some(tok) = state.frontend.edge_tokenizer.clone() {
+        match tokio::task::spawn_blocking(move || tok.encode(&text, add_special_tokens)).await {
+            Ok(Ok(ids)) => ids,
+            Ok(Err(e)) => return map_serve_error_openai(e),
+            Err(e) => {
+                return openai_error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    format!("tokenize task failed: {e}"),
+                );
+            }
+        }
+    } else if text.is_empty() {
+        Vec::new()
+    } else {
+        match state.sched.tokenize_async(text).await {
+            Ok(ids) => ids,
+            Err(e) => return map_serve_error_openai(e),
+        }
+    };
+
+    let count = tokens.len();
+    Json(json!({
+        "tokens": tokens,
+        "count": count,
+        "max_model_len": state.frontend.max_context_tokens,
+    }))
+    .into_response()
 }
 
 async fn handle_pool_status(State(state): State<AppState>) -> Response {

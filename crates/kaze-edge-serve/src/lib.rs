@@ -7,8 +7,9 @@
 //! Supported endpoints:
 //! - OpenAI-compatible: `POST /v1/chat/completions`, `POST /v1/completions` (`stream: true` SSE & `stream: false` JSON)
 //! - Anthropic-compatible: `POST /v1/messages`, `POST /v1/messages/count_tokens` (`stream: true` SSE & `stream: false` JSON)
+//! - Tokenizer & model metadata: `POST /tokenize`, `GET /v1/models`, `GET /v1/models/{id}` (`max_model_len`)
 //! - Frontend oracle & pool control: `POST /v1/kv/warm`, `POST /v1/kv/blur`,
-//!   `POST /v1/vram`, `GET /v1/models`, `GET /v1/models/{id}`, `GET /v1/pool/status`, `GET /health`
+//!   `POST /v1/vram`, `GET /v1/pool/status`, `GET /stats`, `POST /kaze/trace/rotate`, `GET /health`
 
 #![forbid(unsafe_code)]
 
@@ -43,8 +44,8 @@ pub use protocol::{
     build_multimodal_prefix_keys, canonicalize_messages, canonicalize_messages_with_media, decode_base64,
     media_content_hash, AnthropicCountTokensRequest, AnthropicMessagesRequest, ChatMessage, CompletionPrompt,
     ContentBlock, KvControlRequest, MessageContent, OpenAiChatRequest, OpenAiCompletionRequest, PoolStatusResponse,
-    ServeStatsSnapshot, SessionStatusEntry, StopCondition, StreamOptions, VmmStatusSnapshot, VramControlRequest,
-    VramControlResponse,
+    ServeStatsSnapshot, SessionStatusEntry, StopCondition, StreamOptions, TokenizeRequest, VmmStatusSnapshot,
+    VramControlRequest, VramControlResponse,
 };
 pub use tokenizer::{EdgeTokenizer, SpecialTokenBoundary, StreamDecoder};
 
@@ -5976,6 +5977,319 @@ mod tests {
         assert_eq!(rs, 200, "POST /kaze/trace/rotate failed: {rbody}");
         assert_eq!(rbody["status"], "ok");
         assert_eq!(rbody["rotated"], "/tmp/rotated_1.steps.parquet");
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn http_models_expose_max_model_len_and_post_tokenize_supports_vllm_and_llamacpp_formats() {
+        use tokenizers::models::wordlevel::WordLevel;
+        use tokenizers::pre_tokenizers::whitespace::Whitespace;
+        use tokenizers::processors::template::TemplateProcessing;
+        use tokenizers::Tokenizer;
+
+        // 1. Default SimBackend (no max_context configured) emits `max_model_len: null` and works
+        //    via ActorCommand::Tokenize fallback.
+        let bare_backend = Arc::new(SimBackend::new("bare-model"));
+        let bare_server = ServeHandle::start(test_cfg(), bare_backend).expect("start bare server");
+        let bare_addr = bare_server.local_addr();
+
+        let (st, bare_models) = http_json(bare_addr, "GET", "/v1/models", &[], None);
+        assert_eq!(st, 200);
+        assert!(bare_models["data"][0].get("max_model_len").is_some());
+        assert!(bare_models["data"][0]["max_model_len"].is_null());
+
+        let (st, bare_one) = http_json(bare_addr, "GET", "/v1/models/bare-model", &[], None);
+        assert_eq!(st, 200);
+        assert!(bare_one.get("max_model_len").is_some());
+        assert!(bare_one["max_model_len"].is_null());
+
+        let (st, bare_tok) = http_json(
+            bare_addr,
+            "POST",
+            "/tokenize",
+            &[],
+            Some(json!({"model": "bare-model", "prompt": "alpha beta"})),
+        );
+        assert_eq!(st, 200, "fallback /tokenize failed: {bare_tok}");
+        assert_eq!(bare_tok["count"], 2);
+        assert_eq!(bare_tok["tokens"].as_array().unwrap().len(), 2);
+        assert!(bare_tok["max_model_len"].is_null());
+
+        let (st, bare_empty) = http_json(bare_addr, "POST", "/tokenize", &[], Some(json!({"content": ""})));
+        assert_eq!(st, 200, "empty /tokenize failed: {bare_empty}");
+        assert_eq!(bare_empty["count"], 0);
+        assert_eq!(bare_empty["tokens"], json!([]));
+        bare_server.shutdown();
+
+        // 2. Real EdgeTokenizer (with BOS template post-processor) + configured `max_context_tokens`.
+        let mut vocab = tokenizers::models::bpe::Vocab::default();
+        vocab.insert("<bos>".to_string(), 1u32);
+        vocab.insert("<unk>".to_string(), 0u32);
+        vocab.insert("hello".to_string(), 10u32);
+        vocab.insert("world".to_string(), 11u32);
+        let wl = WordLevel::builder().vocab(vocab).unk_token("<unk>".to_string()).build().expect("wordlevel");
+        let mut inner = Tokenizer::new(wl);
+        inner.with_pre_tokenizer(Some(Whitespace {}));
+        let post = TemplateProcessing::builder()
+            .try_single(vec!["<bos>", "$A"])
+            .expect("single template")
+            .special_tokens(vec![("<bos>", 1)])
+            .build()
+            .expect("template processor");
+        inner.with_post_processor(Some(post));
+        let edge_tok = Arc::new(EdgeTokenizer::from_inner(inner));
+
+        let backend =
+            Arc::new(SimBackend::new("tok-model").with_edge_tokenizer(edge_tok).with_max_context_tokens(32_768));
+        let server = ServeHandle::start(test_cfg(), backend).expect("start server");
+        let addr = server.local_addr();
+
+        // GET /v1/models & GET /v1/models/{id} expose `max_model_len: 32768`.
+        let (st, models) = http_json(addr, "GET", "/v1/models", &[], None);
+        assert_eq!(st, 200);
+        assert_eq!(models["data"][0]["max_model_len"], 32_768);
+
+        let (st, model_by_id) = http_json(addr, "GET", "/v1/models/tok-model", &[], None);
+        assert_eq!(st, 200);
+        assert_eq!(model_by_id["max_model_len"], 32_768);
+
+        // vLLM/RigMark style (`prompt`, default `add_special_tokens = true` -> includes `<bos>` = 1).
+        let (st, vllm_default) =
+            http_json(addr, "POST", "/tokenize", &[], Some(json!({"model": "tok-model", "prompt": "hello world"})));
+        assert_eq!(st, 200, "vLLM /tokenize default failed: {vllm_default}");
+        assert_eq!(vllm_default["tokens"], json!([1, 10, 11]));
+        assert_eq!(vllm_default["count"], 3);
+        assert_eq!(vllm_default["max_model_len"], 32_768);
+
+        // vLLM style with `add_special_tokens: false`.
+        let (st, vllm_no_spec) = http_json(
+            addr,
+            "POST",
+            "/tokenize",
+            &[],
+            Some(json!({"model": "tok-model", "prompt": "hello world", "add_special_tokens": false})),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(vllm_no_spec["tokens"], json!([10, 11]));
+        assert_eq!(vllm_no_spec["count"], 2);
+        assert_eq!(vllm_no_spec["max_model_len"], 32_768);
+
+        // llama.cpp style (`content`, default `add_special = false` -> excludes `<bos>`).
+        let (st, llama_default) = http_json(addr, "POST", "/tokenize", &[], Some(json!({"content": "hello world"})));
+        assert_eq!(st, 200, "llama.cpp /tokenize failed: {llama_default}");
+        assert_eq!(llama_default["tokens"], json!([10, 11]));
+        assert_eq!(llama_default["count"], 2);
+        assert_eq!(llama_default["max_model_len"], 32_768);
+
+        // llama.cpp style with explicit `add_special: true`.
+        let (st, llama_spec) =
+            http_json(addr, "POST", "/tokenize", &[], Some(json!({"content": "hello world", "add_special": true})));
+        assert_eq!(st, 200);
+        assert_eq!(llama_spec["tokens"], json!([1, 10, 11]));
+        assert_eq!(llama_spec["count"], 3);
+
+        // Validation errors: neither field, both fields, invalid JSON -> 400 Bad Request.
+        let (st, err_missing) = http_json(addr, "POST", "/tokenize", &[], Some(json!({"model": "tok-model"})));
+        assert_eq!(st, 400, "expected 400 on missing prompt/content: {err_missing}");
+        assert_eq!(err_missing["error"]["type"], "invalid_request_error");
+
+        let (st, err_both) =
+            http_json(addr, "POST", "/tokenize", &[], Some(json!({"prompt": "hello", "content": "world"})));
+        assert_eq!(st, 400, "expected 400 when both prompt and content set: {err_both}");
+        assert_eq!(err_both["error"]["type"], "invalid_request_error");
+
+        let (st, raw_bad) = http_request_raw(addr, "POST", "/tokenize", &[], Some("{not json"));
+        assert_eq!(st, 400, "expected 400 on malformed JSON: {raw_bad}");
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn async_nvme_promote_preemption_and_blur_conflict_never_clobber_vram_or_leak_dram() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Condvar;
+
+        // Backend whose `RestoreFromNvme` blocks on a gate so we can test deterministic races:
+        // (1) `POST /v1/kv/blur` while async `PromoteFromNvme` is in flight -> 409 Conflict;
+        // (2) Warming session expired via `on_tick` -> `DramCold` before `RestoreFromNvme`
+        //     finishes -> `IoCompletion::Promote` MUST NOT call `BindSession` or `PromoteToVram`
+        //     (never clobbers another active session's live VRAM slot/KV pages!).
+        struct GatedNvmeBackend {
+            base: SimBackend,
+            in_restore: Arc<(Mutex<bool>, Condvar)>,
+            release_restore: Arc<(Mutex<bool>, Condvar)>,
+            gate_enabled: Arc<AtomicBool>,
+        }
+        impl ServeBackend for GatedNvmeBackend {
+            fn descriptor(&self) -> BackendDescriptor {
+                self.base.descriptor()
+            }
+            fn tokenize(&self, text: &str) -> Result<Vec<u32>, ServeError> {
+                self.base.tokenize(text)
+            }
+            fn detokenize(&self, token_id: u32) -> String {
+                self.base.detokenize(token_id)
+            }
+            fn apply_vmm_op(&self, op: VmmBackendOp<'_>) -> Result<u64, ServeError> {
+                self.base.apply_vmm_op(op)
+            }
+            fn apply_physical_op(&self, op: PhysicalLayoutOp<'_>) -> Result<(), ServeError> {
+                self.base.apply_physical_op(op)
+            }
+            fn transfer_session(&self, op: SessionTransferOp<'_>) -> Result<u64, ServeError> {
+                if matches!(op, SessionTransferOp::RestoreFromNvme { .. }) && self.gate_enabled.load(Ordering::Acquire)
+                {
+                    {
+                        let (lock, cvar) = &*self.in_restore;
+                        let mut entered = lock.lock().unwrap();
+                        *entered = true;
+                        cvar.notify_all();
+                    }
+                    let (lock, cvar) = &*self.release_restore;
+                    let mut go = lock.lock().unwrap();
+                    while !*go {
+                        go = cvar.wait(go).unwrap();
+                    }
+                }
+                self.base.transfer_session(op)
+            }
+            fn session_control(&self, op: SessionControlOp<'_>) -> Result<(), ServeError> {
+                self.base.session_control(op)
+            }
+            fn query_prefix_reuse(&self, session_id: &str, tokens: &[u32]) -> PrefixReuseInfo {
+                self.base.query_prefix_reuse(session_id, tokens)
+            }
+            fn prefill_chunk(&self, req: &PrefillChunkRequest<'_>) -> Result<(), ServeError> {
+                self.base.prefill_chunk(req)
+            }
+            fn decode_batch(&self, items: &[BatchDecodeItem]) -> Result<Vec<BatchDecodeResult>, ServeError> {
+                self.base.decode_batch(items)
+            }
+        }
+
+        let in_restore = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_restore = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_enabled = Arc::new(AtomicBool::new(true));
+
+        let mut cfg = test_cfg();
+        // Force SpillToNvme via DRAM budget fitting 1 session (~128 MiB) so the 2nd session spills
+        // `sess_nvme` to NVMe, plus tiny warming TTL so `on_tick` demotes `Warming` -> `DramCold`!
+        cfg.lifecycle_config.dram_budget_bytes = 200 * MIB;
+        cfg.lifecycle_config.spill_policy = SpillPolicy::Always;
+        cfg.lifecycle_config.spill_dir = std::env::temp_dir()
+            .join(format!("kaze-edge-serve-async-race-{}", std::process::id()))
+            .to_string_lossy()
+            .into_owned();
+        cfg.lifecycle_config.warming_ttl_ms = 80;
+        cfg.tick_interval_ms = 10;
+
+        let backend = Arc::new(GatedNvmeBackend {
+            base: SimBackend::new("async-race-model").with_default_reply_tokens(2),
+            in_restore: Arc::clone(&in_restore),
+            release_restore: Arc::clone(&release_restore),
+            gate_enabled: Arc::clone(&gate_enabled),
+        });
+        let server = ServeHandle::start(cfg, Arc::clone(&backend) as Arc<dyn ServeBackend>).expect("start server");
+        let addr = server.local_addr();
+
+        // 1. Run two sessions to spill `sess_nvme` to NVMe.
+        for sid in ["sess_nvme", "sess_filler"] {
+            let (st, _) = http_json(
+                addr,
+                "POST",
+                "/v1/chat/completions",
+                &[("X-Session-Id", sid)],
+                Some(json!({
+                    "model": "async-race-model",
+                    "messages": [{"role": "user", "content": format!("[tokens:64] hello {sid}")}],
+                    "max_tokens": 2,
+                    "stream": false
+                })),
+            );
+            assert_eq!(st, 200);
+        }
+        // Poll briefly until `sess_nvme` is NvmeSpilled (spills run on async I/O thread).
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let (_, ps) = http_json(addr, "GET", "/v1/pool/status", &[], None);
+            let is_spilled = ps["sessions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|s| s["session_id"] == "sess_nvme" && s["state"]["kind"] == "nvme_spilled");
+            if is_spilled {
+                break;
+            }
+            assert!(Instant::now() < deadline, "sess_nvme never reached nvme_spilled: {ps}");
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        // 2. Trigger `POST /v1/kv/warm` for `sess_nvme` -> enters gated `RestoreFromNvme` on async I/O thread.
+        let (st, warm_resp) = http_json(addr, "POST", "/v1/kv/warm", &[], Some(json!({ "session_id": "sess_nvme" })));
+        assert_eq!(st, 200, "warm failed: {warm_resp}");
+
+        {
+            let (lock, cvar) = &*in_restore;
+            let mut entered = lock.lock().unwrap();
+            while !*entered {
+                let (g, res) = cvar.wait_timeout(entered, Duration::from_secs(3)).unwrap();
+                entered = g;
+                assert!(!res.timed_out(), "timed out waiting for async RestoreFromNvme");
+            }
+        }
+
+        // 3. `POST /v1/kv/blur` while async `PromoteFromNvme` is in flight MUST return 409 Conflict!
+        let (blur_st, blur_resp) =
+            http_json(addr, "POST", "/v1/kv/blur", &[], Some(json!({ "session_id": "sess_nvme" })));
+        assert_eq!(blur_st, 409, "blur during in-flight async promote must return 409: {blur_resp}");
+
+        // 4. Wait past `warming_ttl_ms` (80ms) so `on_tick` expires `sess_nvme` from `Warming` -> `DramCold`
+        //    while `RestoreFromNvme` is STILL blocked!
+        let exp_deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let (_, ps) = http_json(addr, "GET", "/v1/pool/status", &[], None);
+            let is_dram_cold = ps["sessions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|s| s["session_id"] == "sess_nvme" && s["state"]["kind"] == "dram_cold");
+            if is_dram_cold {
+                break;
+            }
+            assert!(Instant::now() < exp_deadline, "sess_nvme never expired to dram_cold: {ps}");
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        // Record promotes & demotes BEFORE releasing RestoreFromNvme.
+        let trace_before = backend.base.trace_snapshot();
+        let promotes_before = trace_before.promotes.iter().filter(|p| p.0 == "sess_nvme").count();
+        let demotes_before = trace_before.demotes.iter().filter(|d| d.0 == "sess_nvme").count();
+
+        // 5. Release `RestoreFromNvme` and let actor drain `IoCompletion::Promote`.
+        {
+            let (lock, cvar) = &*release_restore;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        thread::sleep(Duration::from_millis(60));
+        let (_, _ps_after) = http_json(addr, "GET", "/v1/pool/status", &[], None);
+
+        let trace_after = backend.base.trace_snapshot();
+        let promotes_after = trace_after.promotes.iter().filter(|p| p.0 == "sess_nvme").count();
+        let demotes_after = trace_after.demotes.iter().filter(|d| d.0 == "sess_nvme").count();
+        assert_eq!(
+            promotes_after, promotes_before,
+            "expired/preempted Warming session MUST NOT execute PromoteToVram after RestoreFromNvme finishes!"
+        );
+        assert_eq!(
+            demotes_after, demotes_before,
+            "DemoteToDram must be skipped while session is awaiting async RestoreFromNvme"
+        );
+        assert!(
+            !trace_after.released_sessions.iter().any(|s| s == "sess_nvme"),
+            "expired Warming -> DramCold session must preserve its restored DRAM snapshot!"
+        );
 
         server.shutdown();
     }
