@@ -98,6 +98,7 @@ def main() -> None:
             ",".join(str(t) for t in tokens),
             "--steps",
             str(args.steps),
+            "--cycle-update-node-vars",
             "--dump-tensors",
             str(dump_dir),
         ]

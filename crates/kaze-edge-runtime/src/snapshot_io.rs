@@ -136,6 +136,17 @@ impl SnapshotRecurrentCheckpoint {
     }
 }
 
+/// Explicit 3D mRoPE positional coordinate mode, distinguishing full-prompt coordinates
+/// supplied by `SetPositions3d` from vision-span relative coordinates produced by `encode_vision`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MropePositions {
+    /// Explicit per-token `[t, h, w]` coordinates covering the full prompt (`[0..prompt_len)`).
+    FullPrompt(Vec<[i32; 3]>),
+    /// Per-vision-token relative `[dt, h, w]` coordinates applied strictly to `media_mask != 0`
+    /// tokens, tracking the maximum applied coordinate across prefill chunks for `mrope_pos_delta`.
+    VisionSpan { coords: Vec<[i32; 3]>, max_applied_coord: i32 },
+}
+
 /// Per-session serialized snapshot stored in budgeted Host DRAM (and optionally persisted to NVMe
 /// via zero-double-buffer [`spill_session_snapshot_odirect`] / [`restore_session_snapshot_odirect`]).
 ///
@@ -158,7 +169,7 @@ pub(crate) struct DramSessionSnapshot {
     pub(crate) checkpoints: Vec<SnapshotRecurrentCheckpoint>,
     pub(crate) token_history: Vec<i64>,
     pub(crate) prompt_len: usize,
-    pub(crate) positions_3d: Option<Vec<[i32; 3]>>,
+    pub(crate) positions_3d: Option<MropePositions>,
     pub(crate) mrope_pos_delta: i32,
     /// `true` when this snapshot captures the complete mutable sequence state for the session.
     pub(crate) covers_full_sequence_state: bool,
@@ -230,8 +241,11 @@ pub(crate) fn spill_session_snapshot_odirect(path: &Path, snap: &DramSessionSnap
     write_hashed(&mut writer, &mut hasher, &(snap.prompt_len as u64).to_le_bytes())?;
     write_hashed(&mut writer, &mut hasher, &snap.mrope_pos_delta.to_le_bytes())?;
     let mut flags = 0u32;
-    if snap.positions_3d.is_some() {
+    if let Some(ref p3) = snap.positions_3d {
         flags |= 1 << 0;
+        if matches!(p3, MropePositions::VisionSpan { .. }) {
+            flags |= 1 << 2;
+        }
     }
     if snap.covers_full_sequence_state {
         flags |= 1 << 1;
@@ -243,10 +257,23 @@ pub(crate) fn spill_session_snapshot_odirect(path: &Path, snap: &DramSessionSnap
         write_hashed(&mut writer, &mut hasher, &t.to_le_bytes())?;
     }
     if let Some(ref p3) = snap.positions_3d {
-        write_hashed(&mut writer, &mut hasher, &(p3.len() as u64).to_le_bytes())?;
-        for coords in p3 {
-            for &c in coords {
-                write_hashed(&mut writer, &mut hasher, &c.to_le_bytes())?;
+        match p3 {
+            MropePositions::FullPrompt(coords) => {
+                write_hashed(&mut writer, &mut hasher, &(coords.len() as u64).to_le_bytes())?;
+                for c3 in coords {
+                    for &c in c3 {
+                        write_hashed(&mut writer, &mut hasher, &c.to_le_bytes())?;
+                    }
+                }
+            }
+            MropePositions::VisionSpan { coords, max_applied_coord } => {
+                write_hashed(&mut writer, &mut hasher, &(coords.len() as u64).to_le_bytes())?;
+                write_hashed(&mut writer, &mut hasher, &max_applied_coord.to_le_bytes())?;
+                for c3 in coords {
+                    for &c in c3 {
+                        write_hashed(&mut writer, &mut hasher, &c.to_le_bytes())?;
+                    }
+                }
             }
         }
     }
@@ -356,6 +383,7 @@ pub(crate) fn restore_session_snapshot_odirect(path: &Path) -> Result<(DramSessi
     let flags = read_u32(&mut reader, &mut hasher)?;
     let has_pos3d = (flags & (1 << 0)) != 0;
     let covers_full_sequence_state = (flags & (1 << 1)) != 0;
+    let pos3d_is_vision_span = (flags & (1 << 2)) != 0;
 
     let hist_len = usize::try_from(read_u64(&mut reader, &mut hasher)?)
         .map_err(|_| ServeError::Io("token_history length exceeds usize".into()))?;
@@ -371,6 +399,7 @@ pub(crate) fn restore_session_snapshot_odirect(path: &Path) -> Result<(DramSessi
     let positions_3d = if has_pos3d {
         let p3_len = usize::try_from(read_u64(&mut reader, &mut hasher)?)
             .map_err(|_| ServeError::Io("positions_3d length exceeds usize".into()))?;
+        let max_applied_coord = if pos3d_is_vision_span { read_i32(&mut reader, &mut hasher)? } else { 0 };
         let max_p3_elems = (reader.remaining() / 12) as usize;
         if p3_len > max_p3_elems {
             return Err(ServeError::Io("spill snapshot positions_3d exceeds file bounds".into()));
@@ -382,7 +411,11 @@ pub(crate) fn restore_session_snapshot_odirect(path: &Path) -> Result<(DramSessi
             let w = read_i32(&mut reader, &mut hasher)?;
             p3.push([t, h, w]);
         }
-        Some(p3)
+        Some(if pos3d_is_vision_span {
+            MropePositions::VisionSpan { coords: p3, max_applied_coord }
+        } else {
+            MropePositions::FullPrompt(p3)
+        })
     } else {
         None
     };
@@ -517,12 +550,16 @@ pub(crate) struct ActiveSlot {
     pub(crate) token_history: Vec<i64>,
     /// Number of prompt tokens for the active turn (used to slice `generated_tokens` for penalties).
     pub(crate) prompt_len: usize,
-    /// Optional 3D mRoPE `[t, h, w]` positional coordinates supplied by `set_session_positions_3d`.
-    pub(crate) positions_3d: Option<Vec<[i32; 3]>>,
+    /// Optional 3D mRoPE `[t, h, w]` positional coordinates supplied by `SetPositions3d` or `encode_vision`.
+    pub(crate) positions_3d: Option<MropePositions>,
     /// Position offset applied to 1D decode positions after a 3D mRoPE multimodal prefill.
     pub(crate) mrope_pos_delta: i32,
     /// Total visual token count produced by `encode_vision` for the active turn.
     pub(crate) media_tokens: usize,
+    /// `true` when `encode_vision` or `SetPositions3d` staged fresh vision metadata for the
+    /// upcoming `token_offset == 0` prefill (cleared on consumption so a subsequent text-only
+    /// turn starting at `token_offset == 0` resets stale vision state).
+    pub(crate) vision_fresh_for_next_prefill: bool,
     pub(crate) pending_token: i64,
     pub(crate) pending_logprob: Option<TokenLogprob>,
     pub(crate) has_pending: bool,
@@ -548,7 +585,7 @@ pub(crate) struct CheckpointRestoreData {
 pub(crate) struct SnapshotCapturePlan {
     pub(crate) token_history: Vec<i64>,
     pub(crate) prompt_len: usize,
-    pub(crate) positions_3d: Option<Vec<[i32; 3]>>,
+    pub(crate) positions_3d: Option<MropePositions>,
     pub(crate) mrope_pos_delta: i32,
     pub(crate) checkpoints: Vec<SnapshotRecurrentCheckpoint>,
     /// Populated when a hybrid session ended on `device_overshot` (`resident == true`,
@@ -568,9 +605,12 @@ pub(crate) struct SnapshotRestoreData {
     pub(crate) carry_buffers: Vec<(String, Arc<PageAlignedBytes>)>,
     pub(crate) token_history: Vec<i64>,
     pub(crate) prompt_len: usize,
-    pub(crate) positions_3d: Option<Vec<[i32; 3]>>,
+    pub(crate) positions_3d: Option<MropePositions>,
     pub(crate) mrope_pos_delta: i32,
     pub(crate) surviving_checkpoints: Vec<SnapshotRecurrentCheckpoint>,
+    /// `true` when the restored snapshot belonged to the requesting `session_id` (not a donor),
+    /// enabling deferred DRAM removal only AFTER GPU H2D upload succeeds.
+    pub(crate) matched_own_snapshot: bool,
 }
 
 /// Pure-CPU multi-slot (`B >= 1`) session residency, per-session DRAM snapshot accounting,
@@ -581,7 +621,7 @@ pub(crate) struct MarkRestoredParams {
     pub(crate) page_table: Vec<u32>,
     pub(crate) restored_tokens: Vec<i64>,
     pub(crate) prompt_len: usize,
-    pub(crate) positions_3d: Option<Vec<[i32; 3]>>,
+    pub(crate) positions_3d: Option<MropePositions>,
     pub(crate) mrope_pos_delta: i32,
 }
 
@@ -717,6 +757,7 @@ impl SnapshotCatalog {
             positions_3d: None,
             mrope_pos_delta: 0,
             media_tokens: 0,
+            vision_fresh_for_next_prefill: false,
             pending_token: 0,
             pending_logprob: None,
             has_pending: false,
@@ -882,6 +923,7 @@ impl SnapshotCatalog {
             positions_3d: None,
             mrope_pos_delta: 0,
             media_tokens: 0,
+            vision_fresh_for_next_prefill: false,
             pending_token: 0,
             pending_logprob: None,
             has_pending: false,
@@ -2102,6 +2144,7 @@ impl SnapshotCatalog {
             positions_3d,
             mrope_pos_delta,
             surviving_checkpoints,
+            matched_own_snapshot: false,
         }
     }
 
@@ -2144,11 +2187,14 @@ impl SnapshotCatalog {
         };
 
         let (matched_key, restore_len, chosen_cp_idx) = selected?;
-        let should_remove = remove_on_hit && matched_key == session_id;
+        let is_own = matched_key == session_id;
+        let should_remove = remove_on_hit && is_own;
 
         if should_remove {
             let snap = self.remove_snapshot(&matched_key)?;
-            let data = Self::build_snapshot_restore_data(&snap, restore_len, chosen_cp_idx, &self.kv_state_geometry);
+            let mut data =
+                Self::build_snapshot_restore_data(&snap, restore_len, chosen_cp_idx, &self.kv_state_geometry);
+            data.matched_own_snapshot = is_own;
             // Recycle any sole-owner slabs not shared by `data` (e.g. discarded terminal
             // `per_seq_slots` when rewinding to an embedded `<think>` checkpoint).
             self.recycle_snapshot(snap);
@@ -2160,7 +2206,9 @@ impl SnapshotCatalog {
         snap.last_used_seq = lru_seq;
         let geom = &self.kv_state_geometry;
         let snap_ref = self.dram_snapshots.get(&matched_key)?;
-        Some(Self::build_snapshot_restore_data(snap_ref, restore_len, chosen_cp_idx, geom))
+        let mut data = Self::build_snapshot_restore_data(snap_ref, restore_len, chosen_cp_idx, geom);
+        data.matched_own_snapshot = is_own;
+        Some(data)
     }
 
     /// Records that `session_id`'s snapshot was restored into GPU `slot_id` / `page_table`.
@@ -2448,22 +2496,25 @@ pub(crate) fn parse_image_dimensions(data: &[u8]) -> Option<(u32, u32)> {
 }
 
 /// Derives model-agnostic `(pixel_payload, media_grid_flat, media_tokens, positions_3d)` from
-/// content-addressed `attachments` constrained by the manifest's `media_tokens` and `Fill::MediaGrid`
-/// geometry.
+/// content-addressed `attachments` constrained by the manifest's `media_tokens`, `Fill::MediaGrid`
+/// geometry, and declarative `patch_size` (resolved from manifest constants, never hardcoded to a
+/// model-specific value).
 pub(crate) fn build_vision_media_inputs(
     attachments: &[MediaAttachment],
     media_tokens_cap: usize,
     grid_width: usize,
+    patch_size: usize,
     generate_3d_positions: bool,
 ) -> (Vec<u8>, Vec<i32>, usize, Option<Vec<[i32; 3]>>) {
     let cap = media_tokens_cap.max(1);
+    let ps = patch_size.max(1);
     let mut pixel_bytes = Vec::new();
     let mut raw_triples: Vec<[usize; 3]> = Vec::with_capacity(attachments.len());
 
     for att in attachments {
         pixel_bytes.extend_from_slice(&att.data);
         let (gh, gw) = match parse_image_dimensions(&att.data) {
-            Some((w, h)) => ((h as usize).div_ceil(14).max(1), (w as usize).div_ceil(14).max(1)),
+            Some((w, h)) => ((h as usize).div_ceil(ps).max(1), (w as usize).div_ceil(ps).max(1)),
             None => (1, 1),
         };
         raw_triples.push([1, gh, gw]);
@@ -2530,38 +2581,55 @@ pub(crate) fn build_vision_media_inputs(
 }
 
 /// Builds per-token 3D mRoPE coordinates for prefill chunk `[abs_start .. abs_start + slice_len)`,
-/// supporting both full-prompt `positions_3d` (exact slice) and vision-span `positions_3d`
-/// aligned to `media_mask`.
+/// dispatching explicitly on [`MropePositions`] (full-prompt exact slice vs vision-span coordinates
+/// aligned to `media_mask`) without fragile length heuristics.
 pub(crate) fn build_chunk_positions_3d(
-    stored_p3: &[[i32; 3]],
+    stored_p3: &MropePositions,
     abs_start: usize,
     slice_len: usize,
     media_mask: Option<&[u8]>,
     prior_media_tokens: usize,
 ) -> Vec<[i32; 3]> {
-    if stored_p3.len() >= abs_start.saturating_add(slice_len) {
-        return stored_p3[abs_start..abs_start + slice_len].to_vec();
-    }
-    let mut out = Vec::with_capacity(slice_len);
-    let mut media_cursor = prior_media_tokens;
-    for i in 0..slice_len {
-        let abs_pos = (abs_start + i) as i32;
-        let is_media = media_mask.and_then(|m| m.get(i)).is_some_and(|&v| v != 0);
-        if is_media && media_cursor < stored_p3.len() {
-            let [dt, dh, dw] = stored_p3[media_cursor];
-            out.push([abs_pos.saturating_add(dt), dh, dw]);
-            media_cursor += 1;
-        } else {
-            out.push([abs_pos, abs_pos, abs_pos]);
+    match stored_p3 {
+        MropePositions::FullPrompt(coords) => {
+            let mut out = Vec::with_capacity(slice_len);
+            for i in 0..slice_len {
+                let abs = abs_start + i;
+                if let Some(&c) = coords.get(abs) {
+                    out.push(c);
+                } else {
+                    let p = abs as i32;
+                    out.push([p, p, p]);
+                }
+            }
+            out
+        }
+        MropePositions::VisionSpan { coords, .. } => {
+            let mut out = Vec::with_capacity(slice_len);
+            let mut media_cursor = prior_media_tokens;
+            for i in 0..slice_len {
+                let abs_pos = (abs_start + i) as i32;
+                let is_media = media_mask.and_then(|m| m.get(i)).is_some_and(|&v| v != 0);
+                if is_media && media_cursor < coords.len() {
+                    let [dt, dh, dw] = coords[media_cursor];
+                    out.push([abs_pos.saturating_add(dt), dh, dw]);
+                    media_cursor += 1;
+                } else {
+                    out.push([abs_pos, abs_pos, abs_pos]);
+                }
+            }
+            out
         }
     }
-    out
 }
 
 /// Computes `mrope_pos_delta` so post-prefill 1D decode positions continue monotonically beyond
-/// the maximum 3D coordinate in `positions_3d`.
-pub(crate) fn compute_mrope_pos_delta(positions_3d: &[[i32; 3]], prompt_len: usize) -> i32 {
-    let max_coord = positions_3d.iter().flat_map(|c| c.iter().copied()).max().unwrap_or(0);
+/// the maximum applied 3D coordinate across the prompt.
+pub(crate) fn compute_mrope_pos_delta(positions_3d: &MropePositions, prompt_len: usize) -> i32 {
+    let max_coord = match positions_3d {
+        MropePositions::FullPrompt(coords) => coords.iter().flat_map(|c| c.iter().copied()).max().unwrap_or(0),
+        MropePositions::VisionSpan { max_applied_coord, .. } => *max_applied_coord,
+    };
     let expected_end = prompt_len.saturating_sub(1) as i32;
     max_coord.saturating_sub(expected_end).max(0)
 }

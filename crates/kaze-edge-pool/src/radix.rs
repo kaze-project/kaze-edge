@@ -896,16 +896,19 @@ impl RadixPrefixTree {
     /// Evicts every node in `component` from `component.target_tier` (rechecking protection
     /// invariants fail-closed), returning exact bytes reclaimed from `component.target_tier`.
     ///
-    /// Cross-tier safety: if a node in `component` still has surviving descendants (e.g. a
-    /// `DramCold` or `NvmeSpilled` child beneath an unpinned `Vram` ancestor), the node is
-    /// **demoted** to the next colder tier instead of being deleted so colder descendant
-    /// subtrees and their sessions remain intact.
+    /// Cross-tier safety:
+    /// - For `StorageTier::Vram`, if a node in `component` still has surviving colder descendants
+    ///   (e.g. a `DramCold` or `NvmeSpilled` child beneath an unpinned `Vram` ancestor), the node
+    ///   is demoted to `StorageTier::Dram` instead of being deleted so colder descendant subtrees
+    ///   and their sessions remain intact.
+    /// - For `StorageTier::Dram` and `StorageTier::Nvme`, nodes with surviving children are NEVER
+    ///   silently flipped to a colder tier without an actual spill action — only leaf nodes
+    ///   belonging solely to `target_tier` are deleted and counted as reclaimed.
     pub fn evict_component(&mut self, component: &EvictableComponent) -> u64 {
         let protected = self.compute_protected_closure();
         let next_colder = match component.target_tier {
             StorageTier::Vram => Some(StorageTier::Dram),
-            StorageTier::Dram => Some(StorageTier::Nvme),
-            StorageTier::Nvme => None,
+            StorageTier::Dram | StorageTier::Nvme => None,
         };
         let mut reclaimed = 0u64;
         for &nid in &component.node_ids {

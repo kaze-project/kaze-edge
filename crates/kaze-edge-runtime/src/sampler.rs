@@ -991,10 +991,12 @@ fn sample_token_core(
         above_mass += bsum;
     }
 
-    // Conservative raw-logit lower bound for fast rejection of all bins `> cutoff_bin` in Pass 3.
-    let step = span / ((HIST_BINS - 1) as f32);
-    let cutoff_scaled_lo = if cutoff_bin + 1 >= HIST_BINS { logit_floor } else { -(((cutoff_bin + 1) as f32) * step) };
-    let raw_lower_bound = max_raw + (cutoff_scaled_lo - 1e-3) * params.temperature;
+    // Conservative raw-logit lower bound (computed in f64 to avoid f32 precision loss
+    // at large |max_raw| or small temperature) for fast rejection of bins `> cutoff_bin` in Pass 3.
+    let step = f64::from(span) / ((HIST_BINS - 1) as f64);
+    let cutoff_scaled_lo =
+        if cutoff_bin + 1 >= HIST_BINS { f64::from(logit_floor) } else { -(((cutoff_bin + 1) as f64) * step) };
+    let raw_lower_bound_f64 = f64::from(max_raw) + (cutoff_scaled_lo - 1e-3_f64) * f64::from(params.temperature);
 
     scratch.above.clear();
     scratch.cutoff.clear();
@@ -1011,7 +1013,7 @@ fn sample_token_core(
     let mut verified_above_mass = 0.0_f64;
     for i in 0..n {
         let v = get(i);
-        if !v.is_finite() || v < raw_lower_bound || eos_mask.is_masked(i) {
+        if !v.is_finite() || f64::from(v) < raw_lower_bound_f64 || eos_mask.is_masked(i) {
             continue;
         }
         let scaled = normalize_scaled_f32(v, max_raw, inv_t);

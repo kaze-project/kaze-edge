@@ -319,15 +319,27 @@ pub struct StepFillPlan {
 
 impl StepFillPlan {
     /// Pre-projects all runtime input `Fill` buffers once from `Protocol::fills` (or `manifest.buffers`
-    /// for non-protocol manifests) and resolves buffer capacities via `buf_bytes`.
-    pub fn from_sizes<G>(manifest: &Manifest, protocol: Option<&Protocol>, buf_bytes: G) -> Self
+    /// for non-protocol manifests) using `resolved_calib` (falling back to manifest defaults when `None`)
+    /// and resolves buffer capacities via `buf_bytes`.
+    pub fn from_sizes_with_calib<G>(
+        manifest: &Manifest,
+        protocol: Option<&Protocol>,
+        resolved_calib: Option<&BTreeMap<String, ConstValue>>,
+        buf_bytes: G,
+    ) -> Self
     where
         G: Fn(&str) -> Option<u64>,
     {
         let empty_vars = BTreeMap::new();
-        let calib_defaults: BTreeMap<String, ConstValue> =
-            manifest.calib.iter().map(|(k, v)| (k.clone(), v.default)).collect();
-        let shape_env = EvalEnv { constants: &manifest.constants, vars: &empty_vars, calib: &calib_defaults };
+        let calib_defaults: BTreeMap<String, ConstValue>;
+        let calib_ref: &BTreeMap<String, ConstValue> = match resolved_calib {
+            Some(c) => c,
+            None => {
+                calib_defaults = manifest.calib.iter().map(|(k, v)| (k.clone(), v.default)).collect();
+                &calib_defaults
+            }
+        };
+        let shape_env = EvalEnv { constants: &manifest.constants, vars: &empty_vars, calib: calib_ref };
         let mut targets = Vec::new();
         let mut ngram_width = protocol.and_then(|p| p.ngram_width).unwrap_or(1).max(1);
         let mut seen_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
@@ -484,6 +496,33 @@ impl StepFillPlan {
         }
 
         Self { targets, ngram_width, last_max_page_id: None, scratch: Vec::with_capacity(256) }
+    }
+
+    /// Pre-projects all runtime input `Fill` buffers once using manifest default calibration values.
+    pub fn from_sizes<G>(manifest: &Manifest, protocol: Option<&Protocol>, buf_bytes: G) -> Self
+    where
+        G: Fn(&str) -> Option<u64>,
+    {
+        Self::from_sizes_with_calib(manifest, protocol, None, buf_bytes)
+    }
+
+    /// Pre-projects all runtime input `Fill` buffers once from a live [`ExecMemory`] using
+    /// explicit resolved calibration constants.
+    pub fn new_with_calib(
+        manifest: &Manifest,
+        protocol: Option<&Protocol>,
+        resolved_calib: &BTreeMap<String, ConstValue>,
+        mem: &dyn ExecMemory,
+    ) -> Self {
+        Self::from_sizes_with_calib(manifest, protocol, Some(resolved_calib), |bname| {
+            mem.buffer(bname).map(|a| a.bytes)
+        })
+    }
+
+    /// Pre-projects all runtime input `Fill` buffers once from a live [`Engine`] using its
+    /// resolved calibration constants (`engine.resolved_calib`).
+    pub fn from_engine(engine: &Engine) -> Self {
+        Self::new_with_calib(engine.manifest(), engine.protocol(), &engine.resolved_calib, engine.memory())
     }
 
     /// Pre-projects all runtime input `Fill` buffers once from a live [`ExecMemory`].
@@ -1080,9 +1119,9 @@ impl StepFillPlan {
                         && matches!(&t.cache, TargetFillCache::U32Vec(v) if v.len() == cnt && (0..cnt).all(|s| v[s] == temp_bits_at(s)));
                     if !cache_hit {
                         scratch.clear();
-                        reserve_dtype_bytes(DType::F32, cnt, scratch);
+                        reserve_dtype_bytes(t.dtype, cnt, scratch);
                         for s in 0..cnt {
-                            scratch.extend_from_slice(&temp_bits_at(s).to_le_bytes());
+                            push_float_le(t.dtype, f32::from_bits(temp_bits_at(s)), scratch)?;
                         }
                         write_buf(&t.name, scratch)?;
                         if !t.reset_before_exec {
@@ -1149,9 +1188,9 @@ impl StepFillPlan {
                         && matches!(&t.cache, TargetFillCache::U32Vec(v) if v.len() == cnt && (0..cnt).all(|s| v[s] == topp_bits_at(s)));
                     if !cache_hit {
                         scratch.clear();
-                        reserve_dtype_bytes(DType::F32, cnt, scratch);
+                        reserve_dtype_bytes(t.dtype, cnt, scratch);
                         for s in 0..cnt {
-                            scratch.extend_from_slice(&topp_bits_at(s).to_le_bytes());
+                            push_float_le(t.dtype, f32::from_bits(topp_bits_at(s)), scratch)?;
                         }
                         write_buf(&t.name, scratch)?;
                         if !t.reset_before_exec {
@@ -1184,9 +1223,9 @@ impl StepFillPlan {
                         && matches!(&t.cache, TargetFillCache::U32Vec(v) if v.len() == cnt && (0..cnt).all(|s| v[s] == minp_bits_at(s)));
                     if !cache_hit {
                         scratch.clear();
-                        reserve_dtype_bytes(DType::F32, cnt, scratch);
+                        reserve_dtype_bytes(t.dtype, cnt, scratch);
                         for s in 0..cnt {
-                            scratch.extend_from_slice(&minp_bits_at(s).to_le_bytes());
+                            push_float_le(t.dtype, f32::from_bits(minp_bits_at(s)), scratch)?;
                         }
                         write_buf(&t.name, scratch)?;
                         if !t.reset_before_exec {
@@ -1306,12 +1345,12 @@ impl StepFillPlan {
         Ok(())
     }
 
-    /// Generic staging driver over an arbitrary writer (used both by [`Self::stage_async`] and
-    /// deterministic pure-CPU unit tests).
+    /// Generic staging driver over an arbitrary writer (delegates directly to
+    /// [`Self::stage_ragged_batch_with_writer`] so single-sequence and ragged paths stay in lockstep).
     #[allow(clippy::too_many_arguments)]
     pub fn stage_with_writer<F>(
         &mut self,
-        mut write_buf: F,
+        write_buf: F,
         tokens: &[i64],
         positions: &[i32],
         seq_len: i32,
@@ -1323,315 +1362,32 @@ impl StepFillPlan {
     where
         F: FnMut(&str, &[u8]) -> Result<(), String>,
     {
-        let n = tokens.len();
         let seqs = seqs.max(1);
-        let sampling = sampling.sanitized();
-
-        let StepFillPlan { targets, scratch, .. } = self;
-        for t in targets.iter_mut() {
-            match t.fill {
-                Fill::InputTokens => {
-                    encode_ints_into(t.dtype, tokens, scratch)?;
-                    write_buf(&t.name, scratch)?;
-                }
-                Fill::Position => {
-                    scratch.clear();
-                    match t.pos_layout {
-                        PositionLayout::Flat => {
-                            reserve_dtype_bytes(t.dtype, positions.len(), scratch);
-                            for &p in positions {
-                                push_int_le(t.dtype, i64::from(p), scratch)?;
-                            }
-                        }
-                        PositionLayout::AxisMajor { axes } => {
-                            reserve_dtype_bytes(t.dtype, positions.len().saturating_mul(axes), scratch);
-                            for _ in 0..axes {
-                                for &p in positions {
-                                    push_int_le(t.dtype, i64::from(p), scratch)?;
-                                }
-                            }
-                        }
-                        PositionLayout::TokenMajor { axes } => {
-                            reserve_dtype_bytes(t.dtype, positions.len().saturating_mul(axes), scratch);
-                            for &p in positions {
-                                for _ in 0..axes {
-                                    push_int_le(t.dtype, i64::from(p), scratch)?;
-                                }
-                            }
-                        }
-                    }
-                    write_buf(&t.name, scratch)?;
-                }
-                Fill::Valid => {
-                    if !t.reset_before_exec && t.cache == TargetFillCache::ValidOnes(n) {
-                        continue;
-                    }
-                    encode_int_repeat_into(t.dtype, 1, n, scratch)?;
-                    write_buf(&t.name, scratch)?;
-                    if !t.reset_before_exec {
-                        t.cache = TargetFillCache::ValidOnes(n);
-                    }
-                }
-                Fill::Slot => {
-                    let cnt = seqs.min(t.cap_elems);
-                    let slot_at = |s: usize| (s + 1) as i32;
-                    let cache_hit = !t.reset_before_exec
-                        && matches!(&t.cache, TargetFillCache::I32Vec(v) if v.len() == cnt && (0..cnt).all(|s| v[s] == slot_at(s)));
-                    if cache_hit {
-                        continue;
-                    }
-                    scratch.clear();
-                    reserve_dtype_bytes(t.dtype, cnt, scratch);
-                    for s in 0..cnt {
-                        push_int_le(t.dtype, i64::from(slot_at(s)), scratch)?;
-                    }
-                    write_buf(&t.name, scratch)?;
-                    if !t.reset_before_exec {
-                        match &mut t.cache {
-                            TargetFillCache::I32Vec(v) => {
-                                v.clear();
-                                v.extend((0..cnt).map(slot_at));
-                            }
-                            _ => {
-                                t.cache = TargetFillCache::I32Vec((0..cnt).map(slot_at).collect());
-                            }
-                        }
-                    }
-                }
-                Fill::LineTable => {
-                    let cnt = seqs.min(t.cap_elems);
-                    let line_at = |s: usize| (s + 1) as i32;
-                    let cache_hit = !t.reset_before_exec
-                        && matches!(&t.cache, TargetFillCache::I32Vec(v) if v.len() == cnt && (0..cnt).all(|s| v[s] == line_at(s)));
-                    if cache_hit {
-                        continue;
-                    }
-                    scratch.clear();
-                    reserve_dtype_bytes(t.dtype, cnt, scratch);
-                    for s in 0..cnt {
-                        push_int_le(t.dtype, i64::from(line_at(s)), scratch)?;
-                    }
-                    write_buf(&t.name, scratch)?;
-                    if !t.reset_before_exec {
-                        match &mut t.cache {
-                            TargetFillCache::I32Vec(v) => {
-                                v.clear();
-                                v.extend((0..cnt).map(line_at));
-                            }
-                            _ => {
-                                t.cache = TargetFillCache::I32Vec((0..cnt).map(line_at).collect());
-                            }
-                        }
-                    }
-                }
-                Fill::TokenToSeq => {
-                    let cnt = n.min(t.cap_elems);
-                    let rps = rows_per_seq.max(1);
-                    let tts_at = |i: usize| (i / rps).min(seqs - 1) as i32;
-                    let cache_hit = !t.reset_before_exec
-                        && matches!(&t.cache, TargetFillCache::I32Vec(v) if v.len() == cnt && (0..cnt).all(|i| v[i] == tts_at(i)));
-                    if cache_hit {
-                        continue;
-                    }
-                    scratch.clear();
-                    reserve_dtype_bytes(t.dtype, cnt, scratch);
-                    for i in 0..cnt {
-                        push_int_le(t.dtype, i64::from(tts_at(i)), scratch)?;
-                    }
-                    write_buf(&t.name, scratch)?;
-                    if !t.reset_before_exec {
-                        match &mut t.cache {
-                            TargetFillCache::I32Vec(v) => {
-                                v.clear();
-                                v.extend((0..cnt).map(tts_at));
-                            }
-                            _ => {
-                                t.cache = TargetFillCache::I32Vec((0..cnt).map(tts_at).collect());
-                            }
-                        }
-                    }
-                }
-                Fill::SeqLen => {
-                    let cnt = seqs.min(t.cap_elems);
-                    encode_int_repeat_into(t.dtype, i64::from(seq_len), cnt, scratch)?;
-                    write_buf(&t.name, scratch)?;
-                }
-                Fill::CuSeqlens => {
-                    let cnt = (seqs + 1).min(t.cap_elems);
-                    let cu_at = |s: usize| (s * rows_per_seq) as i32;
-                    let cache_hit = !t.reset_before_exec
-                        && matches!(&t.cache, TargetFillCache::I32Vec(v) if v.len() == cnt && (0..cnt).all(|s| v[s] == cu_at(s)));
-                    if cache_hit {
-                        continue;
-                    }
-                    scratch.clear();
-                    reserve_dtype_bytes(t.dtype, cnt, scratch);
-                    for s in 0..cnt {
-                        push_int_le(t.dtype, i64::from(cu_at(s)), scratch)?;
-                    }
-                    write_buf(&t.name, scratch)?;
-                    if !t.reset_before_exec {
-                        match &mut t.cache {
-                            TargetFillCache::I32Vec(v) => {
-                                v.clear();
-                                v.extend((0..cnt).map(cu_at));
-                            }
-                            _ => {
-                                t.cache = TargetFillCache::I32Vec((0..cnt).map(cu_at).collect());
-                            }
-                        }
-                    }
-                }
-                Fill::NgramIds => {
-                    let w = t.width;
-                    let w_isize = w as isize;
-                    scratch.clear();
-                    reserve_dtype_bytes(t.dtype, n.saturating_mul(w), scratch);
-                    for &p in positions {
-                        let pi = p as isize;
-                        for k in 0..w_isize {
-                            let idx = pi + k - (w_isize - 1);
-                            push_int_le(t.dtype, history.token_at(idx), scratch)?;
-                        }
-                    }
-                    write_buf(&t.name, scratch)?;
-                }
-                Fill::Temperature => {
-                    // Effective greedy (`temperature <= 0`, `top_k == 1`, or `top_p == 0.0`) always
-                    // writes `0.0` so device samplers stay strictly greedy.
-                    let eff_temp = if sampling.is_greedy() { 0.0_f32 } else { sampling.temperature };
-                    let bits = eff_temp.to_bits();
-                    let cnt = seqs.min(t.cap_elems);
-                    let cache_hit = !t.reset_before_exec
-                        && matches!(&t.cache, TargetFillCache::U32Vec(v) if v.len() == cnt && v.iter().all(|&x| x == bits));
-                    if cache_hit {
-                        continue;
-                    }
-                    encode_f32_repeat_into(eff_temp, cnt, scratch);
-                    write_buf(&t.name, scratch)?;
-                    if !t.reset_before_exec {
-                        match &mut t.cache {
-                            TargetFillCache::U32Vec(v) => {
-                                v.clear();
-                                v.resize(cnt, bits);
-                            }
-                            _ => {
-                                t.cache = TargetFillCache::U32Vec(vec![bits; cnt]);
-                            }
-                        }
-                    }
-                }
-                Fill::TopK => {
-                    let cnt = seqs.min(t.cap_elems);
-                    let val = sampling.top_k;
-                    let cache_hit = !t.reset_before_exec
-                        && matches!(&t.cache, TargetFillCache::UsizeVec(v) if v.len() == cnt && v.iter().all(|&x| x == val));
-                    if cache_hit {
-                        continue;
-                    }
-                    encode_int_repeat_into(t.dtype, val as i64, cnt, scratch)?;
-                    write_buf(&t.name, scratch)?;
-                    if !t.reset_before_exec {
-                        match &mut t.cache {
-                            TargetFillCache::UsizeVec(v) => {
-                                v.clear();
-                                v.resize(cnt, val);
-                            }
-                            _ => {
-                                t.cache = TargetFillCache::UsizeVec(vec![val; cnt]);
-                            }
-                        }
-                    }
-                }
-                Fill::TopP => {
-                    let cnt = seqs.min(t.cap_elems);
-                    let bits = sampling.top_p.to_bits();
-                    let cache_hit = !t.reset_before_exec
-                        && matches!(&t.cache, TargetFillCache::U32Vec(v) if v.len() == cnt && v.iter().all(|&x| x == bits));
-                    if cache_hit {
-                        continue;
-                    }
-                    encode_f32_repeat_into(sampling.top_p, cnt, scratch);
-                    write_buf(&t.name, scratch)?;
-                    if !t.reset_before_exec {
-                        match &mut t.cache {
-                            TargetFillCache::U32Vec(v) => {
-                                v.clear();
-                                v.resize(cnt, bits);
-                            }
-                            _ => {
-                                t.cache = TargetFillCache::U32Vec(vec![bits; cnt]);
-                            }
-                        }
-                    }
-                }
-                Fill::MinP => {
-                    let cnt = seqs.min(t.cap_elems);
-                    let bits = sampling.min_p.to_bits();
-                    let cache_hit = !t.reset_before_exec
-                        && matches!(&t.cache, TargetFillCache::U32Vec(v) if v.len() == cnt && v.iter().all(|&x| x == bits));
-                    if cache_hit {
-                        continue;
-                    }
-                    encode_f32_repeat_into(sampling.min_p, cnt, scratch);
-                    write_buf(&t.name, scratch)?;
-                    if !t.reset_before_exec {
-                        match &mut t.cache {
-                            TargetFillCache::U32Vec(v) => {
-                                v.clear();
-                                v.resize(cnt, bits);
-                            }
-                            _ => {
-                                t.cache = TargetFillCache::U32Vec(vec![bits; cnt]);
-                            }
-                        }
-                    }
-                }
-                Fill::Seed => {
-                    let cnt = seqs.min(t.cap_elems);
-                    let val = sampling.seed;
-                    let cache_hit = !t.reset_before_exec
-                        && matches!(&t.cache, TargetFillCache::U64Vec(v) if v.len() == cnt && v.iter().all(|&x| x == val));
-                    if cache_hit {
-                        continue;
-                    }
-                    encode_int_repeat_into(t.dtype, val as i64, cnt, scratch)?;
-                    write_buf(&t.name, scratch)?;
-                    if !t.reset_before_exec {
-                        match &mut t.cache {
-                            TargetFillCache::U64Vec(v) => {
-                                v.clear();
-                                v.resize(cnt, val);
-                            }
-                            _ => {
-                                t.cache = TargetFillCache::U64Vec(vec![val; cnt]);
-                            }
-                        }
-                    }
-                }
-                Fill::MediaMask => {
-                    let cnt = n.min(t.cap_elems);
-                    if cnt > 0 && (t.reset_before_exec || t.cache != TargetFillCache::MediaMaskZeros(cnt)) {
-                        encode_int_repeat_into(t.dtype, 0, cnt, scratch)?;
-                        write_buf(&t.name, scratch)?;
-                        if !t.reset_before_exec {
-                            t.cache = TargetFillCache::MediaMaskZeros(cnt);
-                        }
-                    }
-                }
-                Fill::PageTable
-                | Fill::MediaPixels
-                | Fill::MediaGrid
-                | Fill::MediaEmbeds
-                | Fill::StateCapacity
-                | Fill::OffloadPolicy
-                | Fill::OutputTokens
-                | Fill::AcceptedCount
-                | Fill::Logits
-                | Fill::CacheSlotOwner => {}
-            }
-        }
-        Ok(())
+        let rps = rows_per_seq.max(1);
+        let single_cu = [0i32, rps as i32];
+        let multi_cu: Vec<i32> = if seqs > 1 { (0..=seqs).map(|s| (s * rps) as i32).collect() } else { Vec::new() };
+        let cu_seqlens: &[i32] = if seqs == 1 { &single_cu } else { &multi_cu };
+        let seq_lens = [seq_len];
+        let histories = [history];
+        let samplings = [sampling];
+        let ragged = RaggedBatchFills {
+            tokens,
+            positions,
+            positions_3d: None,
+            slots: &[],
+            seq_lens: &seq_lens,
+            cu_seqlens,
+            valid_mask: &[],
+            page_tables: &[],
+            line_tables: &[],
+            token_to_seq: &[],
+            histories: &histories,
+            samplings: &samplings,
+            media_pixels: None,
+            media_grid: None,
+            media_mask: None,
+        };
+        self.stage_ragged_batch_with_writer(write_buf, &ragged)
     }
 }
 
@@ -1718,16 +1474,61 @@ fn encode_int_repeat_into(dtype: DType, val: i64, count: usize, out: &mut Vec<u8
     Ok(())
 }
 
-fn encode_f32_repeat_into(val: f32, count: usize, out: &mut Vec<u8>) {
-    out.clear();
-    let need = count.saturating_mul(4);
-    if out.capacity() < need {
-        out.reserve(need - out.capacity());
+#[inline]
+fn f32_to_bf16_bits(v: f32) -> u16 {
+    let bits = v.to_bits();
+    if (bits & 0x7fff_ffff) > 0x7f80_0000 {
+        return 0x7fc0;
     }
-    let bytes = val.to_le_bytes();
-    for _ in 0..count {
-        out.extend_from_slice(&bytes);
+    let lsb = (bits >> 16) & 1;
+    let rounding_bias = 0x7fff_u32.wrapping_add(lsb);
+    (bits.wrapping_add(rounding_bias) >> 16) as u16
+}
+
+#[inline]
+fn f32_to_f16_bits(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let frac = bits & 0x7f_ffff;
+    if exp == 0xff {
+        return if frac != 0 { sign | 0x7e00 } else { sign | 0x7c00 };
     }
+    let new_exp = exp - 127 + 15;
+    if new_exp >= 31 {
+        return sign | 0x7c00;
+    }
+    if new_exp <= 0 {
+        if new_exp < -10 {
+            return sign;
+        }
+        let mant = (frac | 0x80_0000) >> (1 - new_exp);
+        let round = (mant >> 12) & 1;
+        let sticky = u32::from((mant & 0xfff) != 0);
+        let shifted = mant >> 13;
+        let inc = u32::from(round != 0 && (sticky != 0 || (shifted & 1) != 0));
+        return sign | ((shifted + inc) as u16);
+    }
+    let round = (frac >> 12) & 1;
+    let sticky = u32::from((frac & 0xfff) != 0);
+    let shifted = frac >> 13;
+    let inc = u32::from(round != 0 && (sticky != 0 || (shifted & 1) != 0));
+    let mut out = ((new_exp as u32) << 10) + shifted + inc;
+    if out >= 0x7c00 {
+        out = 0x7c00;
+    }
+    sign | (out as u16)
+}
+
+#[inline]
+fn push_float_le(dtype: DType, v: f32, out: &mut Vec<u8>) -> Result<(), String> {
+    match dtype {
+        DType::F32 => out.extend_from_slice(&v.to_le_bytes()),
+        DType::Bf16 => out.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes()),
+        DType::F16 => out.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes()),
+        other => return Err(format!("cannot encode float fill into dtype `{other}`")),
+    }
+    Ok(())
 }
 
 /// `BTreeMap` lookup, and zero heap allocation on the hot path).

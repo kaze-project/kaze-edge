@@ -63,7 +63,7 @@ pub fn write_tensor_dump(
         }
     }
     std::fs::create_dir_all(dir).map_err(|e| TestError::Io(format!("create dump dir `{}`: {e}", dir.display())))?;
-    let safe_file = format!("{}.bin", name.replace(['/', ':', ' '], "_"));
+    let safe_file = safe_dump_filename(name, "bin")?;
     let path = dir.join(&safe_file);
     std::fs::write(&path, bytes).map_err(|e| TestError::Io(format!("write tensor dump `{}`: {e}", path.display())))?;
     Ok(TensorDumpEntry {
@@ -361,10 +361,18 @@ fn parse_npy_shape(hdr: &str) -> Result<Vec<usize>, TestError> {
 }
 
 /// Decodes a NumPy `.npy` file (v1.0/v2.0/v3.0, explicit little-endian `<f4`, `<f8`, `<f2`,
-/// `<u2` (bf16), `<i4`, `<i8`) into `Vec<f64>` (zero external crates). Rejects big-endian
-/// (`>f4`, `>f8`, etc.), ambiguous native-endian descriptors, and Fortran-order (`fortran_order: True`)
-/// arrays with rank `>= 2` fail-closed.
+/// `<i4`, `<i8`, `<u4`, `<u8`, or `bfloat16`) into `Vec<f64>` (zero external crates). Rejects
+/// big-endian (`>f4`, `>f8`, etc.), ambiguous native-endian descriptors, ambiguous `<u2` (which
+/// could be either `uint16` or raw bit-cast `bfloat16` — use [`load_npy_to_f64_with_dtype`] to
+/// declare `DType::Bf16` explicitly), and Fortran-order (`fortran_order: True`) arrays with
+/// rank `>= 2` fail-closed.
 pub fn load_npy_to_f64(path: &Path) -> Result<Vec<f64>, TestError> {
+    load_npy_to_f64_with_dtype(path, None)
+}
+
+/// Decodes a NumPy `.npy` file into `Vec<f64>` with an optional explicit [`DType`] override
+/// (e.g., `Some(DType::Bf16)` to safely decode `<u2`, `<V2`, `|V2`, or `bfloat16` dumps).
+pub fn load_npy_to_f64_with_dtype(path: &Path, explicit_dtype: Option<DType>) -> Result<Vec<f64>, TestError> {
     let raw = std::fs::read(path).map_err(|e| TestError::Io(format!("read npy `{}`: {e}", path.display())))?;
     if raw.len() < 10 || &raw[0..6] != b"\x93NUMPY" {
         return Err(TestError::Invalid(format!("`{}` is not a valid .npy file", path.display())));
@@ -435,6 +443,17 @@ pub fn load_npy_to_f64(path: &Path) -> Result<Vec<f64>, TestError> {
         Ok(())
     };
 
+    if explicit_dtype == Some(DType::Bf16) {
+        if matches!(descr, "<u2" | "<V2" | "|V2" | "bfloat16") {
+            check_payload(2)?;
+            return Ok(crate::compare::decode_to_f64(DType::Bf16, payload));
+        }
+        return Err(TestError::Invalid(format!(
+            "explicit bf16 .npy load expects descr `<u2`/`<V2`/`|V2`/`bfloat16`, got `{descr}` in `{}`",
+            path.display()
+        )));
+    }
+
     match descr {
         "<f4" => {
             check_payload(4)?;
@@ -448,17 +467,29 @@ pub fn load_npy_to_f64(path: &Path) -> Result<Vec<f64>, TestError> {
             check_payload(2)?;
             Ok(crate::compare::decode_to_f64(DType::F16, payload))
         }
-        "<u2" => {
+        "bfloat16" => {
             check_payload(2)?;
             Ok(crate::compare::decode_to_f64(DType::Bf16, payload))
         }
+        "<u2" => Err(TestError::Invalid(format!(
+            "ambiguous .npy descr `<u2>` (uint16 vs bit-cast bfloat16) in `{}`: save as `<f4>`/`<f2>` or call `load_npy_to_f64_with_dtype(..., Some(DType::Bf16))`",
+            path.display()
+        ))),
         "<i4" => {
             check_payload(4)?;
             Ok(crate::compare::decode_to_f64(DType::I32, payload))
         }
+        "<u4" => {
+            check_payload(4)?;
+            Ok(crate::compare::decode_to_f64(DType::U32, payload))
+        }
         "<i8" => {
             check_payload(8)?;
             Ok(crate::compare::decode_to_f64(DType::I64, payload))
+        }
+        "<u8" => {
+            check_payload(8)?;
+            Ok(crate::compare::decode_to_f64(DType::U64, payload))
         }
         _ => Err(TestError::Invalid(format!("unsupported .npy descr `{descr}` in `{}`", path.display()))),
     }
@@ -472,9 +503,21 @@ pub fn load_named_tensor_f64(
     name: &str,
     _expected_len: Option<usize>,
 ) -> Result<Option<Vec<f64>>, TestError> {
-    let npy = dir.join(format!("{name}.npy"));
-    if npy.is_file() {
-        return Ok(Some(load_npy_to_f64(&npy)?));
+    if name.is_empty()
+        || name.contains('\0')
+        || name.contains("..")
+        || name.contains('/')
+        || name.contains('\\')
+        || name.chars().any(char::is_control)
+    {
+        return Err(TestError::Invalid(format!("unsafe tensor name `{name}`")));
+    }
+    let npy_file = format!("{name}.npy");
+    if validate_safe_rel_file(&npy_file).is_ok() {
+        let npy = dir.join(&npy_file);
+        if npy.is_file() {
+            return Ok(Some(load_npy_to_f64(&npy)?));
+        }
     }
 
     // 1. Check `recording.json` if present: validate format_version, size, and SHA-256 fail-closed.
@@ -544,13 +587,16 @@ pub fn load_named_tensor_f64(
     }
 
     // 3. Reject any raw `<name>.bin` lacking explicit metadata dtype (never guess bf16/f32 from byte length).
-    let bin = dir.join(format!("{name}.bin"));
-    if bin.is_file() {
-        return Err(TestError::Invalid(format!(
-            "untyped raw binary `{}` lacks explicit dtype metadata in `{}` or `metadata.json`",
-            bin.display(),
-            LOGITS_RECORDING_META_FILE
-        )));
+    let bin_file = format!("{name}.bin");
+    if validate_safe_rel_file(&bin_file).is_ok() {
+        let bin = dir.join(&bin_file);
+        if bin.is_file() {
+            return Err(TestError::Invalid(format!(
+                "untyped raw binary `{}` lacks explicit dtype metadata in `{}` or `metadata.json`",
+                bin.display(),
+                LOGITS_RECORDING_META_FILE
+            )));
+        }
     }
 
     Ok(None)
@@ -1040,10 +1086,39 @@ pub struct LogitsRecording {
 }
 
 fn validate_safe_rel_file(file: &str) -> Result<(), TestError> {
-    if file.is_empty() || file.contains('/') || file.contains('\\') || file.contains("..") {
-        return Err(TestError::Invalid(format!("unsafe recording filename `{file}`")));
+    if file.is_empty()
+        || file == "."
+        || file == ".."
+        || file.starts_with('.')
+        || file.contains('/')
+        || file.contains('\\')
+        || file.contains(':')
+        || file.contains("..")
+        || file.contains('\0')
+        || file.chars().any(char::is_control)
+    {
+        return Err(TestError::Invalid(format!("unsafe dump filename `{file}`")));
     }
-    Ok(())
+    let mut comps = Path::new(file).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(()),
+        _ => Err(TestError::Invalid(format!("unsafe dump filename `{file}`"))),
+    }
+}
+
+fn safe_dump_filename(name: &str, ext: &str) -> Result<String, TestError> {
+    if name.trim().is_empty() || name.contains('\0') || name.contains("..") || name.chars().any(char::is_control) {
+        return Err(TestError::Invalid(format!("unsafe tensor dump name `{name}`")));
+    }
+    let sanitized: String =
+        name.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') { c } else { '_' }).collect();
+    let trimmed = sanitized.trim_start_matches('.');
+    if trimmed.is_empty() || trimmed.contains("..") {
+        return Err(TestError::Invalid(format!("unsafe tensor dump name `{name}`")));
+    }
+    let file = format!("{trimmed}.{ext}");
+    validate_safe_rel_file(&file)?;
+    Ok(file)
 }
 
 fn canonical_step_order<'a>(names: impl Iterator<Item = &'a String>) -> Vec<String> {
@@ -1090,8 +1165,7 @@ fn build_recording_step_meta(
         )));
     }
     let decoded = decode_to_f64(dtype, raw);
-    let safe_file = format!("{}.bin", name.replace(['/', '\\', ':', ' '], "_"));
-    validate_safe_rel_file(&safe_file)?;
+    let safe_file = safe_dump_filename(name, "bin")?;
     Ok(LogitsRecordingStepMeta {
         name: name.to_string(),
         file: safe_file,

@@ -4,22 +4,23 @@
 use std::collections::BTreeMap;
 use std::ffi::{c_int, c_void, CString};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use kaze_edge_manifest::{
     abi_param_sizes, sha256_hex, validate_relative_artifact_path, Launch, LaunchArg, Manifest, ModuleLaunch,
     ModuleSpec, ModuleTarget, OpSpec, PackPlan, Verified,
 };
 use kaze_edge_mem::cuda_driver::{
-    CUfunction, CUmodule, CudaDriver, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, CU_FUNC_ATTRIBUTE_NUM_REGS,
+    CUfunction, CUmodule, CudaContext, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, CU_FUNC_ATTRIBUTE_NUM_REGS,
 };
 use kaze_edge_mem::os::DynLib;
 
 use crate::cpu_worker::{KazeCpuOpFn, KAZE_EDGE_CPU_ABI_VERSION};
 use crate::ExecError;
 
-/// Loaded GPU `.cubin` module handle (unloaded on drop).
+/// Loaded GPU `.cubin` module handle (unloaded on drop under its owning [`CudaContext`]).
 pub struct LoadedCubin {
-    drv: &'static CudaDriver,
+    ctx: Arc<CudaContext>,
     pub name: String,
     pub path: PathBuf,
     pub sha256: String,
@@ -28,25 +29,20 @@ pub struct LoadedCubin {
     configured_smem: BTreeMap<usize, u32>,
 }
 
-// SAFETY: `LoadedCubin` owns a unique `CUmodule` handle and caches immutable `CUfunction` pointers.
+// SAFETY: `LoadedCubin` owns a unique `CUmodule` handle tied to `ctx` and caches immutable `CUfunction` pointers.
 unsafe impl Send for LoadedCubin {}
 // SAFETY: Sharing immutable `LoadedCubin` references does not mutate CUDA module state.
 unsafe impl Sync for LoadedCubin {}
 
 impl LoadedCubin {
-    pub fn load(
-        drv: &'static CudaDriver,
-        name: &str,
-        spec: &ModuleSpec,
-        kernels_dir: &Path,
-    ) -> Result<Self, ExecError> {
-        Self::load_for_arch(drv, name, spec, kernels_dir, None)
+    pub fn load(ctx: Arc<CudaContext>, name: &str, spec: &ModuleSpec, kernels_dir: &Path) -> Result<Self, ExecError> {
+        Self::load_for_arch(ctx, name, spec, kernels_dir, None)
     }
 
     /// Loads a `.cubin` module resolving `spec.resolve_for_arch(arch)` (falling back to the
     /// primary `(source, sha256)` when `arch` is `None` or absent from `spec.arch_sources`).
     pub fn load_for_arch(
-        drv: &'static CudaDriver,
+        ctx: Arc<CudaContext>,
         name: &str,
         spec: &ModuleSpec,
         kernels_dir: &Path,
@@ -72,15 +68,18 @@ impl LoadedCubin {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), aligned.as_mut_ptr() as *mut u8, bytes.len());
         }
 
+        let _ctx_guard = ctx.make_current_guard()?;
+        let drv = ctx.driver();
         let mut module: CUmodule = std::ptr::null_mut();
         drv.check(
-            // SAFETY: `aligned` contains the complete `.cubin` ELF image verified by SHA-256 above.
+            // SAFETY: `aligned` contains the complete `.cubin` ELF image verified by SHA-256 above
+            // and `ctx` is bound via `_ctx_guard`.
             unsafe { (drv.cuModuleLoadData)(&mut module, aligned.as_ptr() as *const c_void) },
             &format!("cuModuleLoadData({name}: {})", path.display()),
         )?;
 
         Ok(Self {
-            drv,
+            ctx,
             name: name.to_string(),
             path,
             sha256: actual_sha,
@@ -96,17 +95,19 @@ impl LoadedCubin {
             return Ok(f);
         }
         let cname = CString::new(entry).map_err(|e| ExecError::Module(format!("invalid entry name `{entry}`: {e}")))?;
+        let _ctx_guard = self.ctx.make_current_guard()?;
+        let drv = self.ctx.driver();
         let mut func: CUfunction = std::ptr::null_mut();
-        self.drv.check(
-            // SAFETY: `self.module` is loaded and `cname` is NUL-terminated.
-            unsafe { (self.drv.cuModuleGetFunction)(&mut func, self.module, cname.as_ptr()) },
+        drv.check(
+            // SAFETY: `self.module` is loaded in `self.ctx` (bound above) and `cname` is NUL-terminated.
+            unsafe { (drv.cuModuleGetFunction)(&mut func, self.module, cname.as_ptr()) },
             &format!("cuModuleGetFunction({}::{entry})", self.name),
         )?;
         // Force eager function load under CUDA 12/13 default CUDA_MODULE_LOADING=LAZY so the
         // first cuLaunchKernel never takes the driver context write lock while a DMA worker runs.
         let mut regs: c_int = 0;
         // SAFETY: `func` was just resolved from `self.module` and `&mut regs` is valid storage.
-        let _ = unsafe { (self.drv.cuFuncGetAttribute)(&mut regs, CU_FUNC_ATTRIBUTE_NUM_REGS, func) };
+        let _ = unsafe { (drv.cuFuncGetAttribute)(&mut regs, CU_FUNC_ATTRIBUTE_NUM_REGS, func) };
         self.funcs.insert(entry.to_string(), func);
         Ok(func)
     }
@@ -121,10 +122,12 @@ impl LoadedCubin {
             if self.configured_smem.get(&key).copied().unwrap_or(0) >= shared_bytes {
                 return Ok(());
             }
-            self.drv.check(
-                // SAFETY: Caller guarantees `func` is a live `CUfunction` in the active context.
+            let _ctx_guard = self.ctx.make_current_guard()?;
+            let drv = self.ctx.driver();
+            drv.check(
+                // SAFETY: Caller guarantees `func` is a live `CUfunction` belonging to `self.ctx`.
                 unsafe {
-                    (self.drv.cuFuncSetAttribute)(
+                    (drv.cuFuncSetAttribute)(
                         func,
                         CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
                         shared_bytes as c_int,
@@ -141,9 +144,11 @@ impl LoadedCubin {
 impl Drop for LoadedCubin {
     fn drop(&mut self) {
         if !self.module.is_null() {
-            // SAFETY: `self.module` was loaded by `cuModuleLoadData` and is unloaded once on drop.
+            let _ctx_guard = self.ctx.make_current_guard();
+            let drv = self.ctx.driver();
+            // SAFETY: `self.module` was loaded in `self.ctx` (bound above) and is unloaded once on drop.
             unsafe {
-                let _ = (self.drv.cuModuleUnload)(self.module);
+                let _ = (drv.cuModuleUnload)(self.module);
             }
         }
     }
@@ -259,39 +264,35 @@ impl ModuleRegistry {
     /// Loads every module declared in `verified.manifest().modules` (verifying SHA-256 and
     /// mandatory `cpu_cabi` ABI version) and validates every `.cubin` kernel launch's parameter
     /// count & byte sizes via `cuFuncGetParamInfo`.
-    pub fn load_and_verify(
-        drv: &'static CudaDriver,
-        verified: &Verified,
-        kernels_dir: &Path,
-    ) -> Result<Self, ExecError> {
-        Self::load_and_verify_for_arch(drv, verified, kernels_dir, None)
+    pub fn load_and_verify(ctx: Arc<CudaContext>, verified: &Verified, kernels_dir: &Path) -> Result<Self, ExecError> {
+        Self::load_and_verify_for_arch(ctx, verified, kernels_dir, None)
     }
 
     /// Loads and ABI-verifies all modules declared in `verified.manifest().modules`, selecting
     /// matching `arch_sources` entries for `.cubin` modules (via `gpu_arch`, e.g. `Some("sm_89")`)
     /// and `cpu_cabi` modules (via probed host CPU ISA).
     pub fn load_and_verify_for_arch(
-        drv: &'static CudaDriver,
+        ctx: Arc<CudaContext>,
         verified: &Verified,
         kernels_dir: &Path,
         gpu_arch: Option<&str>,
     ) -> Result<Self, ExecError> {
-        Self::load_internal(drv, verified, kernels_dir, gpu_arch, true)
+        Self::load_internal(ctx, verified, kernels_dir, gpu_arch, true)
     }
 
     /// Loads and ABI-verifies only `.cubin` modules for a secondary GPU context matching
     /// `gpu_arch` (skipping host `cpu_cabi` `.so` libraries already loaded on the primary engine).
     pub fn load_cubins_for_arch(
-        drv: &'static CudaDriver,
+        ctx: Arc<CudaContext>,
         verified: &Verified,
         kernels_dir: &Path,
         gpu_arch: Option<&str>,
     ) -> Result<Self, ExecError> {
-        Self::load_internal(drv, verified, kernels_dir, gpu_arch, false)
+        Self::load_internal(ctx, verified, kernels_dir, gpu_arch, false)
     }
 
     fn load_internal(
-        drv: &'static CudaDriver,
+        ctx: Arc<CudaContext>,
         verified: &Verified,
         kernels_dir: &Path,
         gpu_arch: Option<&str>,
@@ -305,7 +306,7 @@ impl ModuleRegistry {
         for (name, spec) in &manifest.modules {
             match spec.target {
                 ModuleTarget::Cubin => {
-                    let loaded = LoadedCubin::load_for_arch(drv, name, spec, kernels_dir, gpu_arch)?;
+                    let loaded = LoadedCubin::load_for_arch(Arc::clone(&ctx), name, spec, kernels_dir, gpu_arch)?;
                     cubins.insert(name.clone(), loaded);
                 }
                 ModuleTarget::CpuCabi => {
@@ -314,26 +315,21 @@ impl ModuleRegistry {
                         cpu_libs.insert(name.clone(), loaded);
                     }
                 }
-                other => {
-                    return Err(ExecError::Module(format!(
-                        "module `{name}`: target `{other}` is not supported on this CUDA+{} host",
-                        std::env::consts::ARCH
-                    )));
-                }
             }
         }
 
         let mut reg = Self { cubins, cpu_libs };
-        reg.verify_all_op_abis(drv, manifest, load_cpu_libs)?;
+        reg.verify_all_op_abis(&ctx, manifest, load_cpu_libs)?;
         Ok(reg)
     }
 
     fn verify_all_op_abis(
         &mut self,
-        drv: &'static CudaDriver,
+        ctx: &Arc<CudaContext>,
         manifest: &Manifest,
         verify_cpu_libs: bool,
     ) -> Result<(), ExecError> {
+        let drv = ctx.driver();
         for (op_name, op) in &manifest.ops {
             for (launch_idx, launch) in op.implementation.launches.iter().enumerate() {
                 let Launch::Module(ml) = launch else {
@@ -345,6 +341,7 @@ impl ModuleRegistry {
 
                 match mod_spec.target {
                     ModuleTarget::Cubin => {
+                        let _ctx_guard = ctx.make_current_guard()?;
                         let cubin = self
                             .cubins
                             .get_mut(&ml.module)
@@ -352,7 +349,7 @@ impl ModuleRegistry {
                         let func = cubin.get_function(&ml.entry)?;
                         let expected_sizes: Vec<usize> =
                             abi_param_sizes(launch, op).into_iter().map(|sz| sz as usize).collect();
-                        // SAFETY: `func` was just resolved from the loaded `cubin` above.
+                        // SAFETY: `func` was just resolved from the loaded `cubin` under `ctx` above.
                         let actual_info = unsafe { drv.func_param_info(func)? };
                         let actual_sizes: Vec<usize> = actual_info.iter().map(|&(_off, sz)| sz).collect();
                         if actual_sizes != expected_sizes {
@@ -384,7 +381,7 @@ impl ModuleRegistry {
                             }
                         }
                     }
-                    _ => {}
+                    ModuleTarget::CpuCabi => {}
                 }
             }
         }
@@ -583,12 +580,14 @@ int32_t my_op(const uint8_t* args, uint32_t sz, const void* ctx) {
             kaze_edge_manifest::verify(&m, None).expect("verify manifest")
         };
 
-        let drv = CudaDriver::global().expect("load cuda driver");
+        let gpu: u32 = std::env::var("KAZE_EDGE_TEST_GPU").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let ctx = Arc::new(CudaContext::retain(gpu).expect("retain CUDA context"));
         let ok_verified = mk_manifest(24);
-        ModuleRegistry::load_and_verify(drv, &ok_verified, &dir).expect("matching __abi_args_size must pass");
+        ModuleRegistry::load_and_verify(Arc::clone(&ctx), &ok_verified, &dir)
+            .expect("matching __abi_args_size must pass");
 
         let bad_verified = mk_manifest(16);
-        let err = ModuleRegistry::load_and_verify(drv, &bad_verified, &dir)
+        let err = ModuleRegistry::load_and_verify(ctx, &bad_verified, &dir)
             .err()
             .expect("mismatched __abi_args_size must fail closed");
         assert!(matches!(err, ExecError::AbiMismatch { .. }), "expected AbiMismatch, got {err:?}");

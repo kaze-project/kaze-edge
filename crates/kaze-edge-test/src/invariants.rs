@@ -191,7 +191,59 @@ fn evaluate_logits_pair(
     }
 }
 
-fn live_and_last_row_bytes<T: ReplayTarget + ?Sized>(
+fn is_worse_invariant_result(prev: &InvariantResult, cand: &InvariantResult) -> bool {
+    match (prev.status, cand.status) {
+        (InvariantStatus::Pass, InvariantStatus::Fail) => true,
+        (InvariantStatus::Fail, InvariantStatus::Pass) => false,
+        _ => {
+            let p_kl = prev.logits_metrics.as_ref().map_or(0.0, |m| m.kl_symmetric);
+            let c_kl = cand.logits_metrics.as_ref().map_or(0.0, |m| m.kl_symmetric);
+            if c_kl.is_nan() && !p_kl.is_nan() {
+                true
+            } else if p_kl.is_nan() {
+                false
+            } else {
+                c_kl > p_kl
+            }
+        }
+    }
+}
+
+fn evaluate_logits_rows(
+    id: &str,
+    dtype: DType,
+    ref_full: &[u8],
+    cand_full: &[u8],
+    row_bytes: usize,
+    cos_tol: f64,
+    kl_tol: f64,
+) -> InvariantResult {
+    if ref_full.is_empty()
+        || cand_full.is_empty()
+        || ref_full.len() != cand_full.len()
+        || row_bytes == 0
+        || ref_full.len() % row_bytes != 0
+    {
+        return evaluate_logits_pair(id, dtype, ref_full, cand_full, cos_tol, kl_tol);
+    }
+    let n_rows = ref_full.len() / row_bytes;
+    let mut worst: Option<(usize, InvariantResult)> = None;
+    for r in 0..n_rows {
+        let start = r * row_bytes;
+        let end = start + row_bytes;
+        let cmp = evaluate_logits_pair(id, dtype, &ref_full[start..end], &cand_full[start..end], cos_tol, kl_tol);
+        if worst.as_ref().is_none_or(|(_, prev)| is_worse_invariant_result(prev, &cmp)) {
+            worst = Some((r, cmp));
+        }
+    }
+    let (worst_row, mut res) = worst.expect("n_rows >= 1");
+    if n_rows > 1 {
+        res.detail = format!("rows={n_rows} worst_row={worst_row} ({})", res.detail);
+    }
+    res
+}
+
+fn live_and_row_bytes<T: ReplayTarget + ?Sized>(
     target: &T,
     output_buf: &str,
     dtype: DType,
@@ -247,9 +299,11 @@ fn live_and_last_row_bytes<T: ReplayTarget + ?Sized>(
 }
 
 /// Verifies Eager vs CUDA Graph numerical & execution invariance on `program`:
-/// runs an eager reference pass followed by at least 2 CUDA Graph launches (capture on launch 1,
-/// replay on launch 2) so dirty monotonic doorbells and unreset mailboxes are caught.
-/// Asserts `captures_delta == 1`, `launches_delta >= 2`, and `host_func_delta == 0`.
+/// runs an eager reference pass followed by at least 2 CUDA Graph launches (capturing on launch 1
+/// if not already cached, and replaying without recapture on launch 2) so dirty monotonic doorbells
+/// and unreset mailboxes are caught. Compares ALL batch rows `0..B-1` in `output_buf`.
+/// Asserts `ran_eager`, zero recaptures on launch 2 (and `captures_delta == 1` when starting from a
+/// cold graph cache), `launches_delta >= 2`, and `host_func_delta == 0`.
 pub fn check_eager_vs_graph_invariance<T: ReplayTarget + ?Sized>(
     target: &mut T,
     program: &str,
@@ -273,10 +327,10 @@ pub fn check_eager_vs_graph_invariance<T: ReplayTarget + ?Sized>(
         ));
     }
 
-    let (live_bytes, row_bytes) = live_and_last_row_bytes(target, output_buf, dtype, vars)?;
+    let (live_bytes, row_bytes) = live_and_row_bytes(target, output_buf, dtype, vars)?;
 
     let prev_force_eager = target.force_eager();
-    let run_result = (|| -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, bool, u64, u64, u64), TestError> {
+    let run_result = (|| -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, bool, u64, u64, u64, u64, u64), TestError> {
         // 1. Eager reference run (full state + cache reset so Eager and Graph see identical residency).
         target.reset_sequence_state(false)?;
         stage_inputs(target)?;
@@ -287,41 +341,61 @@ pub fn check_eager_vs_graph_invariance<T: ReplayTarget + ?Sized>(
         let ran_eager = ecap1 == ecap0 && elaunch1 == elaunch0 && ehost1 == ehost0;
         let mut eager_full = vec![0u8; live_bytes];
         target.copy_d2h(output_buf, &mut eager_full)?;
-        let eager_out = eager_full[live_bytes - row_bytes..live_bytes].to_vec();
 
-        // 2. CUDA Graph launch 1 (captures + launches graph).
+        // 2. CUDA Graph launch 1 (captures if cold, or replays if bucket is already cached).
         target.set_force_eager(false);
         let (gcap0, glaunch0, ghost0) = target.graph_stats();
         target.reset_sequence_state(false)?;
         stage_inputs(target)?;
         target.run_program(program, vars)?;
+        let (gcap_after_1, _, _) = target.graph_stats();
         let mut graph1_full = vec![0u8; live_bytes];
         target.copy_d2h(output_buf, &mut graph1_full)?;
-        let graph1_out = graph1_full[live_bytes - row_bytes..live_bytes].to_vec();
 
-        // 3. CUDA Graph launch 2 (replays captured graph to catch dirty monotonic doorbells/mailboxes).
+        // 3. CUDA Graph launch 2 (MUST replay cached graph without recapturing to catch dirty
+        //    monotonic doorbells/mailboxes).
         target.reset_sequence_state(false)?;
         stage_inputs(target)?;
         target.run_program(program, vars)?;
         let (gcap1, glaunch1, ghost1) = target.graph_stats();
         let mut graph2_full = vec![0u8; live_bytes];
         target.copy_d2h(output_buf, &mut graph2_full)?;
-        let graph2_out = graph2_full[live_bytes - row_bytes..live_bytes].to_vec();
 
-        let captures_delta = gcap1.saturating_sub(gcap0);
+        let launch1_captures = gcap_after_1.saturating_sub(gcap0);
+        let replay_captures = gcap1.saturating_sub(gcap_after_1);
         let launches_delta = glaunch1.saturating_sub(glaunch0);
         let host_func_delta = ghost1.saturating_sub(ghost0);
-        Ok((eager_out, graph1_out, graph2_out, ran_eager, captures_delta, launches_delta, host_func_delta))
+        Ok((
+            eager_full,
+            graph1_full,
+            graph2_full,
+            ran_eager,
+            gcap0,
+            launch1_captures,
+            replay_captures,
+            launches_delta,
+            host_func_delta,
+        ))
     })();
     target.set_force_eager(prev_force_eager);
 
-    let (eager_out, graph1_out, graph2_out, ran_eager, captures_delta, launches_delta, host_func_delta) = run_result?;
-    let cmp_launch1 = evaluate_logits_pair("I3_graph_equivalence", dtype, &eager_out, &graph1_out, cos_tol, kl_tol);
-    let cmp_replay = evaluate_logits_pair("I3_graph_equivalence", dtype, &eager_out, &graph2_out, cos_tol, kl_tol);
+    let (
+        eager_full,
+        graph1_full,
+        graph2_full,
+        ran_eager,
+        gcap0,
+        launch1_captures,
+        replay_captures,
+        launches_delta,
+        host_func_delta,
+    ) = run_result?;
+    let cmp_launch1 =
+        evaluate_logits_rows("I3_graph_equivalence", dtype, &eager_full, &graph1_full, row_bytes, cos_tol, kl_tol);
+    let cmp_replay =
+        evaluate_logits_rows("I3_graph_equivalence", dtype, &eager_full, &graph2_full, row_bytes, cos_tol, kl_tol);
 
-    let mut res = if cmp_replay.status == InvariantStatus::Fail {
-        cmp_replay
-    } else if cmp_launch1.status == InvariantStatus::Fail {
+    let mut res = if is_worse_invariant_result(&cmp_replay, &cmp_launch1) {
         let mut r = cmp_launch1;
         r.detail = format!("launch1 mismatch ({}); replay=({})", r.detail, cmp_replay.detail);
         r
@@ -329,11 +403,14 @@ pub fn check_eager_vs_graph_invariance<T: ReplayTarget + ?Sized>(
         cmp_replay
     };
 
-    let exec_ok = ran_eager && captures_delta == 1 && launches_delta >= 2 && host_func_delta == 0;
+    let captures_delta = launch1_captures.saturating_add(replay_captures);
+    let captures_ok = replay_captures == 0 && if gcap0 == 0 { launch1_captures == 1 } else { launch1_captures <= 1 };
+    let exec_ok = ran_eager && captures_ok && launches_delta >= 2 && host_func_delta == 0;
     if !exec_ok {
+        let expected_caps = if gcap0 == 0 { "1" } else { "0..=1 (replay_captures=0)" };
         res.status = InvariantStatus::Fail;
         res.detail = format!(
-            "{}; execution check failed (ran_eager={ran_eager}, captures_delta={captures_delta} [expected 1], launches_delta={launches_delta} [expected >=2], host_func_delta={host_func_delta} [expected 0])",
+            "{}; execution check failed (ran_eager={ran_eager}, captures_delta={captures_delta} [expected {expected_caps}], replay_captures={replay_captures} [expected 0], launches_delta={launches_delta} [expected >=2], host_func_delta={host_func_delta} [expected 0])",
             res.detail
         );
     } else {
@@ -348,8 +425,9 @@ pub fn check_eager_vs_graph_invariance<T: ReplayTarget + ?Sized>(
 /// Multi-step, multi-bucket Eager vs CUDA Graph invariance check on `program`:
 /// resets state once and executes `steps` sequentially (without intermediate resets) under Eager
 /// and then under CUDA Graph, exercising persistent KV/recurrent carry, `update_node` transitions,
-/// and multiple graph buckets. Asserts every step matches within `(cos_tol, kl_tol)`,
-/// `ran_eager`, `captures_delta >= 1`, `launches_delta >= steps.len()`, and `host_func_delta == 0`.
+/// and multiple graph buckets across all batch rows `0..B-1`. Asserts every step matches within
+/// `(cos_tol, kl_tol)`, `ran_eager`, at least one cached/captured graph, `launches_delta >= steps.len()`,
+/// and `host_func_delta == 0`.
 pub fn check_eager_vs_graph_sequence_invariance<T: ReplayTarget + ?Sized>(
     target: &mut T,
     program: &str,
@@ -379,74 +457,65 @@ pub fn check_eager_vs_graph_sequence_invariance<T: ReplayTarget + ?Sized>(
     }
 
     let prev_force_eager = target.force_eager();
-    let run_result = (|| -> Result<(Vec<Vec<u8>>, Vec<Vec<u8>>, bool, u64, u64, u64), TestError> {
-        // 1. Multi-step eager sequence.
-        target.reset_sequence_state(false)?;
-        target.set_force_eager(true);
-        let (ecap0, elaunch0, ehost0) = target.graph_stats();
-        let mut eager_outs = Vec::with_capacity(steps.len());
-        for (sidx, vars) in steps.iter().enumerate() {
-            stage_step(target, sidx)?;
-            target.run_program(program, vars)?;
-            let (live_bytes, row_bytes) = live_and_last_row_bytes(target, output_buf, dtype, vars)?;
-            let mut full = vec![0u8; live_bytes];
-            target.copy_d2h(output_buf, &mut full)?;
-            eager_outs.push(full[live_bytes - row_bytes..live_bytes].to_vec());
-        }
-        let (ecap1, elaunch1, ehost1) = target.graph_stats();
-        let ran_eager = ecap1 == ecap0 && elaunch1 == elaunch0 && ehost1 == ehost0;
+    let run_result =
+        (|| -> Result<(Vec<(Vec<u8>, usize)>, Vec<(Vec<u8>, usize)>, bool, u64, u64, u64, u64), TestError> {
+            // 1. Multi-step eager sequence.
+            target.reset_sequence_state(false)?;
+            target.set_force_eager(true);
+            let (ecap0, elaunch0, ehost0) = target.graph_stats();
+            let mut eager_outs = Vec::with_capacity(steps.len());
+            for (sidx, vars) in steps.iter().enumerate() {
+                stage_step(target, sidx)?;
+                target.run_program(program, vars)?;
+                let (live_bytes, row_bytes) = live_and_row_bytes(target, output_buf, dtype, vars)?;
+                let mut full = vec![0u8; live_bytes];
+                target.copy_d2h(output_buf, &mut full)?;
+                eager_outs.push((full, row_bytes));
+            }
+            let (ecap1, elaunch1, ehost1) = target.graph_stats();
+            let ran_eager = ecap1 == ecap0 && elaunch1 == elaunch0 && ehost1 == ehost0;
 
-        // 2. Multi-step CUDA Graph sequence.
-        target.set_force_eager(false);
-        let (gcap0, glaunch0, ghost0) = target.graph_stats();
-        target.reset_sequence_state(false)?;
-        let mut graph_outs = Vec::with_capacity(steps.len());
-        for (sidx, vars) in steps.iter().enumerate() {
-            stage_step(target, sidx)?;
-            target.run_program(program, vars)?;
-            let (live_bytes, row_bytes) = live_and_last_row_bytes(target, output_buf, dtype, vars)?;
-            let mut full = vec![0u8; live_bytes];
-            target.copy_d2h(output_buf, &mut full)?;
-            graph_outs.push(full[live_bytes - row_bytes..live_bytes].to_vec());
-        }
-        let (gcap1, glaunch1, ghost1) = target.graph_stats();
+            // 2. Multi-step CUDA Graph sequence.
+            target.set_force_eager(false);
+            let (gcap0, glaunch0, ghost0) = target.graph_stats();
+            target.reset_sequence_state(false)?;
+            let mut graph_outs = Vec::with_capacity(steps.len());
+            for (sidx, vars) in steps.iter().enumerate() {
+                stage_step(target, sidx)?;
+                target.run_program(program, vars)?;
+                let (live_bytes, row_bytes) = live_and_row_bytes(target, output_buf, dtype, vars)?;
+                let mut full = vec![0u8; live_bytes];
+                target.copy_d2h(output_buf, &mut full)?;
+                graph_outs.push((full, row_bytes));
+            }
+            let (gcap1, glaunch1, ghost1) = target.graph_stats();
 
-        let captures_delta = gcap1.saturating_sub(gcap0);
-        let launches_delta = glaunch1.saturating_sub(glaunch0);
-        let host_func_delta = ghost1.saturating_sub(ghost0);
-        Ok((eager_outs, graph_outs, ran_eager, captures_delta, launches_delta, host_func_delta))
-    })();
+            let captures_delta = gcap1.saturating_sub(gcap0);
+            let launches_delta = glaunch1.saturating_sub(glaunch0);
+            let host_func_delta = ghost1.saturating_sub(ghost0);
+            Ok((eager_outs, graph_outs, ran_eager, gcap0, captures_delta, launches_delta, host_func_delta))
+        })();
     target.set_force_eager(prev_force_eager);
 
-    let (eager_outs, graph_outs, ran_eager, captures_delta, launches_delta, host_func_delta) = run_result?;
+    let (eager_outs, graph_outs, ran_eager, gcap0, captures_delta, launches_delta, host_func_delta) = run_result?;
 
     let mut chosen: Option<(usize, InvariantResult)> = None;
-    for (sidx, (eb, gb)) in eager_outs.iter().zip(&graph_outs).enumerate() {
-        let cmp = evaluate_logits_pair("I3_graph_equivalence", dtype, eb, gb, cos_tol, kl_tol);
-        let replace = match &chosen {
-            None => true,
-            Some((_, prev)) => match (prev.status, cmp.status) {
-                (InvariantStatus::Pass, InvariantStatus::Fail) => true,
-                (InvariantStatus::Fail, InvariantStatus::Pass) => false,
-                _ => {
-                    let prev_kl = prev.logits_metrics.as_ref().map_or(0.0, |m| m.kl_symmetric);
-                    let cur_kl = cmp.logits_metrics.as_ref().map_or(0.0, |m| m.kl_symmetric);
-                    cur_kl > prev_kl
-                }
-            },
-        };
-        if replace {
+    for (sidx, ((eb, row_bytes), (gb, _))) in eager_outs.iter().zip(&graph_outs).enumerate() {
+        let cmp = evaluate_logits_rows("I3_graph_equivalence", dtype, eb, gb, *row_bytes, cos_tol, kl_tol);
+        if chosen.as_ref().is_none_or(|(_, prev)| is_worse_invariant_result(prev, &cmp)) {
             chosen = Some((sidx, cmp));
         }
     }
 
     let (worst_step, mut res) = chosen.expect("steps.len() >= 2");
     let min_launches = steps.len() as u64;
-    let exec_ok = ran_eager && captures_delta >= 1 && launches_delta >= min_launches && host_func_delta == 0;
+    let captures_ok = gcap0 > 0 || captures_delta >= 1;
+    let exec_ok = ran_eager && captures_ok && launches_delta >= min_launches && host_func_delta == 0;
     if !exec_ok {
+        let expected_caps = if gcap0 == 0 { ">=1" } else { ">=0 (cached)" };
         res.status = InvariantStatus::Fail;
         res.detail = format!(
-            "steps={} worst_step={} ({}); execution check failed (ran_eager={ran_eager}, captures_delta={captures_delta} [expected >=1], launches_delta={launches_delta} [expected >={min_launches}], host_func_delta={host_func_delta} [expected 0])",
+            "steps={} worst_step={} ({}); execution check failed (ran_eager={ran_eager}, captures_delta={captures_delta} [expected {expected_caps}], launches_delta={launches_delta} [expected >={min_launches}], host_func_delta={host_func_delta} [expected 0])",
             steps.len(),
             worst_step,
             res.detail
@@ -489,19 +558,7 @@ pub fn check_program_equivalence_invariance(
     for &(label, ref_b, cand_b) in pairs {
         let cmp = evaluate_logits_pair("I2_program_equivalence", dtype, ref_b, cand_b, cos_tol, kl_tol);
         parts.push(format!("{label}: [{}]", cmp.detail));
-        let replace = match &worst {
-            None => true,
-            Some(prev) => match (prev.status, cmp.status) {
-                (InvariantStatus::Pass, InvariantStatus::Fail) => true,
-                (InvariantStatus::Fail, InvariantStatus::Pass) => false,
-                _ => {
-                    let p_kl = prev.logits_metrics.as_ref().map_or(0.0, |m| m.kl_symmetric);
-                    let c_kl = cmp.logits_metrics.as_ref().map_or(0.0, |m| m.kl_symmetric);
-                    c_kl > p_kl
-                }
-            },
-        };
-        if replace {
+        if worst.as_ref().is_none_or(|prev| is_worse_invariant_result(prev, &cmp)) {
             worst = Some(cmp);
         }
     }
@@ -526,19 +583,7 @@ pub fn check_batch_isolation_invariance(
     for &(label, solo_b, batch_b) in slot_pairs {
         let cmp = evaluate_logits_pair("I4_batch_isolation", dtype, solo_b, batch_b, cos_tol, kl_tol);
         parts.push(format!("{label}: [{}]", cmp.detail));
-        let replace = match &worst {
-            None => true,
-            Some(prev) => match (prev.status, cmp.status) {
-                (InvariantStatus::Pass, InvariantStatus::Fail) => true,
-                (InvariantStatus::Fail, InvariantStatus::Pass) => false,
-                _ => {
-                    let p_kl = prev.logits_metrics.as_ref().map_or(0.0, |m| m.kl_symmetric);
-                    let c_kl = cmp.logits_metrics.as_ref().map_or(0.0, |m| m.kl_symmetric);
-                    c_kl > p_kl
-                }
-            },
-        };
-        if replace {
+        if worst.as_ref().is_none_or(|prev| is_worse_invariant_result(prev, &cmp)) {
             worst = Some(cmp);
         }
     }
@@ -633,19 +678,7 @@ pub fn check_vmm_resize_invariance<T: ReplayTarget + ?Sized>(
         evaluate_logits_pair("I5_vmm_elasticity", dtype, &baseline_logits, &regrown_logits, cos_tol, kl_tol);
 
     // Report the worse numerical comparison so any regression on shrink OR regrow surfaces cleanly.
-    let chosen = match (cmp_shrink.status, cmp_regrow.status) {
-        (InvariantStatus::Fail, _) => &cmp_shrink,
-        (_, InvariantStatus::Fail) => &cmp_regrow,
-        _ => {
-            let s_kl = cmp_shrink.logits_metrics.as_ref().map_or(0.0, |m| m.kl_symmetric);
-            let r_kl = cmp_regrow.logits_metrics.as_ref().map_or(0.0, |m| m.kl_symmetric);
-            if r_kl > s_kl {
-                &cmp_regrow
-            } else {
-                &cmp_shrink
-            }
-        }
-    };
+    let chosen = if is_worse_invariant_result(&cmp_shrink, &cmp_regrow) { &cmp_regrow } else { &cmp_shrink };
 
     let all_ok = actually_shrunk
         && regrown_ok

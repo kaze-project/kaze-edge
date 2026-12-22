@@ -26,8 +26,8 @@ use kaze_edge_runtime::{
     ensure_paged_backings_pinned_if_overflow, find_decode_program, find_logits_buffer, find_prefill_program,
     find_spec_decode_program, format_json_output, is_variable_token_program, kv_page_tokens, load_tokenizer_and_chat,
     load_verified_manifest, manifest_vocab_size, max_context_limit, max_total_tokens, populate_step_fills,
-    populate_step_fills_batched, program_tokens_per_seq, read_logits_last_row, read_logits_last_row_into,
-    read_logits_rows_into, run_standalone_spill_cost_check, EngineLoadOpts, HistoryTail, StepFillPlan,
+    program_tokens_per_seq, read_logits_last_row, read_logits_last_row_into, read_logits_rows_into,
+    run_standalone_spill_cost_check, EngineLoadOpts, HistoryTail, RaggedBatchFills, StepFillPlan,
 };
 use kaze_edge_runtime::{sample_logits, Rng, SamplingParams};
 
@@ -206,9 +206,11 @@ pub struct TestSpanOpts {
     pub cand_kernels: Option<PathBuf>,
     pub weights: Option<PathBuf>,
     pub draft_weights: Option<PathBuf>,
+    pub weight_overlays: Vec<(String, PathBuf)>,
     pub kew_cache: Option<PathBuf>,
     pub machine: Option<PathBuf>,
     pub gpu: u32,
+    pub gpu_ordinals: Vec<u32>,
     pub ram_budget: Option<String>,
     pub nvme_dir: PathBuf,
     pub program: Option<String>,
@@ -226,9 +228,11 @@ pub struct TestLogitsRecordOpts {
     pub kernels: PathBuf,
     pub weights: Option<PathBuf>,
     pub draft_weights: Option<PathBuf>,
+    pub weight_overlays: Vec<(String, PathBuf)>,
     pub kew_cache: Option<PathBuf>,
     pub machine: Option<PathBuf>,
     pub gpu: u32,
+    pub gpu_ordinals: Vec<u32>,
     pub ram_budget: Option<String>,
     pub nvme_dir: PathBuf,
     pub tokenizer: Option<PathBuf>,
@@ -251,9 +255,11 @@ pub struct TestLogitsCheckOpts {
     pub kernels: Option<PathBuf>,
     pub weights: Option<PathBuf>,
     pub draft_weights: Option<PathBuf>,
+    pub weight_overlays: Vec<(String, PathBuf)>,
     pub kew_cache: Option<PathBuf>,
     pub machine: Option<PathBuf>,
     pub gpu: u32,
+    pub gpu_ordinals: Vec<u32>,
     pub ram_budget: Option<String>,
     pub nvme_dir: PathBuf,
     pub tokens: Option<String>,
@@ -277,9 +283,11 @@ pub struct TestInvariantsOpts {
     pub kernels: Option<PathBuf>,
     pub weights: Option<PathBuf>,
     pub draft_weights: Option<PathBuf>,
+    pub weight_overlays: Vec<(String, PathBuf)>,
     pub kew_cache: Option<PathBuf>,
     pub machine: Option<PathBuf>,
     pub gpu: u32,
+    pub gpu_ordinals: Vec<u32>,
     pub ram_budget: Option<String>,
     pub nvme_dir: PathBuf,
     pub tokens: Option<String>,
@@ -291,6 +299,7 @@ pub struct TestInvariantsOpts {
     /// `Some(true)` = explicitly required (emits `Skipped` / exit 2 if absent); `Some(false)` = disabled.
     pub check_vmm_resize: Option<bool>,
     pub check_ram_budget_overflow: bool,
+    pub check_spill_admissibility: bool,
     pub check_spill_odirect: bool,
     pub spill_mib: u64,
     pub json: bool,
@@ -524,6 +533,7 @@ pub fn run_span(opts: TestSpanOpts) -> Result<i32, String> {
         manifest_path: &opts.reference,
         machine_path: opts.machine.as_deref(),
         gpu: opts.gpu,
+        gpu_ordinals: opts.gpu_ordinals.clone(),
         kernels_dir: kdir_a,
         ram_budget: opts.ram_budget.as_deref(),
         nvme_dir: &opts.nvme_dir,
@@ -532,6 +542,7 @@ pub fn run_span(opts: TestSpanOpts) -> Result<i32, String> {
         kv_backing_pages: None,
         weights_dir: opts.weights.as_deref(),
         draft_weights_dir: opts.draft_weights.as_deref(),
+        weight_overlays: opts.weight_overlays.clone(),
         kew_cache_dir: opts.kew_cache.as_deref(),
         numa_node_override: None,
         cpu_threads_override: None,
@@ -624,6 +635,7 @@ pub fn run_span(opts: TestSpanOpts) -> Result<i32, String> {
             manifest_path: &opts.cand,
             machine_path: opts.machine.as_deref(),
             gpu: opts.gpu,
+            gpu_ordinals: opts.gpu_ordinals.clone(),
             kernels_dir: kdir_b,
             ram_budget: opts.ram_budget.as_deref(),
             nvme_dir: &opts.nvme_dir,
@@ -632,6 +644,7 @@ pub fn run_span(opts: TestSpanOpts) -> Result<i32, String> {
             kv_backing_pages: None,
             weights_dir: opts.weights.as_deref(),
             draft_weights_dir: opts.draft_weights.as_deref(),
+            weight_overlays: opts.weight_overlays.clone(),
             kew_cache_dir: opts.kew_cache.as_deref(),
             numa_node_override: None,
             cpu_threads_override: None,
@@ -759,6 +772,7 @@ pub fn run_logits_record(opts: TestLogitsRecordOpts) -> Result<i32, String> {
         manifest_path: &opts.manifest,
         machine_path: opts.machine.as_deref(),
         gpu: opts.gpu,
+        gpu_ordinals: opts.gpu_ordinals.clone(),
         kernels_dir: &opts.kernels,
         ram_budget: opts.ram_budget.as_deref(),
         nvme_dir: &opts.nvme_dir,
@@ -767,6 +781,7 @@ pub fn run_logits_record(opts: TestLogitsRecordOpts) -> Result<i32, String> {
         kv_backing_pages: None,
         weights_dir: opts.weights.as_deref(),
         draft_weights_dir: opts.draft_weights.as_deref(),
+        weight_overlays: opts.weight_overlays.clone(),
         kew_cache_dir: opts.kew_cache.as_deref(),
         numa_node_override: None,
         cpu_threads_override: None,
@@ -961,6 +976,7 @@ pub fn run_logits_check(opts: TestLogitsCheckOpts) -> Result<i32, String> {
         manifest_path,
         machine_path: opts.machine.as_deref(),
         gpu: opts.gpu,
+        gpu_ordinals: opts.gpu_ordinals.clone(),
         kernels_dir,
         ram_budget: opts.ram_budget.as_deref(),
         nvme_dir: &opts.nvme_dir,
@@ -969,6 +985,7 @@ pub fn run_logits_check(opts: TestLogitsCheckOpts) -> Result<i32, String> {
         kv_backing_pages: None,
         weights_dir: opts.weights.as_deref(),
         draft_weights_dir: opts.draft_weights.as_deref(),
+        weight_overlays: opts.weight_overlays.clone(),
         kew_cache_dir: opts.kew_cache.as_deref(),
         numa_node_override: None,
         cpu_threads_override: None,
@@ -1087,8 +1104,10 @@ pub fn run_logits_check(opts: TestLogitsCheckOpts) -> Result<i32, String> {
 pub fn run_invariants(opts: TestInvariantsOpts) -> Result<i32, String> {
     let mut report = InvariantsReport::default();
 
-    // 1. Pure-CPU SpillCost admissibility invariant (always runs).
-    report.push(check_spill_cost_admissibility_invariant());
+    // 1. Optional pure-CPU SpillCost admissibility diagnostic invariant (`--check-spill-admissibility` / `--check-all`).
+    if opts.check_spill_admissibility {
+        report.push(check_spill_cost_admissibility_invariant());
+    }
 
     // 2. Optional standalone O_DIRECT zero-double-buffer SpillCost disk roundtrip.
     if opts.check_spill_odirect {
@@ -1144,6 +1163,7 @@ pub fn run_invariants(opts: TestInvariantsOpts) -> Result<i32, String> {
         manifest_path,
         machine_path: opts.machine.as_deref(),
         gpu: opts.gpu,
+        gpu_ordinals: opts.gpu_ordinals.clone(),
         kernels_dir,
         ram_budget: opts.ram_budget.as_deref(),
         nvme_dir: &opts.nvme_dir,
@@ -1152,6 +1172,7 @@ pub fn run_invariants(opts: TestInvariantsOpts) -> Result<i32, String> {
         kv_backing_pages: None,
         weights_dir: opts.weights.as_deref(),
         draft_weights_dir: opts.draft_weights.as_deref(),
+        weight_overlays: opts.weight_overlays.clone(),
         kew_cache_dir: opts.kew_cache.as_deref(),
         numa_node_override: None,
         cpu_threads_override: None,
@@ -1369,23 +1390,38 @@ pub fn run_invariants(opts: TestInvariantsOpts) -> Result<i32, String> {
             )?;
 
             engine.reset_sequence_state(false).map_err(|e| e.to_string())?;
+            let mut batch_fill_plan = StepFillPlan::from_engine(&engine);
             for step in 0..2usize {
                 let pos = step as i32;
                 let sl = pos + 1;
                 let vars = build_step_vars_for_program(&manifest, protocol.as_ref(), Some(dprog), 2, 2, sl as u64);
                 ensure_paged_backings_pinned_if_overflow(&mut engine, Some((sl as u64) * 2), None)?;
-                populate_step_fills_batched(
-                    &manifest,
-                    protocol.as_ref(),
-                    engine.memory_mut(),
-                    &[seq_a[step], seq_b[step]],
-                    &[pos, pos],
-                    sl,
-                    2,
-                    1,
-                    &seq_a[..=step],
-                    SamplingParams::default(),
-                )?;
+                let step_tokens = [seq_a[step], seq_b[step]];
+                let step_positions = [pos, pos];
+                let slots = [1i32, 2i32];
+                let seq_lens = [sl, sl];
+                let cu_seqlens = [0i32, 1, 2];
+                let token_to_seq = [0i32, 1];
+                let histories = [HistoryTail::from_full(&seq_a[..=step]), HistoryTail::from_full(&seq_b[..=step])];
+                let samplings = [SamplingParams::default()];
+                let ragged = RaggedBatchFills {
+                    tokens: &step_tokens,
+                    positions: &step_positions,
+                    positions_3d: None,
+                    slots: &slots,
+                    seq_lens: &seq_lens,
+                    cu_seqlens: &cu_seqlens,
+                    valid_mask: &[],
+                    page_tables: &[],
+                    line_tables: &slots,
+                    token_to_seq: &token_to_seq,
+                    histories: &histories,
+                    samplings: &samplings,
+                    media_pixels: None,
+                    media_grid: None,
+                    media_mask: None,
+                };
+                batch_fill_plan.stage_ragged_batch_async(&mut engine, &ragged)?;
                 engine
                     .run_program(dprog, &vars)
                     .map_err(|e| format!("batch isolation decode step {step} failed: {e}"))?;
@@ -1481,42 +1517,53 @@ pub fn run_invariants(opts: TestInvariantsOpts) -> Result<i32, String> {
                 let dtype = manifest.buffers[lbuf].dtype;
                 let cur_active = engine.memory().state(&sname).map_or(0, |s| s.active_bytes);
                 let shrink_target = (cur_active / 2).max(min_bytes);
-                // Populate the expert cache BEFORE baseline/shrink/regrow and preserve it across
-                // resize via `reset_sequence_state(true)` so tail-shrink survival is actually tested!
-                let _ = run_multi_step_sequence_logits(
-                    &mut engine,
-                    &manifest,
-                    protocol.as_ref(),
-                    prefill_prog.as_deref(),
-                    dprog,
-                    lbuf,
-                    eviction_tokens,
-                    true,
-                )?;
-                let mut target = EngineReplayTarget(&mut engine);
-                let res = check_vmm_resize_invariance(
-                    &mut target,
-                    &sname,
-                    shrink_target,
-                    &mut |tgt| {
-                        run_multi_step_sequence_logits(
-                            tgt.0,
-                            &manifest,
-                            protocol.as_ref(),
-                            prefill_prog.as_deref(),
-                            dprog,
-                            lbuf,
-                            eviction_tokens,
-                            true,
-                        )
-                        .map_err(TestError::Invalid)
-                    },
-                    dtype,
-                    opts.cos_tol,
-                    opts.kl_tol,
-                )
-                .map_err(|e| e.to_string())?;
-                report.push(res);
+                if shrink_target >= cur_active {
+                    let msg = format!(
+                        "elastic state `{sname}` has no shrink headroom (active_bytes={cur_active}, min_bytes={min_bytes})"
+                    );
+                    if explicitly_requested {
+                        report.push(InvariantResult::skipped("I5_vmm_elasticity", msg));
+                    } else {
+                        report.push(InvariantResult::not_applicable("I5_vmm_elasticity", msg));
+                    }
+                } else {
+                    // Populate the expert cache BEFORE baseline/shrink/regrow and preserve it across
+                    // resize via `reset_sequence_state(true)` so tail-shrink survival is actually tested!
+                    let _ = run_multi_step_sequence_logits(
+                        &mut engine,
+                        &manifest,
+                        protocol.as_ref(),
+                        prefill_prog.as_deref(),
+                        dprog,
+                        lbuf,
+                        eviction_tokens,
+                        true,
+                    )?;
+                    let mut target = EngineReplayTarget(&mut engine);
+                    let res = check_vmm_resize_invariance(
+                        &mut target,
+                        &sname,
+                        shrink_target,
+                        &mut |tgt| {
+                            run_multi_step_sequence_logits(
+                                tgt.0,
+                                &manifest,
+                                protocol.as_ref(),
+                                prefill_prog.as_deref(),
+                                dprog,
+                                lbuf,
+                                eviction_tokens,
+                                true,
+                            )
+                            .map_err(TestError::Invalid)
+                        },
+                        dtype,
+                        opts.cos_tol,
+                        opts.kl_tol,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    report.push(res);
+                }
             } else if explicitly_requested {
                 report.push(InvariantResult::skipped(
                     "I5_vmm_elasticity",
@@ -1590,6 +1637,7 @@ pub fn run_invariants(opts: TestInvariantsOpts) -> Result<i32, String> {
                     manifest_path,
                     machine_path: opts.machine.as_deref(),
                     gpu: opts.gpu,
+                    gpu_ordinals: opts.gpu_ordinals.clone(),
                     kernels_dir,
                     ram_budget: Some(second_budget.as_str()),
                     nvme_dir: &opts.nvme_dir,
@@ -1598,6 +1646,7 @@ pub fn run_invariants(opts: TestInvariantsOpts) -> Result<i32, String> {
                     kv_backing_pages: None,
                     weights_dir: opts.weights.as_deref(),
                     draft_weights_dir: opts.draft_weights.as_deref(),
+                    weight_overlays: opts.weight_overlays.clone(),
                     kew_cache_dir: opts.kew_cache.as_deref(),
                     numa_node_override: None,
                     cpu_threads_override: None,
@@ -1938,7 +1987,7 @@ fn capture_logits_recording(
     };
     let dtype = manifest.buffers[&logits_buf].dtype;
 
-    let mut fill_plan = StepFillPlan::new(&manifest, protocol.as_ref(), engine.memory());
+    let mut fill_plan = StepFillPlan::from_engine(engine);
     let ngram_width = fill_plan.ngram_width();
     let mut logits_scratch: Vec<u8> = Vec::new();
     let mut step_bytes: BTreeMap<String, Vec<u8>> = BTreeMap::new();

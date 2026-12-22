@@ -17,8 +17,8 @@ use crate::compare::{
     decode_int_to_i128, decode_to_f64, TensorMetrics,
 };
 use crate::diff::{
-    call_access, diff_manifests, frontier_inputs, frontier_outputs, module_signature, unverified_state_writes,
-    worker_mailbox_buffers, ProgramSpanDiff, Span, SpanDiff,
+    call_access, diff_manifests, frontier_inputs, frontier_outputs, module_signature, op_changes,
+    unverified_state_writes_in_calls_checked, worker_changes, worker_mailbox_buffers, ProgramSpanDiff, Span, SpanDiff,
 };
 use crate::{BufferAccess, ReplayTarget, TestError};
 
@@ -174,16 +174,21 @@ pub fn evaluate_span_output(
         return SpanOutputComparison { buffer, dtype, metrics, noise_floor_rel_l2, effective_rel_l2_tol: 0.0, pass };
     }
 
+    let noise_mult_ok = noise_multiplier.is_finite() && noise_multiplier > 0.0;
     let floor_ok = noise_floor_rel_l2.is_none_or(f64::is_finite);
     let effective_rel_l2_tol = match noise_floor_rel_l2 {
-        Some(floor) if floor.is_finite() => rel_l2_tol.max(floor * noise_multiplier.max(0.0)),
+        Some(floor) if floor.is_finite() && noise_mult_ok => rel_l2_tol.max(floor * noise_multiplier),
+        _ if !noise_mult_ok => f64::NAN,
         _ => rel_l2_tol,
     };
 
     let pass = len_ok
         && floor_ok
+        && noise_mult_ok
         && rel_l2_tol.is_finite()
+        && rel_l2_tol >= 0.0
         && cos_tol.is_finite()
+        && effective_rel_l2_tol.is_finite()
         && metrics.nan_only_one_side == 0
         && metrics.nan_both_sides == 0
         && metrics.inf_mismatch == 0
@@ -212,6 +217,13 @@ struct PlannedOutput {
 }
 
 #[derive(Debug, Clone)]
+struct PlannedStateOutput {
+    name: String,
+    dtype_a: Option<DType>,
+    dtype_b: Option<DType>,
+}
+
+#[derive(Debug, Clone)]
 struct PlannedSpan {
     span_idx: usize,
     a_start: usize,
@@ -220,7 +232,7 @@ struct PlannedSpan {
     b_end: usize,
     inputs: Vec<PlannedInput>,
     outputs: Vec<PlannedOutput>,
-    state_outputs: Vec<String>,
+    state_outputs: Vec<PlannedStateOutput>,
     unverified_states: Vec<String>,
 }
 
@@ -586,15 +598,26 @@ fn plan_span_reference<A: ReplayTarget + ?Sized>(
     }
 
     let writes = frontier_outputs(manifest_a, program, span.a_range());
-    let unverified = unverified_state_writes(manifest_a, program, span.a_range());
+    let changed_ops = op_changes(manifest_a, cand_manifest);
+    let changed_workers = worker_changes(manifest_a, cand_manifest, &changed_ops);
+    let unverified = manifest_a.programs.get(program).map_or_else(BTreeSet::new, |p| {
+        let end = span.a_end.min(p.calls.len());
+        let start = span.a_start.min(end);
+        unverified_state_writes_in_calls_checked(manifest_a, &p.calls[start..end], |c| {
+            changed_ops.contains_key(&c.op)
+                || c.triggers_worker.as_deref().is_some_and(|w| changed_workers.contains_key(w))
+        })
+    });
     let mut state_outputs = Vec::new();
     let mut unverified_states = Vec::new();
     for st in unverified {
-        if target_a.supports_state_capture(&st) && cand_manifest.states.contains_key(&st) {
-            state_outputs.push(st);
-        } else {
-            unverified_states.push(st);
+        if target_a.supports_state_capture(&st) {
+            if let (Some(spec_a), Some(spec_b)) = (manifest_a.states.get(&st), cand_manifest.states.get(&st)) {
+                state_outputs.push(PlannedStateOutput { name: st, dtype_a: spec_a.dtype(), dtype_b: spec_b.dtype() });
+                continue;
+            }
         }
+        unverified_states.push(st);
     }
 
     if writes.is_empty() && state_outputs.is_empty() {
@@ -702,12 +725,12 @@ fn read_input_buffers<B: BufferAccess + ?Sized>(
 
 fn read_state_outputs<B: BufferAccess + ?Sized>(
     bufs: &B,
-    states: &[String],
+    states: &[PlannedStateOutput],
 ) -> Result<BTreeMap<String, Vec<u8>>, TestError> {
     let mut out = BTreeMap::new();
     for st in states {
-        if let Some(bytes) = bufs.copy_state_d2h(st)? {
-            out.insert(st.clone(), bytes);
+        if let Some(bytes) = bufs.copy_state_d2h(&st.name)? {
+            out.insert(st.name.clone(), bytes);
         }
     }
     Ok(out)
@@ -734,11 +757,18 @@ fn write_buffers<B: BufferAccess + ?Sized>(bufs: &mut B, data: &BTreeMap<String,
     Ok(())
 }
 
-fn snapshot_staged_inputs<T: ReplayTarget + ?Sized>(target: &T) -> Result<BTreeMap<String, Vec<u8>>, TestError> {
+fn snapshot_staged_inputs_and_carry<T: ReplayTarget + ?Sized>(
+    target: &T,
+    program: &str,
+) -> Result<BTreeMap<String, Vec<u8>>, TestError> {
     let manifest = target.manifest();
+    let mailboxes = worker_mailbox_buffers(manifest, program);
     let mut snap = BTreeMap::new();
     for (name, spec) in &manifest.buffers {
-        if spec.kind != BufferKind::Input {
+        if !matches!(spec.kind, BufferKind::Input | BufferKind::Carry) {
+            continue;
+        }
+        if mailboxes.contains(name) {
             continue;
         }
         if matches!(spec.fill, Some(Fill::StateCapacity | Fill::OffloadPolicy)) {
@@ -950,26 +980,50 @@ fn finalize_span_item(
 
     let mut unverified_states = plan.unverified_states.clone();
     for st in &plan.state_outputs {
-        let ref_s = ref_state_map.and_then(|m| m.get(st));
-        let cand_s = cand_state_map.and_then(|m| m.get(st));
+        let ref_s = ref_state_map.and_then(|m| m.get(&st.name));
+        let cand_s = cand_state_map.and_then(|m| m.get(&st.name));
         let (Some(ref_bytes), Some(cand_bytes)) = (ref_s, cand_s) else {
-            unverified_states.push(st.clone());
+            unverified_states.push(st.name.clone());
             continue;
         };
-        let self_bytes = self_state_map.and_then(|m| m.get(st)).map(Vec::as_slice);
-        let cmp = evaluate_span_output(
-            format!("state:{st}"),
-            DType::U8,
-            DType::U8,
-            ref_bytes,
-            cand_bytes,
-            self_bytes,
-            0.0,
-            1.0,
-            0.0,
-        );
+        let self_bytes = self_state_map.and_then(|m| m.get(&st.name)).map(Vec::as_slice);
+        let cmp = match (st.dtype_a, st.dtype_b) {
+            (Some(dt_a), Some(dt_b)) if !dt_a.is_integer() && !dt_b.is_integer() => evaluate_span_output(
+                format!("state:{}", st.name),
+                dt_a,
+                dt_b,
+                ref_bytes,
+                cand_bytes,
+                self_bytes,
+                cfg.rel_l2_tol,
+                cfg.cos_tol,
+                cfg.noise_multiplier,
+            ),
+            (Some(dt_a), Some(dt_b)) => evaluate_span_output(
+                format!("state:{}", st.name),
+                dt_a,
+                dt_b,
+                ref_bytes,
+                cand_bytes,
+                self_bytes,
+                0.0,
+                1.0,
+                0.0,
+            ),
+            _ => evaluate_span_output(
+                format!("state:{}", st.name),
+                DType::U8,
+                DType::U8,
+                ref_bytes,
+                cand_bytes,
+                self_bytes,
+                0.0,
+                1.0,
+                0.0,
+            ),
+        };
         if !cmp.pass {
-            failing.push(format!("state:{st}"));
+            failing.push(format!("state:{}", st.name));
         }
         outputs.push(cmp);
     }
@@ -1001,13 +1055,19 @@ fn finalize_span_item(
     }
 }
 
-fn buffer_touched_by_derive_or_init(m: &Manifest, bname: &str) -> bool {
+fn buffer_touched_by_other_program(m: &Manifest, program: &str, bname: &str) -> bool {
     if derive_written_buffers(m).contains(bname) {
         return true;
     }
     for (pname, prog) in &m.programs {
-        if !(prog.derive || prog.init) {
+        if pname == program {
             continue;
+        }
+        if !prog.calls.is_empty() {
+            let acc = call_access(m, pname, 0..prog.calls.len());
+            if acc.reads.contains(bname) || acc.writes.contains(bname) {
+                return true;
+            }
         }
         if program_written_buffers(m, pname, false).contains(bname) || program_reads_buffer(m, pname, bname) {
             return true;
@@ -1050,7 +1110,9 @@ fn is_buffer_diff_covered_by_planned_spans(
     if planned.is_empty() {
         return false;
     }
-    if buffer_touched_by_derive_or_init(manifest_a, bname) || buffer_touched_by_derive_or_init(cand_manifest, bname) {
+    if buffer_touched_by_other_program(manifest_a, program, bname)
+        || buffer_touched_by_other_program(cand_manifest, program, bname)
+    {
         return false;
     }
     let ranges_a: Vec<std::ops::Range<usize>> = planned.iter().map(|p| p.a_start..p.a_end).collect();
@@ -1163,12 +1225,32 @@ pub fn capture_span_reference<A: ReplayTarget + ?Sized>(
     capture_span_reference_impl(target_a, cand_manifest, cfg, None)
 }
 
+fn validate_span_replay_config(cfg: &SpanReplayConfig) -> Result<(), TestError> {
+    if !cfg.rel_l2_tol.is_finite() || cfg.rel_l2_tol < 0.0 {
+        return Err(TestError::Invalid(format!(
+            "SpanReplayConfig.rel_l2_tol must be finite and >= 0.0, got {}",
+            cfg.rel_l2_tol
+        )));
+    }
+    if !cfg.cos_tol.is_finite() {
+        return Err(TestError::Invalid(format!("SpanReplayConfig.cos_tol must be finite, got {}", cfg.cos_tol)));
+    }
+    if !cfg.noise_multiplier.is_finite() || cfg.noise_multiplier <= 0.0 {
+        return Err(TestError::Invalid(format!(
+            "SpanReplayConfig.noise_multiplier must be finite and > 0.0, got {}",
+            cfg.noise_multiplier
+        )));
+    }
+    Ok(())
+}
+
 fn capture_span_reference_impl<A: ReplayTarget + ?Sized>(
     target_a: &mut A,
     cand_manifest: &Manifest,
     cfg: &SpanReplayConfig,
     mut setup: Option<&mut dyn FnMut(&mut A) -> Result<(), TestError>>,
 ) -> Result<CapturedSpanReference, TestError> {
+    validate_span_replay_config(cfg)?;
     let diff = diff_manifests(target_a.manifest(), cand_manifest);
     let prog_diff = diff.programs.iter().find(|p| p.program == cfg.program).ok_or_else(|| {
         TestError::Invalid(format!(
@@ -1210,15 +1292,36 @@ fn capture_span_reference_impl<A: ReplayTarget + ?Sized>(
         };
         (pre_images, ref_outputs, self_outputs, ref_states, self_states)
     } else if cfg.measure_self_noise {
-        let staged_inputs_a = snapshot_staged_inputs(target_a)?;
-        // Match reset semantics identically across reference and self-noise captures (`preserve_expert_cache = false`).
-        target_a.reset_sequence_state(false)?;
-        write_buffers(target_a, &staged_inputs_a)?;
-        let (pre_images, ref_outputs, ref_states) = capture_reference_spans(target_a, cfg, &planned)?;
-        target_a.reset_sequence_state(false)?;
-        write_buffers(target_a, &staged_inputs_a)?;
-        let (self_outputs, self_states) = capture_self_noise_spans(target_a, cfg, &planned, &pre_images)?;
-        (pre_images, ref_outputs, self_outputs, ref_states, self_states)
+        let prog_acc = target_a
+            .manifest()
+            .programs
+            .get(&cfg.program)
+            .map_or_else(Default::default, |p| call_access(target_a.manifest(), &cfg.program, 0..p.calls.len()));
+        let staged_a = snapshot_staged_inputs_and_carry(target_a, &cfg.program)?;
+        if prog_acc.state_reads.is_empty() {
+            // Stateless w.r.t. persistent `State`: symmetrically reset and restore staged
+            // `Input` + primed `Carry` buffers before BOTH reference and self-noise captures.
+            target_a.reset_sequence_state(false)?;
+            write_buffers(target_a, &staged_a)?;
+            let (pre_images, ref_outputs, ref_states) = capture_reference_spans(target_a, cfg, &planned)?;
+            target_a.reset_sequence_state(false)?;
+            write_buffers(target_a, &staged_a)?;
+            let (self_outputs, self_states) = capture_self_noise_spans(target_a, cfg, &planned, &pre_images)?;
+            (pre_images, ref_outputs, self_outputs, ref_states, self_states)
+        } else if prog_acc.state_reads.is_disjoint(&prog_acc.state_writes) {
+            // Program only reads persistent `State` (never mutates a state it reads): preserve
+            // primed `State` untouched across BOTH trials and restore staged `Input` + `Carry`.
+            let (pre_images, ref_outputs, ref_states) = capture_reference_spans(target_a, cfg, &planned)?;
+            write_buffers(target_a, &staged_a)?;
+            let (self_outputs, self_states) = capture_self_noise_spans(target_a, cfg, &planned, &pre_images)?;
+            (pre_images, ref_outputs, self_outputs, ref_states, self_states)
+        } else {
+            // Program reads AND mutates persistent `State` without a caller `setup` closure:
+            // never call `reset_sequence_state(false)` (which would clobber primed KV/GDN state),
+            // and avoid measuring bogus self-noise against post-step mutated state.
+            let (pre_images, ref_outputs, ref_states) = capture_reference_spans(target_a, cfg, &planned)?;
+            (pre_images, ref_outputs, BTreeMap::new(), ref_states, BTreeMap::new())
+        }
     } else {
         let (pre_images, ref_outputs, ref_states) = capture_reference_spans(target_a, cfg, &planned)?;
         (pre_images, ref_outputs, BTreeMap::new(), ref_states, BTreeMap::new())
@@ -1246,6 +1349,7 @@ pub fn replay_span_candidate<B: ReplayTarget + ?Sized>(
     captured: &CapturedSpanReference,
     target_b: &mut B,
 ) -> Result<SpanReplayReport, TestError> {
+    validate_span_replay_config(&captured.cfg)?;
     if let Some(report) = captured.finish_without_candidate() {
         return Ok(report);
     }

@@ -17,8 +17,8 @@ use crate::arena::{HostPinnedRegion, VramBuffer};
 use crate::cuda_driver::CudaContext;
 use crate::manager::MemoryManager;
 use crate::nvme::{
-    fsync_parent_dir, is_einval, retain_in_flight_dma_buf, unique_temp_sibling, AlignedBuf, DirectFile, NvmeBacking,
-    NvmeDirectEngine, TempFileGuard,
+    fsync_parent_dir, is_odirect_unsupported, retain_in_flight_dma_buf, unique_temp_sibling, AlignedBuf, DirectFile,
+    NvmeBacking, NvmeDirectEngine, TempFileGuard,
 };
 use crate::os::{fadvise_dontneed, read_exact_at};
 use crate::safetensors::{clip_copies_to_window, AsyncH2dPipeline, SafetensorsIndex};
@@ -86,7 +86,7 @@ impl ShardWriter {
         // seamlessly falling back to buffered File on filesystems without O_DIRECT (e.g. tmpfs).
         match DirectFile::create_readwrite(path) {
             Ok(file) => Ok(Self::Direct { file }),
-            Err(e) if is_einval(&e) => {
+            Err(e) if is_odirect_unsupported(&e) => {
                 let file = File::create(path).map_err(|err| MemError::Os { op: "create(kew_shard)", source: err })?;
                 Ok(Self::Buffered { file })
             }
@@ -250,7 +250,6 @@ impl KewShardWriter {
         manifest: &Manifest,
         partial: bool,
         derive_completed: bool,
-        manifest_sha256: Option<String>,
         kew_ctx: &KewFingerprintContext<'_>,
     ) -> Result<KewIndex, MemError> {
         if let (Some(idx), Some(w)) = (self.cur_shard_idx.take(), self.cur_writer.take()) {
@@ -258,14 +257,12 @@ impl KewShardWriter {
             self.shards[idx].total_bytes = self.cur_offset;
         }
 
-        let resolved_sha256 = Some(manifest_sha256.unwrap_or_else(|| {
-            kew_weights_fingerprint_with_context(
-                manifest,
-                self.buffers.keys().map(String::as_str),
-                derive_completed,
-                kew_ctx,
-            )
-        }));
+        let resolved_sha256 = Some(kew_weights_fingerprint_with_context(
+            manifest,
+            self.buffers.keys().map(String::as_str),
+            derive_completed,
+            kew_ctx,
+        ));
         let index = KewIndex {
             format_version: KEW_FORMAT_VERSION,
             model: manifest.model.clone(),
@@ -273,6 +270,7 @@ impl KewShardWriter {
             partial,
             derive_completed,
             manifest_sha256: resolved_sha256,
+            source_digest: kew_ctx.source_digest.map(str::to_string),
             shards: self.shards,
             buffers: self.buffers,
         };
@@ -327,14 +325,14 @@ pub fn pack_kew(
     out_dir: &Path,
     max_shard_bytes: u64,
 ) -> Result<KewIndex, MemError> {
-    pack_kew_selective(verified, machine, weights_dir, &[], out_dir, max_shard_bytes, PackMode::All, None)
+    pack_kew_selective(verified, machine, weights_dir, &[], out_dir, max_shard_bytes, PackMode::All)
 }
 
 /// Offline-packs selected bound weight/source buffers from `.safetensors` (+ optional overlays)
 /// into 4096B-aligned `.kew` shards + `index.json` using bounded <= 64 MiB staging RAM.
 ///
-/// When `manifest_sha256` is `None`, automatically records [`kew_weights_fingerprint_with_context`]
-/// using `machine`'s resolved calibration values.
+/// Automatically records [`kew_weights_fingerprint_with_context`] using `machine`'s resolved
+/// calibration values.
 #[allow(clippy::too_many_arguments)]
 pub fn pack_kew_selective(
     verified: &Verified,
@@ -344,7 +342,6 @@ pub fn pack_kew_selective(
     out_dir: &Path,
     max_shard_bytes: u64,
     mode: PackMode,
-    manifest_sha256: Option<String>,
 ) -> Result<KewIndex, MemError> {
     let manifest = verified.manifest();
     let resolved_calib: Option<BTreeMap<String, ConstValue>> = match machine {
@@ -352,17 +349,7 @@ pub fn pack_kew_selective(
         None => None,
     };
     let kew_ctx = KewFingerprintContext { resolved_calib: resolved_calib.as_ref(), source_digest: None };
-    pack_kew_selective_with_context(
-        verified,
-        machine,
-        weights_dir,
-        overlays,
-        out_dir,
-        max_shard_bytes,
-        mode,
-        manifest_sha256,
-        &kew_ctx,
-    )
+    pack_kew_selective_with_context(verified, machine, weights_dir, overlays, out_dir, max_shard_bytes, mode, &kew_ctx)
 }
 
 /// Offline-packs selected bound weight/source buffers from `.safetensors` (+ optional overlays)
@@ -377,7 +364,6 @@ pub fn pack_kew_selective_with_context(
     out_dir: &Path,
     max_shard_bytes: u64,
     mode: PackMode,
-    manifest_sha256: Option<String>,
     kew_ctx: &KewFingerprintContext<'_>,
 ) -> Result<KewIndex, MemError> {
     let manifest = verified.manifest();
@@ -430,7 +416,7 @@ pub fn pack_kew_selective_with_context(
         }
     }
 
-    writer.finish(manifest, mode.is_partial(), false, manifest_sha256, kew_ctx)
+    writer.finish(manifest, mode.is_partial(), false, kew_ctx)
 }
 
 /// Persists finalized weight buffers from a live [`MemoryManager`] (typically immediately after
@@ -449,19 +435,9 @@ pub fn pack_kew_from_memory(
     max_shard_bytes: u64,
     mode: PackMode,
     derive_completed: bool,
-    manifest_sha256: Option<String>,
 ) -> Result<KewIndex, MemError> {
     let kew_ctx = KewFingerprintContext { resolved_calib: Some(mem.resolved_calib()), source_digest: None };
-    pack_kew_from_memory_with_context(
-        verified,
-        mem,
-        out_dir,
-        max_shard_bytes,
-        mode,
-        derive_completed,
-        manifest_sha256,
-        &kew_ctx,
-    )
+    pack_kew_from_memory_with_context(verified, mem, out_dir, max_shard_bytes, mode, derive_completed, &kew_ctx)
 }
 
 /// Like [`pack_kew_from_memory`], binding an explicit [`KewFingerprintContext`] (e.g. including
@@ -474,7 +450,6 @@ pub fn pack_kew_from_memory_with_context(
     max_shard_bytes: u64,
     mode: PackMode,
     derive_completed: bool,
-    manifest_sha256: Option<String>,
     kew_ctx: &KewFingerprintContext<'_>,
 ) -> Result<KewIndex, MemError> {
     let manifest = verified.manifest();
@@ -541,13 +516,13 @@ pub fn pack_kew_from_memory_with_context(
         resolved_calib: kew_ctx.resolved_calib.or(Some(mem.resolved_calib())),
         source_digest: kew_ctx.source_digest,
     };
-    writer.finish(manifest, mode.is_partial(), derive_completed, manifest_sha256, &effective_ctx)
+    writer.finish(manifest, mode.is_partial(), derive_completed, &effective_ctx)
 }
 
 /// One buffer transfer descriptor for [`KewReader::load_many_into_vram`].
 pub struct KewVramLoadItem<'a> {
     pub buf_name: &'a str,
-    pub vram_buf: &'a VramBuffer,
+    pub vram_buf: &'a mut VramBuffer,
     pub vram_base_offset: u64,
     pub expected_bytes: u64,
     pub expected_dtype: Option<DType>,
@@ -565,7 +540,7 @@ impl KewShardReader {
                 let len = file.file_len()?;
                 Ok(Self::Direct { file, len })
             }
-            Err(e) if is_einval(&e) => {
+            Err(e) if is_odirect_unsupported(&e) => {
                 // Filesystem (e.g. tmpfs) does not support O_DIRECT: match `ShardWriter::Buffered`.
                 let file =
                     File::open(path).map_err(|err| MemError::Os { op: "open(kew_shard_buffered)", source: err })?;
@@ -688,16 +663,8 @@ impl KewReader {
     /// Validates that this `.kew` cache belongs to `manifest` (using default calibration and no
     /// source `.safetensors` digest). Prefer [`Self::validate_against_manifest_with_context`]
     /// when resolved calibration values or `.safetensors` source digests are available.
-    pub fn validate_against_manifest(
-        &self,
-        manifest: &Manifest,
-        expected_manifest_sha256: Option<&str>,
-    ) -> Result<(), MemError> {
-        self.validate_against_manifest_with_context(
-            manifest,
-            expected_manifest_sha256,
-            &KewFingerprintContext::default(),
-        )
+    pub fn validate_against_manifest(&self, manifest: &Manifest) -> Result<(), MemError> {
+        self.validate_against_manifest_with_context(manifest, &KewFingerprintContext::default())
     }
 
     /// Validates that this `.kew` cache belongs to `manifest` under `kew_ctx`:
@@ -710,7 +677,6 @@ impl KewReader {
     pub fn validate_against_manifest_with_context(
         &self,
         manifest: &Manifest,
-        expected_manifest_sha256: Option<&str>,
         kew_ctx: &KewFingerprintContext<'_>,
     ) -> Result<(), MemError> {
         if self.index.model != manifest.model {
@@ -719,7 +685,7 @@ impl KewReader {
                 self.index.model, manifest.model
             )));
         }
-        kew_fingerprint_matches_with_context(&self.index, manifest, expected_manifest_sha256, kew_ctx)
+        kew_fingerprint_matches_with_context(&self.index, manifest, kew_ctx)
             .map_err(|msg| MemError::Weights(format!("{} (kew dir `{}`)", msg, self.kew_dir.display())))?;
 
         for (bname, entry) in &self.index.buffers {
@@ -922,6 +888,38 @@ impl KewReader {
         Ok(tr.elapsed().as_nanos())
     }
 
+    /// True zero-copy `O_DIRECT` load directly into a page-aligned UMA-folded [`VramBuffer`]
+    /// (bypassing both staging copies and H2D transfers!), falling back to staged slice copy only
+    /// if the destination pointer or mapped length does not satisfy `index.align_bytes`.
+    /// Returns the disk read duration in nanoseconds.
+    pub fn load_buffer_into_uma_vram_no_pin(
+        &self,
+        buf_name: &str,
+        expected_dtype: Option<DType>,
+        vram_buf: &mut VramBuffer,
+    ) -> Result<u128, MemError> {
+        let logical_bytes = vram_buf.bytes();
+        let mapped_len = vram_buf.mapped_len();
+        let Some(hp) = vram_buf.host_ptr_mut() else {
+            return Err(MemError::InvalidArgument(format!("buffer `{buf_name}` is not a UMA-folded VramBuffer")));
+        };
+        let (entry, shard) = self.validated_entry(buf_name, logical_bytes, expected_dtype)?;
+        let align = self.index.align_bytes.max(KEW_ALIGN_BYTES);
+        if (hp as u64) % align == 0 && entry.disk_bytes <= mapped_len as u64 {
+            let tr = Instant::now();
+            // SAFETY: `hp` is `align`-aligned (`>= 4096 B`), exclusively owned via `&mut VramBuffer`,
+            // and `entry.disk_bytes <= mapped_len` and `entry.offset + entry.disk_bytes <= shard.len()`.
+            unsafe {
+                shard.read_aligned(&self.engine, entry.offset, hp, entry.disk_bytes as usize)?;
+            }
+            return Ok(tr.elapsed().as_nanos());
+        }
+        // Fallback if `.kew` alignment exceeds `mapped_len` (e.g. custom >4 KiB align).
+        // SAFETY: `&mut VramBuffer` grants exclusive writable access to `[hp, +logical_bytes)`.
+        let slice = unsafe { std::slice::from_raw_parts_mut(hp, logical_bytes as usize) };
+        self.load_buffer_into_slice(buf_name, expected_dtype, slice)
+    }
+
     /// Loads a `.kew` buffer into an arbitrary writable host byte slice (e.g. a `host_mapped`
     /// `Source` or `Weight` buffer). Returns disk read time in nanoseconds.
     pub(crate) fn load_buffer_into_slice(
@@ -993,7 +991,7 @@ impl KewReader {
     /// Returns `(read_ms, h2d_ms)` with disk I/O cleanly separated from H2D copy time.
     pub fn load_many_into_vram(
         &self,
-        items: &[KewVramLoadItem<'_>],
+        items: &mut [KewVramLoadItem<'_>],
         ctx: &Arc<CudaContext>,
         gpu_numa_node: i32,
     ) -> Result<(u64, u64), MemError> {
@@ -1004,10 +1002,10 @@ impl KewReader {
         let align_usize =
             usize::try_from(align).map_err(|_| MemError::InvalidAlignment { tier: ArenaTier::NvmeDirect, align })?;
 
-        // Validate every item upfront and collect entries sorted by `(shard, offset)` for LBA locality.
-        let mut resolved: Vec<(&KewVramLoadItem<'_>, &KewBufferEntry)> = Vec::with_capacity(items.len());
+        // Validate every item upfront and sort indices by `(shard, offset)` for LBA locality.
+        let mut resolved: Vec<(usize, usize, u64, u64, u64)> = Vec::with_capacity(items.len());
         let mut total_disk_bytes = 0u64;
-        for item in items {
+        for (item_idx, item) in items.iter().enumerate() {
             let (entry, _) = self.validated_entry(item.buf_name, item.expected_bytes, item.expected_dtype)?;
             if item.vram_base_offset.checked_add(item.expected_bytes).is_none_or(|end| end > item.vram_buf.bytes()) {
                 return Err(MemError::Weights(format!(
@@ -1019,9 +1017,9 @@ impl KewReader {
                 )));
             }
             total_disk_bytes = total_disk_bytes.saturating_add(entry.disk_bytes);
-            resolved.push((item, entry));
+            resolved.push((item_idx, entry.shard, entry.offset, entry.disk_bytes, entry.logical_bytes));
         }
-        resolved.sort_by_key(|&(_, e)| (e.shard, e.offset));
+        resolved.sort_by_key(|&(_, shard, offset, _, _)| (shard, offset));
 
         let half_stage_u64 = align_up(KEW_VRAM_HALF_STAGE_BYTES, align)
             .ok_or_else(|| MemError::Weights("kew VRAM stage alignment overflow".into()))?;
@@ -1040,12 +1038,13 @@ impl KewReader {
         // Pending small-buffer batch belonging to a single shard (`batch_shard`).
         let mut batch_shard: Option<usize> = None;
         let mut batch_reads: Vec<(u64, usize, usize)> = Vec::new(); // (file_off, slab_off, disk_bytes)
-        let mut batch_transfers: Vec<(&VramBuffer, u64, usize, usize)> = Vec::new();
+        let mut batch_transfers: Vec<(usize, u64, usize, usize)> = Vec::new();
         let mut batch_cursor: usize = 0;
 
-        let flush_batch = |batch_shard: &mut Option<usize>,
+        let flush_batch = |items: &mut [KewVramLoadItem<'_>],
+                           batch_shard: &mut Option<usize>,
                            batch_reads: &mut Vec<(u64, usize, usize)>,
-                           batch_transfers: &mut Vec<(&VramBuffer, u64, usize, usize)>,
+                           batch_transfers: &mut Vec<(usize, u64, usize, usize)>,
                            batch_cursor: &mut usize,
                            pipe: &mut AsyncH2dPipeline,
                            total_read_ns: &mut u128,
@@ -1090,7 +1089,18 @@ impl KewReader {
             }
             *total_read_ns += t_read.elapsed().as_nanos();
 
-            pipe.submit_slot_transfers(batch_transfers, total_h2d_ns)?;
+            pipe.submit_slot_with(total_h2d_ns, |slice, stream| {
+                for &(item_idx, voff, soff, slen) in batch_transfers.iter() {
+                    if slen == 0 {
+                        continue;
+                    }
+                    // SAFETY: `stream` is live and active slab stays pinned until its event completes.
+                    unsafe {
+                        items[item_idx].vram_buf.copy_from_host_async(voff, &slice[soff..soff + slen], stream)?;
+                    }
+                }
+                Ok(())
+            })?;
 
             batch_reads.clear();
             batch_transfers.clear();
@@ -1098,14 +1108,15 @@ impl KewReader {
             Ok(())
         };
 
-        for (item, entry) in resolved {
-            let disk_usize_opt = usize::try_from(entry.disk_bytes).ok();
+        for (item_idx, entry_shard, entry_offset, entry_disk_bytes, entry_logical_bytes) in resolved {
+            let disk_usize_opt = usize::try_from(entry_disk_bytes).ok();
             if disk_usize_opt.is_some_and(|d| d <= slot_cap) {
                 let dlen = disk_usize_opt.expect("checked");
-                let shard_changed = batch_shard.is_some_and(|s| s != entry.shard);
+                let shard_changed = batch_shard.is_some_and(|s| s != entry_shard);
                 let overflows_slot = batch_cursor.checked_add(dlen).is_none_or(|n| n > slot_cap);
                 if shard_changed || overflows_slot {
                     flush_batch(
+                        items,
                         &mut batch_shard,
                         &mut batch_reads,
                         &mut batch_transfers,
@@ -1115,16 +1126,18 @@ impl KewReader {
                         &mut total_h2d_ns,
                     )?;
                 }
-                batch_shard = Some(entry.shard);
+                batch_shard = Some(entry_shard);
                 let soff = batch_cursor;
-                batch_reads.push((entry.offset, soff, dlen));
+                batch_reads.push((entry_offset, soff, dlen));
+                let item = &items[item_idx];
                 if item.expected_bytes > 0 {
-                    batch_transfers.push((item.vram_buf, item.vram_base_offset, soff, item.expected_bytes as usize));
+                    batch_transfers.push((item_idx, item.vram_base_offset, soff, item.expected_bytes as usize));
                 }
                 batch_cursor += dlen;
             } else {
                 // Large buffer (> slot_cap): flush pending small batch, then stream double-buffered.
                 flush_batch(
+                    items,
                     &mut batch_shard,
                     &mut batch_reads,
                     &mut batch_transfers,
@@ -1133,11 +1146,12 @@ impl KewReader {
                     &mut total_read_ns,
                     &mut total_h2d_ns,
                 )?;
-                let shard = &self.shards[entry.shard];
+                let shard = &self.shards[entry_shard];
+                let item = &mut items[item_idx];
                 let mut done = 0u64;
-                while done < entry.disk_bytes {
-                    let disk_take = (entry.disk_bytes - done).min(slot_cap as u64) as usize;
-                    let file_off = entry.offset.checked_add(done).ok_or_else(|| {
+                while done < entry_disk_bytes {
+                    let disk_take = (entry_disk_bytes - done).min(slot_cap as u64) as usize;
+                    let file_off = entry_offset.checked_add(done).ok_or_else(|| {
                         MemError::Weights(format!(".kew buffer `{}` read offset overflow", item.buf_name))
                     })?;
                     let slab_ptr = pipe.acquire_slot(&mut total_h2d_ns)?.host_ptr();
@@ -1151,12 +1165,15 @@ impl KewReader {
                     }
                     total_read_ns += t_read.elapsed().as_nanos();
 
-                    let logical_rem = entry.logical_bytes.saturating_sub(done).min(disk_take as u64) as usize;
+                    let logical_rem = entry_logical_bytes.saturating_sub(done).min(disk_take as u64) as usize;
                     if logical_rem > 0 {
                         let dst_vram = item.vram_base_offset.checked_add(done).ok_or_else(|| {
                             MemError::Weights(format!(".kew buffer `{}` VRAM offset overflow", item.buf_name))
                         })?;
-                        pipe.submit_slot_transfers(&[(item.vram_buf, dst_vram, 0, logical_rem)], &mut total_h2d_ns)?;
+                        pipe.submit_slot_transfers(
+                            &mut [(item.vram_buf, dst_vram, 0, logical_rem)],
+                            &mut total_h2d_ns,
+                        )?;
                     }
                     done += disk_take as u64;
                 }
@@ -1164,6 +1181,7 @@ impl KewReader {
         }
 
         flush_batch(
+            items,
             &mut batch_shard,
             &mut batch_reads,
             &mut batch_transfers,
@@ -1186,7 +1204,7 @@ impl KewReader {
     pub fn load_buffer_into_vram(
         &self,
         buf_name: &str,
-        vram_buf: &VramBuffer,
+        vram_buf: &mut VramBuffer,
         vram_base_offset: u64,
         expected_bytes: u64,
     ) -> Result<(), MemError> {

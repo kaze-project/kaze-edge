@@ -98,10 +98,6 @@
             },
             "uma_fold": {
               "type": "boolean"
-            },
-            "wddm_fallback": {
-              "$ref": "#/$defs/WddmFallback",
-              "default": "staging"
             }
           },
           "required": [
@@ -722,13 +718,6 @@
           ],
           "description": "Reasoning / thinking parser identifier (`\"none\"`, `\"think_tags\"`, `\"auto\"`)."
         },
-        "tool_call_end_token": {
-          "description": "Optional closing tag token string that signals tool-call completion for VRAM TTL pinning\n(e.g. `\"</tool_call>\"`).",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
         "tool_close": {
           "description": "Optional closing delimiter for tool-call blocks (e.g. `\"</tool_call>\"`).",
           "type": [
@@ -995,9 +984,9 @@
         },
         {
           "additionalProperties": false,
-          "description": "`min(max(x - start, 0), len)`, e.g. `{\"clamp\": [\"tokens\", 4096, 4096]}`.",
+          "description": "Windowed slice length `min(max(x - start, 0), len)`, e.g. `{\"window\": [\"tokens\", 4096, 4096]}`.",
           "properties": {
-            "clamp": {
+            "window": {
               "maxItems": 3,
               "minItems": 3,
               "prefixItems": [
@@ -1015,12 +1004,12 @@
             }
           },
           "required": [
-            "clamp"
+            "window"
           ],
           "type": "object"
         }
       ],
-      "description": "A closed, control-flow-free integer scalar expression:\n`int` / `constant` / `var` / `calib` / `ceil_div` / `mul` / `add` / `clamp`."
+      "description": "A closed, control-flow-free integer scalar expression:\n`int` / `constant` / `var` / `calib` / `ceil_div` / `mul` / `add` / `window`."
     },
     "Fill": {
       "description": "Closed set of serving-protocol buffer fill roles.",
@@ -1563,10 +1552,7 @@
       "description": "Compilation target of a SHA-256 pinned kernel module.",
       "enum": [
         "cubin",
-        "hsaco",
-        "metallib",
-        "cpu_cabi",
-        "tvm_ffi"
+        "cpu_cabi"
       ],
       "type": "string"
     },
@@ -1667,7 +1653,7 @@
       "type": "object"
     },
     "PackField": {
-      "description": "One field of a `bytes<n>` `pack` argument specifying `at`, optional `width`, and strictly one of the 14 value sources.",
+      "description": "One field of a `bytes<n>` `pack` argument specifying `at`, optional `width`, and strictly one of the 13 value sources.",
       "oneOf": [
         {
           "additionalProperties": false,
@@ -2021,32 +2007,6 @@
             "i8"
           ],
           "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "properties": {
-            "at": {
-              "format": "uint32",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "tensormap": {
-              "$ref": "#/$defs/TensorMapSpec"
-            },
-            "width": {
-              "format": "uint32",
-              "minimum": 0,
-              "type": [
-                "integer",
-                "null"
-              ]
-            }
-          },
-          "required": [
-            "at",
-            "tensormap"
-          ],
-          "type": "object"
         }
       ]
     },
@@ -2244,6 +2204,16 @@
               "minimum": 0,
               "type": "integer"
             },
+            "dtype": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DType"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "initial_pages": {
               "anyOf": [
                 {
@@ -2332,6 +2302,16 @@
               "minimum": 0,
               "type": "integer"
             },
+            "dtype": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DType"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "initial_seqs": {
               "anyOf": [
                 {
@@ -2391,6 +2371,16 @@
               "type": [
                 "string",
                 "null"
+              ]
+            },
+            "dtype": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DType"
+                },
+                {
+                  "type": "null"
+                }
               ]
             },
             "kind": {
@@ -2458,75 +2448,6 @@
       "required": [
         "max_seqs",
         "tokens_per_seq"
-      ],
-      "type": "object"
-    },
-    "TensorMapSpec": {
-      "additionalProperties": false,
-      "description": "Optional 128-byte TMA descriptor packed into a `bytes<n>` param (Hopper/Blackwell targets).",
-      "properties": {
-        "box_shape": {
-          "items": {
-            "format": "uint32",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "type": "array"
-        },
-        "dtype": {
-          "$ref": "#/$defs/DType"
-        },
-        "interleave": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "l2_promotion": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "oob_fill": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "param": {
-          "format": "uint",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "shape": {
-          "items": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "type": "array"
-        },
-        "strides": {
-          "items": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "type": "array"
-        },
-        "swizzle": {
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "param",
-        "dtype",
-        "shape",
-        "box_shape"
       ],
       "type": "object"
     },
@@ -2638,14 +2559,6 @@
         "nonzero_u32",
         "monotonic_u32",
         "monotonic_u64"
-      ],
-      "type": "string"
-    },
-    "WddmFallback": {
-      "description": "Behavior when WDDM / OS limits prevent direct pinning.",
-      "enum": [
-        "staging",
-        "error"
       ],
       "type": "string"
     },

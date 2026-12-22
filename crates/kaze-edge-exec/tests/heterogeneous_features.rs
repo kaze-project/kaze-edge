@@ -659,8 +659,8 @@ extern "C" __global__ void arch_tag(uint32_t* out) {
 
     // Verify unmatched arch cleanly falls back to primary `fallback.cubin`.
     {
-        let ctx = CudaContext::retain(gpu as u32).expect("retain ctx");
-        let reg_fb = ModuleRegistry::load_and_verify_for_arch(ctx.driver(), &verified, &dir, Some("sm_999"))
+        let ctx = std::sync::Arc::new(CudaContext::retain(gpu as u32).expect("retain ctx"));
+        let reg_fb = ModuleRegistry::load_and_verify_for_arch(ctx, &verified, &dir, Some("sm_999"))
             .expect("load fallback cubin");
         assert!(
             reg_fb.cubins["m"].path.ends_with("fallback.cubin"),

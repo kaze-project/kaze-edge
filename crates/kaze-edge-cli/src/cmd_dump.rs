@@ -9,9 +9,9 @@ use crate::config::CliPinMode;
 use kaze_edge_runtime::{
     build_engine, build_step_vars_for_program, dtype_elems_for_bytes, dump_outputs_for_step, encode_prompt_tokens,
     find_auxiliary_draft_program, find_decode_program, find_fill_buffer, find_logits_buffer, find_prefill_program,
-    is_variable_token_program, load_tokenizer_and_chat, max_context_limit, max_total_tokens, parse_after_hooks,
-    parse_i64_csv, program_tokens_per_seq, program_writes_buffer, read_int_buffer, read_logits_last_row_into,
-    run_program_with_after_hooks, EngineLoadOpts, HistoryTail, StepFillPlan,
+    format_json_output, is_variable_token_program, load_tokenizer_and_chat, max_context_limit, max_total_tokens,
+    parse_after_hooks, parse_i64_csv, program_tokens_per_seq, program_writes_buffer, read_int_buffer,
+    read_logits_last_row_into, run_program_with_after_hooks, EngineLoadOpts, HistoryTail, StepFillPlan,
 };
 use kaze_edge_runtime::{sample_logits_with_scratch, Rng, SamplerScratch, SamplingContext, SamplingParams};
 
@@ -20,9 +20,11 @@ pub struct DumpOpts {
     pub kernels: PathBuf,
     pub weights: Option<PathBuf>,
     pub draft_weights: Option<PathBuf>,
+    pub weight_overlays: Vec<(String, PathBuf)>,
     pub kew_cache: Option<PathBuf>,
     pub machine: Option<PathBuf>,
     pub gpu: u32,
+    pub gpu_ordinals: Vec<u32>,
     pub ram_budget: Option<String>,
     pub nvme_dir: PathBuf,
     pub expert_cache_mib: Option<u64>,
@@ -43,6 +45,7 @@ pub struct DumpOpts {
     pub buffers: Vec<String>,
     pub out: PathBuf,
     pub trace_workers: bool,
+    pub json: bool,
 }
 
 /// Resolves whether fixed-token `dump` (`decode` / `spec_decode`) should run `prefill` over
@@ -85,6 +88,7 @@ pub fn run(opts: DumpOpts) -> Result<(), String> {
         manifest_path: &opts.manifest,
         machine_path: opts.machine.as_deref(),
         gpu: opts.gpu,
+        gpu_ordinals: opts.gpu_ordinals.clone(),
         kernels_dir: &opts.kernels,
         ram_budget: opts.ram_budget.as_deref(),
         nvme_dir: &opts.nvme_dir,
@@ -93,6 +97,7 @@ pub fn run(opts: DumpOpts) -> Result<(), String> {
         kv_backing_pages: opts.kv_backing_pages,
         weights_dir: opts.weights.as_deref(),
         draft_weights_dir: opts.draft_weights.as_deref(),
+        weight_overlays: opts.weight_overlays.clone(),
         kew_cache_dir: opts.kew_cache.as_deref(),
         numa_node_override: opts.numa_node,
         cpu_threads_override: opts.cpu_threads,
@@ -163,7 +168,7 @@ pub fn run(opts: DumpOpts) -> Result<(), String> {
     };
     let mut step_traces = Vec::new();
     let logits_buf = find_logits_buffer(&manifest, protocol.as_ref());
-    let mut fill_plan = StepFillPlan::new(&manifest, protocol.as_ref(), engine.memory());
+    let mut fill_plan = StepFillPlan::from_engine(&engine);
     let mut logits_scratch: Vec<u8> = Vec::new();
     let mut sampler_scratch = SamplerScratch::new();
     let mut rng = Rng::new(SamplingParams::default().seed);
@@ -480,6 +485,7 @@ pub fn run(opts: DumpOpts) -> Result<(), String> {
 
     write_dump_index(&opts.out, &dump_index).map_err(|e| e.to_string())?;
     let mut summary = serde_json::json!({
+        "pass": true,
         "status": "ok",
         "model": manifest.model,
         "program": prog_name,
@@ -497,7 +503,7 @@ pub fn run(opts: DumpOpts) -> Result<(), String> {
     if opts.trace_workers {
         summary["worker_trace"] = serde_json::json!(step_traces);
     }
-    println!("{}", serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?);
+    println!("{}", format_json_output(&summary, opts.json)?);
     Ok(())
 }
 

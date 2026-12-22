@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use kaze_edge_manifest::{SignalMode, SignalValue, WatchMode};
 use kaze_edge_mem::cuda_driver::{
-    CUcontext, CUdeviceptr, CUevent, CUstream, CudaDriver, CUDA_MEMCPY2D, CUDA_SUCCESS, CU_EVENT_DEFAULT,
+    CUdeviceptr, CUevent, CUstream, CudaContext, CudaDriver, CUDA_MEMCPY2D, CUDA_SUCCESS, CU_EVENT_DEFAULT,
     CU_MEMORYTYPE_DEVICE, CU_MEMORYTYPE_HOST, CU_STREAM_NON_BLOCKING, CU_STREAM_WRITE_VALUE_DEFAULT,
 };
 
@@ -108,8 +108,7 @@ pub(crate) fn validate_dma_2d_bounds(
 /// Configuration for spawning a resident `DmaWorkerReactor`.
 pub struct DmaWorkerConfig {
     pub name: String,
-    pub drv: &'static CudaDriver,
-    pub cuda_ctx: usize, // CUcontext stored as usize for Send
+    pub ctx: Arc<CudaContext>,
     pub memory: SharedExecMemory,
     pub op: DmaWorkerOp,
     pub src: DmaEndpoint,
@@ -448,10 +447,8 @@ impl Drop for TimingEventPool {
 }
 
 fn dma_reactor_loop(cfg: DmaWorkerConfig, ctrl: Arc<DmaControl>, init_tx: std::sync::mpsc::Sender<Result<(), String>>) {
-    let drv = cfg.drv;
-    let ctx = cfg.cuda_ctx as CUcontext;
-    // SAFETY: `ctx` is the Engine's retained CUDA primary context, bound onto this reactor thread.
-    if let Err(e) = drv.check(unsafe { (drv.cuCtxSetCurrent)(ctx) }, "cuCtxSetCurrent(dma)") {
+    let drv = cfg.ctx.driver();
+    if let Err(e) = cfg.ctx.set_current() {
         let _ = init_tx.send(Err(e.to_string()));
         return;
     }
@@ -466,6 +463,8 @@ fn dma_reactor_loop(cfg: DmaWorkerConfig, ctrl: Arc<DmaControl>, init_tx: std::s
         return;
     }
     let mut timing_pool = TimingEventPool::new(drv);
+    let mut batch_scratch: Vec<DmaCopyInterval> = Vec::with_capacity(64);
+    let mut batch_2d_scratch: Vec<CUDA_MEMCPY2D> = Vec::with_capacity(64);
     let _ = init_tx.send(Ok(()));
 
     let spin_budget = cfg.spin_budget.max(1024);
@@ -564,8 +563,8 @@ fn dma_reactor_loop(cfg: DmaWorkerConfig, ctrl: Arc<DmaControl>, init_tx: std::s
                 None
             };
             let res = match cfg.op {
-                DmaWorkerOp::GatherBatch => execute_dma_gather_batch(&cfg, dma_stream),
-                DmaWorkerOp::Gather2d => execute_dma_gather_2d(&cfg, dma_stream),
+                DmaWorkerOp::GatherBatch => execute_dma_gather_batch(&cfg, dma_stream, &mut batch_scratch),
+                DmaWorkerOp::Gather2d => execute_dma_gather_2d(&cfg, dma_stream, &mut batch_2d_scratch),
             };
             // Only credit PCIe HtoD/DtoH transfers into `pcie_transfer_ms` & `pcie_bytes`,
             // excluding VRAM-to-VRAM `DtoD` copies.
@@ -719,7 +718,7 @@ fn issue_dma_copy_interval(
 ) -> Result<(), ExecError> {
     let byte_count = usize::try_from(interval.num_bytes)
         .map_err(|_| ExecError::InvalidArg("dma_gather_batch interval num_bytes overflows usize".into()))?;
-    let drv = cfg.drv;
+    let drv = cfg.ctx.driver();
     match dir {
         CopyDir::HtoD => {
             let src_addr = checked_host_addr(&cfg.src, interval.src_off, "dma_gather_batch HtoD src")?;
@@ -752,7 +751,31 @@ fn issue_dma_copy_interval(
     Ok(())
 }
 
-fn execute_dma_gather_batch(cfg: &DmaWorkerConfig, stream: CUstream) -> Result<DmaTransferStats, ExecError> {
+fn validate_interval_endpoints(cfg: &DmaWorkerConfig, dir: CopyDir, iv: DmaCopyInterval) -> Result<(), ExecError> {
+    let _ = usize::try_from(iv.num_bytes)
+        .map_err(|_| ExecError::InvalidArg("dma_gather_batch interval num_bytes overflows usize".into()))?;
+    match dir {
+        CopyDir::HtoD => {
+            let _ = checked_host_addr(&cfg.src, iv.src_off, "dma_gather_batch HtoD src")?;
+            let _ = checked_dev_addr(&cfg.dst, iv.dst_off, "dma_gather_batch HtoD dst")?;
+        }
+        CopyDir::DtoD => {
+            let _ = checked_dev_addr(&cfg.src, iv.src_off, "dma_gather_batch DtoD src")?;
+            let _ = checked_dev_addr(&cfg.dst, iv.dst_off, "dma_gather_batch DtoD dst")?;
+        }
+        CopyDir::DtoH => {
+            let _ = checked_dev_addr(&cfg.src, iv.src_off, "dma_gather_batch DtoH src")?;
+            let _ = checked_host_addr(&cfg.dst, iv.dst_off, "dma_gather_batch DtoH dst")?;
+        }
+    }
+    Ok(())
+}
+
+fn execute_dma_gather_batch(
+    cfg: &DmaWorkerConfig,
+    stream: CUstream,
+    scratch: &mut Vec<DmaCopyInterval>,
+) -> Result<DmaTransferStats, ExecError> {
     if cfg.plan_bytes < 8 {
         return Err(ExecError::InvalidArg(format!("dma_plan buffer too small ({} B < 8 B header)", cfg.plan_bytes)));
     }
@@ -780,8 +803,10 @@ fn execute_dma_gather_batch(cfg: &DmaWorkerConfig, stream: CUstream) -> Result<D
     let src_cap = cfg.src.live_bytes();
     let dst_cap = cfg.dst.live_bytes();
     let mut total_bytes = 0u64;
-    let mut pending: Option<DmaCopyInterval> = None;
+    scratch.clear();
 
+    // Pass 1 (all-or-nothing): validate and coalesce EVERY entry BEFORE issuing any async copy,
+    // so an out-of-bounds entry midway through the batch never leaves partial transfers in flight.
     for i in 0..count {
         // SAFETY: `8 + count * 24 <= cfg.plan_bytes` verified above and 8-byte alignment preserved (`8 + i * 24`).
         let entry = unsafe { plan.add(8 + i * 24) };
@@ -807,27 +832,31 @@ fn execute_dma_gather_batch(cfg: &DmaWorkerConfig, stream: CUstream) -> Result<D
             )));
         }
         let next = DmaCopyInterval { src_off, dst_off, num_bytes };
-        match pending.as_mut() {
-            Some(cur) => {
-                if !try_coalesce_interval(cur, next) {
-                    let to_issue = *cur;
-                    *cur = next;
-                    issue_dma_copy_interval(cfg, dir, to_issue, stream)?;
-                }
+        validate_interval_endpoints(cfg, dir, next)?;
+        if let Some(last) = scratch.last_mut() {
+            if !try_coalesce_interval(last, next) {
+                scratch.push(next);
             }
-            None => pending = Some(next),
+        } else {
+            scratch.push(next);
         }
         total_bytes = total_bytes.saturating_add(num_bytes);
     }
-    if let Some(last) = pending {
-        issue_dma_copy_interval(cfg, dir, last, stream)?;
+
+    // Pass 2: issue all validated coalesced intervals.
+    for &iv in scratch.iter() {
+        issue_dma_copy_interval(cfg, dir, iv, stream)?;
     }
 
     let pcie_bytes = if matches!(dir, CopyDir::DtoD) { 0 } else { total_bytes };
     Ok(DmaTransferStats { pcie_bytes, _total_bytes: total_bytes })
 }
 
-fn execute_dma_gather_2d(cfg: &DmaWorkerConfig, stream: CUstream) -> Result<DmaTransferStats, ExecError> {
+fn execute_dma_gather_2d(
+    cfg: &DmaWorkerConfig,
+    stream: CUstream,
+    scratch: &mut Vec<CUDA_MEMCPY2D>,
+) -> Result<DmaTransferStats, ExecError> {
     if cfg.plan_bytes < 8 {
         return Err(ExecError::InvalidArg(format!("dma_plan2d buffer too small ({} B < 8 B header)", cfg.plan_bytes)));
     }
@@ -854,9 +883,11 @@ fn execute_dma_gather_2d(cfg: &DmaWorkerConfig, stream: CUstream) -> Result<DmaT
     let dir = resolve_copy_dir(flags, &cfg.src, &cfg.dst)?;
     let src_cap = cfg.src.live_bytes();
     let dst_cap = cfg.dst.live_bytes();
-    let drv = cfg.drv;
+    let drv = cfg.ctx.driver();
     let mut total_bytes = 0u64;
+    scratch.clear();
 
+    // Pass 1 (all-or-nothing): validate every 2D descriptor before enqueueing any async transfer.
     for i in 0..count {
         // SAFETY: `8 + count * 48 <= cfg.plan_bytes` verified above and 8-byte alignment preserved (`8 + i * 48`).
         let entry = unsafe { plan.add(8 + i * 48) };
@@ -931,13 +962,17 @@ fn execute_dma_gather_2d(cfg: &DmaWorkerConfig, stream: CUstream) -> Result<DmaT
                 cp.dstHost = dst_addr as *mut c_void;
             }
         }
+        scratch.push(cp);
+        total_bytes = total_bytes.saturating_add(width_bytes.saturating_mul(height));
+    }
 
+    // Pass 2: issue all validated 2D descriptors.
+    for cp in scratch.iter() {
         drv.check(
             // SAFETY: Bounds and non-null/checked-pointer checks above ensure valid 2D extents.
-            unsafe { (drv.cuMemcpy2DAsync_v2)(&cp, stream) },
+            unsafe { (drv.cuMemcpy2DAsync_v2)(cp, stream) },
             "cuMemcpy2DAsync_v2(dma_gather_2d)",
         )?;
-        total_bytes = total_bytes.saturating_add(width_bytes.saturating_mul(height));
     }
 
     let pcie_bytes = if matches!(dir, CopyDir::DtoD) { 0 } else { total_bytes };
@@ -945,7 +980,7 @@ fn execute_dma_gather_2d(cfg: &DmaWorkerConfig, stream: CUstream) -> Result<DmaT
 }
 
 fn emit_dma_signal(cfg: &DmaWorkerConfig, stream: CUstream, payload: u64) -> Result<(), ExecError> {
-    let drv = cfg.drv;
+    let drv = cfg.ctx.driver();
     match cfg.signal_mode {
         SignalMode::StreamWriteU32 => drv
             .check(
@@ -1088,7 +1123,7 @@ mod tests {
     #[test]
     fn dma_gather_batch_and_2d_stream_write_gpu_roundtrip() {
         let gpu = test_gpu_index();
-        let ctx = CudaContext::retain(gpu).expect("retain test GPU");
+        let ctx = Arc::new(CudaContext::retain(gpu).expect("retain test GPU"));
         let manifest = make_dma_test_manifest();
         let verified = verify(&manifest, None).expect("verify dma test manifest");
         let mut mgr = MemoryManager::allocate_with_pin_mode(
@@ -1120,8 +1155,7 @@ mod tests {
         {
             let reactor = DmaWorkerReactor::spawn(DmaWorkerConfig {
                 name: "test_dma_batch".to_string(),
-                drv: ctx.driver(),
-                cuda_ctx: ctx.raw_ctx() as usize,
+                ctx: Arc::clone(&ctx),
                 memory: shared.clone(),
                 op: DmaWorkerOp::GatherBatch,
                 src: DmaEndpoint {
@@ -1223,8 +1257,7 @@ mod tests {
             shared.copy_h2d("dst_vram", &zeros).expect("zero dst_vram");
             let reactor = DmaWorkerReactor::spawn(DmaWorkerConfig {
                 name: "test_dma_2d".to_string(),
-                drv: ctx.driver(),
-                cuda_ctx: ctx.raw_ctx() as usize,
+                ctx: Arc::clone(&ctx),
                 memory: shared.clone(),
                 op: DmaWorkerOp::Gather2d,
                 src: DmaEndpoint {
@@ -1324,8 +1357,7 @@ mod tests {
         };
         let misaligned_plan = DmaWorkerReactor::spawn(DmaWorkerConfig {
             name: "bad_plan_align".to_string(),
-            drv: ctx.driver(),
-            cuda_ctx: ctx.raw_ctx() as usize,
+            ctx: Arc::clone(&ctx),
             memory: shared.clone(),
             op: DmaWorkerOp::GatherBatch,
             src: base_ep.clone(),
@@ -1349,8 +1381,7 @@ mod tests {
 
         let misaligned_sig = DmaWorkerReactor::spawn(DmaWorkerConfig {
             name: "bad_sig_align".to_string(),
-            drv: ctx.driver(),
-            cuda_ctx: ctx.raw_ctx() as usize,
+            ctx: Arc::clone(&ctx),
             memory: shared.clone(),
             op: DmaWorkerOp::GatherBatch,
             src: base_ep.clone(),
@@ -1375,8 +1406,7 @@ mod tests {
         // 4. Reject invalid `clear_on_ack` and unpinned host endpoint (`dev_ptr == 0`).
         let bad_clear = DmaWorkerReactor::spawn(DmaWorkerConfig {
             name: "bad_dma_clear".to_string(),
-            drv: ctx.driver(),
-            cuda_ctx: ctx.raw_ctx() as usize,
+            ctx: Arc::clone(&ctx),
             memory: shared.clone(),
             op: DmaWorkerOp::GatherBatch,
             src: base_ep.clone(),
@@ -1402,8 +1432,7 @@ mod tests {
         unpinned_ep.dev_ptr = 0;
         let bad_unpinned = DmaWorkerReactor::spawn(DmaWorkerConfig {
             name: "bad_unpinned_host".to_string(),
-            drv: ctx.driver(),
-            cuda_ctx: ctx.raw_ctx() as usize,
+            ctx: Arc::clone(&ctx),
             memory: shared.clone(),
             op: DmaWorkerOp::GatherBatch,
             src: unpinned_ep,
@@ -1438,8 +1467,7 @@ mod tests {
 
         let dtod_reactor = DmaWorkerReactor::spawn(DmaWorkerConfig {
             name: "test_dtod_vram".to_string(),
-            drv: ctx.driver(),
-            cuda_ctx: ctx.raw_ctx() as usize,
+            ctx: Arc::clone(&ctx),
             memory: shared.clone(),
             op: DmaWorkerOp::GatherBatch,
             src: dtod_src,
@@ -1491,8 +1519,7 @@ mod tests {
             let record_flag = Arc::new(AtomicBool::new(false));
             let reactor = DmaWorkerReactor::spawn(DmaWorkerConfig {
                 name: "test_dma_notiming_coalesce".to_string(),
-                drv: ctx.driver(),
-                cuda_ctx: ctx.raw_ctx() as usize,
+                ctx: Arc::clone(&ctx),
                 memory: shared.clone(),
                 op: DmaWorkerOp::GatherBatch,
                 src: DmaEndpoint {
@@ -1565,6 +1592,34 @@ mod tests {
             shared.copy_d2h("dst_vram", &mut vram_back).expect("read dst_vram");
             assert_eq!(&vram_back[0..4096], &src_data[2048..6144]);
             assert_eq!(&vram_back[8192..9216], &src_data[16384..17408]);
+
+            // 7. All-or-nothing pre-validation: entry[0] valid, entry[1] OOB -> ZERO bytes written!
+            shared.copy_h2d("dst_vram", &zeros).expect("zero dst_vram");
+            shared.reset_mailboxes();
+            reactor.reset_for_step();
+            reactor.arm(11);
+            // SAFETY: `plan_addr`, `ready_addr`, `done_addr` are valid 64B-aligned mailbox buffers.
+            unsafe {
+                std::ptr::write_volatile(plan_u32, 2);
+                std::ptr::write_volatile(plan_u32.add(1), 0);
+                // Entry 0: valid 2048B copy
+                std::ptr::write_volatile(plan_u64.add(1), 0);
+                std::ptr::write_volatile(plan_u64.add(2), 0);
+                std::ptr::write_volatile(plan_u64.add(3), 2048);
+                // Entry 1: out-of-bounds dst offset (exceeds 65536 B)
+                std::ptr::write_volatile(plan_u64.add(4), 0);
+                std::ptr::write_volatile(plan_u64.add(5), 65536);
+                std::ptr::write_volatile(plan_u64.add(6), 1024);
+                (*(ready_addr.host_ptr.unwrap() as *const AtomicU32)).store(1, Ordering::Release);
+                let done_atom = &*(done_addr.host_ptr.unwrap() as *const AtomicU32);
+                while done_atom.load(Ordering::Acquire) < 1 {
+                    std::hint::spin_loop();
+                }
+            }
+            reactor.quiesce();
+            assert!(reactor.take_error().is_some(), "OOB entry[1] must record error");
+            shared.copy_d2h("dst_vram", &mut vram_back).expect("read dst_vram");
+            assert!(vram_back.iter().all(|&b| b == 0), "invalid entry[1] must prevent partial copy of valid entry[0]");
         }
     }
 

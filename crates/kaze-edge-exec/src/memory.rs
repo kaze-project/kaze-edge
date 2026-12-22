@@ -208,6 +208,17 @@ pub trait ExecMemory: Send + Sync {
         Ok(false)
     }
 
+    /// Monotonic layout epoch bumped on pointer- or mapping-changing mutations (lazy pinning,
+    /// source-buffer release, file-mmap transitions) so `Engine` invalidates stale CUDA Graphs.
+    fn layout_epoch(&self) -> u64 {
+        0
+    }
+
+    /// Returns `true` when unified UMA memory mode is active on the primary device or ledger.
+    fn is_uma_active(&self) -> bool {
+        false
+    }
+
     /// Total physically mapped bytes across elastic `vram_vmm` states (for telemetry).
     fn vram_vmm_active_bytes(&self) -> u64 {
         0
@@ -452,6 +463,14 @@ impl<T: ExecMemory + ?Sized> ExecMemory for Box<T> {
 
     fn buffer_names(&self) -> Vec<String> {
         (**self).buffer_names()
+    }
+
+    fn layout_epoch(&self) -> u64 {
+        (**self).layout_epoch()
+    }
+
+    fn is_uma_active(&self) -> bool {
+        (**self).is_uma_active()
     }
 
     fn vram_vmm_active_bytes(&self) -> u64 {
@@ -704,6 +723,14 @@ impl<T: ExecMemory + ?Sized> ExecMemory for SharedExec<T> {
 
     fn buffer_names(&self) -> Vec<String> {
         self.0.read().expect("SharedExec lock poisoned").buffer_names()
+    }
+
+    fn layout_epoch(&self) -> u64 {
+        self.0.read().expect("SharedExec lock poisoned").layout_epoch()
+    }
+
+    fn is_uma_active(&self) -> bool {
+        self.0.read().expect("SharedExec lock poisoned").is_uma_active()
     }
 
     fn vram_vmm_active_bytes(&self) -> u64 {
@@ -1011,6 +1038,14 @@ impl ExecMemory for MemoryManager {
 
     fn buffer_names(&self) -> Vec<String> {
         MemoryManager::buffers(self).keys().cloned().collect()
+    }
+
+    fn layout_epoch(&self) -> u64 {
+        MemoryManager::layout_epoch(self)
+    }
+
+    fn is_uma_active(&self) -> bool {
+        MemoryManager::is_uma_active(self)
     }
 
     fn vram_vmm_active_bytes(&self) -> u64 {

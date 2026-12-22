@@ -72,6 +72,11 @@ pub struct KewIndex {
     /// declarations (and `derive` graph/modules when `derive_completed == true`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manifest_sha256: Option<String>,
+    /// Optional SHA-256 digest of the source `.safetensors` shard headers & file sizes used to
+    /// materialize this `.kew` cache (verified fail-closed whenever source `.safetensors` are
+    /// present alongside `--kew-cache`, while allowing standalone `--weights <kew_dir>` loading).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_digest: Option<String>,
     pub shards: Vec<KewShardMeta>,
     pub buffers: BTreeMap<String, KewBufferEntry>,
 }
@@ -129,8 +134,6 @@ struct KewFingerprintPayload<'a> {
     derive_constants: Option<&'a BTreeMap<String, ConstValue>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     derive_calib: BTreeMap<&'a str, ConstValue>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    source_digest: Option<&'a str>,
 }
 
 /// Optional external context bound into a `.kew` weights fingerprint so calibration overrides
@@ -254,11 +257,14 @@ pub fn kew_weights_fingerprint<'a>(
 }
 
 /// Computes the deterministic SHA-256 fingerprint over the exact manifest subset plus optional
-/// `resolved_calib` and source `.safetensors` header/size digest (`ctx`).
+/// `resolved_calib` (`ctx.resolved_calib`).
 ///
-/// - When `derive_completed == false`, hashes `model`, each packed buffer's `(kind, dtype,
-///   resolved_shape, bind)` (with `Dim::Calib` resolved from `ctx.resolved_calib` or default),
-///   and optional `ctx.source_digest`.
+/// - `ctx.source_digest` is tracked separately on [`KewIndex::source_digest`] so standalone
+///   `--weights <kew_dir>` loads succeed without the source `.safetensors` directory while
+///   paired `--weights <st_dir> --kew-cache <kew_dir>` runs still invalidate fail-closed on
+///   `.safetensors` edits.
+/// - When `derive_completed == false`, hashes `model` and each packed buffer's `(kind, dtype,
+///   resolved_shape, bind)` (with `Dim::Calib` resolved from `ctx.resolved_calib` or default).
 /// - When `derive_completed == true`, additionally hashes all `Weight`/`Source` buffers, all
 ///   `derive: true` programs, every op and module `(target, sha256)` invoked directly OR via
 ///   `derive` `active_workers` / `triggers_worker` (including worker `cpu_cabi` `.so` SHA-256s),
@@ -351,17 +357,9 @@ pub fn kew_weights_fingerprint_with_context<'a>(
         derive_modules,
         derive_constants,
         derive_calib,
-        source_digest: ctx.source_digest,
     };
     let bytes = serde_json::to_vec(&payload).expect("kew fingerprint payload serializes canonically");
     sha256_hex(&bytes)
-}
-
-fn resolved_calib_matches_defaults(manifest: &Manifest, resolved: Option<&BTreeMap<String, ConstValue>>) -> bool {
-    let Some(map) = resolved else {
-        return true;
-    };
-    manifest.calib.iter().all(|(cname, cspec)| map.get(cname).is_none_or(|&v| v == cspec.default))
 }
 
 /// Validates that `kew.manifest_sha256` is present and matches `manifest`'s weight/derive
@@ -369,23 +367,16 @@ fn resolved_calib_matches_defaults(manifest: &Manifest, resolved: Option<&BTreeM
 ///
 /// Prefer [`kew_fingerprint_matches_with_context`] whenever resolved `machine.toml` calibration
 /// values or source `.safetensors` directories are available.
-pub fn kew_fingerprint_matches(
-    kew: &KewIndex,
-    manifest: &Manifest,
-    expected_manifest_sha256: Option<&str>,
-) -> Result<(), String> {
-    kew_fingerprint_matches_with_context(kew, manifest, expected_manifest_sha256, &KewFingerprintContext::default())
+pub fn kew_fingerprint_matches(kew: &KewIndex, manifest: &Manifest) -> Result<(), String> {
+    kew_fingerprint_matches_with_context(kew, manifest, &KewFingerprintContext::default())
 }
 
-/// Validates that `kew.manifest_sha256` is present and matches `manifest`'s weight/derive
-/// fingerprint under `ctx` (`resolved_calib`, optional `source_digest`).
-///
-/// When `ctx.source_digest` is `None` and `ctx.resolved_calib` matches manifest defaults, also
-/// accepts [`canonical_manifest_sha256`] or caller-supplied `expected_manifest_sha256`.
+/// Validates that `kew.manifest_sha256` matches `manifest`'s weight/derive fingerprint under
+/// `ctx.resolved_calib`, and whenever `ctx.source_digest` is `Some`, fails closed unless
+/// `kew.source_digest` matches it exactly.
 pub fn kew_fingerprint_matches_with_context(
     kew: &KewIndex,
     manifest: &Manifest,
-    expected_manifest_sha256: Option<&str>,
     ctx: &KewFingerprintContext<'_>,
 ) -> Result<(), String> {
     let weights_fp = kew_weights_fingerprint_with_context(
@@ -397,19 +388,27 @@ pub fn kew_fingerprint_matches_with_context(
     let Some(actual) = kew.manifest_sha256.as_deref() else {
         return Err(format!(".kew index is missing required `manifest_sha256` (expected `{weights_fp}`)"));
     };
-    if actual.eq_ignore_ascii_case(&weights_fp) {
-        return Ok(());
+    if !actual.eq_ignore_ascii_case(&weights_fp) {
+        return Err(format!(
+            ".kew manifest_sha256 `{actual}` does not match manifest weight fingerprint `{weights_fp}`"
+        ));
     }
-    if ctx.source_digest.is_none() && resolved_calib_matches_defaults(manifest, ctx.resolved_calib) {
-        let canonical = canonical_manifest_sha256(manifest);
-        if actual.eq_ignore_ascii_case(&canonical) {
-            return Ok(());
-        }
-        if expected_manifest_sha256.is_some_and(|exp| actual.eq_ignore_ascii_case(exp)) {
-            return Ok(());
+    if let Some(expected_src) = ctx.source_digest {
+        match kew.source_digest.as_deref() {
+            Some(actual_src) if actual_src.eq_ignore_ascii_case(expected_src) => {}
+            Some(actual_src) => {
+                return Err(format!(
+                    ".kew source_digest `{actual_src}` does not match source `.safetensors` digest `{expected_src}`; re-run `kaze-edge pack`"
+                ));
+            }
+            None => {
+                return Err(format!(
+                    ".kew index is missing required `source_digest` for source `.safetensors` digest `{expected_src}`; re-run `kaze-edge pack`"
+                ));
+            }
         }
     }
-    Err(format!(".kew manifest_sha256 `{actual}` does not match manifest weight fingerprint `{weights_fp}`"))
+    Ok(())
 }
 
 impl KewIndex {

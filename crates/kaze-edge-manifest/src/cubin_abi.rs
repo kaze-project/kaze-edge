@@ -10,13 +10,14 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use crate::layout::abi_param_sizes;
+use crate::layout::{abi_param_descriptors, AbiParamDesc};
 use crate::types::{Launch, Manifest, ModuleTarget};
 use crate::{AbiMismatch, VerifyReport};
 
 const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
 const ELFCLASS64: u8 = 2;
 const ELFDATA2LSB: u8 = 1;
+const SHT_NOBITS: u32 = 8;
 
 const EIFMT_NVAL: u8 = 0x01;
 const EIFMT_BVAL: u8 = 0x02;
@@ -122,24 +123,35 @@ pub fn parse_cubin_abi_bytes(bytes: &[u8]) -> Result<CubinAbiInfo, String> {
         return Err(format!("ELF64 e_shstrndx ({e_shstrndx}) >= e_shnum ({e_shnum})"));
     }
 
-    let read_sec_bounds = |idx: usize| -> Result<(usize, usize, usize), String> {
+    let read_sec_header = |idx: usize| -> Result<(usize, u32, usize, usize), String> {
         let base = e_shoff + idx * e_shentsize;
         let sh_name = read_u32_le(bytes, base).ok_or_else(|| "truncated sh_name".to_string())? as usize;
+        let sh_type = read_u32_le(bytes, base + 4).ok_or_else(|| "truncated sh_type".to_string())?;
         let sh_offset = read_u64_le(bytes, base + 24).ok_or_else(|| "truncated sh_offset".to_string())? as usize;
         let sh_size = read_u64_le(bytes, base + 32).ok_or_else(|| "truncated sh_size".to_string())? as usize;
+        Ok((sh_name, sh_type, sh_offset, sh_size))
+    };
+
+    let read_sec_slice = |idx: usize, sh_offset: usize, sh_size: usize| -> Result<&[u8], String> {
         let end = sh_offset.checked_add(sh_size).ok_or_else(|| format!("ELF64 section[{idx}] offset+size overflow"))?;
         if end > bytes.len() {
             return Err(format!("ELF64 section[{idx}] [{sh_offset}, {end}) exceeds file size {}", bytes.len()));
         }
-        Ok((sh_name, sh_offset, sh_size))
+        Ok(&bytes[sh_offset..end])
     };
 
-    let (_, shstr_off, shstr_size) = read_sec_bounds(e_shstrndx)?;
-    let shstrtab = &bytes[shstr_off..shstr_off + shstr_size];
+    let (_, shstr_type, shstr_off, shstr_size) = read_sec_header(e_shstrndx)?;
+    if shstr_type == SHT_NOBITS {
+        return Err("ELF64 section header string table has type SHT_NOBITS".to_string());
+    }
+    let shstrtab = read_sec_slice(e_shstrndx, shstr_off, shstr_size)?;
 
     let mut kernels = BTreeMap::new();
     for idx in 0..e_shnum {
-        let (sh_name, sh_off, sh_size) = read_sec_bounds(idx)?;
+        let (sh_name, sh_type, sh_off, sh_size) = read_sec_header(idx)?;
+        if sh_type == SHT_NOBITS {
+            continue;
+        }
         let Some(name) = read_cstr(shstrtab, sh_name) else {
             continue;
         };
@@ -149,7 +161,7 @@ pub fn parse_cubin_abi_bytes(bytes: &[u8]) -> Result<CubinAbiInfo, String> {
         if entry.is_empty() {
             continue;
         }
-        let sec = &bytes[sh_off..sh_off + sh_size];
+        let sec = read_sec_slice(idx, sh_off, sh_size)?;
         let parsed = parse_nv_info_section(entry, sec)?;
         kernels.insert(entry.to_string(), parsed);
     }
@@ -209,16 +221,17 @@ fn parse_nv_info_section(entry: &str, sec: &[u8]) -> Result<CubinKernelAbi, Stri
     Ok(CubinKernelAbi { entry: entry.to_string(), param_cbank_offset, param_cbank_size, params })
 }
 
-/// Computes expected CUDA natural-aligned parameter offsets `(offset, size)` for `param_sizes`
+/// Computes expected CUDA natural-aligned parameter offsets `(offset, size, is_aggregate)`
 /// (used for fallback offset reporting when a parameter is missing from the binary).
-fn expected_param_offsets(param_sizes: &[u64]) -> Vec<(u32, u32)> {
-    let mut out = Vec::with_capacity(param_sizes.len());
+fn expected_param_offsets(param_descs: &[AbiParamDesc]) -> Vec<(u32, u32, bool)> {
+    let mut out = Vec::with_capacity(param_descs.len());
     let mut off = 0u32;
-    for &sz_u64 in param_sizes {
-        let sz = u32::try_from(sz_u64).unwrap_or(u32::MAX);
-        let align = scalar_param_align(sz);
-        off = align_u32(off, align);
-        out.push((off, sz));
+    for desc in param_descs {
+        let sz = u32::try_from(desc.size_bytes).unwrap_or(u32::MAX);
+        if !desc.is_aggregate {
+            off = align_u32(off, scalar_param_align(sz));
+        }
+        out.push((off, sz, desc.is_aggregate));
         off = off.saturating_add(sz);
     }
     out
@@ -308,25 +321,40 @@ pub fn verify_cubin_module_abi(
                 continue;
             };
 
-            let expected_sizes = abi_param_sizes(launch, op);
-            let expected_layout = expected_param_offsets(&expected_sizes);
+            let expected_descs = abi_param_descriptors(launch, op);
+            let expected_layout = expected_param_offsets(&expected_descs);
             let mut op_mismatch = false;
 
-            let max_len = expected_layout.len().max(kabi.params.len());
+            let mut by_ordinal: BTreeMap<u16, CubinKernelParam> = BTreeMap::new();
+            for &p in &kabi.params {
+                if by_ordinal.insert(p.ordinal, p).is_some() {
+                    op_mismatch = true;
+                    report.push(
+                        "E08_CUBIN_ABI_MISMATCH",
+                        loc,
+                        format!(
+                            "op `{op_name}` ({mname}::{}) duplicate EIATTR_KPARAM_INFO ordinal {} in `{}`",
+                            ml.entry,
+                            p.ordinal,
+                            path.display()
+                        ),
+                    );
+                }
+            }
+
             let mut prev_end = 0u32;
-            for pidx in 0..max_len {
-                let exp = expected_layout.get(pidx).copied();
-                let act = kabi.params.get(pidx).copied();
-                match (exp, act) {
-                    (Some((_fallback_off, exp_sz)), Some(p)) => {
+            for (pidx, &(fallback_off, exp_sz, is_aggregate)) in expected_layout.iter().enumerate() {
+                let ord = u16::try_from(pidx).ok();
+                match ord.and_then(|o| by_ordinal.get(&o).copied()) {
+                    Some(p) => {
                         let exp_off =
-                            if exp_sz <= 8 { align_u32(prev_end, scalar_param_align(exp_sz)) } else { prev_end };
+                            if !is_aggregate { align_u32(prev_end, scalar_param_align(exp_sz)) } else { prev_end };
                         let size_mismatch = p.size_bytes != exp_sz;
-                        // Standard scalar/pointer params (<= 8 B) follow exact natural alignment from `prev_end`;
-                        // aggregate structs (> 8 B) may carry struct-specific alignment (e.g. 4 B, 8 B, or 16 B)
-                        // so require non-overlapping `p.offset >= prev_end`.
+                        // Standard scalar/pointer params follow exact natural alignment from `prev_end`;
+                        // `bytes<N>` aggregate structs may carry struct-specific alignment (e.g. 1/2/4/8/16 B,
+                        // even when `N <= 8`) so require non-overlapping `p.offset >= prev_end`.
                         let offset_mismatch =
-                            if exp_sz <= 8 { u32::from(p.offset) != exp_off } else { u32::from(p.offset) < prev_end };
+                            if !is_aggregate { u32::from(p.offset) != exp_off } else { u32::from(p.offset) < prev_end };
                         if size_mismatch || offset_mismatch {
                             op_mismatch = true;
                             report.push_abi_mismatch(AbiMismatch {
@@ -350,63 +378,65 @@ pub fn verify_cubin_module_abi(
                         }
                         prev_end = u32::from(p.offset).saturating_add(p.size_bytes);
                     }
-                    (Some((exp_off, exp_sz)), None) => {
+                    None => {
                         op_mismatch = true;
                         report.push_abi_mismatch(AbiMismatch {
                             op: op_name.clone(),
                             param_idx: pidx,
                             manifest_bytes: exp_sz,
                             binary_bytes: 0,
-                            offset: exp_off,
+                            offset: fallback_off,
                         });
                         report.push(
                             "E08_CUBIN_ABI_MISMATCH",
                             loc,
                             format!(
-                                "op `{op_name}` ({mname}::{}) param count mismatch in `{}`: manifest has {} params, cubin has {} (missing param[{pidx}] of {exp_sz} B)",
+                                "op `{op_name}` ({mname}::{}) param count/ordinal mismatch in `{}`: manifest has {} params, cubin is missing ordinal {pidx} ({exp_sz} B)",
                                 ml.entry,
                                 path.display(),
-                                expected_layout.len(),
-                                kabi.params.len()
+                                expected_layout.len()
                             ),
                         );
                     }
-                    (None, Some(p)) => {
-                        op_mismatch = true;
-                        report.push_abi_mismatch(AbiMismatch {
-                            op: op_name.clone(),
-                            param_idx: pidx,
-                            manifest_bytes: 0,
-                            binary_bytes: p.size_bytes,
-                            offset: u32::from(p.offset),
-                        });
-                        report.push(
-                            "E08_CUBIN_ABI_MISMATCH",
-                            loc,
-                            format!(
-                                "op `{op_name}` ({mname}::{}) param count mismatch in `{}`: manifest has {} params, cubin has {} (extra param[{pidx}] of {} B at offset {})",
-                                ml.entry,
-                                path.display(),
-                                expected_layout.len(),
-                                kabi.params.len(),
-                                p.size_bytes,
-                                p.offset
-                            ),
-                        );
-                    }
-                    (None, None) => {}
+                }
+            }
+
+            for (&ord, &p) in &by_ordinal {
+                let pidx = usize::from(ord);
+                if pidx >= expected_layout.len() {
+                    op_mismatch = true;
+                    report.push_abi_mismatch(AbiMismatch {
+                        op: op_name.clone(),
+                        param_idx: pidx,
+                        manifest_bytes: 0,
+                        binary_bytes: p.size_bytes,
+                        offset: u32::from(p.offset),
+                    });
+                    report.push(
+                        "E08_CUBIN_ABI_MISMATCH",
+                        loc,
+                        format!(
+                            "op `{op_name}` ({mname}::{}) param count/ordinal mismatch in `{}`: manifest has {} params, cubin has extra ordinal {pidx} of {} B at offset {}",
+                            ml.entry,
+                            path.display(),
+                            expected_layout.len(),
+                            p.size_bytes,
+                            p.offset
+                        ),
+                    );
                 }
             }
 
             if !op_mismatch {
-                if let (Some(cbank_sz), Some(last)) = (kabi.param_cbank_size, kabi.params.last()) {
-                    let needed = u32::from(last.offset).saturating_add(last.size_bytes);
+                if let Some(cbank_sz) = kabi.param_cbank_size {
+                    let needed =
+                        kabi.params.iter().map(|p| u32::from(p.offset).saturating_add(p.size_bytes)).max().unwrap_or(0);
                     if needed > u32::from(cbank_sz) {
                         report.push(
                             "E08_CUBIN_ABI_MISMATCH",
                             loc,
                             format!(
-                                "op `{op_name}` ({mname}::{}) last param end ({needed} B) exceeds EIATTR_PARAM_CBANK size ({cbank_sz} B) in `{}`",
+                                "op `{op_name}` ({mname}::{}) param end ({needed} B) exceeds EIATTR_PARAM_CBANK size ({cbank_sz} B) in `{}`",
                                 ml.entry,
                                 path.display()
                             ),
@@ -597,6 +627,81 @@ mod tests {
             err.abi_mismatches[0],
             AbiMismatch { op: "my_op".to_string(), param_idx: 3, manifest_bytes: 4, binary_bytes: 8, offset: 24 }
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handles_sht_nobits_small_bytes_aggregate_and_sparse_ordinals() {
+        // 1. ELF64 containing a SHT_NOBITS section whose sh_offset + sh_size > file.len() must parse cleanly.
+        let mut elf = build_synthetic_cubin_elf(&[("k_pack", &[(0, 0, 4), (1, 4, 8)])]);
+        let e_shoff = read_u64_le(&elf, 40).unwrap() as usize;
+        let e_shnum = read_u16_le(&elf, 60).unwrap();
+        let mut nobits_sh = [0u8; 64];
+        nobits_sh[4..8].copy_from_slice(&SHT_NOBITS.to_le_bytes());
+        nobits_sh[24..32].copy_from_slice(&(elf.len() as u64).to_le_bytes());
+        nobits_sh[32..40].copy_from_slice(&(1024 * 1024u64).to_le_bytes()); // exceeds file size!
+                                                                            // Append section header immediately after existing SHT (e_shoff is at the end of `build_synthetic_cubin_elf`).
+        assert_eq!(e_shoff + usize::from(e_shnum) * 64, elf.len());
+        elf.extend_from_slice(&nobits_sh);
+        elf[60..62].copy_from_slice(&(e_shnum + 1).to_le_bytes());
+
+        let parsed = parse_cubin_abi_bytes(&elf).expect("SHT_NOBITS exceeding file len must not fail");
+        assert!(parsed.kernels.contains_key("k_pack"));
+
+        // 2. Small aggregate `bytes<8>` placed at 4-byte aligned offset 4 (after a u32) must pass!
+        let dir = std::env::temp_dir().join(format!("kaze-edge-cubin-nobits-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("k.cubin"), &elf).unwrap();
+        let sha = sha256_hex(&elf);
+        let json = format!(
+            r#"{{
+              "schema_version": "edge-1",
+              "model": "cubin-pack8-test",
+              "arenas": {{ "vram": {{ "tier": "vram_static" }} }},
+              "buffers": {{ "a": {{ "arena": "vram", "dtype": "f32", "shape": [4], "kind": "input" }} }},
+              "modules": {{ "m": {{ "target": "cubin", "source": "k.cubin", "sha256": "{sha}" }} }},
+              "ops": {{
+                "my_op": {{
+                  "params": ["in buffer<f32>@vram", "u32"],
+                  "impl": {{
+                    "launches": [{{
+                      "module": "m",
+                      "entry": "k_pack",
+                      "params": ["u32", "bytes<8>"],
+                      "grid": [1,1,1],
+                      "block": [32,1,1],
+                      "args": [
+                        {{ "param": 1 }},
+                        {{ "pack": {{ "size": 8, "fields": [{{ "at": 0, "u32": 1 }}, {{ "at": 4, "u32": 2 }}] }} }}
+                      ]
+                    }}]
+                  }}
+                }}
+              }},
+              "programs": {{ "p": {{ "calls": [{{ "op": "my_op", "args": [{{ "buf": "a" }}, {{ "u32": 7 }}] }}] }} }}
+            }}"#
+        );
+        let m = Manifest::from_json_str(&json).unwrap();
+        let verified = verify(&m, None).unwrap();
+        verify_artifacts_with_options(
+            &verified,
+            &ArtifactCheckOptions { kernels_dir: Some(&dir), check_abi: true, ..Default::default() },
+        )
+        .expect("4-byte aligned bytes<8> aggregate struct must pass cubin ABI check");
+
+        // 3. Sparse ordinal (missing ordinal 0, having ordinal 1 and 2) must be rejected by ordinal lookup!
+        let sparse_elf = build_synthetic_cubin_elf(&[("k_pack", &[(1, 0, 4), (2, 4, 8)])]);
+        std::fs::write(dir.join("k.cubin"), &sparse_elf).unwrap();
+        let mut m_sparse = m.clone();
+        m_sparse.modules.get_mut("m").unwrap().sha256 = sha256_hex(&sparse_elf);
+        let v_sparse = verify(&m_sparse, None).unwrap();
+        let err_sparse = verify_artifacts_with_options(
+            &v_sparse,
+            &ArtifactCheckOptions { kernels_dir: Some(&dir), check_abi: true, ..Default::default() },
+        )
+        .expect_err("sparse ordinals must fail closed");
+        assert!(err_sparse.has_code("E08_CUBIN_ABI_MISMATCH"), "got: {err_sparse}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

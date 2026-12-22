@@ -464,6 +464,46 @@ impl SlotTable {
         self.max_slots
     }
 
+    /// Grows the physical slot capacity to `new_max_slots`, inserting newly available 1-based
+    /// tail slot IDs `(old_max_slots + 1)..=new_max_slots` into the deterministic free set.
+    /// No-op when `new_max_slots <= max_slots`.
+    pub fn grow_capacity(&mut self, new_max_slots: usize) {
+        let capped = new_max_slots.min((u32::MAX - 1) as usize);
+        if capped <= self.max_slots {
+            return;
+        }
+        let start = (self.max_slots as u32) + 1;
+        let end = capped as u32;
+        for slot in start..=end {
+            self.free_slots.insert(slot);
+        }
+        self.max_slots = capped;
+    }
+
+    /// Shrinks the physical slot capacity to `new_max_slots` if every tail slot
+    /// `> new_max_slots` is currently free.
+    ///
+    /// Fails closed with [`PoolError::OutOfCapacity`] without mutating state if any active
+    /// session still holds a slot `> new_max_slots`. Use [`Self::plan_compaction_for_shrink`]
+    /// to plan slot copies before shrinking.
+    pub fn shrink_capacity(&mut self, new_max_slots: usize) -> Result<(), PoolError> {
+        if new_max_slots >= self.max_slots {
+            return Ok(());
+        }
+        if let Some(highest) = self.highest_active_slot() {
+            if (highest as usize) > new_max_slots {
+                return Err(PoolError::OutOfCapacity {
+                    requested_bytes: highest as u64,
+                    available_bytes: new_max_slots as u64,
+                });
+            }
+        }
+        let limit = new_max_slots as u32;
+        self.free_slots.retain(|&slot| slot <= limit);
+        self.max_slots = new_max_slots;
+        Ok(())
+    }
+
     /// Allocates the lowest available 1-based slot (`1..=max_slots`) for `session_id`.
     ///
     /// If `session_id` already owns a slot, returns its existing slot idempotently.

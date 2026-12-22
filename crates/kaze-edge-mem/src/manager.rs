@@ -546,7 +546,6 @@ pub fn peek_kew_derive_completed(
     verified: &Verified,
     primary_dir: Option<&Path>,
     kew_cache: Option<&Path>,
-    expected_manifest_sha256: Option<&str>,
     kew_ctx: &KewFingerprintContext<'_>,
 ) -> Result<bool, MemError> {
     let candidate_dir = match primary_dir {
@@ -566,7 +565,7 @@ pub fn peek_kew_derive_completed(
     if idx.model != manifest.model {
         return Ok(false);
     }
-    if kew_fingerprint_matches_with_context(&idx, manifest, expected_manifest_sha256, kew_ctx).is_err() {
+    if kew_fingerprint_matches_with_context(&idx, manifest, kew_ctx).is_err() {
         return Ok(false);
     }
     for dw in derive_written_buffers(manifest) {
@@ -631,7 +630,7 @@ unsafe impl Send for StateRegion {}
 unsafe impl Sync for StateRegion {}
 
 /// Extended allocation options for [`MemoryManager::allocate_with_options`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AllocateOptions {
     pub pin_mode: PinMode,
     /// When `true`, skips allocating all `BufferKind::Source` buffers (for post-`derive` `.kew`
@@ -644,6 +643,13 @@ pub struct AllocateOptions {
     /// from `probe_mem_available_bytes().saturating_sub(headroom)`. Setting `Some(bytes)` activates
     /// unified UMA ledger accounting and `uma_fold` arena folding deterministically even on discrete GPUs.
     pub uma_unified_budget_bytes: Option<u64>,
+    /// Optional logical-to-physical CUDA device ordinal mapping.
+    ///
+    /// When empty (default), single-GPU manifests map logical device `0 -> gpu_index` and
+    /// multi-GPU manifests use identity mapping (`dev -> dev`). When non-empty, logical
+    /// `Arena::device` `i` maps to physical CUDA device `gpu_ordinals[i]`, failing closed if
+    /// `i >= gpu_ordinals.len()` or `gpu_ordinals[i] >= device_count`.
+    pub gpu_ordinals: Vec<u32>,
 }
 
 /// Typed physical memory accounting breakdown across GPU and host backing categories.
@@ -671,8 +677,7 @@ impl TierBytesBreakdown {
     }
 }
 
-/// Options controlling weight loading (`PinMode`, page-cache pre-eviction, thread count,
-/// and optional raw manifest SHA-256 override for `.kew` validation).
+/// Options controlling weight loading (`PinMode`, page-cache pre-eviction, thread count).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LoadOptions {
     pub pin_mode: PinMode,
@@ -681,9 +686,6 @@ pub struct LoadOptions {
     pub pre_evict_page_cache: bool,
     /// Override worker I/O thread count (`None` = auto up to 16).
     pub num_threads: Option<usize>,
-    /// Optional expected raw `manifest.json` file SHA-256 hex digest for `.kew` validation
-    /// (matched in addition to the canonical manifest JSON SHA-256).
-    pub manifest_sha256: Option<String>,
 }
 
 /// Structured telemetry returned by [`MemoryManager::load_weights`] /
@@ -1044,6 +1046,50 @@ impl NvmeGatherHandle {
     }
 }
 
+/// RAII guard guaranteeing legacy stream 0 (`null`) is synchronized even on early `?` error
+/// or panic unwind during multi-op D2D/H2D state copies, preventing use-after-free or torn
+/// GPU copies while a caller's context guard is still active.
+struct Stream0SyncGuard<'a> {
+    drv: &'a CudaDriver,
+    pending: bool,
+}
+
+impl<'a> Stream0SyncGuard<'a> {
+    fn new(drv: &'a CudaDriver) -> Self {
+        Self { drv, pending: false }
+    }
+
+    fn mark_pending(&mut self) {
+        self.pending = true;
+    }
+
+    fn clear_pending(&mut self) {
+        self.pending = false;
+    }
+
+    fn sync_now(&mut self, op: &'static str) -> Result<(), MemError> {
+        if !self.pending {
+            return Ok(());
+        }
+        self.pending = false;
+        // SAFETY: Caller's CUDA context is bound and `null_mut()` denotes legacy stream 0.
+        self.drv.check(unsafe { (self.drv.cuStreamSynchronize)(std::ptr::null_mut()) }, op)
+    }
+}
+
+impl Drop for Stream0SyncGuard<'_> {
+    fn drop(&mut self) {
+        if self.pending {
+            // SAFETY: Declared after `_ctx_guard`, so the owning CUDA context is still bound on
+            // this thread while draining legacy stream 0 on early error / unwind.
+            unsafe {
+                let _ = (self.drv.cuStreamSynchronize)(std::ptr::null_mut());
+            }
+            self.pending = false;
+        }
+    }
+}
+
 /// Complete five-tier physical memory manager for a verified `kaze-edge` manifest.
 pub struct MemoryManager {
     mem_config: MemConfig,
@@ -1052,6 +1098,10 @@ pub struct MemoryManager {
     /// Cumulative pinning/allocation time paid during allocation
     /// (e.g. `cuMemHostAlloc` cost in `PinMode::NaiveHostAlloc`).
     alloc_pin_ms: u64,
+    /// Monotonic counter bumped on every pointer- or mapping-changing mutation (lazy pinning,
+    /// source release, read-only file mmap transitions, overflow reallocation) so execution
+    /// engines reliably invalidate captured CUDA Graphs when pointers change.
+    layout_epoch: AtomicU64,
     resolved_calib: BTreeMap<String, ConstValue>,
     source_buffers_skipped: bool,
     uma_active: bool,
@@ -1149,7 +1199,7 @@ impl MemoryManager {
             mem_config,
             resolved_calib,
             expert_cache_cap_bytes,
-            AllocateOptions { pin_mode, skip_source_buffers: false, uma_unified_budget_bytes: None },
+            AllocateOptions { pin_mode, ..AllocateOptions::default() },
         )
     }
 
@@ -1178,55 +1228,105 @@ impl MemoryManager {
         alloc_opts: AllocateOptions,
     ) -> Result<Self, MemError> {
         let manifest = verified.manifest();
-        let primary_ordinal = u32::try_from(gpu_index)
-            .map_err(|_| MemError::InvalidArgument(format!("negative CUDA device index {gpu_index}")))?;
         let driver = CudaDriver::load()?;
         let device_count = driver.device_count()?;
-        if primary_ordinal >= device_count {
-            return Err(MemError::InvalidArgument(format!(
-                "requested CUDA device {primary_ordinal}, but only {device_count} CUDA device(s) available"
-            )));
-        }
-
         let requested_devices: BTreeSet<u32> = manifest.arenas.values().filter_map(Arena::device).collect();
         let is_multi_gpu_manifest = requested_devices.iter().any(|&d| d > 0);
-        if is_multi_gpu_manifest {
-            for &d in &requested_devices {
-                if d >= device_count {
+
+        let (ctx, device_contexts) = if !alloc_opts.gpu_ordinals.is_empty() {
+            // Explicit logical-to-physical mapping: logical `Arena::device` `i` -> `gpu_ordinals[i]`.
+            let mut logical_devs = requested_devices.clone();
+            logical_devs.insert(0);
+            for &ldev in &logical_devs {
+                let Some(&phys) = alloc_opts.gpu_ordinals.get(ldev as usize) else {
                     return Err(MemError::InvalidArgument(format!(
-                        "manifest arena requests CUDA device {d}, but only {device_count} CUDA device(s) available"
+                        "manifest arena requests logical CUDA device {ldev}, but `gpu_ordinals` has length {}",
+                        alloc_opts.gpu_ordinals.len()
+                    )));
+                };
+                if phys >= device_count {
+                    return Err(MemError::InvalidArgument(format!(
+                        "gpu_ordinals[{ldev}] maps to physical CUDA device {phys}, but only {device_count} CUDA device(s) available"
                     )));
                 }
             }
-        }
+            let primary_phys = alloc_opts.gpu_ordinals[0];
+            let primary_ctx = CudaContext::new(primary_phys as i32)?;
+            let mut phys_cache: BTreeMap<u32, Arc<CudaContext>> = BTreeMap::new();
+            phys_cache.insert(primary_phys, Arc::clone(&primary_ctx));
 
-        let ctx = CudaContext::new(gpu_index)?;
-        let mut device_contexts: BTreeMap<u32, Arc<CudaContext>> = BTreeMap::new();
-        if !is_multi_gpu_manifest {
-            // Single-GPU manifest: logical device 0 binds to the caller-selected `gpu_index`.
-            device_contexts.insert(0, Arc::clone(&ctx));
-        } else {
-            device_contexts.insert(primary_ordinal, Arc::clone(&ctx));
-            for &d in &requested_devices {
-                if let std::collections::btree_map::Entry::Vacant(e) = device_contexts.entry(d) {
-                    let sec = Arc::new(CudaContext::retain(d)?);
-                    e.insert(sec);
-                }
+            let mut dev_ctxs: BTreeMap<u32, Arc<CudaContext>> = BTreeMap::new();
+            for &ldev in &logical_devs {
+                let phys = alloc_opts.gpu_ordinals[ldev as usize];
+                let dctx = match phys_cache.entry(phys) {
+                    std::collections::btree_map::Entry::Occupied(e) => Arc::clone(e.get()),
+                    std::collections::btree_map::Entry::Vacant(e) => {
+                        let sec = Arc::new(CudaContext::retain(phys)?);
+                        e.insert(Arc::clone(&sec));
+                        sec
+                    }
+                };
+                dev_ctxs.insert(ldev, dctx);
             }
-            // Restore primary context on the calling thread after retaining secondary contexts.
-            ctx.set_current()?;
-            // Best-effort bidirectional P2P enablement across distinct GPU pairs.
-            let dev_ids: Vec<u32> = device_contexts.keys().copied().collect();
-            for &src_d in &dev_ids {
-                for &dst_d in &dev_ids {
-                    if src_d != dst_d {
-                        if let (Some(src_c), Some(dst_c)) = (device_contexts.get(&src_d), device_contexts.get(&dst_d)) {
+            primary_ctx.set_current()?;
+            // Best-effort bidirectional P2P enablement across distinct physical GPU pairs.
+            let phys_ids: Vec<u32> = phys_cache.keys().copied().collect();
+            for &src_p in &phys_ids {
+                for &dst_p in &phys_ids {
+                    if src_p != dst_p {
+                        if let (Some(src_c), Some(dst_c)) = (phys_cache.get(&src_p), phys_cache.get(&dst_p)) {
                             let _ = driver.enable_peer_access(src_c, dst_c);
                         }
                     }
                 }
             }
-        }
+            (primary_ctx, dev_ctxs)
+        } else {
+            let primary_ordinal = u32::try_from(gpu_index)
+                .map_err(|_| MemError::InvalidArgument(format!("negative CUDA device index {gpu_index}")))?;
+            if primary_ordinal >= device_count {
+                return Err(MemError::InvalidArgument(format!(
+                    "requested CUDA device {primary_ordinal}, but only {device_count} CUDA device(s) available"
+                )));
+            }
+            if is_multi_gpu_manifest {
+                for &d in &requested_devices {
+                    if d >= device_count {
+                        return Err(MemError::InvalidArgument(format!(
+                            "manifest arena requests CUDA device {d}, but only {device_count} CUDA device(s) available"
+                        )));
+                    }
+                }
+            }
+            let primary_ctx = CudaContext::new(gpu_index)?;
+            let mut dev_ctxs: BTreeMap<u32, Arc<CudaContext>> = BTreeMap::new();
+            if !is_multi_gpu_manifest {
+                // Single-GPU manifest: logical device 0 binds to the caller-selected `gpu_index`.
+                dev_ctxs.insert(0, Arc::clone(&primary_ctx));
+            } else {
+                dev_ctxs.insert(primary_ordinal, Arc::clone(&primary_ctx));
+                for &d in &requested_devices {
+                    if let std::collections::btree_map::Entry::Vacant(e) = dev_ctxs.entry(d) {
+                        let sec = Arc::new(CudaContext::retain(d)?);
+                        e.insert(sec);
+                    }
+                }
+                // Restore primary context on the calling thread after retaining secondary contexts.
+                primary_ctx.set_current()?;
+                // Best-effort bidirectional P2P enablement across distinct GPU pairs.
+                let dev_ids: Vec<u32> = dev_ctxs.keys().copied().collect();
+                for &src_d in &dev_ids {
+                    for &dst_d in &dev_ids {
+                        if src_d != dst_d {
+                            if let (Some(src_c), Some(dst_c)) = (dev_ctxs.get(&src_d), dev_ctxs.get(&dst_d)) {
+                                let _ = driver.enable_peer_access(src_c, dst_c);
+                            }
+                        }
+                    }
+                }
+            }
+            (primary_ctx, dev_ctxs)
+        };
 
         let gpu_numa_node = if mem_config.gpu_numa_node >= 0 { mem_config.gpu_numa_node } else { ctx.numa_node() };
         let effective_cfg = MemConfig { ram_budget_bytes: mem_config.ram_budget_bytes, gpu_numa_node };
@@ -1361,6 +1461,7 @@ impl MemoryManager {
             pin_mode: alloc_opts.pin_mode,
             vmm_granularity_bytes: primary_vmm_gran,
             alloc_pin_ms: allocated.alloc_pin_ms,
+            layout_epoch: AtomicU64::new(0),
             resolved_calib: effective_calib,
             source_buffers_skipped: alloc_opts.skip_source_buffers,
             uma_active,
@@ -1544,17 +1645,33 @@ impl MemoryManager {
                         ))
                     })?;
                     let fold = *uma_fold && (dev_ctx.is_integrated() || uma_unified_budget.is_some());
-                    let vbuf = if fold {
+                    let eff_numa = if dev_ctx.device_ordinal() == ctx.device_ordinal() {
+                        gpu_numa_node
+                    } else {
+                        dev_ctx.numa_node()
+                    };
+                    let defer_uma_pin = fold
+                        && pin_mode == PinMode::PinAfterFill
+                        && matches!(bspec.kind, BufferKind::Weight | BufferKind::Source)
+                        && !bspec.bind.is_empty();
+                    let mut vbuf = if defer_uma_pin {
+                        VramBuffer::alloc_uma_folded_unpinned_with_numa(
+                            Arc::clone(dev_ctx),
+                            bl.bytes,
+                            bl.align,
+                            eff_numa,
+                        )?
+                    } else if fold {
                         VramBuffer::alloc_uma_folded_zeroed_with_numa(
                             Arc::clone(dev_ctx),
                             bl.bytes,
                             bl.align,
-                            gpu_numa_node,
+                            eff_numa,
                         )?
                     } else {
                         VramBuffer::alloc_zeroed(Arc::clone(dev_ctx), bl.bytes)?
                     };
-                    let host_ptr = vbuf.host_ptr();
+                    let host_ptr = vbuf.host_ptr_mut();
                     let dev_ptr = vbuf.dev_ptr();
                     allocated.vram_buffers.insert(bname.clone(), vbuf);
                     allocated.buffer_devices.insert(bname.clone(), *device);
@@ -2985,6 +3102,23 @@ impl MemoryManager {
         self.tier_bytes_breakdown().host_file_mmap
     }
 
+    /// Monotonic layout epoch bumped on every pointer- or mapping-changing mutation (lazy pinning,
+    /// source release, file-mmap transitions, overflow reallocation). Execution engines compare
+    /// this value before graph replay so stale device/host pointers are never dereferenced.
+    pub fn layout_epoch(&self) -> u64 {
+        self.layout_epoch.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` when unified memory (UMA) accounting and `uma_fold` folding are active.
+    pub fn is_uma_active(&self) -> bool {
+        self.uma_active
+    }
+
+    #[inline]
+    fn bump_layout_epoch(&self) {
+        self.layout_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
     /// Dynamically resizes a `vram_vmm` state's physically mapped bytes while keeping
     /// `base_dev_ptr` invariant! Returns the updated live `active_bytes` (for `fill: "state_capacity"`).
     ///
@@ -3098,6 +3232,9 @@ impl MemoryManager {
         if let Some(sr) = self.state_regions.get_mut(name) {
             sr.backing_dev_ptr = dp;
         }
+        if dp != 0 {
+            self.bump_layout_epoch();
+        }
         Ok(dp != 0)
     }
 
@@ -3118,8 +3255,9 @@ impl MemoryManager {
 
     /// Like [`Self::pin_all_host_pinned`], skipping buffers named in `excluded` (used during
     /// Phase 1 of staged `Source -> derive -> release` loading so deferred host weights stay
-    /// unfaulted at 0 B RSS until Phase 2).
+    /// unfaulted at 0 B RSS until Phase 2). Also pins any lazily unpinned `UmaFolded` VRAM buffers.
     pub fn pin_host_pinned_excluding(&mut self, excluded: &BTreeSet<String>) -> Result<(), MemError> {
+        let mut any_changed = false;
         for (name, reg) in &mut self.host_pinned_buffers {
             if excluded.contains(name) {
                 continue;
@@ -3130,7 +3268,23 @@ impl MemoryManager {
                 if let Some(addr) = self.buffers.get_mut(name) {
                     addr.dev_ptr = dp;
                 }
+                any_changed = true;
             }
+        }
+        for (name, vbuf) in &mut self.vram_buffers {
+            if excluded.contains(name) {
+                continue;
+            }
+            if vbuf.is_uma_folded() && !vbuf.is_pinned() {
+                let (dp, _) = vbuf.pin_zeroed()?;
+                if let Some(addr) = self.buffers.get_mut(name) {
+                    addr.dev_ptr = dp;
+                }
+                any_changed = true;
+            }
+        }
+        if any_changed {
+            self.bump_layout_epoch();
         }
         Ok(())
     }
@@ -3193,16 +3347,21 @@ impl MemoryManager {
             self.deferred_overflow_arenas.remove(&bname);
         }
 
+        let mut released_any = false;
         for aname in touched_mapped_arenas {
             let still_in_use = self.host_mapped_buffer_arenas.values().any(|a| a == &aname);
             if !still_in_use {
                 if let Some(arena) = self.host_mapped_arenas.remove(&aname) {
                     // Dropping `arena` releases CUDA registration, unmaps pages, and drops `RamBudgetGuard`.
                     freed_bytes = freed_bytes.saturating_add(arena.capacity_bytes() as u64);
+                    released_any = true;
                 }
             }
         }
 
+        if freed_bytes > 0 || released_any {
+            self.bump_layout_epoch();
+        }
         Ok(freed_bytes)
     }
 
@@ -3316,6 +3475,7 @@ impl MemoryManager {
                             addr.tier = ArenaTier::NvmeDirect;
                             addr.align = addr.align.max(KEW_ALIGN_BYTES);
                         }
+                        self.bump_layout_epoch();
                         return Ok(false);
                     }
                     return Err(MemError::RamBudgetExceeded { requested_bytes, remaining_bytes });
@@ -3344,18 +3504,14 @@ impl MemoryManager {
                 addr.dev_ptr = hreg.dev_ptr().unwrap_or(0);
                 addr.align = hreg.align() as u64;
             }
+            self.bump_layout_epoch();
         }
         Ok(true)
     }
 
     /// Loads all bound `weight` / `source` buffers using default [`LoadOptions`].
     pub fn load_weights(&mut self, verified: &Verified, weights_dir: &Path) -> Result<WeightLoadStats, MemError> {
-        let opts = LoadOptions {
-            pin_mode: self.pin_mode,
-            pre_evict_page_cache: false,
-            num_threads: None,
-            manifest_sha256: None,
-        };
+        let opts = LoadOptions { pin_mode: self.pin_mode, pre_evict_page_cache: false, num_threads: None };
         self.load_weights_with_options(verified, weights_dir, opts)
     }
 
@@ -3466,7 +3622,8 @@ impl MemoryManager {
         let mut host_pinned_bytes_loaded = 0u64;
         let mut nvme_overflow_buffers = 0usize;
         let mut read_ms: u64 = 0;
-        let mut pin_ms: u64 = if matches!(filter, WeightLoadFilter::Only(_)) { 0 } else { self.alloc_pin_ms };
+        let phase_alloc_pin_ms: u64 = if matches!(filter, WeightLoadFilter::Only(_)) { 0 } else { self.alloc_pin_ms };
+        let mut pin_ms: u64 = phase_alloc_pin_ms;
         let mut h2d_ms: u64 = 0;
         let mut derive_already_completed = false;
 
@@ -3480,7 +3637,7 @@ impl MemoryManager {
             };
             // Fail closed on model, manifest/calib/source fingerprint, dtype, shard bounds, or
             // missing `derive`-written buffers BEFORE honoring `derive_completed`.
-            reader.validate_against_manifest_with_context(manifest, opts.manifest_sha256.as_deref(), &effective_ctx)?;
+            reader.validate_against_manifest_with_context(manifest, &effective_ctx)?;
             derive_already_completed = reader.index().derive_completed;
             if self.source_buffers_skipped && !derive_already_completed {
                 return Err(MemError::Weights(
@@ -3613,6 +3770,7 @@ impl MemoryManager {
                                 addr.dev_ptr = 0;
                                 addr.align = actual_align;
                             }
+                            self.bump_layout_epoch();
                             host_pinned_bytes_loaded += expected_bytes;
                             kew_buffers_loaded += 1;
                             buffers_loaded += 1;
@@ -3696,20 +3854,35 @@ impl MemoryManager {
             }
 
             // 4. Batched double-buffered pinned async H2D for `.kew` `vram_static` buffers
-            //    (writing directly into UMA-folded `host_ptr` with 0 H2D bounce copies when folded,
-            //    and batching discrete VRAM buffers per GPU device context!).
+            //    (reading via direct zero-copy `O_DIRECT` into UMA-folded `VramBuffer`s with lazy
+            //    `Pin-After-Fill`, and batching discrete VRAM buffers per GPU device context!).
+            let mut uma_pin_ms = 0u64;
+            let mut uma_pinned_any = false;
             let (kew_vram_read_ms, kew_vram_h2d_ms) =
                 if main_err.is_none() && !pin_send_failed && !kew_vram_work.is_empty() {
-                    let mut vram_by_dev: BTreeMap<u32, Vec<KewVramLoadItem<'_>>> = BTreeMap::new();
+                    let mut discrete_map: BTreeMap<String, (u64, kaze_edge_manifest::DType)> = BTreeMap::new();
                     for (bname, expected_bytes, dtype) in &kew_vram_work {
-                        let vbuf = &self.vram_buffers[bname];
-                        if let Some(hp) = vbuf.host_ptr() {
-                            // SAFETY: UMA-folded `VramBuffer` owns `expected_bytes <= vbuf.bytes()`
-                            // writable host-mapped bytes, and `&mut self` guarantees exclusive access.
-                            let slice = unsafe { std::slice::from_raw_parts_mut(hp, *expected_bytes as usize) };
-                            match reader.load_buffer_into_slice(bname, Some(*dtype), slice) {
+                        let is_uma = self.vram_buffers[bname].is_uma_folded();
+                        if is_uma {
+                            let vbuf = self.vram_buffers.get_mut(bname).expect("vram_buffer present");
+                            match reader.load_buffer_into_uma_vram_no_pin(bname, Some(*dtype), vbuf) {
                                 Ok(r_ns) => {
                                     kew_host_read_ns += r_ns;
+                                    if !vbuf.is_pinned() {
+                                        match vbuf.pin_after_fill() {
+                                            Ok((dp, pms)) => {
+                                                uma_pin_ms = uma_pin_ms.saturating_add(pms);
+                                                uma_pinned_any = true;
+                                                if let Some(addr) = pin_guard.buffers.get_mut(bname) {
+                                                    addr.dev_ptr = dp;
+                                                }
+                                            }
+                                            Err(e) => {
+                                                main_err = Some(e);
+                                                break;
+                                            }
+                                        }
+                                    }
                                     vram_bytes_loaded += vbuf.bytes();
                                     kew_buffers_loaded += 1;
                                     buffers_loaded += 1;
@@ -3720,30 +3893,36 @@ impl MemoryManager {
                                 }
                             }
                         } else {
-                            let dev_id = self.buffer_devices.get(bname).copied().unwrap_or(0);
-                            vram_bytes_loaded += vbuf.bytes();
-                            kew_buffers_loaded += 1;
-                            buffers_loaded += 1;
-                            vram_by_dev.entry(dev_id).or_default().push(KewVramLoadItem {
-                                buf_name: bname.as_str(),
-                                vram_buf: vbuf,
-                                vram_base_offset: 0,
-                                expected_bytes: *expected_bytes,
-                                expected_dtype: Some(*dtype),
-                            });
+                            discrete_map.insert(bname.clone(), (*expected_bytes, *dtype));
                         }
                     }
                     let mut total_r = 0u64;
                     let mut total_h = 0u64;
-                    if main_err.is_none() {
-                        for (dev_id, dev_items) in vram_by_dev {
+                    if main_err.is_none() && !discrete_map.is_empty() {
+                        let mut vram_by_dev: BTreeMap<u32, Vec<KewVramLoadItem<'_>>> = BTreeMap::new();
+                        for (bname, vbuf) in &mut self.vram_buffers {
+                            if let Some((expected_bytes, dtype)) = discrete_map.remove(bname) {
+                                let dev_id = self.buffer_devices.get(bname).copied().unwrap_or(0);
+                                vram_bytes_loaded += vbuf.bytes();
+                                kew_buffers_loaded += 1;
+                                buffers_loaded += 1;
+                                vram_by_dev.entry(dev_id).or_default().push(KewVramLoadItem {
+                                    buf_name: bname.as_str(),
+                                    vram_buf: vbuf,
+                                    vram_base_offset: 0,
+                                    expected_bytes,
+                                    expected_dtype: Some(dtype),
+                                });
+                            }
+                        }
+                        for (dev_id, mut dev_items) in vram_by_dev {
                             let dev_ctx = self.device_contexts.get(&dev_id).unwrap_or(&self.ctx);
                             let eff_numa = if dev_ctx.device_ordinal() == self.ctx.device_ordinal() {
                                 self.mem_config.gpu_numa_node
                             } else {
                                 dev_ctx.numa_node()
                             };
-                            match reader.load_many_into_vram(&dev_items, dev_ctx, eff_numa) {
+                            match reader.load_many_into_vram(&mut dev_items, dev_ctx, eff_numa) {
                                 Ok((r, h)) => {
                                     total_r = total_r.saturating_add(r);
                                     total_h = total_h.saturating_add(h);
@@ -3761,6 +3940,9 @@ impl MemoryManager {
                 };
 
             let (kew_pin_ms, pin_err) = pin_guard.finish();
+            if pending_kew_pins > 0 || uma_pinned_any {
+                self.bump_layout_epoch();
+            }
             if let Some(err) = main_err.or(pin_err) {
                 return Err(err);
             }
@@ -3768,7 +3950,7 @@ impl MemoryManager {
                 return Err(MemError::Weights("background CUDA pin thread terminated early".into()));
             }
             read_ms = read_ms.saturating_add((kew_host_read_ns / 1_000_000) as u64).saturating_add(kew_vram_read_ms);
-            pin_ms = pin_ms.saturating_add(kew_pin_ms);
+            pin_ms = pin_ms.saturating_add(kew_pin_ms).saturating_add(uma_pin_ms);
             h2d_ms = h2d_ms.saturating_add(kew_vram_h2d_ms);
 
             if !st_fallback_bufs.is_empty() {
@@ -3832,7 +4014,7 @@ impl MemoryManager {
         }
 
         let load_wall_ms = t0.elapsed().as_millis() as u64;
-        let total_ms = self.alloc_pin_ms.saturating_add(load_wall_ms);
+        let total_ms = phase_alloc_pin_ms.saturating_add(load_wall_ms);
         let (vram_static_bytes, vram_vmm_bytes, host_pinned_bytes, host_mapped_bytes) = self.tier_bytes();
         let proc_mem = read_proc_mem_status();
 
@@ -3948,6 +4130,7 @@ impl MemoryManager {
                                 addr.dev_ptr = 0;
                                 addr.align = effective_mmap_align(copies[0].src_file_offset);
                             }
+                            self.bump_layout_epoch();
                             host_pinned_bytes_loaded += buf_bytes;
                             buffers_loaded += 1;
                             continue;
@@ -3970,6 +4153,7 @@ impl MemoryManager {
                         addr.host_ptr = None;
                         addr.dev_ptr = 0;
                     }
+                    self.bump_layout_epoch();
                     host_pinned_bytes_loaded += buf_bytes;
                     buffers_loaded += 1;
                     continue;
@@ -4006,6 +4190,7 @@ impl MemoryManager {
                     addr.host_ptr = Some(reg.host_ptr());
                     addr.dev_ptr = 0;
                 }
+                self.bump_layout_epoch();
                 self.host_pinned_buffers.insert(bname.clone(), reg);
             }
             // Reconcile deferred `--ram-budget` and transition any prior `FileMmapReadOnly`
@@ -4253,42 +4438,67 @@ impl MemoryManager {
             }
         }
 
+        let mut uma_pin_ms = 0u64;
+        let mut uma_pinned_any = false;
         let (vram_read_ms, vram_h2d_ms) = if main_err.is_none() && !pin_send_failed && !vram_names.is_empty() {
-            let mut vram_by_dev: BTreeMap<u32, Vec<(Vec<CopyOp>, &VramBuffer, u64)>> = BTreeMap::new();
+            let mut discrete_map: BTreeMap<String, Vec<CopyOp>> = BTreeMap::new();
             for (name, copies) in vram_names {
-                let vb = &self.vram_buffers[&name];
-                if let Some(hp) = vb.host_ptr() {
+                if self.vram_buffers[&name].is_uma_folded() {
+                    let vb = self.vram_buffers.get_mut(&name).expect("vram_buffer present");
+                    let vb_bytes = vb.bytes();
+                    let hp = vb.host_ptr_mut().expect("UMA-folded VramBuffer has host_ptr_mut");
                     // Zero-copy UMA-folded `VramStatic` load: read directly into unified physical
-                    // pages via `pread` with 0 H2D bounce copies!
-                    // SAFETY: UMA-folded `VramBuffer` owns `vb.bytes()` writable host bytes, and
-                    // `&mut self` guarantees exclusive access during weight loading.
-                    let slice = unsafe { std::slice::from_raw_parts_mut(hp, vb.bytes() as usize) };
+                    // pages via `pread` with 0 H2D bounce copies, then lazily pin if unpinned!
+                    // SAFETY: UMA-folded `VramBuffer` owns `vb_bytes` writable host bytes, and
+                    // `&mut VramBuffer` guarantees exclusive access during weight loading.
+                    let slice = unsafe { std::slice::from_raw_parts_mut(hp, vb_bytes as usize) };
                     let tr = Instant::now();
                     if let Err(e) = st.load_into_slice(&copies, slice, threads) {
                         main_err = Some(e);
                         break;
                     }
                     host_read_ns += tr.elapsed().as_nanos();
-                    vram_bytes_loaded += vb.bytes();
+                    if !vb.is_pinned() {
+                        match vb.pin_after_fill() {
+                            Ok((dp, pms)) => {
+                                uma_pin_ms = uma_pin_ms.saturating_add(pms);
+                                uma_pinned_any = true;
+                                if let Some(addr) = pin_guard.buffers.get_mut(&name) {
+                                    addr.dev_ptr = dp;
+                                }
+                            }
+                            Err(e) => {
+                                main_err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    vram_bytes_loaded += vb_bytes;
                     buffers_loaded += 1;
                 } else {
-                    let dev_id = self.buffer_devices.get(&name).copied().unwrap_or(0);
-                    vram_bytes_loaded += vb.bytes();
-                    buffers_loaded += 1;
-                    vram_by_dev.entry(dev_id).or_default().push((copies, vb, 0u64));
+                    discrete_map.insert(name, copies);
                 }
             }
             let mut total_r = 0u64;
             let mut total_h = 0u64;
-            if main_err.is_none() {
-                for (dev_id, dev_items) in vram_by_dev {
+            if main_err.is_none() && !discrete_map.is_empty() {
+                let mut vram_by_dev: BTreeMap<u32, Vec<(Vec<CopyOp>, &mut VramBuffer, u64)>> = BTreeMap::new();
+                for (name, vb) in &mut self.vram_buffers {
+                    if let Some(copies) = discrete_map.remove(name) {
+                        let dev_id = self.buffer_devices.get(name).copied().unwrap_or(0);
+                        vram_bytes_loaded += vb.bytes();
+                        buffers_loaded += 1;
+                        vram_by_dev.entry(dev_id).or_default().push((copies, vb, 0u64));
+                    }
+                }
+                for (dev_id, mut dev_items) in vram_by_dev {
                     let dev_ctx = self.device_contexts.get(&dev_id).unwrap_or(&self.ctx);
                     let eff_numa = if dev_ctx.device_ordinal() == self.ctx.device_ordinal() {
                         self.mem_config.gpu_numa_node
                     } else {
                         dev_ctx.numa_node()
                     };
-                    match st.load_many_into_vram(&dev_items, dev_ctx, eff_numa, threads) {
+                    match st.load_many_into_vram(&mut dev_items, dev_ctx, eff_numa, threads) {
                         Ok((r, h)) => {
                             total_r = total_r.saturating_add(r);
                             total_h = total_h.saturating_add(h);
@@ -4308,6 +4518,10 @@ impl MemoryManager {
         // Join `pin_thread` and record every completed CUDA host registration BEFORE returning
         // any error (`PinThreadGuard::drop` also enforces this invariant on panic unwind).
         let (pin_ms, pin_err) = pin_guard.finish();
+        if pending_st_pins > 0 || uma_pinned_any {
+            self.bump_layout_epoch();
+        }
+        let pin_ms = pin_ms.saturating_add(uma_pin_ms);
 
         if let Some(err) = main_err.or(pin_err) {
             return Err(err);
@@ -4341,16 +4555,21 @@ impl MemoryManager {
         }
         // Check `vram_buffers` BEFORE `addr.host_ptr` so `UmaFolded` `VramStatic` buffers always
         // run `VramBuffer::copy_from_host` (enforcing legacy stream-0 sync against in-flight GPU work).
-        if let Some(vbuf) = self.vram_buffers.get(name) {
+        if let Some(vbuf) = self.vram_buffers.get_mut(name) {
             vbuf.copy_from_host(0, src)
         } else if let Some(hp) = addr.host_ptr {
+            let needs_deferred_budget = self.deferred_budget_buffers.contains(name)
+                && self.host_pinned_buffers.get(name).is_some_and(|h| !h.has_budget_guard());
+            if needs_deferred_budget {
+                check_uma_budget(self.uma_unified_budget, self.uma_unified_used_bytes(), addr.bytes)?;
+            }
             if let Some(hreg) = self.host_pinned_buffers.get_mut(name) {
                 if hreg.is_readonly() {
                     return Err(MemError::InvalidArgument(format!(
                         "buffer `{name}` is backed by a read-only file mmap and cannot be written"
                     )));
                 }
-                if self.deferred_budget_buffers.contains(name) && !hreg.has_budget_guard() {
+                if needs_deferred_budget {
                     let guard = self.budget.try_reserve(addr.bytes)?;
                     hreg.attach_budget_guard(guard);
                 }
@@ -5074,6 +5293,9 @@ impl MemoryManager {
             let dev_ctx = self.device_context_or_err(state_device)?;
             let _guard = dev_ctx.make_current_guard()?;
             let drv = dev_ctx.driver();
+            // Declared AFTER `_guard` so `Stream0SyncGuard::drop` drains stream 0 while `dev_ctx`
+            // is still current even on early `?` error or panic unwind.
+            let mut sync_guard = Stream0SyncGuard::new(drv);
             for &(src_off, dst_off, len) in copies {
                 if len == 0 || src_off == dst_off {
                     continue;
@@ -5089,14 +5311,11 @@ impl MemoryManager {
                     unsafe { (drv.cuMemcpyDtoDAsync_v2)(dst_ptr, src_ptr, len_usize, std::ptr::null_mut()) },
                     "cuMemcpyDtoDAsync_v2(state_slices)",
                 )?;
+                sync_guard.mark_pending();
             }
             // Synchronize legacy stream 0 once so `CU_STREAM_NON_BLOCKING` execution streams
             // observe every completed D2D copy cleanly.
-            drv.check(
-                // SAFETY: Context is bound and `null_mut()` denotes the legacy default stream.
-                unsafe { (drv.cuStreamSynchronize)(std::ptr::null_mut()) },
-                "cuStreamSynchronize(state_slices_d2d)",
-            )?;
+            sync_guard.sync_now("cuStreamSynchronize(state_slices_d2d)")?;
         }
 
         if let Some(owned) = self.states.get_mut(state_name) {
@@ -5212,6 +5431,9 @@ impl MemoryManager {
             Some(ctx) => Some(ctx.make_current_guard()?),
             None => None,
         };
+        // Declared AFTER `_ctx_guard` so `Stream0SyncGuard::drop` drains stream 0 while the
+        // owning CUDA context is still current even on early `?` error or panic unwind.
+        let mut sync_guard = dev_ctx_opt.as_ref().map(|ctx| Stream0SyncGuard::new(ctx.driver()));
         let owned = self.states.get_mut(state_name).expect("state validated above");
         let mut hreg = owned
             .host_backing
@@ -5221,7 +5443,6 @@ impl MemoryManager {
             .unwrap_or_else(|e| e.into_inner());
         let hslice = hreg.try_as_mut_slice()?;
 
-        let mut gpu_pending = false;
         for &(src_page, dst_page) in page_moves {
             if src_page == dst_page {
                 continue;
@@ -5238,19 +5459,15 @@ impl MemoryManager {
                         unsafe { (drv.cuMemcpyDtoDAsync_v2)(dst_ptr, src_ptr, page_bytes_usize, std::ptr::null_mut()) },
                         "cuMemcpyDtoDAsync_v2(state_pages_mixed)",
                     )?;
-                    gpu_pending = true;
+                    if let Some(ref mut sg) = sync_guard {
+                        sg.mark_pending();
+                    }
                 }
                 (false, false) => {
                     // Drain any prior pinned-host `cuMemcpyHtoD_v2` DMA read on stream 0 before
                     // CPU `copy_within` mutates `host_backing` in place.
-                    if gpu_pending {
-                        let drv = dev_ctx_opt.as_ref().expect("gpu ctx").driver();
-                        drv.check(
-                            // SAFETY: Context is bound and `null_mut()` denotes the legacy default stream.
-                            unsafe { (drv.cuStreamSynchronize)(std::ptr::null_mut()) },
-                            "cuStreamSynchronize(state_pages_mixed_pre_host)",
-                        )?;
-                        gpu_pending = false;
+                    if let Some(ref mut sg) = sync_guard {
+                        sg.sync_now("cuStreamSynchronize(state_pages_mixed_pre_host)")?;
                     }
                     let src_off = ((src_u64 - active_pages) as usize) * page_bytes_usize;
                     let dst_off = ((dst_u64 - active_pages) as usize) * page_bytes_usize;
@@ -5272,7 +5489,9 @@ impl MemoryManager {
                         },
                         "cuMemcpyDtoH_v2(state_pages_mixed)",
                     )?;
-                    gpu_pending = false;
+                    if let Some(ref mut sg) = sync_guard {
+                        sg.clear_pending();
+                    }
                 }
                 (false, true) => {
                     let drv = dev_ctx_opt.as_ref().expect("gpu ctx").driver();
@@ -5290,19 +5509,14 @@ impl MemoryManager {
                         },
                         "cuMemcpyHtoD_v2(state_pages_mixed)",
                     )?;
-                    gpu_pending = true;
+                    if let Some(ref mut sg) = sync_guard {
+                        sg.mark_pending();
+                    }
                 }
             }
         }
-        if gpu_pending {
-            if let Some(ref ctx) = dev_ctx_opt {
-                let drv = ctx.driver();
-                drv.check(
-                    // SAFETY: Context is bound and `null_mut()` denotes the legacy default stream.
-                    unsafe { (drv.cuStreamSynchronize)(std::ptr::null_mut()) },
-                    "cuStreamSynchronize(state_pages_mixed)",
-                )?;
-            }
+        if let Some(ref mut sg) = sync_guard {
+            sg.sync_now("cuStreamSynchronize(state_pages_mixed)")?;
         }
         Ok(())
     }
@@ -5349,5 +5563,73 @@ mod tests {
         // `PinThreadGuard::drop` must have closed `pin_tx`, joined `pin_thread`, and marked `w` pinned!
         assert!(host_pinned_buffers["w"].is_pinned(), "registered region must be marked pinned on unwind");
         assert_ne!(buffers["w"].dev_ptr, 0, "BufferAddr dev_ptr must be updated on unwind");
+    }
+
+    #[test]
+    fn cpu_plan_byte_pool_vmm_no_cliff_and_chunk_granularity() {
+        let gran = 2 * 1024 * 1024u64;
+        let chunk_64m = 64 * 1024 * 1024u64;
+        let total_24g = 24 * 1024 * 1024 * 1024u64;
+        let free_21g = 21 * 1024 * 1024 * 1024u64;
+        let max_20g = 20 * 1024 * 1024 * 1024u64;
+
+        let (res, init, chunk) = plan_byte_pool_vmm(0, max_20g, chunk_64m, gran, total_24g, free_21g, 1, 0, 0, None);
+        assert_eq!(chunk, chunk_64m, "must use manifest chunk_mib = 64 MiB");
+        assert_eq!(init, max_20g, "min_bytes = 0 must still auto-size up to max_bytes");
+        assert_eq!(res, max_20g);
+        assert!(init / chunk <= 320, "20 GiB pool must use <= 320 VMM handles, got {}", init / chunk);
+
+        let (_, init_small, chunk_small) = plan_byte_pool_vmm(
+            2 * 1024 * 1024,
+            max_20g,
+            chunk_64m,
+            gran,
+            total_24g,
+            free_21g,
+            1,
+            0,
+            0,
+            Some(6 * 1024 * 1024),
+        );
+        assert_eq!(init_small, 6 * 1024 * 1024);
+        assert_eq!(chunk_small, gran);
+    }
+
+    #[test]
+    fn gpu_ordinals_mapping_out_of_range_fails_closed() {
+        let manifest_json = r#"{
+          "schema_version": "edge-1",
+          "model": "ordinals-test",
+          "arenas": {
+            "v0": { "tier": "vram_static", "device": 0 },
+            "v1": { "tier": "vram_static", "device": 1 }
+          },
+          "buffers": {
+            "a": { "arena": "v0", "dtype": "u8", "shape": [64], "kind": "workspace" },
+            "b": { "arena": "v1", "dtype": "u8", "shape": [64], "kind": "workspace" }
+          },
+          "modules": {},
+          "ops": {
+            "k": { "params": ["in buffer<u8>@v0", "out buffer<u8>@v1", "u64"], "impl": { "launches": [{ "entry": "extern:peer_copy" }] } }
+          },
+          "programs": {
+            "p": { "init": true, "calls": [{ "op": "k", "args": [{ "buf": "a" }, { "buf": "b" }, { "u64": 64 }] }] }
+          }
+        }"#;
+        let m = kaze_edge_manifest::Manifest::from_json_str(manifest_json).unwrap();
+        let v = kaze_edge_manifest::verify(&m, None).unwrap();
+        let gpu = std::env::var("KAZE_EDGE_TEST_GPU").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        // Providing only 1 ordinal when manifest references logical device 1 must fail closed!
+        let err = MemoryManager::allocate_with_options(
+            gpu,
+            &v,
+            MemConfig::default(),
+            &BTreeMap::new(),
+            None,
+            AllocateOptions { gpu_ordinals: vec![gpu as u32], ..AllocateOptions::default() },
+        )
+        .err()
+        .expect("logical device 1 beyond gpu_ordinals.len()==1 must fail closed");
+        assert!(err.to_string().contains("gpu_ordinals"), "got: {err}");
     }
 }

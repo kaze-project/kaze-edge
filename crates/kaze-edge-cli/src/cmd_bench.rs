@@ -6,9 +6,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use kaze_edge_exec::{Engine, StepTelemetry};
-use kaze_edge_manifest::{sha256_file, CalibRole, Manifest, Protocol, VarRole};
+use kaze_edge_manifest::{CalibRole, Manifest, Protocol, VarRole};
 use kaze_edge_serve::EdgeTokenizer;
 use kaze_edge_test::{compute_median, compute_percentile};
+use serde::Deserialize;
 
 use crate::config::CliPinMode;
 use kaze_edge_runtime::{
@@ -28,10 +29,12 @@ pub struct BenchOpts {
     pub kernels: PathBuf,
     pub weights: Option<PathBuf>,
     pub draft_weights: Option<PathBuf>,
+    pub weight_overlays: Vec<(String, PathBuf)>,
     pub kew_cache: Option<PathBuf>,
     pub workload: PathBuf,
     pub machine: Option<PathBuf>,
     pub gpu: u32,
+    pub gpu_ordinals: Vec<u32>,
     pub ram_budget: Option<String>,
     pub nvme_dir: PathBuf,
     pub expert_cache_mib: Option<u64>,
@@ -67,15 +70,97 @@ pub struct BenchOpts {
     pub json: bool,
 }
 
+fn default_scenario_weight() -> f64 {
+    1.0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ScenarioPhase {
+    Prefill,
+    Decode,
+    SpecDecode,
+}
+
+impl ScenarioPhase {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Prefill => "prefill",
+            Self::Decode => "decode",
+            Self::SpecDecode => "spec_decode",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum ScenarioTokensField {
+    RowCount(u64),
+    TokenIds(Vec<i64>),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScenarioSpec {
+    name: String,
+    phase: ScenarioPhase,
+    #[serde(default)]
+    rows: Option<u64>,
+    #[serde(default)]
+    tokens: Option<ScenarioTokensField>,
+    #[serde(default)]
+    seqs: Option<u64>,
+    #[serde(default)]
+    context: Option<u64>,
+    #[serde(default = "default_scenario_weight")]
+    weight: f64,
+    #[serde(default)]
+    warmup: Option<usize>,
+    #[serde(default)]
+    iters: Option<usize>,
+    #[serde(default)]
+    prompt: Option<String>,
+}
+
+impl ScenarioSpec {
+    fn requested_rows(&self) -> Option<u64> {
+        let tok_rows = match self.tokens {
+            Some(ScenarioTokensField::RowCount(r)) => Some(r),
+            _ => None,
+        };
+        self.rows.or(tok_rows).map(|r| r.max(1))
+    }
+
+    fn declared_seqs(&self) -> u64 {
+        self.seqs.unwrap_or(1).max(1)
+    }
+
+    fn declared_context(&self) -> u64 {
+        if self.phase == ScenarioPhase::Prefill {
+            let rows = self.requested_rows().unwrap_or(1);
+            self.context.map(|c| c.max(rows)).unwrap_or(rows)
+        } else {
+            self.context.unwrap_or(16).max(1)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkloadFile {
+    scenarios: Vec<ScenarioSpec>,
+}
+
 #[derive(Clone, Copy)]
 struct BenchSide<'a> {
     manifest: &'a Path,
     kernels: &'a Path,
     weights: Option<&'a Path>,
     draft_weights: Option<&'a Path>,
+    weight_overlays: &'a [(String, PathBuf)],
     kew_cache: Option<&'a Path>,
     ram_budget: Option<&'a str>,
-    scenarios: &'a [toml::Value],
+    scenarios: &'a [ScenarioSpec],
 }
 
 #[derive(Debug, Clone)]
@@ -119,11 +204,11 @@ struct ScenarioRun {
 
 /// Checks whether `scenarios` are ordered monotonically non-decreasing in `context * seqs`.
 /// Returns `Some((idx, prev_name, prev_footprint, cur_name, cur_footprint))` on the first inversion.
-fn find_non_monotonic_scenario_pair(scenarios: &[toml::Value]) -> Option<(usize, String, u64, String, u64)> {
+fn find_non_monotonic_scenario_pair(scenarios: &[ScenarioSpec]) -> Option<(usize, String, u64, String, u64)> {
     let mut prev: Option<(String, u64)> = None;
     for (idx, sc) in scenarios.iter().enumerate() {
-        let name = sc.get("name").and_then(|v| v.as_str()).unwrap_or("unnamed").to_string();
-        let fp = scenario_declared_context(sc).saturating_mul(scenario_declared_seqs(sc));
+        let name = sc.name.clone();
+        let fp = sc.declared_context().saturating_mul(sc.declared_seqs());
         if let Some((ref pname, pfp)) = prev {
             if fp < pfp {
                 return Some((idx, pname.clone(), pfp, name, fp));
@@ -168,42 +253,54 @@ fn check_watchdog(start: std::time::Instant, watchdog_secs: Option<u64>, context
     Ok(())
 }
 
-fn load_and_validate_workload(path: &Path) -> Result<Vec<toml::Value>, String> {
-    let workload_text =
-        std::fs::read_to_string(path).map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
-    let workload: toml::Value =
-        toml::from_str(&workload_text).map_err(|e| format!("invalid workload `{}`: {e}", path.display()))?;
-    let scenarios = workload
-        .get("scenarios")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| format!("workload `{}` missing `[[scenarios]]` array", path.display()))?;
-    if scenarios.is_empty() {
-        return Err(format!("workload `{}` `[[scenarios]]` array is empty", path.display()));
+fn parse_and_validate_workload_str(raw: &str, label: &str) -> Result<Vec<ScenarioSpec>, String> {
+    let workload: WorkloadFile = toml::from_str(raw).map_err(|e| format!("invalid workload `{label}`: {e}"))?;
+    if workload.scenarios.is_empty() {
+        return Err(format!("workload `{label}` `[[scenarios]]` array is empty"));
     }
 
-    // Validate scenario names and phases up front (fail closed before allocating GPU arenas).
+    // Validate scenario names, weights, and bounds up front (fail closed before allocating GPU arenas).
     let mut seen_names = BTreeSet::new();
-    for (idx, sc) in scenarios.iter().enumerate() {
-        let name = sc.get("name").and_then(|v| v.as_str()).unwrap_or("unnamed");
-        if !seen_names.insert(name) {
-            return Err(format!("workload `{}` contains duplicate scenario name `{name}`", path.display()));
+    for (idx, sc) in workload.scenarios.iter().enumerate() {
+        if sc.name.trim().is_empty() {
+            return Err(format!("bench scenario #{idx} in `{label}` has empty `name`"));
         }
-        let phase = sc.get("phase").and_then(|v| v.as_str()).ok_or_else(|| {
-            format!("bench scenario #{idx} (`{name}`) missing required `phase` (expected `prefill`, `decode`, or `spec_decode`)")
-        })?;
-        if !matches!(phase, "prefill" | "decode" | "spec_decode") {
-            return Err(format!(
-                "bench scenario #{idx} (`{name}`) has unknown phase `{phase}` (expected `prefill`, `decode`, or `spec_decode`)"
-            ));
+        if !seen_names.insert(sc.name.as_str()) {
+            return Err(format!("workload `{label}` contains duplicate scenario name `{}`", sc.name));
+        }
+        if !sc.weight.is_finite() || sc.weight < 0.0 {
+            return Err(format!("bench scenario `{}` in `{label}` has invalid weight {}", sc.name, sc.weight));
+        }
+        if sc.seqs == Some(0) {
+            return Err(format!("bench scenario `{}` in `{label}` has invalid `seqs = 0`", sc.name));
+        }
+        if sc.rows == Some(0) {
+            return Err(format!("bench scenario `{}` in `{label}` has invalid `rows = 0`", sc.name));
+        }
+        if sc.context == Some(0) {
+            return Err(format!("bench scenario `{}` in `{label}` has invalid `context = 0`", sc.name));
+        }
+        if sc.iters == Some(0) {
+            return Err(format!("bench scenario `{}` in `{label}` has invalid `iters = 0`", sc.name));
+        }
+        if let Some(ScenarioTokensField::TokenIds(ref ids)) = sc.tokens {
+            if ids.is_empty() {
+                return Err(format!("bench scenario `{}` in `{label}` has empty `tokens` array", sc.name));
+            }
         }
     }
-    if let Some((idx, prev_name, prev_fp, cur_name, cur_fp)) = find_non_monotonic_scenario_pair(scenarios) {
+    if let Some((idx, prev_name, prev_fp, cur_name, cur_fp)) = find_non_monotonic_scenario_pair(&workload.scenarios) {
         eprintln!(
-            "warning: workload `{}` is not monotonically non-decreasing in `context * seqs` at scenario #{idx} (`{prev_name}`={prev_fp} -> `{cur_name}`={cur_fp}); mid-pass VMM/expert-cache churn may distort measurements",
-            path.display()
+            "warning: workload `{label}` is not monotonically non-decreasing in `context * seqs` at scenario #{idx} (`{prev_name}`={prev_fp} -> `{cur_name}`={cur_fp}); mid-pass VMM/expert-cache churn may distort measurements",
         );
     }
-    Ok(scenarios.clone())
+    Ok(workload.scenarios)
+}
+
+fn load_and_validate_workload(path: &Path) -> Result<Vec<ScenarioSpec>, String> {
+    let workload_text =
+        std::fs::read_to_string(path).map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
+    parse_and_validate_workload_str(&workload_text, &path.display().to_string())
 }
 
 pub fn run(opts: BenchOpts) -> Result<i32, String> {
@@ -234,6 +331,7 @@ pub fn run(opts: BenchOpts) -> Result<i32, String> {
         kernels: &opts.kernels,
         weights: opts.weights.as_deref(),
         draft_weights: opts.draft_weights.as_deref(),
+        weight_overlays: &opts.weight_overlays,
         kew_cache: opts.kew_cache.as_deref(),
         ram_budget: opts.ram_budget.as_deref(),
         scenarios: &scenarios,
@@ -259,8 +357,6 @@ fn emit_report(out_path: Option<&Path>, report: &serde_json::Value, compact_json
 
 /// Shared benchmark engine initializer used by single-manifest and ABBA comparison passes.
 fn init_bench_engine(opts: &BenchOpts, side: BenchSide<'_>) -> Result<(Engine, LoadTelemetry), String> {
-    let manifest_sha256 =
-        sha256_file(side.manifest).map_err(|e| format!("hash manifest `{}`: {e}", side.manifest.display()))?;
     let (verified, machine) = load_verified_manifest(side.manifest, opts.machine.as_deref())?;
     let proto = Protocol::check_with_machine(&verified, machine.as_ref()).ok();
     let effective_kv_backing =
@@ -269,11 +365,11 @@ fn init_bench_engine(opts: &BenchOpts, side: BenchSide<'_>) -> Result<(Engine, L
     let (mut engine, mut load_tel) = build_engine_from_verified(
         verified,
         machine,
-        Some(manifest_sha256),
         &EngineLoadOpts {
             manifest_path: side.manifest,
             machine_path: opts.machine.as_deref(),
             gpu: opts.gpu,
+            gpu_ordinals: opts.gpu_ordinals.clone(),
             kernels_dir: side.kernels,
             ram_budget: side.ram_budget,
             nvme_dir: &opts.nvme_dir,
@@ -282,6 +378,7 @@ fn init_bench_engine(opts: &BenchOpts, side: BenchSide<'_>) -> Result<(Engine, L
             kv_backing_pages: effective_kv_backing,
             weights_dir: side.weights,
             draft_weights_dir: side.draft_weights,
+            weight_overlays: side.weight_overlays.to_vec(),
             kew_cache_dir: side.kew_cache,
             numa_node_override: opts.numa_node,
             cpu_threads_override: opts.cpu_threads,
@@ -295,36 +392,11 @@ fn init_bench_engine(opts: &BenchOpts, side: BenchSide<'_>) -> Result<(Engine, L
     Ok((engine, load_tel))
 }
 
-fn scenario_weight(sc: &toml::Value) -> f64 {
-    sc.get("weight").and_then(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64))).unwrap_or(1.0)
-}
-
-fn scenario_declared_seqs(sc: &toml::Value) -> u64 {
-    sc.get("seqs").and_then(|v| v.as_integer()).unwrap_or(1).max(1) as u64
-}
-
-fn scenario_declared_context(sc: &toml::Value) -> u64 {
-    let phase = sc.get("phase").and_then(|v| v.as_str()).unwrap_or("decode");
-    if phase == "prefill" {
-        let rows = sc
-            .get("rows")
-            .or_else(|| sc.get("tokens").filter(|v| v.is_integer()))
-            .and_then(|v| v.as_integer())
-            .map(|r| r.max(1) as u64)
-            .unwrap_or(1);
-        sc.get("context").and_then(|v| v.as_integer()).map(|c| c.max(rows as i64) as u64).unwrap_or(rows)
-    } else {
-        sc.get("context").and_then(|v| v.as_integer()).unwrap_or(16).max(1) as u64
-    }
-}
-
 /// Enforces exact scenario-name set equality plus exact `(weight, context, seqs)` equality
 /// across reference and candidate workloads fail-closed (zero silent drops).
-fn validate_compare_workloads(ref_scenarios: &[toml::Value], cand_scenarios: &[toml::Value]) -> Result<(), String> {
-    let ref_map: BTreeMap<&str, &toml::Value> =
-        ref_scenarios.iter().map(|sc| (sc.get("name").and_then(|v| v.as_str()).unwrap_or("unnamed"), sc)).collect();
-    let cand_map: BTreeMap<&str, &toml::Value> =
-        cand_scenarios.iter().map(|sc| (sc.get("name").and_then(|v| v.as_str()).unwrap_or("unnamed"), sc)).collect();
+fn validate_compare_workloads(ref_scenarios: &[ScenarioSpec], cand_scenarios: &[ScenarioSpec]) -> Result<(), String> {
+    let ref_map: BTreeMap<&str, &ScenarioSpec> = ref_scenarios.iter().map(|sc| (sc.name.as_str(), sc)).collect();
+    let cand_map: BTreeMap<&str, &ScenarioSpec> = cand_scenarios.iter().map(|sc| (sc.name.as_str(), sc)).collect();
 
     let missing_in_cand: Vec<&str> = ref_map.keys().filter(|k| !cand_map.contains_key(*k)).copied().collect();
     let extra_in_cand: Vec<&str> = cand_map.keys().filter(|k| !ref_map.contains_key(*k)).copied().collect();
@@ -341,22 +413,21 @@ fn validate_compare_workloads(ref_scenarios: &[toml::Value], cand_scenarios: &[t
 
     for (name, rsc) in &ref_map {
         let csc = cand_map[name];
-        let rw = scenario_weight(rsc);
-        let cw = scenario_weight(csc);
-        if (rw - cw).abs() > 1e-6 {
+        if (rsc.weight - csc.weight).abs() > 1e-6 {
             return Err(format!(
-                "scenario `{name}` weight mismatch between reference ({rw}) and candidate ({cw}) workloads"
+                "scenario `{name}` weight mismatch between reference ({}) and candidate ({}) workloads",
+                rsc.weight, csc.weight
             ));
         }
-        let rctx = scenario_declared_context(rsc);
-        let cctx = scenario_declared_context(csc);
+        let rctx = rsc.declared_context();
+        let cctx = csc.declared_context();
         if rctx != cctx {
             return Err(format!(
                 "scenario `{name}` context mismatch between reference ({rctx}) and candidate ({cctx}) workloads"
             ));
         }
-        let rseqs = scenario_declared_seqs(rsc);
-        let cseqs = scenario_declared_seqs(csc);
+        let rseqs = rsc.declared_seqs();
+        let cseqs = csc.declared_seqs();
         if rseqs != cseqs {
             return Err(format!(
                 "scenario `{name}` seqs mismatch between reference ({rseqs}) and candidate ({cseqs}) workloads"
@@ -437,9 +508,9 @@ fn plan_prefill_window(rows: u64, context: u64, max_context_var: Option<u64>) ->
 fn run_compare_abba(
     opts: &BenchOpts,
     bench_start: std::time::Instant,
-    ref_scenarios: &[toml::Value],
+    ref_scenarios: &[ScenarioSpec],
     cand_manifest: &Path,
-    cand_scenarios: &[toml::Value],
+    cand_scenarios: &[ScenarioSpec],
 ) -> Result<(serde_json::Value, bool), String> {
     // Fail closed on scenario set, weight, context, or seqs mismatches before loading any GPU engine.
     validate_compare_workloads(ref_scenarios, cand_scenarios)?;
@@ -448,6 +519,7 @@ fn run_compare_abba(
         kernels: opts.kernels.as_path(),
         weights: opts.weights.as_deref(),
         draft_weights: opts.draft_weights.as_deref(),
+        weight_overlays: &opts.weight_overlays,
         kew_cache: opts.kew_cache.as_deref(),
         ram_budget: opts.ram_budget.as_deref(),
         scenarios: ref_scenarios,
@@ -457,6 +529,7 @@ fn run_compare_abba(
         kernels: opts.compare_kernels.as_deref().unwrap_or(opts.kernels.as_path()),
         weights: opts.compare_weights.as_deref(),
         draft_weights: opts.compare_draft_weights.as_deref(),
+        weight_overlays: &opts.weight_overlays,
         kew_cache: opts.compare_kew_cache.as_deref(),
         ram_budget: opts.compare_ram_budget.as_deref(),
         scenarios: cand_scenarios,
@@ -520,7 +593,12 @@ fn run_compare_abba(
     let mut cand_log_sum = 0.0f64;
     let mut weight_total = 0.0f64;
 
-    for (name, r_list) in &ref_runs {
+    // Preserve monotonic `workload.toml` scenario ordering instead of alphabetical `BTreeMap` order.
+    for sc in ref_scenarios {
+        let name = sc.name.as_str();
+        let Some(r_list) = ref_runs.get(name) else {
+            return Err(format!("internal ABBA mismatch: scenario `{name}` missing from reference runs"));
+        };
         let Some(c_list) = cand_runs.get(name) else {
             return Err(format!("internal ABBA mismatch: scenario `{name}` missing from candidate runs"));
         };
@@ -703,14 +781,9 @@ fn run_compare_abba(
             "cand_manifest": cand_manifest.display().to_string(),
             "ref_model": ref_model,
             "cand_model": cand_model,
-            "ref_load_ms": round2(ref_load_ms),
-            "cand_load_ms": round2(cand_load_ms),
             "ref_load_stats": aggregate_load_stats(&ref_load_tels),
             "cand_load_stats": aggregate_load_stats(&cand_load_tels),
-            "ref_weighted_score": round3(ref_score),
-            "cand_weighted_score": round3(cand_score),
             "overall_speedup": round3(overall_speedup),
-            "overall_delta_pct": delta_pct,
             "passes": pass_summaries,
             "scenarios": comparisons,
         }),
@@ -888,10 +961,8 @@ fn measure_manifest_scenarios(
         if let Some(first_sc) = side.scenarios.first() {
             // Strip per-scenario `warmup`/`iters` overrides so thermal prewarm always stays brief.
             let mut prewarm_sc = first_sc.clone();
-            if let Some(tbl) = prewarm_sc.as_table_mut() {
-                tbl.remove("warmup");
-                tbl.remove("iters");
-            }
+            prewarm_sc.warmup = None;
+            prewarm_sc.iters = None;
             let prewarm_opts = BenchOpts {
                 test_spill_cost: false,
                 warmup: opts.warmup.clamp(1, 3),
@@ -972,22 +1043,17 @@ fn synthetic_token_at(pos: u64, seq: u64, vocab_size: u64) -> i64 {
 }
 
 fn resolve_scenario_prompt_tokens(
-    sc: &toml::Value,
+    sc: &ScenarioSpec,
     opts: &BenchOpts,
     tokenizer: Option<&EdgeTokenizer>,
 ) -> Result<Option<Vec<i64>>, String> {
-    if let Some(arr) = sc.get("tokens").and_then(|v| v.as_array()) {
-        let mut out = Vec::with_capacity(arr.len());
-        for (i, item) in arr.iter().enumerate() {
-            let v = item.as_integer().ok_or_else(|| format!("scenario `tokens[{i}]` must be an integer"))?;
-            out.push(v);
-        }
-        if out.is_empty() {
+    if let Some(ScenarioTokensField::TokenIds(ref ids)) = sc.tokens {
+        if ids.is_empty() {
             return Err("scenario `tokens` array must not be empty".to_string());
         }
-        return Ok(Some(out));
+        return Ok(Some(ids.clone()));
     }
-    if let Some(prompt_str) = sc.get("prompt").and_then(|v| v.as_str()) {
+    if let Some(ref prompt_str) = sc.prompt {
         let toks = encode_prompt_tokens(tokenizer, None, None, Some(prompt_str), false, None, false)?;
         return Ok(Some(toks));
     }
@@ -1004,7 +1070,7 @@ fn compute_effective_kv_backing(
     side_ram_budget: Option<&str>,
     manifest: &Manifest,
     protocol: Option<&Protocol>,
-    scenarios: &[toml::Value],
+    scenarios: &[ScenarioSpec],
 ) -> Option<u64> {
     if opts.kv_backing_pages.is_some() {
         return opts.kv_backing_pages;
@@ -1028,29 +1094,18 @@ fn compute_effective_kv_backing(
     let max_sc_ctx: u64 = scenarios
         .iter()
         .map(|sc| {
-            let phase = sc.get("phase").and_then(|v| v.as_str()).unwrap_or("decode");
-            let s = scenario_declared_seqs(sc).min(max_seqs_var);
-            let default_rows = if phase == "spec_decode" { spec_default_rows } else { 1 };
-            let rows = sc
-                .get("rows")
-                .or_else(|| sc.get("tokens").filter(|v| v.is_integer()))
-                .and_then(|v| v.as_integer())
-                .map(|r| r.max(1) as u64)
-                .unwrap_or(default_rows);
+            let s = sc.declared_seqs().min(max_seqs_var);
+            let default_rows = if sc.phase == ScenarioPhase::SpecDecode { spec_default_rows } else { 1 };
+            let rows = sc.requested_rows().unwrap_or(default_rows);
             let max_rows_per_seq_chunk = (max_tokens_var / s).max(1);
             let eff_rows_per_seq = rows.min(max_rows_per_seq_chunk);
-            let sc_warmup =
-                sc.get("warmup").and_then(|v| v.as_integer()).map(|x| x.max(0) as u64).unwrap_or(opts.warmup as u64);
-            let sc_iters =
-                sc.get("iters").and_then(|v| v.as_integer()).map(|x| x.max(1) as u64).unwrap_or(opts.iters as u64);
-            let peak_ctx = if phase == "prefill" {
-                let raw =
-                    sc.get("context").and_then(|v| v.as_integer()).map(|c| c.max(rows as i64) as u64).unwrap_or(rows);
+            let sc_warmup = sc.warmup.unwrap_or(opts.warmup) as u64;
+            let sc_iters = sc.iters.unwrap_or(opts.iters).max(1) as u64;
+            let peak_ctx = if sc.phase == ScenarioPhase::Prefill {
+                let raw = sc.declared_context();
                 max_context_var.map_or(raw, |mc| raw.min(mc))
             } else {
-                let base_ctx = opts
-                    .context_override
-                    .unwrap_or_else(|| sc.get("context").and_then(|v| v.as_integer()).unwrap_or(16).max(1) as u64);
+                let base_ctx = opts.context_override.unwrap_or_else(|| sc.declared_context());
                 let needed = base_ctx.max(eff_rows_per_seq).saturating_add(sc_warmup.saturating_add(sc_iters));
                 max_context_var.map_or(needed, |mc| needed.min(mc))
             };
@@ -1097,7 +1152,7 @@ fn execute_scenarios(
     opts: &BenchOpts,
     bench_start: std::time::Instant,
     side_weights: Option<&Path>,
-    scenarios: &[toml::Value],
+    scenarios: &[ScenarioSpec],
     min_warmup: usize,
 ) -> Result<(Vec<ScenarioRun>, f64), String> {
     let manifest = engine.manifest().clone();
@@ -1114,12 +1169,10 @@ fn execute_scenarios(
     let vocab_size =
         manifest_vocab_size(&manifest, protocol.as_ref(), &engine.resolved_calib).unwrap_or(65_536).max(1) as u64;
 
-    let needs_tok = opts.prompt.is_some()
-        || opts.tokenizer.is_some()
-        || scenarios.iter().any(|sc| sc.get("prompt").and_then(|v| v.as_str()).is_some());
+    let needs_tok = opts.prompt.is_some() || opts.tokenizer.is_some() || scenarios.iter().any(|sc| sc.prompt.is_some());
     let tokenizer = if needs_tok { load_tokenizer_and_chat(opts.tokenizer.as_deref(), side_weights)?.0 } else { None };
 
-    let mut fill_plan = StepFillPlan::new(&manifest, protocol.as_ref(), engine.memory());
+    let mut fill_plan = StepFillPlan::from_engine(engine);
     let ngram_width = fill_plan.ngram_width();
     let mut logits_scratch: Vec<u8> = Vec::new();
     let mut sampler_scratch = SamplerScratch::new();
@@ -1130,7 +1183,7 @@ fn execute_scenarios(
     let mut weight_total = 0.0f64;
 
     for (sc_idx, sc) in scenarios.iter().enumerate() {
-        let name = sc.get("name").and_then(|v| v.as_str()).unwrap_or("unnamed");
+        let name = sc.name.as_str();
         check_watchdog(bench_start, opts.watchdog_secs, &format!("scenario `{name}`"))?;
         if sc_idx > 0 {
             engine
@@ -1138,21 +1191,15 @@ fn execute_scenarios(
                 .map_err(|e| format!("reset_sequence_state before scenario #{sc_idx} failed: {e}"))?;
             fill_plan.invalidate_cache();
         }
-        let phase = sc.get("phase").and_then(|v| v.as_str()).ok_or_else(|| {
-            format!("bench scenario `{name}` missing required `phase` (expected `prefill`, `decode`, or `spec_decode`)")
-        })?;
-        let requested_rows_opt = sc
-            .get("rows")
-            .or_else(|| sc.get("tokens").filter(|v| v.is_integer()))
-            .and_then(|v| v.as_integer())
-            .map(|r| r.max(1) as u64);
-        let prog_name = match phase {
-            "prefill" => find_prefill_program(&manifest, protocol.as_ref()).ok_or_else(|| {
+        let phase = sc.phase.as_str();
+        let requested_rows_opt = sc.requested_rows();
+        let prog_name = match sc.phase {
+            ScenarioPhase::Prefill => find_prefill_program(&manifest, protocol.as_ref()).ok_or_else(|| {
                 format!("bench scenario `{name}` requires a `prefill` program, but manifest has none")
             })?,
-            "decode" => find_decode_program(&manifest, protocol.as_ref())
+            ScenarioPhase::Decode => find_decode_program(&manifest, protocol.as_ref())
                 .ok_or_else(|| format!("bench scenario `{name}` requires a `decode` program, but manifest has none"))?,
-            "spec_decode" => {
+            ScenarioPhase::SpecDecode => {
                 let all_spec = find_spec_decode_programs(&manifest, protocol.as_ref());
                 requested_rows_opt
                     .and_then(|req| all_spec.iter().find(|(k, _)| *k as u64 == req).map(|(_, n)| n.clone()))
@@ -1161,33 +1208,27 @@ fn execute_scenarios(
                         format!("bench scenario `{name}` requires a `spec_decode` program, but manifest has none")
                     })?
             }
-            other => {
-                return Err(format!(
-                    "bench scenario `{name}` has unknown phase `{other}` (expected `prefill`, `decode`, or `spec_decode`)"
-                ));
-            }
         };
 
-        let default_rows =
-            if phase == "spec_decode" { program_tokens_per_seq(&manifest, &prog_name) as u64 } else { 1 };
-        let rows = requested_rows_opt.unwrap_or(default_rows);
-        let declared_seqs = scenario_declared_seqs(sc);
-        let seqs = declared_seqs.min(max_seqs_var);
-        let context = if phase == "prefill" {
-            sc.get("context").and_then(|v| v.as_integer()).map(|c| c.max(rows as i64) as u64).unwrap_or(rows)
+        let default_rows = if sc.phase == ScenarioPhase::SpecDecode {
+            program_tokens_per_seq(&manifest, &prog_name) as u64
         } else {
-            opts.context_override
-                .unwrap_or_else(|| sc.get("context").and_then(|v| v.as_integer()).unwrap_or(16).max(1) as u64)
+            1
+        };
+        let rows = requested_rows_opt.unwrap_or(default_rows);
+        let declared_seqs = sc.declared_seqs();
+        let prog_max_seqs =
+            manifest.programs.get(&prog_name).and_then(|p| p.step).map(|s| s.max_seqs.max(1)).unwrap_or(max_seqs_var);
+        let seqs = declared_seqs.min(max_seqs_var).min(prog_max_seqs);
+        let context = if sc.phase == ScenarioPhase::Prefill {
+            sc.declared_context()
+        } else {
+            opts.context_override.unwrap_or_else(|| sc.declared_context())
         };
         let declared_context = context;
-        let weight = scenario_weight(sc);
-        let sc_warmup = sc
-            .get("warmup")
-            .and_then(|v| v.as_integer())
-            .map(|x| x.max(0) as usize)
-            .unwrap_or(opts.warmup)
-            .max(min_warmup);
-        let sc_iters = sc.get("iters").and_then(|v| v.as_integer()).map(|x| x.max(1) as usize).unwrap_or(opts.iters);
+        let weight = sc.weight;
+        let sc_warmup = sc.warmup.unwrap_or(opts.warmup).max(min_warmup);
+        let sc_iters = sc.iters.unwrap_or(opts.iters).max(1);
 
         let max_rows_per_seq_chunk = (max_tokens_var / seqs).max(1);
         let (prefill_rows, prefill_prefix_len, prefill_eff_ctx) =
@@ -1377,29 +1418,43 @@ fn execute_scenarios(
                             fill_plan.invalidate_cache();
                             history.clear();
                             if let Some(ref pprog) = prefill_prog {
-                                let max_chunk =
+                                let pprog_max_seqs = manifest
+                                    .programs
+                                    .get(pprog)
+                                    .and_then(|p| p.step)
+                                    .map(|s| s.max_seqs.max(1))
+                                    .unwrap_or(1);
+                                let prime_seqs = seqs.min(pprog_max_seqs) as usize;
+                                let max_chunk_total =
                                     max_total_tokens(&manifest, protocol.as_ref()).unwrap_or(prime_slice.len().max(1));
+                                let max_chunk = (max_chunk_total / prime_seqs.max(1)).max(1);
                                 let mut off = 0usize;
                                 let mut last_len = 1usize;
                                 while off < prime_slice.len() {
                                     let end = (off + max_chunk).min(prime_slice.len());
                                     let chunk = &prime_slice[off..end];
-                                    let pos: Vec<i32> = (off..end).map(|i| i as i32).collect();
                                     let seq_len = end as i32;
+                                    let chunk_total = chunk.len().saturating_mul(prime_seqs);
+                                    let mut batched_toks = Vec::with_capacity(chunk_total);
+                                    let mut batched_pos = Vec::with_capacity(chunk_total);
+                                    for _ in 0..prime_seqs {
+                                        batched_toks.extend_from_slice(chunk);
+                                        batched_pos.extend((off..end).map(|i| i as i32));
+                                    }
                                     let vars = build_step_vars_for_program(
                                         &manifest,
                                         protocol.as_ref(),
                                         Some(pprog),
-                                        chunk.len() as u64,
-                                        1,
+                                        chunk_total as u64,
+                                        prime_seqs as u64,
                                         seq_len as u64,
                                     );
                                     fill_plan.stage_async(
                                         engine,
-                                        chunk,
-                                        &pos,
+                                        &batched_toks,
+                                        &batched_pos,
                                         seq_len,
-                                        1,
+                                        prime_seqs,
                                         chunk.len(),
                                         HistoryTail::tail_with_extra(history, chunk, ngram_width),
                                         SamplingParams::default(),
@@ -1408,7 +1463,7 @@ fn execute_scenarios(
                                     engine
                                         .run_program(pprog, &vars)
                                         .map_err(|e| format!("spec_decode prompt prefill `{pprog}` failed: {e}"))?;
-                                    last_len = chunk.len();
+                                    last_len = chunk_total;
                                     off = end;
                                 }
                                 if let Some(obuf) = find_device_output_tokens_buffer(
@@ -1785,10 +1840,12 @@ mod tests {
             kernels: PathBuf::from("build"),
             weights: None,
             draft_weights: None,
+            weight_overlays: Vec::new(),
             kew_cache: None,
             workload: PathBuf::from("workload.toml"),
             machine: None,
             gpu: 0,
+            gpu_ordinals: vec![0],
             ram_budget: None,
             nvme_dir: PathBuf::from("/tmp/spill"),
             expert_cache_mib: None,
@@ -1923,7 +1980,7 @@ mod tests {
         let proto = Protocol::check(&verified).expect("proto");
         let opts = test_bench_opts();
 
-        let sc_small: toml::Value = toml::from_str(
+        let sc_small: ScenarioSpec = toml::from_str(
             r#"
             name = "decode_64"
             phase = "decode"
@@ -1935,7 +1992,7 @@ mod tests {
         let pages = compute_effective_kv_backing(&opts, opts.ram_budget.as_deref(), &m, Some(&proto), &[sc_small]);
         assert_eq!(pages, Some(6), "must include warmup+iters beyond page-aligned context");
 
-        let sc_max: toml::Value = toml::from_str(
+        let sc_max: ScenarioSpec = toml::from_str(
             r#"
             name = "decode_max"
             phase = "decode"
@@ -1950,9 +2007,20 @@ mod tests {
 
     #[test]
     fn validate_compare_workloads_enforces_exact_set_weight_context_and_seqs() {
-        let parse = |s: &str| -> Vec<toml::Value> {
-            toml::from_str::<toml::Value>(s).unwrap()["scenarios"].as_array().unwrap().clone()
-        };
+        let parse = |s: &str| -> Vec<ScenarioSpec> { parse_and_validate_workload_str(s, "inline").unwrap() };
+        assert!(
+            parse_and_validate_workload_str(
+                r#"
+                [[scenarios]]
+                name = "bad_key"
+                phase = "decode"
+                typo_field = 123
+                "#,
+                "inline"
+            )
+            .is_err(),
+            "unknown scenario fields must fail closed"
+        );
         let a = parse(
             r#"
             [[scenarios]]
@@ -2162,9 +2230,7 @@ mod tests {
         // Non-finite fails closed.
         assert!(!compute_consistent_pairs(&[("ref", 100.0), ("cand", f64::NAN), ("cand", 110.0), ("ref", 100.0)]));
 
-        let parse = |s: &str| -> Vec<toml::Value> {
-            toml::from_str::<toml::Value>(s).unwrap()["scenarios"].as_array().unwrap().clone()
-        };
+        let parse = |s: &str| -> Vec<ScenarioSpec> { parse_and_validate_workload_str(s, "inline").unwrap() };
         let mono = parse(
             r#"
             [[scenarios]]

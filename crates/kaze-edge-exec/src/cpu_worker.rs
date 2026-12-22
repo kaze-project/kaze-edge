@@ -10,6 +10,7 @@
 //!   (`clear_on_ack`), `monotonic_u32`/`monotonic_u64`, and `store_release_u64`/`store_release_u32`.
 //! - Hybrid `spin_budget` spin -> `Condvar` park so idle workers consume 0% CPU.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -785,7 +786,37 @@ fn helper_thread_loop(shared: Arc<PoolShared>, worker_idx: u32) {
     }
 }
 
+thread_local! {
+    /// Re-entrancy flag set while a thread is executing a `KazeCpuTaskFn` callback inside
+    /// `CpuThreadPool`. Prevents nested `parallel_for` / `parallel_steal` / `parallel_for_numa`
+    /// calls from clobbering `job_dispatch` or deadlocking the worker barrier.
+    static IN_CPU_DISPATCH: Cell<bool> = const { Cell::new(false) };
+    /// Active `worker_idx` of the thread currently inside `execute_worker_slice` / inline dispatch.
+    static CURRENT_WORKER_IDX: Cell<u32> = const { Cell::new(0) };
+}
+
+struct DispatchReentrancyGuard {
+    prev_in_dispatch: bool,
+    prev_worker_idx: u32,
+}
+
+impl DispatchReentrancyGuard {
+    fn enter(worker_idx: u32) -> Self {
+        let prev_in_dispatch = IN_CPU_DISPATCH.with(|f| f.replace(true));
+        let prev_worker_idx = CURRENT_WORKER_IDX.with(|w| w.replace(worker_idx));
+        Self { prev_in_dispatch, prev_worker_idx }
+    }
+}
+
+impl Drop for DispatchReentrancyGuard {
+    fn drop(&mut self) {
+        IN_CPU_DISPATCH.with(|f| f.set(self.prev_in_dispatch));
+        CURRENT_WORKER_IDX.with(|w| w.set(self.prev_worker_idx));
+    }
+}
+
 unsafe fn execute_worker_slice(shared: &PoolShared, worker_idx: u32) {
+    let _reentrancy = DispatchReentrancyGuard::enter(worker_idx);
     // SAFETY: Caller synchronized via `job_epoch` so `shared.job_dispatch.job` is immutable for this epoch.
     let job = unsafe { &*shared.job_dispatch.job.get() };
     let Some(task_fn) = job.fn_ptr else {
@@ -869,11 +900,23 @@ unsafe fn dispatch_job(
     if pool_handle.is_null() || total_chunks == 0 {
         return;
     }
+    // Re-entrancy guard: nested `parallel_for`/`parallel_steal`/`parallel_for_numa` calls from
+    // inside an active task callback fall back to inline serial execution on the calling thread,
+    // preserving its `worker_idx` scratch slot and preventing barrier deadlock.
+    if IN_CPU_DISPATCH.with(|f| f.get()) {
+        let cur_widx = CURRENT_WORKER_IDX.with(|w| w.get());
+        for chunk in 0..total_chunks {
+            // SAFETY: Caller guarantees `fn_ptr` and `user_ctx` are valid for `0..total_chunks`.
+            unsafe { fn_ptr(cur_widx, chunk, user_ctx) };
+        }
+        return;
+    }
     // SAFETY: `pool_handle` comes from `CpuThreadPool::make_ctx` and outlives the `KazeCpuOpFn` call.
     let shared = unsafe { &*(pool_handle as *const PoolShared) };
 
     // Fast path: single-worker pool (or 1-chunk non-NUMA-targeted job) executes inline with zero sync overhead.
     if shared.num_workers <= 1 || (total_chunks == 1 && !matches!(mode, DispatchMode::StaticForNuma(_))) {
+        let _reentrancy = DispatchReentrancyGuard::enter(0);
         for chunk in 0..total_chunks {
             // SAFETY: Caller guarantees `fn_ptr` and `user_ctx` are valid for `0..total_chunks`.
             unsafe { fn_ptr(0, chunk, user_ctx) };
@@ -977,6 +1020,14 @@ unsafe extern "C" fn c_parallel_for_numa(
     if pool_handle.is_null() || total_chunks == 0 {
         return;
     }
+    if IN_CPU_DISPATCH.with(|f| f.get()) {
+        let cur_widx = CURRENT_WORKER_IDX.with(|w| w.get());
+        for chunk in 0..total_chunks {
+            // SAFETY: Caller guarantees `fn_ptr` and `user_ctx` are valid for `0..total_chunks`.
+            unsafe { fn_ptr(cur_widx, chunk, user_ctx) };
+        }
+        return;
+    }
     // SAFETY: `pool_handle` comes from `CpuThreadPool::make_ctx` and outlives the op call.
     let shared = unsafe { &*(pool_handle as *const PoolShared) };
     let group_size = shared.numa_group_counts.get(&numa_node).copied().unwrap_or(0);
@@ -989,6 +1040,7 @@ unsafe extern "C" fn c_parallel_for_numa(
     // Inline fast path ONLY when worker 0 belongs to `numa_node` and owns every chunk.
     let w0_on_target = shared.worker_numa_nodes.first().copied() == Some(numa_node);
     if w0_on_target && (group_size == 1 || total_chunks == 1) {
+        let _reentrancy = DispatchReentrancyGuard::enter(0);
         for chunk in 0..total_chunks {
             // SAFETY: Caller guarantees `fn_ptr` and `user_ctx` are valid for `0..total_chunks`.
             unsafe { fn_ptr(0, chunk, user_ctx) };
@@ -1024,6 +1076,9 @@ impl CpuPackTemplate {
                 }
                 4 if offset.checked_add(4).is_some_and(|end| end <= dst.len()) => {
                     dst[offset..offset + 4].copy_from_slice(&(watch_value as u32).to_ne_bytes());
+                }
+                2 if offset.checked_add(2).is_some_and(|end| end <= dst.len()) => {
+                    dst[offset..offset + 2].copy_from_slice(&(watch_value as u16).to_ne_bytes());
                 }
                 1 if offset < dst.len() => {
                     dst[offset] = watch_value as u8;
@@ -1113,6 +1168,14 @@ impl WorkerReactor {
             WorkerReactor::Cpu(w) => w.quiesce(),
             WorkerReactor::Dma(w) => w.quiesce(),
             WorkerReactor::Nvme(w) => w.quiesce(),
+        }
+    }
+
+    /// Signals cooperative cancellation to workers that maintain a per-worker cancel latch
+    /// (currently `NvmeWorkerReactor`; CPU workers observe the shared `Engine::cancel_flag`).
+    pub fn request_cancel(&self) {
+        if let WorkerReactor::Nvme(w) = self {
+            w.request_cancel();
         }
     }
 
@@ -1352,7 +1415,7 @@ impl CpuWorkerReactor {
     /// their idle auto-park grace window.
     pub fn quiesce(&self) {
         self.ctrl.quiesce_req.store(true, Ordering::SeqCst);
-        self.ctrl.armed.store(false, Ordering::SeqCst);
+        let was_armed = self.ctrl.armed.swap(false, Ordering::SeqCst);
         if self.ctrl.parked.load(Ordering::SeqCst) {
             let _g = self.ctrl.state_mu.lock().unwrap_or_else(|e| e.into_inner());
             self.ctrl.state_cv.notify_all();
@@ -1376,7 +1439,9 @@ impl CpuWorkerReactor {
                 break;
             }
         }
-        self.pool_armed.quiesce_helpers();
+        if was_armed {
+            self.pool_armed.quiesce_helpers();
+        }
     }
 
     pub fn take_error(&self) -> Option<String> {
@@ -1397,22 +1462,22 @@ impl CpuWorkerReactor {
 
 impl Drop for CpuWorkerReactor {
     fn drop(&mut self) {
-        self.cancel_flag.store(1, Ordering::Release);
-        {
+        // Shut down ONLY this reactor thread without mutating the shared `Engine::cancel_flag`
+        // or disarming a shared `CpuThreadPool` that may still serve live sibling reactors.
+        let was_armed = {
             let _g = self.ctrl.state_mu.lock().unwrap_or_else(|e| e.into_inner());
             self.ctrl.shutdown.store(true, Ordering::Release);
-            self.ctrl.armed.store(false, Ordering::Release);
+            let armed = self.ctrl.armed.swap(false, Ordering::SeqCst);
             self.ctrl.quiesce_req.store(false, Ordering::Release);
             self.ctrl.state_cv.notify_all();
             self.ctrl.idle_cv.notify_all();
-        }
-        {
-            let _g = self.pool_armed.park.park_mu.lock().unwrap_or_else(|e| e.into_inner());
-            self.pool_armed.park.armed.store(false, Ordering::Release);
-            self.pool_armed.park.park_cv.notify_all();
-        }
+            armed
+        };
         if let Some(h) = self.thread.take() {
             let _ = h.join();
+        }
+        if was_armed {
+            self.pool_armed.quiesce_helpers();
         }
     }
 }
@@ -2380,5 +2445,141 @@ mod tests {
         r_b.quiesce();
         assert_eq!(out_b[0], 2);
         assert_eq!(out_b[63], 63 * 3 + 2);
+    }
+
+    #[test]
+    fn cpu_pool_nested_dispatch_falls_back_inline_without_deadlock() {
+        let pool = CpuThreadPool::new(4, NumaPolicy::Any, -1, 1024).expect("spawn 4-worker pool");
+        pool.arm_helpers();
+        let ctx = pool.make_ctx(1, 0);
+
+        struct NestedCtx {
+            pool_handle: *mut c_void,
+            pfor: unsafe extern "C" fn(*mut c_void, u32, KazeCpuTaskFn, *mut c_void),
+            psteal: unsafe extern "C" fn(*mut c_void, u32, KazeCpuTaskFn, *mut c_void),
+            pnuma: unsafe extern "C" fn(*mut c_void, u32, u32, KazeCpuTaskFn, *mut c_void),
+            inner_hits: AtomicU32,
+            widx_mismatch: AtomicU32,
+        }
+        struct InnerArg<'a> {
+            outer_widx: u32,
+            parent: &'a NestedCtx,
+        }
+        unsafe extern "C" fn inner_task(widx: u32, _chunk: u32, uctx: *mut c_void) {
+            // SAFETY: `uctx` points to live `InnerArg` on the outer task's stack.
+            let arg = unsafe { &*(uctx as *const InnerArg<'_>) };
+            if widx != arg.outer_widx {
+                arg.parent.widx_mismatch.fetch_add(1, Ordering::Relaxed);
+            }
+            arg.parent.inner_hits.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe extern "C" fn outer_task(widx: u32, chunk: u32, uctx: *mut c_void) {
+            // SAFETY: `uctx` points to live `NestedCtx` for the duration of the outer dispatch.
+            let nc = unsafe { &*(uctx as *const NestedCtx) };
+            let mut arg = InnerArg { outer_widx: widx, parent: nc };
+            let arg_ptr = (&mut arg as *mut InnerArg<'_>).cast::<c_void>();
+            // Exercise all 3 nested dispatch entry points from inside workers 0..3.
+            // SAFETY: `nc.pool_handle` and `arg_ptr` are valid for the synchronous inline fallback.
+            unsafe {
+                match chunk % 3 {
+                    0 => (nc.pfor)(nc.pool_handle, 5, inner_task, arg_ptr),
+                    1 => (nc.psteal)(nc.pool_handle, 5, inner_task, arg_ptr),
+                    _ => (nc.pnuma)(nc.pool_handle, 0, 5, inner_task, arg_ptr),
+                }
+            }
+        }
+
+        let nc = NestedCtx {
+            pool_handle: ctx.pool_handle,
+            pfor: ctx.parallel_for.unwrap(),
+            psteal: ctx.parallel_steal.unwrap(),
+            pnuma: ctx.parallel_for_numa.unwrap(),
+            inner_hits: AtomicU32::new(0),
+            widx_mismatch: AtomicU32::new(0),
+        };
+        // SAFETY: `ctx.pool_handle` and `&nc` remain alive for the full outer dispatch.
+        unsafe {
+            (nc.pfor)(ctx.pool_handle, 12, outer_task, (&nc as *const NestedCtx) as *mut c_void);
+        }
+        assert_eq!(nc.inner_hits.load(Ordering::Acquire), 12 * 5);
+        assert_eq!(nc.widx_mismatch.load(Ordering::Acquire), 0, "inline fallback must preserve caller worker_idx");
+        pool.quiesce_helpers();
+    }
+
+    #[test]
+    fn dropping_one_shared_pool_reactor_preserves_sibling_and_cancel_flag() {
+        let cancel = Arc::new(AtomicU32::new(0));
+        let shared_pool = Arc::new(
+            CpuThreadPool::new_with_options(
+                2,
+                NumaPolicy::Any,
+                -1,
+                1024,
+                THREAD_SCRATCH_BYTES,
+                &BTreeSet::new(),
+                Some(Arc::clone(&cancel)),
+            )
+            .expect("shared pool"),
+        );
+        let mut out_a = vec![0u32; 64];
+        let mut out_b = vec![0u32; 64];
+        let watch_a = Box::new(AtomicU32::new(0));
+        let sig_a = Box::new(AtomicU32::new(0));
+        let watch_b = Box::new(AtomicU32::new(0));
+        let sig_b = Box::new(AtomicU32::new(0));
+
+        let make_tpl = |out_ptr: *mut u32| {
+            let mut bytes = vec![0u8; 16];
+            bytes[0..8].copy_from_slice(&(out_ptr as usize as u64).to_ne_bytes());
+            CpuPackTemplate { bytes: AlignedPackBuf::from_bytes(&bytes), watch_value_patches: vec![(8, 8)] }
+        };
+        let mk_cfg = |name: &str, out_ptr: *mut u32, w: &AtomicU32, s: &AtomicU32| CpuWorkerConfig {
+            name: name.into(),
+            op_fn: test_steal_op,
+            pack_template: make_tpl(out_ptr),
+            watch_host_ptr: (w as *const AtomicU32) as usize,
+            watch_mode: WatchMode::MonotonicU32,
+            clear_on_ack: false,
+            signal_host_ptr: (s as *const AtomicU32) as usize,
+            signal_mode: SignalMode::StoreReleaseU32,
+            signal_value: SignalValue::Special(SignalSpecialValue::WatchSeq),
+            num_workers: 2,
+            numa_policy: NumaPolicy::Any,
+            gpu_numa_node: -1,
+            spin_budget: 1024,
+            scratch_bytes: THREAD_SCRATCH_BYTES,
+            excluded_cores: BTreeSet::new(),
+            cancel_flag: Some(Arc::clone(&cancel)),
+        };
+
+        let r_a = CpuWorkerReactor::spawn_with_pool(
+            mk_cfg("drop_a", out_a.as_mut_ptr(), &watch_a, &sig_a),
+            Arc::clone(&shared_pool),
+        )
+        .expect("spawn A");
+        let r_b = CpuWorkerReactor::spawn_with_pool(
+            mk_cfg("keep_b", out_b.as_mut_ptr(), &watch_b, &sig_b),
+            Arc::clone(&shared_pool),
+        )
+        .expect("spawn B");
+
+        // Arm B, then drop idle reactor A — shared cancel_flag must stay 0 and B must remain armed & working!
+        r_b.reset_for_step();
+        r_b.arm(1);
+        drop(r_a);
+        assert_eq!(cancel.load(Ordering::Acquire), 0, "dropping reactor A must NOT poison shared cancel_flag");
+        assert!(
+            shared_pool.shared.park.armed.load(Ordering::Acquire),
+            "dropping idle reactor A must NOT disarm B's pool"
+        );
+
+        watch_b.store(3, Ordering::Release);
+        while sig_b.load(Ordering::Acquire) < 3 {
+            thread::yield_now();
+        }
+        r_b.quiesce();
+        assert!(r_b.take_error().is_none());
+        assert_eq!(out_b[0], 3);
+        assert_eq!(out_b[63], 63 * 3 + 3);
     }
 }

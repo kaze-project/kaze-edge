@@ -494,7 +494,7 @@ impl EngineServeBackend {
         let is_pure_kv = has_device_sequence_states && per_seq_states.is_empty() && sequence_carry_buffers.is_empty();
 
         let eos_token_ids = cfg.tokenizer.as_ref().map(|t| t.eos_token_ids().to_vec()).unwrap_or_default();
-        let fill_plan = StepFillPlan::new(&manifest, Some(&protocol), engine.memory());
+        let fill_plan = StepFillPlan::from_engine(&engine);
 
         let now_nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0x5A5A_5A5A, |d| d.as_nanos() as u64);
         let seed_base = splitmix64_mix(now_nanos ^ (u64::from(std::process::id()) << 32));
@@ -1069,13 +1069,16 @@ impl EngineServeBackend {
     }
 
     /// Uploads a [`SnapshotRestoreData`] into `session_id`'s assigned `(slot_id, page_table)` on GPU
-    /// (caller holds `gpu`; `catalog` is NOT held across H2D copies).
+    /// (caller holds `gpu`; `catalog` is NOT held across H2D copies). When `remove_own_snapshot_on_success`
+    /// is `true` and `restored.matched_own_snapshot` is `true`, removes the DRAM snapshot ONLY AFTER
+    /// every H2D copy succeeds so transient H2D errors never destroy cold DRAM state.
     fn upload_snapshot_to_vram(
         &self,
         gpu: &mut GpuExecState,
         session_id: &str,
         restored: SnapshotRestoreData,
         binding: Option<&SessionPhysicalBinding>,
+        remove_own_snapshot_on_success: bool,
     ) -> Result<(), ServeError> {
         let (target_slot, target_page_table) = {
             let cat = self.read_catalog()?;
@@ -1141,6 +1144,11 @@ impl EngineServeBackend {
         }
 
         let mut cat = self.write_catalog()?;
+        let removed_snap = if remove_own_snapshot_on_success && restored.matched_own_snapshot {
+            cat.remove_snapshot(session_id)
+        } else {
+            None
+        };
         cat.bump_slot_generation(target_slot);
         cat.mark_restored(
             session_id,
@@ -1173,6 +1181,9 @@ impl EngineServeBackend {
         for (_, buf) in restored.carry_buffers {
             cat.recycle_arc_buf(buf);
         }
+        if let Some(old_snap) = removed_snap {
+            cat.recycle_snapshot(old_snap);
+        }
         Ok(())
     }
 
@@ -1186,12 +1197,13 @@ impl EngineServeBackend {
     ) -> Result<bool, ServeError> {
         let restored = {
             let mut cat = self.write_catalog()?;
-            cat.prepare_restore_snapshot_u32(session_id, expected_prefix, remove_on_hit)
+            // Always defer DRAM removal until `upload_snapshot_to_vram` H2D succeeds.
+            cat.prepare_restore_snapshot_u32(session_id, expected_prefix, false)
         };
         let Some(restored) = restored else {
             return Ok(false);
         };
-        self.upload_snapshot_to_vram(gpu, session_id, restored, binding)?;
+        self.upload_snapshot_to_vram(gpu, session_id, restored, binding, remove_on_hit)?;
         Ok(true)
     }
 
@@ -1353,9 +1365,19 @@ impl EngineServeBackend {
             } else {
                 None
             };
-            let chunk_pos3d: Option<Vec<[i32; 3]>> = stored_pos3d.as_deref().map(|p3| {
+            let chunk_pos3d: Option<Vec<[i32; 3]>> = stored_pos3d.as_ref().map(|p3| {
                 build_chunk_positions_3d(p3, abs_start, slice.len(), media_mask_opt.as_deref(), prior_media_tokens)
             });
+            if let Some(ref c3) = chunk_pos3d {
+                let chunk_max = c3.iter().flat_map(|v| v.iter().copied()).max().unwrap_or(0);
+                if let Ok(mut cat) = self.write_catalog() {
+                    if let Some(cur) = cat.active_slots.get_mut(ctx.session_id) {
+                        if let Some(MropePositions::VisionSpan { ref mut max_applied_coord, .. }) = cur.positions_3d {
+                            *max_applied_coord = (*max_applied_coord).max(chunk_max);
+                        }
+                    }
+                }
+            }
             if let Some(ref mm) = media_mask_opt {
                 prior_media_tokens += mm.iter().filter(|&&v| v != 0).count();
             }
@@ -2510,24 +2532,27 @@ impl ServeBackend for EngineServeBackend {
 
     fn apply_physical_op(&self, op: PhysicalLayoutOp<'_>) -> Result<(), ServeError> {
         match op {
+            PhysicalLayoutOp::CowCopyKvPages { copies } => {
+                if copies.is_empty() {
+                    return Ok(());
+                }
+                let mut gpu = self.lock_gpu()?;
+                for sname in &self.kv_states {
+                    if !self.protocol.state_info(sname).and_then(StateInfo::page_bytes).is_some_and(|b| b > 0) {
+                        continue;
+                    }
+                    let Some(sr) = gpu.engine.memory().state(sname) else {
+                        continue;
+                    };
+                    if (sr.base_dev_ptr == 0 || sr.active_bytes == 0) && sr.backing_bytes == 0 {
+                        continue;
+                    }
+                    gpu.engine.copy_state_pages_d2d(sname, copies).map_err(|e| ServeError::Backend(e.to_string()))?;
+                }
+                Ok(())
+            }
             PhysicalLayoutOp::BindSession { session_id, binding, cow_copies } => {
                 let mut gpu = self.lock_gpu()?;
-                if !cow_copies.is_empty() {
-                    for sname in &self.kv_states {
-                        if !self.protocol.state_info(sname).and_then(StateInfo::page_bytes).is_some_and(|b| b > 0) {
-                            continue;
-                        }
-                        let Some(sr) = gpu.engine.memory().state(sname) else {
-                            continue;
-                        };
-                        if (sr.base_dev_ptr == 0 || sr.active_bytes == 0) && sr.backing_bytes == 0 {
-                            continue;
-                        }
-                        gpu.engine
-                            .copy_state_pages_d2d(sname, cow_copies)
-                            .map_err(|e| ServeError::Backend(e.to_string()))?;
-                    }
-                }
                 if let Some(max_pid) = binding.page_table.iter().copied().max() {
                     ensure_paged_backings_pinned_if_overflow(&mut gpu.engine, None, Some(max_pid))
                         .map_err(ServeError::Backend)?;
@@ -2655,6 +2680,7 @@ impl ServeBackend for EngineServeBackend {
                 Ok(bytes)
             }
             SessionTransferOp::PromoteToVram { session_id, binding, .. } => {
+                let remove_on_hit = self.capabilities.supports_device_state_demote;
                 let (target_slot, restored) = {
                     let mut cat = self.write_catalog()?;
                     if cat.active_slots.get(session_id).is_some_and(|s| s.resident) && binding.is_none() {
@@ -2668,8 +2694,8 @@ impl ServeBackend for EngineServeBackend {
                         .or_else(|| cat.active_slots.get(session_id).map(|s| s.slot_id))
                         .unwrap_or(1)
                         .max(1);
-                    let remove_on_hit = self.capabilities.supports_device_state_demote;
-                    let restored = cat.prepare_restore_snapshot_u32(session_id, None, remove_on_hit);
+                    // Defer DRAM snapshot removal until GPU H2D succeeds inside `upload_snapshot_to_vram`.
+                    let restored = cat.prepare_restore_snapshot_u32(session_id, None, false);
                     (target_slot, restored)
                 };
                 let Some(restored) = restored else {
@@ -2679,7 +2705,7 @@ impl ServeBackend for EngineServeBackend {
                 if !self.capabilities.supports_device_state_demote {
                     self.evict_slot_and_reset(&mut gpu, target_slot)?;
                 }
-                self.upload_snapshot_to_vram(&mut gpu, session_id, restored, binding)?;
+                self.upload_snapshot_to_vram(&mut gpu, session_id, restored, binding, remove_on_hit)?;
                 Ok(0)
             }
             SessionTransferOp::SpillToNvme { session_id, path, binding, .. } => {
@@ -2832,8 +2858,9 @@ impl ServeBackend for EngineServeBackend {
             SessionControlOp::SetPositions3d { session_id, positions_3d } => {
                 let mut cat = self.write_catalog()?;
                 let cur = cat.ensure_slot_entry(session_id, self.seed_base, self.tokenizer.as_ref());
-                cur.positions_3d = positions_3d;
+                cur.positions_3d = positions_3d.map(MropePositions::FullPrompt);
                 cur.mrope_pos_delta = 0;
+                cur.vision_fresh_for_next_prefill = cur.positions_3d.is_some();
                 Ok(())
             }
         }
@@ -2864,9 +2891,18 @@ impl ServeBackend for EngineServeBackend {
                 self.protocol.media_tokens.as_ref().map_or(attachments.len(), |v| v.max as usize).max(1);
             let grid_width = gpu.fill_plan.fill_width(Fill::MediaGrid).unwrap_or(3);
             let generate_3d = gpu.fill_plan.position_axes() >= 3;
+            let patch_size = self
+                .manifest
+                .constants
+                .get("VISION_PATCH_SIZE")
+                .or_else(|| self.manifest.constants.get("PATCH_SIZE"))
+                .and_then(|c| c.as_u64())
+                .and_then(|v| usize::try_from(v).ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(16);
 
             let (pixel_bytes, grid_flat, media_tokens, positions_3d) =
-                build_vision_media_inputs(attachments, media_tokens_cap, grid_width, generate_3d);
+                build_vision_media_inputs(attachments, media_tokens_cap, grid_width, patch_size, generate_3d);
 
             let pixel_opt = if !pixel_bytes.is_empty() && gpu.fill_plan.has_fill(Fill::MediaPixels) {
                 if let Some(cap) = gpu.fill_plan.fill_capacity_bytes(Fill::MediaPixels).filter(|&c| c > 0) {
@@ -2926,7 +2962,11 @@ impl ServeBackend for EngineServeBackend {
         let mut cat = self.write_catalog()?;
         let cur = cat.ensure_slot_entry(session_id, self.seed_base, self.tokenizer.as_ref());
         cur.media_tokens = media_tokens;
-        cur.positions_3d = positions_3d.clone();
+        cur.positions_3d = positions_3d
+            .as_ref()
+            .map(|coords| MropePositions::VisionSpan { coords: coords.clone(), max_applied_coord: 0 });
+        cur.mrope_pos_delta = 0;
+        cur.vision_fresh_for_next_prefill = true;
 
         Ok(VisionEncodeOutput { media_tokens, positions_3d })
     }
@@ -2976,6 +3016,7 @@ impl ServeBackend for EngineServeBackend {
                 positions_3d: None,
                 mrope_pos_delta: 0,
                 media_tokens: 0,
+                vision_fresh_for_next_prefill: false,
                 pending_token: 0,
                 pending_logprob: None,
                 has_pending: false,
@@ -3030,6 +3071,16 @@ impl ServeBackend for EngineServeBackend {
                 cur.token_history.clear();
                 cur.resident = true;
                 cur.resident_tokens = 0;
+                cur.mrope_pos_delta = 0;
+                if cur.vision_fresh_for_next_prefill {
+                    cur.vision_fresh_for_next_prefill = false;
+                    if let Some(MropePositions::VisionSpan { ref mut max_applied_coord, .. }) = cur.positions_3d {
+                        *max_applied_coord = 0;
+                    }
+                } else {
+                    cur.positions_3d = None;
+                    cur.media_tokens = 0;
+                }
             }
         } else {
             let resolution = {
@@ -3443,6 +3494,18 @@ impl ServeBackend for EngineServeBackend {
             for entry in &active {
                 self.ensure_slot_resident(&mut gpu, &entry.session_id, entry.sampling_params)?;
             }
+            // Refresh live slot/page_table/mrope metadata AFTER `ensure_slot_resident` (in case
+            // a cold snapshot restore updated `slot_id`, `page_table`, or `mrope_pos_delta`).
+            {
+                let cat = self.read_catalog()?;
+                for entry in &mut active {
+                    if let Some(c) = cat.active_slots.get(&entry.session_id) {
+                        entry.slot_id = c.slot_id.max(1);
+                        entry.page_table = c.page_table.clone();
+                        entry.mrope_pos_delta = c.mrope_pos_delta;
+                    }
+                }
+            }
 
             let kv_page_tokens = self
                 .kv_states
@@ -3722,8 +3785,11 @@ impl ServeBackend for EngineServeBackend {
                     )
                     .map_err(ServeError::Http)?,
                 (Some(_p), Some(caps))
-                    if caps.output_tokens_buf.is_some()
-                        && (self.protocol.per_seq_sampling || step_samplings.iter().all(|s| s.is_greedy()))
+                    if caps.output_tokens_buf.as_ref().is_some_and(|obuf| {
+                        self.manifest.buffers.get(obuf).zip(gpu.engine.memory().buffer(obuf)).is_some_and(
+                            |(spec, addr)| crate::engine_load::dtype_elems_for_bytes(spec.dtype, addr.bytes) >= batch_b,
+                        )
+                    }) && (self.protocol.per_seq_sampling || step_samplings.iter().all(|s| s.is_greedy()))
                         && step_samplings.iter().all(|&sp| caps.fast_supports_device_sampling(sp)) =>
                 {
                     caps.output_tokens_buf.clone()
@@ -4221,6 +4287,7 @@ mod tests {
             positions_3d: None,
             mrope_pos_delta: 0,
             media_tokens: 0,
+            vision_fresh_for_next_prefill: false,
             pending_token: 0,
             pending_logprob: None,
             has_pending: false,
@@ -4387,7 +4454,7 @@ mod tests {
             checkpoints: Vec::new(),
             token_history: vec![1, 2, 3, 4],
             prompt_len: 3,
-            positions_3d: Some(vec![[0, 0, 0], [1, 0, 1], [1, 1, 0], [2, 2, 2]]),
+            positions_3d: Some(MropePositions::FullPrompt(vec![[0, 0, 0], [1, 0, 1], [1, 1, 0], [2, 2, 2]])),
             mrope_pos_delta: 0,
             covers_full_sequence_state: true,
             bytes: 384,
@@ -4465,19 +4532,25 @@ mod tests {
         assert_eq!(parse_image_dimensions(&png), Some((28, 42)));
 
         let att = MediaAttachment { content_hash: 0xABCD, mime_type: "image/png".into(), data: png.clone() };
-        let (pix, grid, mtoks, pos3d_opt) = build_vision_media_inputs(&[att], 64, 3, true);
+        let (pix, grid, mtoks, pos3d_opt) = build_vision_media_inputs(&[att], 64, 3, 14, true);
         assert_eq!(pix, png);
         assert_eq!(grid, vec![1, 3, 2]);
         assert_eq!(mtoks, 6);
         let pos3d = pos3d_opt.expect("3D mRoPE coordinates generated");
         assert_eq!(pos3d, vec![[0, 0, 0], [0, 0, 1], [0, 1, 0], [0, 1, 1], [0, 2, 0], [0, 2, 1]]);
 
-        // Align 2 visual coords inside a 4-token chunk (`text, media, media, text`).
-        let aligned = build_chunk_positions_3d(&[[0, 0, 0], [0, 0, 1]], 10, 4, Some(&[0, 1, 1, 0]), 0);
+        // Align 2 visual coords inside a 4-token chunk (`text, media, media, text`) via explicit `VisionSpan`.
+        let vision_p3 = MropePositions::VisionSpan { coords: vec![[0, 0, 0], [0, 0, 1]], max_applied_coord: 0 };
+        let aligned = build_chunk_positions_3d(&vision_p3, 10, 4, Some(&[0, 1, 1, 0]), 0);
         assert_eq!(aligned, vec![[10, 10, 10], [11, 0, 0], [12, 0, 1], [13, 13, 13]]);
+        // Even when `vision_coords.len() >= abs_start + slice_len`, `VisionSpan` MUST NOT be misread as `FullPrompt`!
+        let vision_p3_large = MropePositions::VisionSpan { coords: pos3d, max_applied_coord: 13 };
+        let aligned0 = build_chunk_positions_3d(&vision_p3_large, 0, 3, Some(&[0, 1, 0]), 0);
+        assert_eq!(aligned0, vec![[0, 0, 0], [1, 0, 0], [2, 2, 2]]);
+        assert_eq!(compute_mrope_pos_delta(&vision_p3_large, 4), 10);
 
         // Full-prompt explicit `positions_3d` slices directly by `[abs_start..abs_start + slice_len]`.
-        let full_p3 = vec![[0, 0, 0], [1, 2, 3], [4, 5, 6], [7, 7, 7]];
+        let full_p3 = MropePositions::FullPrompt(vec![[0, 0, 0], [1, 2, 3], [4, 5, 6], [7, 7, 7]]);
         assert_eq!(build_chunk_positions_3d(&full_p3, 1, 2, None, 0), vec![[1, 2, 3], [4, 5, 6]]);
         assert_eq!(compute_mrope_pos_delta(&full_p3, 4), 4);
     }
@@ -4561,6 +4634,7 @@ mod tests {
         let info = StateInfo {
             name: "gdn".into(),
             kind: StateKind::PerSeq,
+            dtype: None,
             arena: "elastic".into(),
             arena_tier: ArenaTier::VramVmm,
             device: 0,
@@ -5585,14 +5659,14 @@ mod tests {
         ));
         // Pre-populate vision metadata on incoming `new_s` (as `encode_vision` does before bind).
         let mut vis_slot = make_slot(1, vec![], &[], 0, 2);
-        vis_slot.positions_3d = Some(vec![[0, 1, 2]]);
+        vis_slot.positions_3d = Some(MropePositions::FullPrompt(vec![[0, 1, 2]]));
         vis_slot.media_tokens = 7;
         rstore.active_slots.insert("new_s".into(), vis_slot);
 
         rstore.remap_slot("new_s", 2, 1);
         assert_eq!(rstore.active_slots["new_s"].slot_id, 1);
         assert_eq!(rstore.active_slots["new_s"].token_history, vec![1, 2, 3]);
-        assert_eq!(rstore.active_slots["new_s"].positions_3d, Some(vec![[0, 1, 2]]));
+        assert_eq!(rstore.active_slots["new_s"].positions_3d, Some(MropePositions::FullPrompt(vec![[0, 1, 2]])));
         assert_eq!(rstore.active_slots["new_s"].media_tokens, 7);
         assert!(
             rstore.find_checkpoint_for_rewind_u32(1, &[9, 9]).is_none(),

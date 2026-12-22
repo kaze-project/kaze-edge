@@ -9,7 +9,7 @@
 //!   `kaze-edge-pool`, `kaze-edge-cli`, and `kaze-edge-serve` never hardcode buffer, program,
 //!   state, calib, or variable names.
 
-use crate::expr::{ConstValue, Dim, EvalEnv};
+use crate::expr::{ConstValue, Dim, EvalEnv, Expr};
 use crate::layout::build_eval_maps;
 use crate::machine::{validate_calib_value, MachineConfig};
 use crate::types::*;
@@ -147,6 +147,8 @@ pub enum LogitsLayout {
 pub struct StateInfo {
     pub name: String,
     pub kind: StateKind,
+    /// Optional element dtype declared on the state (used by `span_replay` to select float vs exact grading).
+    pub dtype: Option<DType>,
     pub arena: String,
     pub arena_tier: ArenaTier,
     /// GPU device index of this state's arena (`0` by default).
@@ -368,6 +370,7 @@ impl Protocol {
             var_roles.num_seqs.as_ref(),
             &projected_fills.state_capacities,
             &transient_state_set,
+            &mut errors,
         );
         let devices: BTreeSet<u32> = m.arenas.values().filter_map(Arena::device).collect();
 
@@ -701,7 +704,18 @@ fn project_states(
     num_seqs: Option<&VarBound>,
     state_capacities: &BTreeMap<String, FilledBuffer>,
     transient_vmm_states: &BTreeSet<&str>,
+    errors: &mut Vec<String>,
 ) -> ProjectedStates {
+    let mut eval_opt = |sname: &str, field: &str, expr: &Option<Expr>| -> Option<u64> {
+        let e = expr.as_ref()?;
+        match e.eval(eval_env) {
+            Ok(v) => Some(v),
+            Err(err) => {
+                errors.push(format!("state `{sname}`.{field} evaluation failed: {err}"));
+                None
+            }
+        }
+    };
     let mut states: BTreeMap<String, StateKind> = BTreeMap::new();
     let mut state_infos: BTreeMap<String, StateInfo> = BTreeMap::new();
     let mut paged_states = Vec::new();
@@ -744,6 +758,7 @@ fn project_states(
                 arena,
                 bytes_per_token,
                 page_tokens,
+                dtype,
                 min_pages,
                 initial_pages,
                 max_pages,
@@ -753,14 +768,14 @@ fn project_states(
                 spill_policy,
             } => {
                 let page_bytes = bytes_per_token.saturating_mul(*page_tokens);
-                let min_pages_resolved = min_pages.as_ref().and_then(|e| e.eval(eval_env).ok());
-                let initial_pages_resolved = initial_pages.as_ref().and_then(|e| e.eval(eval_env).ok());
-                let max_pages_resolved = max_pages.as_ref().and_then(|e| e.eval(eval_env).ok());
-                let backing_pages_resolved = backing_pages.as_ref().and_then(|e| e.eval(eval_env).ok());
+                let min_pages_resolved = eval_opt(sname, "min_pages", min_pages);
+                let initial_pages_resolved = eval_opt(sname, "initial_pages", initial_pages);
+                let max_pages_resolved = eval_opt(sname, "max_pages", max_pages);
+                let backing_pages_resolved = eval_opt(sname, "backing_pages", backing_pages);
 
                 let effective_initial_pages = if let Some(p) = initial_pages_resolved {
                     p
-                } else if is_transient || min_pages_resolved == Some(0) {
+                } else if is_transient {
                     0
                 } else if let Some(p) = role_kv_resident_pages {
                     let mut clamped = p.max(1);
@@ -803,6 +818,7 @@ fn project_states(
                 StateInfo {
                     name: sname.clone(),
                     kind,
+                    dtype: *dtype,
                     arena: arena.clone(),
                     arena_tier,
                     device,
@@ -832,6 +848,7 @@ fn project_states(
             StateSpec::PerSeq {
                 arena,
                 bytes_per_seq,
+                dtype,
                 initial_seqs,
                 max_seqs,
                 backing_arena,
@@ -839,8 +856,8 @@ fn project_states(
                 spill_policy,
                 anchor_tokens,
             } => {
-                let initial_seqs_resolved = initial_seqs.as_ref().and_then(|e| e.eval(eval_env).ok());
-                let max_seqs_resolved = max_seqs.as_ref().and_then(|e| e.eval(eval_env).ok());
+                let initial_seqs_resolved = eval_opt(sname, "initial_seqs", initial_seqs);
+                let max_seqs_resolved = eval_opt(sname, "max_seqs", max_seqs);
                 let effective_initial_seqs = initial_seqs_resolved
                     .unwrap_or_else(|| max_seqs_resolved.map_or(max_seqs_overall, |ms| max_seqs_overall.min(ms)));
                 let initial_bytes_resolved = if initial_seqs_resolved.is_none() && is_transient {
@@ -866,6 +883,7 @@ fn project_states(
                 StateInfo {
                     name: sname.clone(),
                     kind,
+                    dtype: *dtype,
                     arena: arena.clone(),
                     arena_tier,
                     device,
@@ -895,18 +913,20 @@ fn project_states(
             StateSpec::BytePool {
                 arena,
                 min_bytes,
+                dtype,
                 max_bytes,
                 shrink_tail_first,
                 backing_arena,
                 spill_arena,
                 spill_policy,
             } => {
-                let max_bytes_resolved = max_bytes.as_ref().and_then(|e| e.eval(eval_env).ok());
+                let max_bytes_resolved = eval_opt(sname, "max_bytes", max_bytes);
                 let (min_bytes_resolved, initial_bytes_resolved) =
                     if is_transient && arena_tier == ArenaTier::VramVmm { (0, 0) } else { (*min_bytes, *min_bytes) };
                 StateInfo {
                     name: sname.clone(),
                     kind,
+                    dtype: *dtype,
                     arena: arena.clone(),
                     arena_tier,
                     device,

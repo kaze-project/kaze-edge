@@ -365,6 +365,17 @@ pub fn frontier_inputs(m: &Manifest, prog: &str, range: Range<usize>) -> BTreeSe
                     if let Some(WorkerArg::Call(CallArg::Buf { buf, .. })) = w.args.get(1) {
                         worker_writes.push(buf.clone());
                     }
+                } else if let Some(wop) = m.ops.get(&w.op) {
+                    for (warg, param) in w.args.iter().zip(&wop.params) {
+                        if let (WorkerArg::Call(CallArg::Buf { buf, .. }), ParamType::Buf { dir, .. }) = (warg, param) {
+                            if matches!(dir, Dir::In | Dir::InOut) {
+                                record_buf_read(buf, &written, &mut inputs);
+                            }
+                            if matches!(dir, Dir::Out | Dir::InOut) {
+                                worker_writes.push(buf.clone());
+                            }
+                        }
+                    }
                 }
                 if w.watch.clear_on_ack {
                     worker_writes.push(w.watch.buf.clone());
@@ -603,13 +614,26 @@ fn call_writes_observable_buffer(m: &Manifest, call: &Call) -> bool {
     }
     if let Some(wname) = call.triggers_worker.as_deref() {
         if let Some(w) = m.workers.get(wname) {
-            if w.writes.iter().any(|name| !m.states.contains_key(name)) {
+            if w.writes.iter().any(|name| name != &w.watch.buf && name != &w.signal.buf && !m.states.contains_key(name))
+            {
                 return true;
             }
             if w.op == "extern:peer_copy" {
                 if let Some(WorkerArg::Call(CallArg::Buf { buf, .. })) = w.args.get(1) {
                     if buf != &w.watch.buf && buf != &w.signal.buf {
                         return true;
+                    }
+                }
+            } else if let Some(wop) = m.ops.get(&w.op) {
+                for (warg, param) in w.args.iter().zip(&wop.params) {
+                    if let (
+                        WorkerArg::Call(CallArg::Buf { buf, .. }),
+                        ParamType::Buf { dir: Dir::Out | Dir::InOut, .. },
+                    ) = (warg, param)
+                    {
+                        if buf != &w.watch.buf && buf != &w.signal.buf {
+                            return true;
+                        }
                     }
                 }
             }
@@ -619,28 +643,45 @@ fn call_writes_observable_buffer(m: &Manifest, call: &Call) -> bool {
 }
 
 /// Returns the set of `State` names written inside `calls` whose mutations are NOT subsequently
-/// observed by a pure-reading (non-writing) observable-buffer call within `calls`.
-fn unverified_state_writes_in_calls(m: &Manifest, calls: &[Call]) -> BTreeSet<String> {
+/// observed by an observable-buffer-writing consumer (either `In` or `InOut`) within `calls`.
+///
+/// When `is_changed` marks a call as modified across manifests, its own `InOut` state write
+/// still needs downstream verification (so two adjacent changed `InOut` calls never mask a bug
+/// in the second call's state write). An unchanged downstream `InOut` consumer that reads an
+/// already-unverified state and writes an observable buffer verifies that prior write.
+pub(crate) fn unverified_state_writes_in_calls_checked(
+    m: &Manifest,
+    calls: &[Call],
+    mut is_changed: impl FnMut(&Call) -> bool,
+) -> BTreeSet<String> {
     let mut unverified = BTreeSet::new();
     for (i, call) in calls.iter().enumerate() {
         let c_acc = calls_access(m, &calls[i..i + 1]);
         let writes_obs = call_writes_observable_buffer(m, call);
+        let call_changed = is_changed(call);
+        let mut observed_unchanged_inout = BTreeSet::new();
         if writes_obs {
             for s in &c_acc.state_reads {
-                if !c_acc.state_writes.contains(s) {
-                    unverified.remove(s);
+                if unverified.remove(s) && c_acc.state_writes.contains(s) && !call_changed {
+                    observed_unchanged_inout.insert(s.clone());
                 }
             }
         }
         for s in c_acc.state_writes {
-            unverified.insert(s);
+            if !observed_unchanged_inout.contains(&s) {
+                unverified.insert(s);
+            }
         }
     }
     unverified
 }
 
+fn unverified_state_writes_in_calls(m: &Manifest, calls: &[Call]) -> BTreeSet<String> {
+    unverified_state_writes_in_calls_checked(m, calls, |_| false)
+}
+
 /// Returns the set of `State` names written inside `prog[range]` that are not subsequently
-/// observed by a pure-reading observable-buffer call inside `prog[range]`.
+/// observed by an observable-buffer-writing consumer inside `prog[range]`.
 pub fn unverified_state_writes(m: &Manifest, prog: &str, range: Range<usize>) -> BTreeSet<String> {
     let Some(p) = m.programs.get(prog) else {
         return BTreeSet::new();
@@ -651,7 +692,7 @@ pub fn unverified_state_writes(m: &Manifest, prog: &str, range: Range<usize>) ->
 }
 
 /// Scans forward from `after_idx` propagating state dependencies across intermediate state-only
-/// calls until it finds the earliest call that reads `written_state` (without re-writing it) AND
+/// calls until it finds the earliest call that reads `written_state` (via `In` or `InOut`) AND
 /// writes at least one observable (non-doorbell) output buffer. Returns `None` if no such consumer
 /// exists, so the caller keeps the span tight and verifies the state directly or fails closed as
 /// `Inconclusive`.
@@ -665,12 +706,10 @@ fn find_state_consumer(m: &Manifest, calls: &[Call], after_idx: usize, written_s
         let c_acc = calls_access(m, &calls[idx..idx + 1]);
         if !c_acc.state_reads.is_disjoint(&tainted_states) {
             let writes_obs = call_writes_observable_buffer(m, &calls[idx]);
-            if writes_obs && c_acc.state_writes.is_disjoint(&tainted_states) {
+            if writes_obs {
                 return Some(idx);
             }
-            if !writes_obs {
-                tainted_states.extend(c_acc.state_writes);
-            }
+            tainted_states.extend(c_acc.state_writes);
         } else if !c_acc.state_writes.is_empty() {
             // Pure overwrite (`dir: out` without reading) kills prior tainted definitions.
             for killed in &c_acc.state_writes {
@@ -751,7 +790,10 @@ pub fn align_program_calls(
             // buffer+`State` spans) forward to the earliest observable downstream reader of each
             // mutated state so KV/GDN/cache mutations are never left silently unverified.
             if !ra.is_empty() {
-                let unv_a = unverified_state_writes_in_calls(ma, &pa[ra.clone()]);
+                let unv_a = unverified_state_writes_in_calls_checked(ma, &pa[ra.clone()], |c| {
+                    changed_ops.contains_key(&c.op)
+                        || c.triggers_worker.as_deref().is_some_and(|w| changed_workers.contains_key(w))
+                });
                 for st in &unv_a {
                     if let Some(consumer) = find_state_consumer(ma, pa, ra.end, st) {
                         for slot in &mut tainted_a[ra.end..=consumer] {
@@ -764,7 +806,10 @@ pub fn align_program_calls(
                 }
             }
             if !rb.is_empty() {
-                let unv_b = unverified_state_writes_in_calls(mb, &pb[rb.clone()]);
+                let unv_b = unverified_state_writes_in_calls_checked(mb, &pb[rb.clone()], |c| {
+                    changed_ops.contains_key(&c.op)
+                        || c.triggers_worker.as_deref().is_some_and(|w| changed_workers.contains_key(w))
+                });
                 for st in &unv_b {
                     if let Some(consumer) = find_state_consumer(mb, pb, rb.end, st) {
                         for slot in &mut tainted_b[rb.end..=consumer] {

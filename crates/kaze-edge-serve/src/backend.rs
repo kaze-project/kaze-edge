@@ -383,9 +383,25 @@ pub enum VmmBackendOp<'a> {
 /// Physical slot & KV page-table layout operation executed by [`ServeBackend::apply_physical_op`].
 #[derive(Debug, Clone, Copy)]
 pub enum PhysicalLayoutOp<'a> {
-    BindSession { session_id: &'a str, binding: &'a SessionPhysicalBinding, cow_copies: &'a [(u32, u32)] },
-    CompactKvPages { moves: &'a [(u32, u32)] },
-    CompactRecurrentSlots { moves: &'a [(String, u32, u32)] },
+    /// Binds `session_id`'s live physical slot and KV page table into the backend catalog.
+    /// `cow_copies` carries `(old_page, new_page)` CoW heritage pairs whose GPU D2D copies have
+    /// already been executed via [`PhysicalLayoutOp::CowCopyKvPages`].
+    BindSession {
+        session_id: &'a str,
+        binding: &'a SessionPhysicalBinding,
+        cow_copies: &'a [(u32, u32)],
+    },
+    /// Executes GPU D2D Copy-on-Write KV page copies `(src_page, dst_page)` in strict causal order
+    /// (after any required `GrowState`, before any `CompactKvPages` / `ShrinkState`).
+    CowCopyKvPages {
+        copies: &'a [(u32, u32)],
+    },
+    CompactKvPages {
+        moves: &'a [(u32, u32)],
+    },
+    CompactRecurrentSlots {
+        moves: &'a [(String, u32, u32)],
+    },
 }
 
 /// Per-session lifecycle/hint notification executed by [`ServeBackend::session_control`].
@@ -490,6 +506,8 @@ pub struct SimTrace {
     pub batch_decodes: Vec<Vec<BatchDecodeItem>>,
     /// Recorded `(session_id, binding, cow_copies)` calls to `bind_session_physical`.
     pub physical_bindings: Vec<(String, SessionPhysicalBinding, Vec<(u32, u32)>)>,
+    /// Recorded causal GPU D2D Copy-on-Write KV page copy batches (`CowCopyKvPages`).
+    pub cow_copies: Vec<Vec<(u32, u32)>>,
     /// Recorded KV page compaction move batches (`apply_kv_compaction`).
     pub kv_compactions: Vec<Vec<(u32, u32)>>,
     /// Recorded recurrent slot compaction move batches (`apply_slot_compaction`).
@@ -798,6 +816,11 @@ impl ServeBackend for SimBackend {
         match op {
             PhysicalLayoutOp::BindSession { session_id, binding, cow_copies } => {
                 trace.physical_bindings.push((session_id.to_string(), binding.clone(), cow_copies.to_vec()));
+            }
+            PhysicalLayoutOp::CowCopyKvPages { copies } => {
+                if !copies.is_empty() {
+                    trace.cow_copies.push(copies.to_vec());
+                }
             }
             PhysicalLayoutOp::CompactKvPages { moves } => {
                 if !moves.is_empty() {

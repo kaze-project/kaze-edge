@@ -75,6 +75,117 @@ fn mmap_anonymous_aligned(logical_bytes: usize, align: usize, tier: ArenaTier) -
     Ok((aligned_addr as *mut u8, aligned_len))
 }
 
+/// Shared RAII primitive for an aligned, optionally NUMA-`mbind`ed anonymous mapping that can
+/// be lazily or eagerly pinned with CUDA (`cuMemHostRegister_v2(DEVICEMAP | PORTABLE)` +
+/// `cuMemHostGetDevicePointer_v2`) and cleanly unregistered before `munmap` on drop.
+///
+/// Used by both [`VramBacking::UmaFolded`] and [`HostMappedArena`] so NUMA placement,
+/// `mbind_pages` error propagation, CUDA host registration, and teardown share one single path.
+struct PinnedHostMapping {
+    ctx: Arc<CudaContext>,
+    host_ptr: *mut u8,
+    mapped_len: usize,
+    dev_ptr: u64,
+    pinned: bool,
+}
+
+impl PinnedHostMapping {
+    fn alloc_unpinned(
+        ctx: Arc<CudaContext>,
+        logical_bytes: usize,
+        req_align: usize,
+        tier: ArenaTier,
+        numa_policy: NumaPolicy,
+        numa_node: i32,
+        hugepage: bool,
+    ) -> Result<Self, MemError> {
+        let (host_ptr, mapped_len) = mmap_anonymous_aligned(logical_bytes, req_align, tier)?;
+        if hugepage {
+            // SAFETY: `(host_ptr, mapped_len)` is a fresh page-aligned anonymous mapping.
+            unsafe { advise_hugepage(host_ptr, mapped_len) };
+        }
+        let topo = cached_numa_topology();
+        let eff_node = if numa_node >= 0 { numa_node } else { ctx.numa_node() };
+        let target = NumaBindTarget::from_policy_and_topology(numa_policy, eff_node, topo);
+        // SAFETY: `(host_ptr, mapped_len)` is a fresh page-aligned anonymous mapping prior to first touch.
+        if let Err(e) = unsafe { mbind_pages(host_ptr, mapped_len, target) } {
+            if should_propagate_mbind_error(topo.num_nodes, target) {
+                // SAFETY: Unmaps the fresh unregistered mapping on fatal NUMA bind failure.
+                unsafe { munmap_region(host_ptr, mapped_len) };
+                return Err(e);
+            }
+        }
+        Ok(Self { ctx, host_ptr, mapped_len, dev_ptr: 0, pinned: false })
+    }
+
+    fn touch_pages(&mut self, fresh_zero: bool) {
+        if self.mapped_len > 0 {
+            // SAFETY: `&mut self` grants exclusive writable access to `[self.host_ptr, +self.mapped_len)`.
+            unsafe { touch_pages_range(self.host_ptr, self.mapped_len, fresh_zero) };
+        }
+    }
+
+    fn pin_aligned(&mut self, req_align: u64, tier: ArenaTier) -> Result<(u64, u64), MemError> {
+        if self.pinned {
+            return Ok((self.dev_ptr, 0));
+        }
+        let t0 = Instant::now();
+        let dev_ptr = HostPinnedRegion::register_raw_range(&self.ctx, self.host_ptr, self.mapped_len)?;
+        let req = req_align.max(1);
+        if dev_ptr % req != 0 {
+            let _guard = self.ctx.make_current_guard().ok();
+            // SAFETY: Rolls back the host registration when device pointer fails requested alignment.
+            unsafe {
+                let _ = (self.ctx.driver().cuMemHostUnregister)(self.host_ptr.cast::<c_void>());
+            }
+            return Err(MemError::InvalidAlignment { tier, align: req });
+        }
+        let elapsed_ms = t0.elapsed().as_millis() as u64;
+        self.dev_ptr = dev_ptr;
+        self.pinned = true;
+        Ok((dev_ptr, elapsed_ms))
+    }
+
+    #[inline]
+    fn host_ptr(&self) -> *const u8 {
+        self.host_ptr
+    }
+
+    #[inline]
+    fn host_ptr_mut(&mut self) -> *mut u8 {
+        self.host_ptr
+    }
+
+    #[inline]
+    fn mapped_len(&self) -> usize {
+        self.mapped_len
+    }
+
+    #[inline]
+    fn is_pinned(&self) -> bool {
+        self.pinned
+    }
+}
+
+impl Drop for PinnedHostMapping {
+    fn drop(&mut self) {
+        if self.host_ptr.is_null() || self.mapped_len == 0 {
+            return;
+        }
+        if self.pinned {
+            let _guard = self.ctx.make_current_guard().ok();
+            // SAFETY: `self.host_ptr` was registered via `cuMemHostRegister_v2`; unregister strictly before `munmap`.
+            unsafe {
+                let _ = (self.ctx.driver().cuMemHostUnregister)(self.host_ptr.cast::<c_void>());
+            }
+        }
+        // SAFETY: `self.host_ptr..+self.mapped_len` was allocated by `mmap_anonymous_aligned`.
+        unsafe {
+            munmap_region(self.host_ptr, self.mapped_len);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // `--ram-budget` Accounting Ledger
 // ---------------------------------------------------------------------------
@@ -171,25 +282,28 @@ impl RamBudgetLedger {
 enum VramBacking {
     /// Standard discrete device VRAM allocation (`cuMemAlloc_v2` / `cuMemFree_v2`).
     Device,
-    /// Zero-copy UMA-folded unified allocation (`mmap` + parallel first-touch +
-    /// `cuMemHostRegister_v2(DEVICEMAP | PORTABLE)` + `cuMemHostGetDevicePointer_v2`),
+    /// Zero-copy UMA-folded unified allocation backed by [`PinnedHostMapping`] (`mmap` +
+    /// optional NUMA `mbind` + lazy or eager `cuMemHostRegister_v2(DEVICEMAP | PORTABLE)`),
     /// exposing both `host_ptr` and `dev_ptr` so weight loads write directly into physical
-    /// pages with zero H2D bounce copies and a single zeroing pass.
-    UmaFolded { mmap_base: *mut u8, mapped_len: usize, host_ptr: *mut u8 },
+    /// pages with zero H2D bounce copies.
+    UmaFolded(PinnedHostMapping),
 }
 
-/// Standalone GPU static VRAM allocation (`cuMemAlloc_v2`, or UMA-folded `cuMemHostAlloc`
-/// with `CU_MEMHOSTALLOC_DEVICEMAP`), freed on drop.
+/// Standalone GPU static VRAM allocation (`cuMemAlloc_v2`, or UMA-folded unified
+/// [`PinnedHostMapping`]), freed on drop.
 pub struct VramBuffer {
     ctx: Arc<CudaContext>,
     backing: VramBacking,
     dev_ptr: CUdeviceptr,
     bytes: u64,
+    align: u64,
 }
 
 // SAFETY: `VramBuffer` owns a unique GPU device (or UMA-folded mapped) allocation; CUDA Driver API calls are thread-safe.
 unsafe impl Send for VramBuffer {}
-// SAFETY: Shared references perform bounds-checked CUDA operations or read-only host copies on the retained context.
+// SAFETY: Shared references only allow immutable device/host reads (`copy_to_host`, `host_ptr() -> Option<*const u8>`);
+// all mutating operations (`copy_from_host`, `copy_from_host_async`, `zero`, `zero_mut`, `host_ptr_mut`, `pin_after_fill`)
+// strictly require `&mut self`.
 unsafe impl Sync for VramBuffer {}
 
 impl VramBuffer {
@@ -203,27 +317,20 @@ impl VramBuffer {
             unsafe { (drv.cuMemAlloc_v2)(&mut dev_ptr, alloc_bytes) },
             "cuMemAlloc_v2",
         )?;
-        Ok(Self { ctx, backing: VramBacking::Device, dev_ptr, bytes })
+        Ok(Self { ctx, backing: VramBacking::Device, dev_ptr, bytes, align: 256 })
     }
 
     pub fn alloc_zeroed(ctx: Arc<CudaContext>, bytes: u64) -> Result<Self, MemError> {
-        let buf = Self::alloc(ctx, bytes)?;
+        let mut buf = Self::alloc(ctx, bytes)?;
         buf.zero()?;
         Ok(buf)
     }
 
-    /// Allocates zero-copy UMA-folded device-mapped host memory via Pin-After-Fill (`mmap` +
-    /// optional NUMA `mbind` + single-fault parallel first-touch +
-    /// `cuMemHostRegister_v2(DEVICEMAP | PORTABLE)` + `cuMemHostGetDevicePointer_v2`), exposing
-    /// both `host_ptr` and `dev_ptr` aligned to `align` with a single zeroing pass.
-    pub fn alloc_uma_folded(ctx: Arc<CudaContext>, bytes: u64, align: u64) -> Result<Self, MemError> {
-        let numa_node = ctx.numa_node();
-        Self::alloc_uma_folded_with_numa(ctx, bytes, align, numa_node)
-    }
-
-    /// Allocates zero-copy UMA-folded device-mapped host memory with explicit NUMA `mbind`
-    /// placement (when `numa_node >= 0` on multi-node hosts) before parallel first-touch.
-    pub fn alloc_uma_folded_with_numa(
+    /// Allocates an unpinned, NUMA-bound UMA-folded unified buffer (Step 1 of `Pin-After-Fill`
+    /// on UMA hosts). Callers write weights directly into [`Self::host_ptr_mut`] (first-touching
+    /// physical pages once on the bound NUMA node) and then call [`Self::pin_after_fill`] to
+    /// register with CUDA and obtain a live `dev_ptr`.
+    pub fn alloc_uma_folded_unpinned_with_numa(
         ctx: Arc<CudaContext>,
         bytes: u64,
         align: u64,
@@ -237,46 +344,47 @@ impl VramBuffer {
             .map_err(|_| MemError::InvalidArgument(format!("UMA-folded size {bytes} exceeds usize")))?;
         let align_usize = usize::try_from(req_align)
             .map_err(|_| MemError::InvalidAlignment { tier: ArenaTier::VramStatic, align: req_align })?;
+        let mapping = PinnedHostMapping::alloc_unpinned(
+            Arc::clone(&ctx),
+            base_bytes,
+            align_usize,
+            ArenaTier::VramStatic,
+            NumaPolicy::GpuLocal,
+            numa_node,
+            true,
+        )?;
+        Ok(Self { ctx, backing: VramBacking::UmaFolded(mapping), dev_ptr: 0, bytes, align: req_align })
+    }
 
-        let (host_ptr, mapped_len) = mmap_anonymous_aligned(base_bytes, align_usize, ArenaTier::VramStatic)?;
-        // SAFETY: `(host_ptr, mapped_len)` is a fresh page-aligned anonymous mapping.
-        unsafe { advise_hugepage(host_ptr, mapped_len) };
-        let topo = cached_numa_topology();
-        let effective_node = if numa_node >= 0 { numa_node } else { ctx.numa_node() };
-        if effective_node >= 0 && topo.num_nodes > 1 {
-            let target = NumaBindTarget::from_policy_and_topology(NumaPolicy::GpuLocal, effective_node, topo);
-            // SAFETY: `(host_ptr, mapped_len)` is a fresh page-aligned anonymous mapping prior to first touch.
-            let _ = unsafe { mbind_pages(host_ptr, mapped_len, target) };
+    /// Allocates zero-copy UMA-folded device-mapped host memory via Pin-After-Fill (`mmap` +
+    /// optional NUMA `mbind` + single-fault parallel first-touch +
+    /// `cuMemHostRegister_v2(DEVICEMAP | PORTABLE)` + `cuMemHostGetDevicePointer_v2`), exposing
+    /// both `host_ptr` and `dev_ptr` aligned to `align` with a single zeroing pass.
+    pub fn alloc_uma_folded(ctx: Arc<CudaContext>, bytes: u64, align: u64) -> Result<Self, MemError> {
+        let numa_node = ctx.numa_node();
+        Self::alloc_uma_folded_with_numa(ctx, bytes, align, numa_node)
+    }
+
+    /// Allocates zero-copy UMA-folded device-mapped host memory with explicit NUMA `mbind`
+    /// placement (propagating `mbind` failures consistently on multi-node hosts) before parallel
+    /// first-touch and eager CUDA registration.
+    pub fn alloc_uma_folded_with_numa(
+        ctx: Arc<CudaContext>,
+        bytes: u64,
+        align: u64,
+        numa_node: i32,
+    ) -> Result<Self, MemError> {
+        let mut buf = Self::alloc_uma_folded_unpinned_with_numa(ctx, bytes, align, numa_node)?;
+        if let VramBacking::UmaFolded(ref mut mapping) = buf.backing {
+            // Fresh zero anonymous pages: single-fault zero-write without RMW.
+            mapping.touch_pages(true);
         }
-        // Single zeroing pass via multi-threaded single-fault first-touch on fresh zero anonymous pages.
-        // SAFETY: `(host_ptr, mapped_len)` is a brand-new exclusively owned zero anonymous mapping.
-        unsafe { touch_pages_range(host_ptr, mapped_len, true) };
-
-        let dev_ptr = match HostPinnedRegion::register_raw_range(&ctx, host_ptr, mapped_len) {
-            Ok(dp) => dp,
-            Err(e) => {
-                // SAFETY: Unmaps the fresh unregistered mapping on registration failure.
-                unsafe { munmap_region(host_ptr, mapped_len) };
-                return Err(e);
-            }
-        };
-        if dev_ptr % req_align != 0 {
-            let _guard = ctx.make_current_guard().ok();
-            // SAFETY: Unregisters and unmaps the fresh mapping when device pointer fails alignment.
-            unsafe {
-                let _ = (ctx.driver().cuMemHostUnregister)(host_ptr.cast::<c_void>());
-                munmap_region(host_ptr, mapped_len);
-            }
-            return Err(MemError::InvalidAlignment { tier: ArenaTier::VramStatic, align: req_align });
-        }
-
-        Ok(Self { ctx, backing: VramBacking::UmaFolded { mmap_base: host_ptr, mapped_len, host_ptr }, dev_ptr, bytes })
+        let _ = buf.pin_after_fill()?;
+        Ok(buf)
     }
 
     /// Allocates zero-copy UMA-folded memory zeroed in a single parallel first-touch pass (0 H2D traffic).
     pub fn alloc_uma_folded_zeroed(ctx: Arc<CudaContext>, bytes: u64, align: u64) -> Result<Self, MemError> {
-        // Fresh anonymous `mmap` + `touch_pages_zero_range` inside `alloc_uma_folded` already
-        // yields zero-filled physical pages in a single pass without redundant `memset`.
         Self::alloc_uma_folded(ctx, bytes, align)
     }
 
@@ -290,19 +398,71 @@ impl VramBuffer {
         Self::alloc_uma_folded_with_numa(ctx, bytes, align, numa_node)
     }
 
+    /// Pins a lazily allocated UMA-folded buffer after its pages have been filled (idempotent on
+    /// discrete `Device` or already-pinned `UmaFolded` buffers), returning `(dev_ptr, pin_ms)`.
+    pub fn pin_after_fill(&mut self) -> Result<(u64, u64), MemError> {
+        match &mut self.backing {
+            VramBacking::Device => Ok((self.dev_ptr, 0)),
+            VramBacking::UmaFolded(mapping) => {
+                let (dp, ms) = mapping.pin_aligned(self.align, ArenaTier::VramStatic)?;
+                self.dev_ptr = dp;
+                Ok((dp, ms))
+            }
+        }
+    }
+
+    /// Faults any untouched pages (preserving already-written bytes) and pins a lazily allocated
+    /// UMA-folded buffer, returning `(dev_ptr, pin_ms)`.
+    pub fn pin_zeroed(&mut self) -> Result<(u64, u64), MemError> {
+        if let VramBacking::UmaFolded(ref mut mapping) = self.backing {
+            if !mapping.is_pinned() {
+                mapping.touch_pages(false);
+            }
+        }
+        self.pin_after_fill()
+    }
+
     pub fn dev_ptr(&self) -> u64 {
         self.dev_ptr
     }
 
-    pub fn host_ptr(&self) -> Option<*mut u8> {
-        match self.backing {
+    /// Returns a read-only host pointer when this buffer is UMA-folded (`None` for discrete VRAM).
+    pub fn host_ptr(&self) -> Option<*const u8> {
+        match &self.backing {
             VramBacking::Device => None,
-            VramBacking::UmaFolded { host_ptr, .. } => Some(host_ptr),
+            VramBacking::UmaFolded(mapping) => Some(mapping.host_ptr()),
+        }
+    }
+
+    /// Returns a writable host pointer when this buffer is UMA-folded (`&mut self` enforces
+    /// exclusive access and eliminates interior-mutability races under `Sync`).
+    pub fn host_ptr_mut(&mut self) -> Option<*mut u8> {
+        match &mut self.backing {
+            VramBacking::Device => None,
+            VramBacking::UmaFolded(mapping) => Some(mapping.host_ptr_mut()),
         }
     }
 
     pub fn is_uma_folded(&self) -> bool {
-        matches!(self.backing, VramBacking::UmaFolded { .. })
+        matches!(self.backing, VramBacking::UmaFolded(_))
+    }
+
+    pub fn is_pinned(&self) -> bool {
+        match &self.backing {
+            VramBacking::Device => true,
+            VramBacking::UmaFolded(mapping) => mapping.is_pinned(),
+        }
+    }
+
+    pub fn mapped_len(&self) -> usize {
+        match &self.backing {
+            VramBacking::Device => 0,
+            VramBacking::UmaFolded(mapping) => mapping.mapped_len(),
+        }
+    }
+
+    pub fn align(&self) -> u64 {
+        self.align
     }
 
     pub fn device_ordinal(&self) -> u32 {
@@ -313,31 +473,44 @@ impl VramBuffer {
         self.bytes
     }
 
-    /// Zeroes this buffer via `cuMemsetD8_v2` + legacy stream-0 sync (safe on `&self`).
-    pub fn zero(&self) -> Result<(), MemError> {
-        let _guard = self.ctx.make_current_guard()?;
-        let drv = self.ctx.driver();
-        drv.check(
-            // SAFETY: `self.dev_ptr` owns `self.bytes.max(1)` bytes of device-accessible memory.
-            unsafe { (drv.cuMemsetD8_v2)(self.dev_ptr, 0, self.bytes.max(1) as usize) },
-            "cuMemsetD8_v2",
-        )?;
-        // `cuMemsetD8_v2` executes asynchronously on legacy stream 0, which has no implicit
-        // ordering with `CU_STREAM_NON_BLOCKING` compute/DMA streams. Synchronize stream 0
-        // before returning so subsequent non-blocking launches never race with zero-init.
-        drv.check(
-            // SAFETY: Context is bound above and `null_mut()` denotes the legacy default stream.
-            unsafe { (drv.cuStreamSynchronize)(std::ptr::null_mut()) },
-            "cuStreamSynchronize(vram_zero)",
-        )
-    }
-
-    /// Zeroes this buffer exclusively (`&mut self`), synchronizing legacy stream 0 before direct
-    /// host `write_bytes` for UMA-folded buffers so ordering matches [`VramBacking::Device`].
-    pub fn zero_mut(&mut self) -> Result<(), MemError> {
-        match self.backing {
-            VramBacking::Device => self.zero(),
-            VramBacking::UmaFolded { host_ptr, .. } => {
+    /// Zeroes this buffer exclusively (`&mut self`):
+    /// - Discrete VRAM: `cuMemsetD8_v2` + legacy stream-0 sync.
+    /// - Pinned UMA-folded: legacy stream-0 sync + direct host `write_bytes`.
+    /// - Unpinned UMA-folded: `madvise(MADV_DONTNEED)` (or host `write_bytes` fallback).
+    pub fn zero(&mut self) -> Result<(), MemError> {
+        match &mut self.backing {
+            VramBacking::Device => {
+                let _guard = self.ctx.make_current_guard()?;
+                let drv = self.ctx.driver();
+                drv.check(
+                    // SAFETY: `self.dev_ptr` owns `self.bytes.max(1)` bytes of device-accessible memory.
+                    unsafe { (drv.cuMemsetD8_v2)(self.dev_ptr, 0, self.bytes.max(1) as usize) },
+                    "cuMemsetD8_v2",
+                )?;
+                // `cuMemsetD8_v2` executes asynchronously on legacy stream 0, which has no implicit
+                // ordering with `CU_STREAM_NON_BLOCKING` compute/DMA streams. Synchronize stream 0
+                // before returning so subsequent non-blocking launches never race with zero-init.
+                drv.check(
+                    // SAFETY: Context is bound above and `null_mut()` denotes the legacy default stream.
+                    unsafe { (drv.cuStreamSynchronize)(std::ptr::null_mut()) },
+                    "cuStreamSynchronize(vram_zero)",
+                )
+            }
+            VramBacking::UmaFolded(mapping) => {
+                if !mapping.is_pinned() {
+                    // SAFETY: Unpinned anonymous mapping exclusively owned by `self`.
+                    if unsafe { crate::numa::advise_dontneed(mapping.host_ptr_mut(), mapping.mapped_len()) }.is_err()
+                        && self.bytes > 0
+                    {
+                        let len = usize::try_from(self.bytes)
+                            .map_err(|_| MemError::InvalidArgument("UMA-folded zero len exceeds usize".into()))?;
+                        // SAFETY: `&mut self` grants exclusive writable access to `[host_ptr, +len)`.
+                        unsafe {
+                            std::ptr::write_bytes(mapping.host_ptr_mut(), 0, len);
+                        }
+                    }
+                    return Ok(());
+                }
                 if self.bytes > 0 {
                     let len = usize::try_from(self.bytes)
                         .map_err(|_| MemError::InvalidArgument("UMA-folded zero len exceeds usize".into()))?;
@@ -346,12 +519,12 @@ impl VramBuffer {
                     drv.check(
                         // SAFETY: Context is bound above and `null_mut()` denotes legacy stream 0.
                         unsafe { (drv.cuStreamSynchronize)(std::ptr::null_mut()) },
-                        "cuStreamSynchronize(uma_zero_mut)",
+                        "cuStreamSynchronize(uma_zero)",
                     )?;
                     // SAFETY: `&mut self` grants exclusive writable access to `[host_ptr, +len)`
                     // and legacy stream 0 has been drained above.
                     unsafe {
-                        std::ptr::write_bytes(host_ptr, 0, len);
+                        std::ptr::write_bytes(mapping.host_ptr_mut(), 0, len);
                     }
                 }
                 Ok(())
@@ -359,7 +532,12 @@ impl VramBuffer {
         }
     }
 
-    pub fn copy_from_host(&self, offset: u64, src: &[u8]) -> Result<(), MemError> {
+    /// Alias of [`Self::zero`] for explicit exclusive zeroing across discrete and UMA-folded buffers.
+    pub fn zero_mut(&mut self) -> Result<(), MemError> {
+        self.zero()
+    }
+
+    pub fn copy_from_host(&mut self, offset: u64, src: &[u8]) -> Result<(), MemError> {
         let end = offset
             .checked_add(src.len() as u64)
             .ok_or_else(|| MemError::InvalidArgument("H2D offset overflow".into()))?;
@@ -372,18 +550,21 @@ impl VramBuffer {
         if src.is_empty() {
             return Ok(());
         }
-        if let VramBacking::UmaFolded { host_ptr, .. } = self.backing {
-            let _guard = self.ctx.make_current_guard()?;
-            let drv = self.ctx.driver();
-            drv.check(
-                // SAFETY: Context is bound above and `null_mut()` denotes legacy stream 0.
-                unsafe { (drv.cuStreamSynchronize)(std::ptr::null_mut()) },
-                "cuStreamSynchronize(uma_h2d)",
-            )?;
-            // SAFETY: Bounds check above verifies `[offset, end) <= self.bytes`, legacy stream 0 is
-            // drained, and `host_ptr` is a live writable unified host mapping disjoint from `src`.
+        if let VramBacking::UmaFolded(ref mut mapping) = self.backing {
+            if mapping.is_pinned() {
+                let _guard = self.ctx.make_current_guard()?;
+                let drv = self.ctx.driver();
+                drv.check(
+                    // SAFETY: Context is bound above and `null_mut()` denotes legacy stream 0.
+                    unsafe { (drv.cuStreamSynchronize)(std::ptr::null_mut()) },
+                    "cuStreamSynchronize(uma_h2d)",
+                )?;
+            }
+            // SAFETY: Bounds check above verifies `[offset, end) <= self.bytes`, `&mut self`
+            // guarantees exclusive mutable access to `mapping.host_ptr_mut()`, and any pinned GPU
+            // stream-0 work was drained above.
             unsafe {
-                std::ptr::copy_nonoverlapping(src.as_ptr(), host_ptr.add(offset as usize), src.len());
+                std::ptr::copy_nonoverlapping(src.as_ptr(), mapping.host_ptr_mut().add(offset as usize), src.len());
             }
             return Ok(());
         }
@@ -417,18 +598,20 @@ impl VramBuffer {
         if dst.is_empty() {
             return Ok(());
         }
-        if let VramBacking::UmaFolded { host_ptr, .. } = self.backing {
-            let _guard = self.ctx.make_current_guard()?;
-            let drv = self.ctx.driver();
-            drv.check(
-                // SAFETY: Context is bound above and `null_mut()` denotes legacy stream 0.
-                unsafe { (drv.cuStreamSynchronize)(std::ptr::null_mut()) },
-                "cuStreamSynchronize(uma_d2h)",
-            )?;
+        if let VramBacking::UmaFolded(ref mapping) = self.backing {
+            if mapping.is_pinned() {
+                let _guard = self.ctx.make_current_guard()?;
+                let drv = self.ctx.driver();
+                drv.check(
+                    // SAFETY: Context is bound above and `null_mut()` denotes legacy stream 0.
+                    unsafe { (drv.cuStreamSynchronize)(std::ptr::null_mut()) },
+                    "cuStreamSynchronize(uma_d2h)",
+                )?;
+            }
             // SAFETY: Bounds check above verifies `[offset, end) <= self.bytes`, legacy stream 0 is
-            // drained, and `host_ptr` is a live host-accessible mapping disjoint from `dst`.
+            // drained when pinned, and `mapping.host_ptr()` is a live host mapping disjoint from `dst`.
             unsafe {
-                std::ptr::copy_nonoverlapping(host_ptr.add(offset as usize), dst.as_mut_ptr(), dst.len());
+                std::ptr::copy_nonoverlapping(mapping.host_ptr().add(offset as usize), dst.as_mut_ptr(), dst.len());
             }
             return Ok(());
         }
@@ -448,7 +631,7 @@ impl VramBuffer {
     ///
     /// # Safety
     /// `stream` must be a valid `CUstream` (or null) and `src` must remain valid until `stream` completes.
-    pub unsafe fn copy_from_host_async(&self, offset: u64, src: &[u8], stream: CUstream) -> Result<(), MemError> {
+    pub unsafe fn copy_from_host_async(&mut self, offset: u64, src: &[u8], stream: CUstream) -> Result<(), MemError> {
         let end = offset
             .checked_add(src.len() as u64)
             .ok_or_else(|| MemError::InvalidArgument("H2D async offset overflow".into()))?;
@@ -461,21 +644,29 @@ impl VramBuffer {
         if src.is_empty() {
             return Ok(());
         }
-        if stream.is_null() {
-            if let VramBacking::UmaFolded { host_ptr, .. } = self.backing {
-                let _guard = self.ctx.make_current_guard()?;
-                let drv = self.ctx.driver();
-                drv.check(
-                    // SAFETY: Context is bound above and `null_mut()` denotes legacy stream 0.
-                    unsafe { (drv.cuStreamSynchronize)(std::ptr::null_mut()) },
-                    "cuStreamSynchronize(uma_h2d_async_null)",
-                )?;
-                // SAFETY: Bounds check above verifies `[offset, end) <= self.bytes`, legacy stream 0
-                // is drained, and `host_ptr` is a live writable unified host mapping disjoint from `src`.
+        if let VramBacking::UmaFolded(ref mut mapping) = self.backing {
+            if stream.is_null() {
+                if mapping.is_pinned() {
+                    let _guard = self.ctx.make_current_guard()?;
+                    let drv = self.ctx.driver();
+                    drv.check(
+                        // SAFETY: Context is bound above and `null_mut()` denotes legacy stream 0.
+                        unsafe { (drv.cuStreamSynchronize)(std::ptr::null_mut()) },
+                        "cuStreamSynchronize(uma_h2d_async_null)",
+                    )?;
+                }
+                // SAFETY: Bounds check above verifies `[offset, end) <= self.bytes`, `&mut self`
+                // grants exclusive writable access to `mapping.host_ptr_mut()`, and any pinned
+                // stream-0 work was drained above.
                 unsafe {
-                    std::ptr::copy_nonoverlapping(src.as_ptr(), host_ptr.add(offset as usize), src.len());
+                    std::ptr::copy_nonoverlapping(src.as_ptr(), mapping.host_ptr_mut().add(offset as usize), src.len());
                 }
                 return Ok(());
+            }
+            if !mapping.is_pinned() || self.dev_ptr == 0 {
+                return Err(MemError::InvalidArgument(
+                    "copy_from_host_async on non-null stream requires pinned UMA-folded VramBuffer (call pin_after_fill first)".into(),
+                ));
             }
         }
         let _guard = self.ctx.make_current_guard()?;
@@ -493,27 +684,16 @@ impl VramBuffer {
 
 impl Drop for VramBuffer {
     fn drop(&mut self) {
-        let _guard = self.ctx.make_current_guard().ok();
-        match self.backing {
-            VramBacking::Device => {
-                if self.dev_ptr != 0 {
-                    // SAFETY: `self.dev_ptr` was allocated by `cuMemAlloc_v2` and is freed once on drop.
-                    unsafe {
-                        let _ = (self.ctx.driver().cuMemFree_v2)(self.dev_ptr);
-                    }
-                }
-            }
-            VramBacking::UmaFolded { mmap_base, mapped_len, .. } => {
-                if !mmap_base.is_null() && mapped_len > 0 {
-                    // SAFETY: `mmap_base` was registered via `cuMemHostRegister_v2` and allocated
-                    // by `mmap_anonymous_aligned`; unregister strictly before `munmap`.
-                    unsafe {
-                        let _ = (self.ctx.driver().cuMemHostUnregister)(mmap_base.cast::<c_void>());
-                        munmap_region(mmap_base, mapped_len);
-                    }
+        if let VramBacking::Device = self.backing {
+            if self.dev_ptr != 0 {
+                let _guard = self.ctx.make_current_guard().ok();
+                // SAFETY: `self.dev_ptr` was allocated by `cuMemAlloc_v2` and is freed once on drop.
+                unsafe {
+                    let _ = (self.ctx.driver().cuMemFree_v2)(self.dev_ptr);
                 }
             }
         }
+        // `VramBacking::UmaFolded(PinnedHostMapping)` unregisters and unmaps automatically in its `Drop`.
     }
 }
 
@@ -703,7 +883,7 @@ impl VramVmmPool {
                 unsafe { (drv.cuMemCreate)(&mut handle, step as usize, &prop, 0) },
                 "cuMemCreate",
             ) {
-                let _ = self.shrink_tail_to(orig_active);
+                self.rollback_chunks_to(orig_active);
                 return Err(e);
             }
 
@@ -716,7 +896,7 @@ impl VramVmmPool {
                 unsafe {
                     let _ = (drv.cuMemRelease)(handle);
                 }
-                let _ = self.shrink_tail_to(orig_active);
+                self.rollback_chunks_to(orig_active);
                 return Err(e);
             }
 
@@ -726,7 +906,7 @@ impl VramVmmPool {
 
         if self.active_bytes > orig_active {
             let grown_bytes = usize::try_from(self.active_bytes - orig_active).map_err(|_| {
-                let _ = self.shrink_tail_to(orig_active);
+                self.rollback_chunks_to(orig_active);
                 MemError::InvalidArgument("VMM grow span exceeds usize".into())
             })?;
             // Batch read/write access grant and deterministic zero-fill once across the entire
@@ -738,7 +918,7 @@ impl VramVmmPool {
                 unsafe { (drv.cuMemSetAccess)(self.base_ptr + orig_active, grown_bytes, &access, 1) },
                 "cuMemSetAccess",
             ) {
-                let _ = self.shrink_tail_to(orig_active);
+                self.rollback_chunks_to(orig_active);
                 return Err(e);
             }
 
@@ -748,11 +928,7 @@ impl VramVmmPool {
                     unsafe { (drv.cuMemsetD8_v2)(self.base_ptr + orig_active, 0, grown_bytes) },
                     "cuMemsetD8_v2(vmm_grow)",
                 ) {
-                    // SAFETY: Drain any pending legacy-stream-0 work before unmapping and rolling back.
-                    unsafe {
-                        let _ = (drv.cuStreamSynchronize)(std::ptr::null_mut());
-                    }
-                    let _ = self.shrink_tail_to(orig_active);
+                    self.rollback_chunks_to(orig_active);
                     return Err(e);
                 }
 
@@ -763,13 +939,44 @@ impl VramVmmPool {
                     unsafe { (drv.cuStreamSynchronize)(std::ptr::null_mut()) },
                     "cuStreamSynchronize(vmm_grow)",
                 ) {
-                    let _ = self.shrink_tail_to(orig_active);
+                    self.rollback_chunks_to(orig_active);
                     return Err(e);
                 }
             }
         }
 
         Ok(self.active_bytes)
+    }
+
+    /// Best-effort infallible rollback of every newly mapped tail chunk with `offset >= orig_active`.
+    ///
+    /// Never aborts mid-rollback if an individual `cuStreamSynchronize`, `cuMemUnmap`, or
+    /// `cuMemRelease` returns an error so physical handles are never leaked and `self.chunks` /
+    /// `self.active_bytes` stay consistent with the virtual address space.
+    fn rollback_chunks_to(&mut self, orig_active: u64) {
+        if self.active_bytes <= orig_active {
+            return;
+        }
+        let _guard = self.ctx.make_current_guard().ok();
+        let drv = self.ctx.driver();
+        // SAFETY: Best-effort drain of legacy stream 0 before unmapping rolled-back chunks.
+        unsafe {
+            let _ = (drv.cuStreamSynchronize)(std::ptr::null_mut());
+        }
+        let _serial = VMM_TEARDOWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some(top) = self.chunks.last() {
+            if top.offset >= orig_active {
+                let chunk = self.chunks.pop().expect("checked last");
+                // SAFETY: `chunk` was mapped and created by `self`; unmap and release unconditionally.
+                unsafe {
+                    let _ = (drv.cuMemUnmap)(self.base_ptr + chunk.offset, chunk.size as usize);
+                    let _ = (drv.cuMemRelease)(chunk.handle);
+                }
+            } else {
+                break;
+            }
+        }
+        self.active_bytes = self.chunks.last().map_or(0, |c| c.offset.saturating_add(c.size));
     }
 
     /// Unmaps high-address tail chunks down to `<= target_bytes` (rounded up to chunk boundaries),
@@ -1569,8 +1776,8 @@ impl MappedRegion {
 }
 
 enum MappedBacking {
-    MmapRegistered { host_ptr: *mut u8, mapped_len: usize },
-    CudaHostAlloc { host_ptr: *mut u8 },
+    MmapRegistered(#[allow(dead_code)] PinnedHostMapping),
+    CudaHostAlloc { raw_ptr: *mut u8 },
 }
 
 struct ResetEntry {
@@ -1627,71 +1834,50 @@ impl HostMappedArena {
             Some(ledger) => Some(ledger.try_reserve(cap as u64)?),
             None => None,
         };
-        let drv = ctx.driver();
-
         let topo = cached_numa_topology();
         let eff_node = if gpu_numa_node >= 0 { gpu_numa_node } else { ctx.numa_node() };
         let target = NumaBindTarget::from_policy_and_topology(numa_policy, eff_node, topo);
         let strict_numa = should_propagate_mbind_error(topo.num_nodes, target);
 
         // Primary path: aligned mmap + mbind(target) + touch + cuMemHostRegister_v2 (guarantees NUMA locality!).
-        let (backing, host_base, dev_base, actual_cap) =
-            match mmap_anonymous_aligned(cap, req_align, ArenaTier::HostMapped) {
-                Ok((ptr, mapped_len)) => {
-                    // SAFETY: `(ptr, mapped_len)` is a fresh page-aligned anonymous mapping.
-                    if let Err(e) = unsafe { mbind_pages(ptr, mapped_len, target) } {
-                        if strict_numa {
-                            // SAFETY: Releases the fresh mapping on fatal NUMA bind failure.
-                            unsafe { munmap_region(ptr, mapped_len) };
-                            return Err(e);
-                        }
+        let (backing, host_base, dev_base, actual_cap) = match PinnedHostMapping::alloc_unpinned(
+            Arc::clone(&ctx),
+            cap,
+            req_align,
+            ArenaTier::HostMapped,
+            numa_policy,
+            eff_node,
+            false,
+        ) {
+            Ok(mut mapping) => {
+                // Zero-fill entire newly mapped anonymous region to fault pages on the bound node.
+                // SAFETY: `mapping` exclusively owns `[host_ptr, +mapped_len)`.
+                unsafe {
+                    std::ptr::write_bytes(mapping.host_ptr_mut(), 0, mapping.mapped_len());
+                }
+                match mapping.pin_aligned(req_align as u64, ArenaTier::HostMapped) {
+                    Ok((dev_ptr, _)) => {
+                        let hbase = mapping.host_ptr() as usize;
+                        let mlen = mapping.mapped_len();
+                        (MappedBacking::MmapRegistered(mapping), hbase, dev_ptr, mlen)
                     }
-                    // SAFETY: Zeroes the entire newly mapped anonymous region to fault pages on the bound node.
-                    unsafe {
-                        std::ptr::write_bytes(ptr, 0, mapped_len);
-                    }
-
-                    // SAFETY: Registers the live page-aligned anonymous mapping with CUDA.
-                    let reg_rc = unsafe {
-                        (drv.cuMemHostRegister_v2)(
-                            ptr.cast::<c_void>(),
-                            mapped_len,
-                            CU_MEMHOSTREGISTER_DEVICEMAP | CU_MEMHOSTREGISTER_PORTABLE,
-                        )
-                    };
-                    if reg_rc == crate::cuda_driver::CUDA_SUCCESS {
-                        let mut dev_ptr: CUdeviceptr = 0;
-                        if let Err(e) = drv.check(
-                            // SAFETY: `ptr` was just registered with `CU_MEMHOSTREGISTER_DEVICEMAP`.
-                            unsafe { (drv.cuMemHostGetDevicePointer_v2)(&mut dev_ptr, ptr.cast::<c_void>(), 0) },
-                            "cuMemHostGetDevicePointer_v2",
-                        ) {
-                            // SAFETY: Rolls back CUDA host registration and anonymous mapping on error.
-                            unsafe {
-                                let _ = (drv.cuMemHostUnregister)(ptr.cast::<c_void>());
-                                munmap_region(ptr, mapped_len);
-                            }
-                            return Err(e);
-                        }
-                        (MappedBacking::MmapRegistered { host_ptr: ptr, mapped_len }, ptr as usize, dev_ptr, mapped_len)
-                    } else {
-                        // SAFETY: Registration failed; unmap the unused anonymous region.
-                        unsafe { munmap_region(ptr, mapped_len) };
+                    Err(e) => {
+                        drop(mapping);
                         if strict_numa {
                             // Do NOT silently fall back to NUMA-unaware `cuMemHostAlloc` on multi-node hosts.
-                            drv.check(reg_rc, "cuMemHostRegister_v2(host_mapped)")?;
-                            unreachable!();
+                            return Err(e);
                         }
-                        Self::alloc_via_cuda_host_alloc(&ctx, cap)?
+                        Self::alloc_via_cuda_host_alloc(&ctx, cap, req_align)?
                     }
                 }
-                Err(e) => {
-                    if strict_numa {
-                        return Err(e);
-                    }
-                    Self::alloc_via_cuda_host_alloc(&ctx, cap)?
+            }
+            Err(e) => {
+                if strict_numa {
+                    return Err(e);
                 }
-            };
+                Self::alloc_via_cuda_host_alloc(&ctx, cap, req_align)?
+            }
+        };
 
         Ok(Self {
             ctx,
@@ -1708,22 +1894,32 @@ impl HostMappedArena {
     fn alloc_via_cuda_host_alloc(
         ctx: &CudaContext,
         cap: usize,
+        req_align: usize,
     ) -> Result<(MappedBacking, usize, u64, usize), MemError> {
         let drv = ctx.driver();
+        let ps = page_size();
+        let alloc_len = if req_align > ps {
+            cap.checked_add(req_align)
+                .ok_or_else(|| MemError::InvalidArgument("host_mapped fallback aligned size overflow".into()))?
+        } else {
+            cap
+        };
         let mut raw_ptr: *mut c_void = std::ptr::null_mut();
         drv.check(
             // SAFETY: Context is bound and `&mut raw_ptr` is valid writable storage.
-            unsafe { (drv.cuMemHostAlloc)(&mut raw_ptr, cap, CU_MEMHOSTALLOC_DEVICEMAP | CU_MEMHOSTALLOC_PORTABLE) },
+            unsafe {
+                (drv.cuMemHostAlloc)(&mut raw_ptr, alloc_len, CU_MEMHOSTALLOC_DEVICEMAP | CU_MEMHOSTALLOC_PORTABLE)
+            },
             "cuMemHostAlloc",
         )?;
-        // SAFETY: `raw_ptr` points to `cap` writable bytes just allocated by `cuMemHostAlloc`.
+        // SAFETY: `raw_ptr` points to `alloc_len` writable bytes just allocated by `cuMemHostAlloc`.
         unsafe {
-            std::ptr::write_bytes(raw_ptr.cast::<u8>(), 0, cap);
+            std::ptr::write_bytes(raw_ptr.cast::<u8>(), 0, alloc_len);
         }
-        let mut dev_ptr: CUdeviceptr = 0;
+        let mut raw_dev_ptr: CUdeviceptr = 0;
         if let Err(e) = drv.check(
             // SAFETY: `raw_ptr` was allocated with `CU_MEMHOSTALLOC_DEVICEMAP`.
-            unsafe { (drv.cuMemHostGetDevicePointer_v2)(&mut dev_ptr, raw_ptr, 0) },
+            unsafe { (drv.cuMemHostGetDevicePointer_v2)(&mut raw_dev_ptr, raw_ptr, 0) },
             "cuMemHostGetDevicePointer_v2",
         ) {
             // SAFETY: Frees `raw_ptr` on error before returning.
@@ -1732,7 +1928,27 @@ impl HostMappedArena {
             }
             return Err(e);
         }
-        Ok((MappedBacking::CudaHostAlloc { host_ptr: raw_ptr.cast::<u8>() }, raw_ptr as usize, dev_ptr, cap))
+        let raw_addr = raw_ptr as usize;
+        let aligned_addr = match align_up(raw_addr as u64, req_align as u64) {
+            Some(v) => v as usize,
+            None => {
+                // SAFETY: Frees `raw_ptr` on alignment arithmetic overflow.
+                unsafe {
+                    let _ = (drv.cuMemFreeHost)(raw_ptr);
+                }
+                return Err(MemError::InvalidArgument("host_mapped aligned pointer overflow".into()));
+            }
+        };
+        let delta = aligned_addr - raw_addr;
+        let dev_ptr = raw_dev_ptr + delta as u64;
+        if dev_ptr % (req_align as u64) != 0 {
+            // SAFETY: Frees `raw_ptr` when device pointer fails requested alignment.
+            unsafe {
+                let _ = (drv.cuMemFreeHost)(raw_ptr);
+            }
+            return Err(MemError::InvalidAlignment { tier: ArenaTier::HostMapped, align: req_align as u64 });
+        }
+        Ok((MappedBacking::CudaHostAlloc { raw_ptr: raw_ptr.cast::<u8>() }, aligned_addr, dev_ptr, cap))
     }
 
     pub fn host_base(&self) -> usize {
@@ -1887,23 +2103,15 @@ impl HostMappedArena {
 
 impl Drop for HostMappedArena {
     fn drop(&mut self) {
-        let _guard = self.ctx.make_current_guard().ok();
-        let drv = self.ctx.driver();
-        match self.backing {
-            MappedBacking::MmapRegistered { host_ptr, mapped_len } => {
-                // SAFETY: Unregisters and unmaps the `MmapRegistered` backing once on drop.
-                unsafe {
-                    let _ = (drv.cuMemHostUnregister)(host_ptr.cast::<c_void>());
-                    munmap_region(host_ptr, mapped_len);
-                }
-            }
-            MappedBacking::CudaHostAlloc { host_ptr } => {
-                // SAFETY: Frees the `cuMemHostAlloc` backing once on drop.
-                unsafe {
-                    let _ = (drv.cuMemFreeHost)(host_ptr.cast::<c_void>());
-                }
+        if let MappedBacking::CudaHostAlloc { raw_ptr } = self.backing {
+            let _guard = self.ctx.make_current_guard().ok();
+            let drv = self.ctx.driver();
+            // SAFETY: Frees the original `cuMemHostAlloc` base pointer (`raw_ptr`) once on drop.
+            unsafe {
+                let _ = (drv.cuMemFreeHost)(raw_ptr.cast::<c_void>());
             }
         }
+        // `MappedBacking::MmapRegistered(PinnedHostMapping)` unregisters and unmaps automatically on drop.
     }
 }
 
@@ -2154,5 +2362,18 @@ impl SegmentedFileMmap {
             copied += take;
             seg_idx += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod arena_unit_tests {
+    use super::*;
+
+    #[test]
+    fn mbind_error_propagation_policy_covers_multi_node_targets() {
+        assert!(should_propagate_mbind_error(2, NumaBindTarget::InterleaveMask(0b101)));
+        assert!(should_propagate_mbind_error(2, NumaBindTarget::SingleNode(0)));
+        assert!(!should_propagate_mbind_error(1, NumaBindTarget::SingleNode(0)));
+        assert!(!should_propagate_mbind_error(2, NumaBindTarget::Any));
     }
 }

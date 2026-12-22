@@ -1049,6 +1049,20 @@ pub fn format_openai_sse_delta_payload_with_logprob(
     include_role: bool,
     logprob: Option<&TokenLogprob>,
 ) -> Value {
+    let slice = logprob.map(std::slice::from_ref).unwrap_or(&[]);
+    format_openai_sse_delta_payload_with_logprobs(req_id, created, model, delta_text, include_role, slice)
+}
+
+/// Formats one OpenAI SSE `chat.completion.chunk` JSON payload carrying one or more buffered
+/// per-token logprob entries (preserving logprobs across parser tag-buffering boundaries).
+pub fn format_openai_sse_delta_payload_with_logprobs(
+    req_id: &str,
+    created: u64,
+    model: &str,
+    delta_text: &str,
+    include_role: bool,
+    logprobs: &[TokenLogprob],
+) -> Value {
     let delta = if include_role {
         json!({ "role": "assistant", "content": delta_text })
     } else {
@@ -1059,8 +1073,9 @@ pub fn format_openai_sse_delta_payload_with_logprob(
         "delta": delta,
         "finish_reason": Value::Null
     });
-    if let Some(lp) = logprob {
-        choice["logprobs"] = json!({ "content": [format_openai_logprob_content_entry(lp)] });
+    if !logprobs.is_empty() {
+        let content: Vec<Value> = logprobs.iter().map(format_openai_logprob_content_entry).collect();
+        choice["logprobs"] = json!({ "content": content });
     }
     json!({
         "id": req_id,
@@ -1220,14 +1235,13 @@ pub fn format_openai_sse_done_payload(
     created: u64,
     model: &str,
     finish_reason: FinishReason,
-    session_id: &str,
+    _session_id: &str,
 ) -> Value {
     json!({
         "id": req_id,
         "object": "chat.completion.chunk",
         "created": created,
         "model": model,
-        "session_id": session_id,
         "choices": [{
             "index": 0,
             "delta": {},
@@ -1243,7 +1257,7 @@ pub fn format_openai_sse_usage_payload(
     req_id: &str,
     created: u64,
     model: &str,
-    session_id: &str,
+    _session_id: &str,
     prompt_tokens: usize,
     completion_tokens: usize,
     cached_tokens: usize,
@@ -1253,7 +1267,6 @@ pub fn format_openai_sse_usage_payload(
         "object": "chat.completion.chunk",
         "created": created,
         "model": model,
-        "session_id": session_id,
         "choices": [],
         "usage": {
             "prompt_tokens": prompt_tokens,
@@ -1300,7 +1313,7 @@ pub fn format_openai_parsed_json_response_with_logprobs(
     req_id: &str,
     created: u64,
     model: &str,
-    session_id: &str,
+    _session_id: &str,
     parsed: &ParsedAssistantOutput,
     finish_reason: FinishReason,
     prompt_tokens: usize,
@@ -1349,7 +1362,6 @@ pub fn format_openai_parsed_json_response_with_logprobs(
         "object": "chat.completion",
         "created": created,
         "model": model,
-        "session_id": session_id,
         "choices": [{
             "index": 0,
             "message": Value::Object(msg),
@@ -1367,7 +1379,8 @@ pub fn format_openai_parsed_json_response_with_logprobs(
     })
 }
 
-/// Formats OpenAI legacy `/v1/completions` `logprobs` object.
+/// Formats OpenAI legacy `/v1/completions` `logprobs` object (counting Unicode scalar chars for
+/// `text_offset`, matching OpenAI's character-offset specification).
 pub fn format_openai_completion_logprobs(items: &[TokenLogprob], base_offset: usize) -> Value {
     let mut tokens = Vec::with_capacity(items.len());
     let mut token_logprobs = Vec::with_capacity(items.len());
@@ -1378,7 +1391,7 @@ pub fn format_openai_completion_logprobs(items: &[TokenLogprob], base_offset: us
         tokens.push(Value::String(lp.token.clone()));
         token_logprobs.push(json!(lp.logprob));
         text_offset.push(json!(cursor));
-        cursor += lp.token.len();
+        cursor += lp.token.chars().count();
         let mut top_map = Map::new();
         for entry in &lp.top_logprobs {
             top_map.insert(entry.token.clone(), json!(entry.logprob));
@@ -1399,7 +1412,7 @@ pub fn format_openai_completion_json_response(
     req_id: &str,
     created: u64,
     model: &str,
-    session_id: &str,
+    _session_id: &str,
     text: &str,
     finish_reason: FinishReason,
     prompt_tokens: usize,
@@ -1414,7 +1427,6 @@ pub fn format_openai_completion_json_response(
         "object": "text_completion",
         "created": created,
         "model": model,
-        "session_id": session_id,
         "choices": [{
             "text": text,
             "index": 0,
@@ -1464,7 +1476,7 @@ pub fn format_openai_completion_sse_usage(
     req_id: &str,
     created: u64,
     model: &str,
-    session_id: &str,
+    _session_id: &str,
     prompt_tokens: usize,
     completion_tokens: usize,
     cached_tokens: usize,
@@ -1474,7 +1486,6 @@ pub fn format_openai_completion_sse_usage(
         "object": "text_completion",
         "created": created,
         "model": model,
-        "session_id": session_id,
         "choices": [],
         "usage": {
             "prompt_tokens": prompt_tokens,
@@ -1575,7 +1586,7 @@ pub fn format_anthropic_message_delta_payload(
 pub fn format_anthropic_parsed_json_response(
     req_id: &str,
     model: &str,
-    session_id: &str,
+    _session_id: &str,
     parsed: &ParsedAssistantOutput,
     finish_reason: FinishReason,
     stop_sequence: Option<&str>,
@@ -1624,7 +1635,6 @@ pub fn format_anthropic_parsed_json_response(
         "type": "message",
         "role": "assistant",
         "model": model,
-        "session_id": session_id,
         "content": blocks,
         "stop_reason": stop_reason,
         "stop_sequence": stop_seq_val,
@@ -1649,6 +1659,19 @@ pub fn attach_kaze_stats(payload: &mut Value, mean_accept_len: Option<f64>) {
 pub fn describe_pool_action(action: &PoolAction) -> Value {
     match action {
         PoolAction::VmmResize(r) => json!({ "action": "vmm_resize", "detail": format!("{r:?}") }),
+        PoolAction::CowCopyKvPages { session_id, copies } => json!({
+            "action": "cow_copy_kv_pages",
+            "session_id": session_id,
+            "pages": copies.len(),
+        }),
+        PoolAction::CompactKvPages(moves) => json!({
+            "action": "compact_kv_pages",
+            "pages": moves.len(),
+        }),
+        PoolAction::CompactRecurrentSlots(moves) => json!({
+            "action": "compact_recurrent_slots",
+            "slots": moves.len(),
+        }),
         PoolAction::ScheduleDramWriteThrough { session_id, kv_bytes, gdn_bytes } => json!({
             "action": "schedule_dram_write_through",
             "session_id": session_id,

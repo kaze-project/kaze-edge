@@ -320,6 +320,9 @@ pub struct TransientBorrowPlan {
     /// Executed after the transient program completes or unwinds (`ShrinkState(transient)` ->
     /// `GrowState(expert_cache)` -> `UpdateStateCapacityScalar`).
     pub reclaim_actions: Vec<VmmResizeAction>,
+    /// Net VRAM bytes borrowed from inside the ledger's `effective_total_bytes()` (excluding any
+    /// `external_free_bytes` outside the ledger) that remain pinned until `apply_transient_reclaim`.
+    pub borrowed_bytes: u64,
 }
 
 /// Pure-CPU deterministic ledger for elastic `vram_vmm` budget partitioning.
@@ -328,6 +331,7 @@ pub struct ElasticVmmLedger {
     cfg: VmmLedgerConfig,
     total_aligned_bytes: u64,
     reserved_vram_bytes: u64,
+    borrowed_transient_bytes: u64,
     expert_min_aligned_bytes: u64,
     kv_mapped_bytes: u64,
     gdn_mapped_bytes: u64,
@@ -450,19 +454,27 @@ impl ElasticVmmLedger {
             .checked_add(gdn_mapped_bytes)
             .and_then(|s| s.checked_add(secondary_fixed))
             .ok_or_else(|| PoolError::InvalidConfig("kv_initial_bytes + gdn_initial_bytes overflow".into()))?;
-        if init_state_bytes > total_aligned {
-            return Err(PoolError::OutOfCapacity { requested_bytes: init_state_bytes, available_bytes: total_aligned });
+        let init_total_with_expert_min = init_state_bytes
+            .checked_add(expert_min_aligned)
+            .ok_or_else(|| PoolError::InvalidConfig("initial VMM footprint overflow".into()))?;
+        if init_total_with_expert_min > total_aligned {
+            return Err(PoolError::OutOfCapacity {
+                requested_bytes: init_total_with_expert_min,
+                available_bytes: total_aligned,
+            });
         }
 
         // Derive initial `expert_cache` strictly from `total_aligned` (not unaligned
-        // `total_vmm_bytes`) so `kv + gdn + secondary + expert <= total_aligned` holds at startup.
-        let remaining_for_experts = total_aligned.saturating_sub(init_state_bytes);
+        // `total_vmm_bytes`) so `kv + gdn + secondary + expert <= total_aligned` holds at startup
+        // and `expert_mapped_bytes >= expert_min_aligned` is strictly preserved.
+        let remaining_for_experts = total_aligned - init_state_bytes;
         let initial_expert = Self::cap_expert_bytes(remaining_for_experts, cfg.chunk_bytes, effective_expert_max);
 
         Ok(Self {
             cfg,
             total_aligned_bytes: total_aligned,
             reserved_vram_bytes: 0,
+            borrowed_transient_bytes: 0,
             expert_min_aligned_bytes: expert_min_aligned,
             kv_mapped_bytes,
             gdn_mapped_bytes,
@@ -500,12 +512,10 @@ impl ElasticVmmLedger {
         let raw = if required <= min_bytes {
             min_bytes
         } else {
-            let above = required - min_bytes;
-            let aligned_above =
-                align_up(above, chunk).ok_or_else(|| PoolError::InvalidConfig("vmm state align overflow".into()))?;
-            min_bytes
-                .checked_add(aligned_above)
-                .ok_or_else(|| PoolError::InvalidConfig("vmm state target overflow".into()))?
+            // Globally align grow targets to `chunk` so CUDA VMM chunk boundaries are always honored.
+            let aligned =
+                align_up(required, chunk).ok_or_else(|| PoolError::InvalidConfig("vmm state align overflow".into()))?;
+            aligned.max(min_bytes)
         };
         Ok(match max_bytes {
             Some(max) => raw.min(max).max(min_bytes),
@@ -571,8 +581,7 @@ impl ElasticVmmLedger {
         if avail_for_kv < self.cfg.kv_min_bytes {
             return want_kv;
         }
-        let above_min = align_down(avail_for_kv - self.cfg.kv_min_bytes, self.cfg.chunk_bytes);
-        self.cfg.kv_min_bytes.saturating_add(above_min).min(want_kv)
+        align_down(avail_for_kv, self.cfg.chunk_bytes).max(self.cfg.kv_min_bytes).min(want_kv)
     }
 
     /// Clamps `want_kv` down to fit within `max_state - want_gdn` (aligned down to `chunk_bytes`
@@ -634,9 +643,7 @@ impl ElasticVmmLedger {
         let aligned_needed = if min_vram_needed <= self.cfg.kv_min_bytes {
             self.cfg.kv_min_bytes
         } else {
-            align_up(min_vram_needed - self.cfg.kv_min_bytes, chunk)
-                .and_then(|a| self.cfg.kv_min_bytes.checked_add(a))
-                .unwrap_or(hard_cap)
+            align_up(min_vram_needed, chunk).unwrap_or(hard_cap).max(self.cfg.kv_min_bytes)
         };
         aligned_needed.max(grow_cap).min(hard_cap)
     }
@@ -665,10 +672,23 @@ impl ElasticVmmLedger {
         self.reserved_vram_bytes
     }
 
+    /// Active VRAM bytes currently borrowed by transient `vram_vmm` states (e.g. `encode_vision`)
+    /// from inside `effective_total_bytes()` until `apply_transient_reclaim` runs.
+    pub fn borrowed_transient_bytes(&self) -> u64 {
+        self.borrowed_transient_bytes
+    }
+
     /// Effective elastic VRAM ceiling (`total_aligned_bytes - reserved_vram_bytes`) available
-    /// across `kv_vram + gdn_rec + secondary_vmm + expert_cache`.
+    /// across `kv_vram + gdn_rec + secondary_vmm + expert_cache` (+ active transient borrows).
     pub fn effective_total_bytes(&self) -> u64 {
         self.total_aligned_bytes.saturating_sub(self.reserved_vram_bytes)
+    }
+
+    /// Effective VRAM budget available to persistent elastic pools (`kv + gdn + secondary + expert`)
+    /// after excluding any currently borrowed transient VMM state bytes.
+    #[inline]
+    fn persistent_effective_total_bytes(&self) -> u64 {
+        self.effective_total_bytes().saturating_sub(self.borrowed_transient_bytes)
     }
 
     /// Chunk-aligned minimum VRAM bytes guaranteed to `expert_cache`.
@@ -734,9 +754,10 @@ impl ElasticVmmLedger {
     }
 
     /// Maximum combined chunk-aligned bytes available for `kv_vram + gdn_rec` without
-    /// violating `reserved_vram_bytes`, `secondary_vmm_fixed_bytes`, or `expert_cache_min_bytes`.
+    /// violating `reserved_vram_bytes`, `borrowed_transient_bytes`, `secondary_vmm_fixed_bytes`,
+    /// or `expert_cache_min_bytes`.
     pub fn max_kv_plus_gdn_bytes(&self) -> u64 {
-        self.effective_total_bytes()
+        self.persistent_effective_total_bytes()
             .saturating_sub(self.expert_min_aligned_bytes)
             .saturating_sub(self.cfg.secondary_vmm_fixed_bytes)
     }
@@ -884,7 +905,8 @@ impl ElasticVmmLedger {
         let (raw_want_kv, want_gdn) = self.plan_kv_gdn_targets(required_kv_bytes, required_gdn_bytes)?;
 
         let new_effective = self.total_aligned_bytes - reserved_aligned;
-        let new_max_state = new_effective
+        let new_persistent_effective = new_effective.saturating_sub(self.borrowed_transient_bytes);
+        let new_max_state = new_persistent_effective
             .saturating_sub(self.expert_min_aligned_bytes)
             .saturating_sub(self.cfg.secondary_vmm_fixed_bytes);
         let want_kv = self.clamp_hybrid_kv_target_for(raw_want_kv, want_gdn, new_max_state, required_kv_bytes);
@@ -893,12 +915,15 @@ impl ElasticVmmLedger {
             .expert_min_aligned_bytes
             .saturating_add(self.cfg.secondary_vmm_fixed_bytes)
             .saturating_add(want_state_total);
-        if new_effective < min_required {
-            return Err(PoolError::OutOfCapacity { requested_bytes: min_required, available_bytes: new_effective });
+        if new_persistent_effective < min_required {
+            return Err(PoolError::OutOfCapacity {
+                requested_bytes: min_required.saturating_add(self.borrowed_transient_bytes),
+                available_bytes: new_effective,
+            });
         }
 
         self.reserved_vram_bytes = reserved_aligned;
-        Ok(self.apply_reconcile(new_effective, want_kv, want_gdn, required_kv_bytes, required_gdn_bytes))
+        Ok(self.apply_reconcile(new_persistent_effective, want_kv, want_gdn, required_kv_bytes, required_gdn_bytes))
     }
 
     /// Reconciles physical VMM chunk mappings for `(required_kv_bytes, required_gdn_bytes)`
@@ -909,7 +934,7 @@ impl ElasticVmmLedger {
     /// - Whenever KV or GDN shrinks (e.g., on `FinishReason::Stop` demotion), every freed
     ///   chunk above `kv_min_bytes` / `gdn_min_bytes` is **immediately** returned to
     ///   `expert_cache` via `GrowState` + `UpdateStateCapacityScalar` (up to
-    ///   `effective_total_bytes`).
+    ///   `effective_total_bytes - borrowed_transient_bytes`).
     pub fn reconcile(
         &mut self,
         required_kv_bytes: u64,
@@ -924,8 +949,8 @@ impl ElasticVmmLedger {
             return Err(PoolError::OutOfCapacity { requested_bytes: want_state_total, available_bytes: max_state });
         }
 
-        let effective_total = self.effective_total_bytes();
-        Ok(self.apply_reconcile(effective_total, want_kv, want_gdn, required_kv_bytes, required_gdn_bytes))
+        let persistent_effective = self.persistent_effective_total_bytes();
+        Ok(self.apply_reconcile(persistent_effective, want_kv, want_gdn, required_kv_bytes, required_gdn_bytes))
     }
 
     fn apply_reconcile(
@@ -964,7 +989,7 @@ impl ElasticVmmLedger {
                 if raw_keep == self.kv_mapped_bytes {
                     raw_keep
                 } else if raw_keep > self.cfg.kv_min_bytes {
-                    let aligned = self.cfg.kv_min_bytes + align_down(raw_keep - self.cfg.kv_min_bytes, chunk);
+                    let aligned = align_down(raw_keep, chunk).max(self.cfg.kv_min_bytes);
                     aligned.min(self.kv_mapped_bytes).max(want_kv)
                 } else {
                     want_kv
@@ -1101,6 +1126,7 @@ impl ElasticVmmLedger {
             .saturating_add(self.gdn_mapped_bytes)
             .saturating_add(self.cfg.secondary_vmm_fixed_bytes)
             .saturating_add(self.expert_mapped_bytes)
+            .saturating_add(self.borrowed_transient_bytes)
             .saturating_add(current_transient_bytes);
         let slack = self.effective_total_bytes().saturating_sub(used).saturating_add(external_free_bytes);
         let deficit = total_grow_needed.saturating_sub(slack);
@@ -1120,6 +1146,8 @@ impl ElasticVmmLedger {
             let shrink_by = aligned_shrink.max(deficit);
             new_expert = prev_expert.saturating_sub(shrink_by);
         }
+
+        let borrowed_bytes = total_grow_needed.saturating_sub(external_free_bytes);
 
         let mut borrow_actions = Vec::new();
         let mut borrow_scalars = Vec::new();
@@ -1177,16 +1205,26 @@ impl ElasticVmmLedger {
         }
 
         self.expert_mapped_bytes = new_expert;
-        Ok(TransientBorrowPlan { borrow_actions, reclaim_actions })
+        self.borrowed_transient_bytes = self.borrowed_transient_bytes.saturating_add(borrowed_bytes);
+        Ok(TransientBorrowPlan { borrow_actions, reclaim_actions, borrowed_bytes })
     }
 
     /// Updates ledger accounting after applying [`TransientBorrowPlan::reclaim_actions`].
     pub fn apply_transient_reclaim(&mut self, plan: &TransientBorrowPlan) {
+        self.borrowed_transient_bytes = self.borrowed_transient_bytes.saturating_sub(plan.borrowed_bytes);
         if let Some(ref expert_name) = self.cfg.expert_cache_state_name {
+            let persistent_total = self.persistent_effective_total_bytes();
+            let remaining_for_experts = persistent_total
+                .saturating_sub(self.kv_mapped_bytes)
+                .saturating_sub(self.gdn_mapped_bytes)
+                .saturating_sub(self.cfg.secondary_vmm_fixed_bytes);
+            let max_allowed =
+                Self::cap_expert_bytes(remaining_for_experts, self.cfg.chunk_bytes, self.cfg.expert_cache_max_bytes);
             for act in &plan.reclaim_actions {
-                if let VmmResizeAction::GrowState { state_name, target_bytes, .. } = act {
+                if let VmmResizeAction::GrowState { state_name, from_bytes, target_bytes } = act {
                     if state_name == expert_name {
-                        self.expert_mapped_bytes = *target_bytes;
+                        let grow_delta = target_bytes.saturating_sub(*from_bytes);
+                        self.expert_mapped_bytes = self.expert_mapped_bytes.saturating_add(grow_delta).min(max_allowed);
                     }
                 }
             }

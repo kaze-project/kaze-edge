@@ -27,10 +27,10 @@ use kaze_edge_mem::cuda_driver::{
     CU_DEVICE_ATTRIBUTE_CAN_USE_64_BIT_STREAM_MEM_OPS, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
     CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
     CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, CU_EVENT_DEFAULT, CU_MEMHOSTREGISTER_DEVICEMAP,
-    CU_MEMHOSTREGISTER_PORTABLE, CU_STREAM_CAPTURE_MODE_GLOBAL, CU_STREAM_NON_BLOCKING, CU_STREAM_WAIT_VALUE_GEQ,
+    CU_MEMHOSTREGISTER_PORTABLE, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL, CU_STREAM_NON_BLOCKING, CU_STREAM_WAIT_VALUE_GEQ,
     CU_STREAM_WRITE_VALUE_DEFAULT,
 };
-use kaze_edge_mem::{os, AlignedBuf, DirectFile, NvmeDirectEngine};
+use kaze_edge_mem::{os, retain_in_flight_dma_buf, AlignedBuf, DirectFile, NvmeDirectEngine};
 
 use crate::cpu_worker::{numa_node_physical_cores, numa_nodes_by_distance, pin_current_thread_to_cpu};
 use crate::memory::{
@@ -352,6 +352,7 @@ pub fn calibrate_machine(gpu_index: u32, nvme_dir: Option<&Path>) -> Result<Mach
     let same_socket_cores = collect_same_socket_physical_cores(base_node, &gpu_local_cores);
     let all_phys_cores = collect_all_physical_cores(topo, &gpu_local_cores);
     let isa = os::probe_cpu_isa();
+    let cpu_features = os::probe_cpu_features();
 
     // Reserve 1-2 GPU-local physical cores so DMA/NVMe/Engine control keep local cores.
     let reserve = reserved_aux_cores(same_socket_cores.len());
@@ -361,11 +362,22 @@ pub fn calibrate_machine(gpu_index: u32, nvme_dir: Option<&Path>) -> Result<Mach
     // 3. GPU VRAM & PCIe / CPU overlap bandwidth benchmarks
     // Probe PCIe link under active load during/right after solo H2D so ASPM Gen1 idle is avoided.
     let vram_gbps = bench_vram_d2d_gbps(drv)?;
-    let dram_gpu_local_gbps = bench_dram_bandwidth_gbps(&same_socket_cores, None, topo);
+    // On single-NUMA hosts (or when all same-socket cores belong to `gpu_numa_opt`), bind
+    // explicitly to `gpu_numa_opt`; on multi-node SNC sockets, let each worker bind to its own node.
+    let local_dram_mbind = if numa_nodes <= 1
+        || gpu_numa_opt.is_some_and(|gn| same_socket_cores.iter().all(|&c| core_numa_node(topo, c) == Some(gn)))
+    {
+        gpu_numa_opt
+    } else {
+        None
+    };
+    let dram_gpu_local_gbps = bench_dram_bandwidth_gbps(&same_socket_cores, local_dram_mbind, topo);
     let dram_all_numa_gbps = bench_dram_bandwidth_gbps(&all_phys_cores, None, topo);
     let (pcie_h2d_solo_gbps, pcie_active) = bench_pcie_h2d_solo_gbps(drv, gpu_numa_opt, &bdf)?;
     let (pcie_gen, pcie_lanes) = if integrated { (0, 0) } else { (pcie_active.gen, pcie_active.width) };
-    let (pcie_h2d_overlap_gbps, cpu_moe_overlap_gbps) = bench_pcie_cpu_overlap_gbps(drv, gpu_numa_opt, overlap_cores)?;
+    // Skip redundant PCIe-vs-CPU overlap benchmark on integrated UMA hosts (shared memory controller).
+    let (pcie_h2d_overlap_gbps, cpu_moe_overlap_gbps) =
+        if integrated { (0.0, 0.0) } else { bench_pcie_cpu_overlap_gbps(drv, gpu_numa_opt, overlap_cores)? };
 
     // 4. Optional NVMe O_DIRECT benchmark (QD >= 32 via NvmeDirectEngine on incompressible data).
     let (nvme_odirect_read_gbps, nvme_odirect_write_gbps) = match nvme_dir {
@@ -373,7 +385,8 @@ pub fn calibrate_machine(gpu_index: u32, nvme_dir: Option<&Path>) -> Result<Mach
         None => (0.0, 0.0),
     };
 
-    // 5. Emit hardware-measured initial calib recommendations via typed CalibRole & canonical keys.
+    // 5. Emit hardware-measured initial calib recommendations via typed `[calib_roles]` only
+    //    (leaving `[calib]` empty for user/manifest-specific overrides).
     //    On integrated UMA hosts (e.g. LPDDR5X unified memory), CPU and GPU share one physical
     //    memory controller and `uma_fold: true` removes PCIe hops, so keep routed work on GPU
     //    (`offload_frac_q16 = 65536`, `prefill_cpu_threshold = 16`) rather than splitting 50/50.
@@ -394,10 +407,7 @@ pub fn calibrate_machine(gpu_index: u32, nvme_dir: Option<&Path>) -> Result<Mach
         (frac, prefill_thr)
     };
 
-    let mut calib = BTreeMap::new();
-    calib.insert(CalibRole::OffloadFracQ16.machine_key().to_string(), ConstValue::Uint(frac_q16));
-    calib.insert(CalibRole::CpuWorkers.machine_key().to_string(), ConstValue::Uint(cpu_workers));
-    calib.insert(CalibRole::PrefillCpuThreshold.machine_key().to_string(), ConstValue::Uint(prefill_cpu_threshold));
+    let calib = BTreeMap::new();
 
     let mut calib_roles = BTreeMap::new();
     calib_roles.insert(CalibRole::OffloadFracQ16, ConstValue::Uint(frac_q16));
@@ -434,6 +444,7 @@ pub fn calibrate_machine(gpu_index: u32, nvme_dir: Option<&Path>) -> Result<Mach
             numa_nodes,
             gpu_local_cores,
             isa,
+            cpu_features,
             ram_budget_mib: 0,
         },
         bandwidth: BandwidthInfo {
@@ -467,16 +478,22 @@ fn probe_secondary_gpu_info(sec_ctx: &CudaContext) -> Result<GpuInfo, ExecError>
         .filter(|&v| v > 0)
         .map(|v| v as u64);
     let bdf = sec_ctx.pci_bus_id();
-    let pcie = if !bdf.is_empty() { os::probe_pcie_link(bdf) } else { os::PcieLinkInfo::default() };
     let gpu_numa_opt = detect_gpu_numa_node(drv, dev);
     let numa_node = gpu_numa_opt.map_or(-1, |n| n as i32);
+    let integrated = sec_ctx.is_integrated();
+    // Run a brief active H2D DMA burst BEFORE probing sysfs PCIe link speed/width so secondary
+    // GPUs wake out of PCIe Gen1/Gen2 ASPM power-saving idle before reading negotiated link state.
+    let pcie = if !integrated && !bdf.is_empty() {
+        probe_active_pcie_link_brief(drv, gpu_numa_opt, bdf).unwrap_or_else(|_| os::probe_pcie_link(bdf))
+    } else {
+        os::PcieLinkInfo::default()
+    };
     let attr_memop64 = drv.device_attribute(dev, CU_DEVICE_ATTRIBUTE_CAN_USE_64_BIT_STREAM_MEM_OPS).unwrap_or(0) != 0;
     let live_memop_ok =
         if attr_memop64 { self_check_memop_v2_graph(drv, gpu_numa_opt).unwrap_or(false) } else { false };
     let supports_memop_u64 = attr_memop64 && live_memop_ok;
     let supports_vmm =
         drv.device_attribute(dev, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED).unwrap_or(0) != 0;
-    let integrated = sec_ctx.is_integrated();
     Ok(GpuInfo {
         index: sec_ctx.device_ordinal(),
         name,
@@ -492,6 +509,31 @@ fn probe_secondary_gpu_info(sec_ctx: &CudaContext) -> Result<GpuInfo, ExecError>
         supports_pdl: major >= 9,
         integrated,
     })
+}
+
+fn probe_active_pcie_link_brief(
+    drv: &'static CudaDriver,
+    gpu_numa: Option<u32>,
+    bdf: &str,
+) -> Result<os::PcieLinkInfo, ExecError> {
+    let bytes: usize = 16 * 1024 * 1024;
+    let mut host_buf = NumaHostGuard::alloc(bytes, gpu_numa)?;
+    host_buf.register_cuda(drv, "sec pcie wake cuMemHostRegister_v2")?;
+    let dev_buf = CudaVramGuard::alloc(drv, bytes, "sec pcie wake alloc")?;
+    let stream = CudaStreamGuard::new(drv, "sec pcie wake stream")?;
+    // SAFETY: `dev_buf`, `host_buf`, and `stream` are live on the active secondary context.
+    unsafe {
+        for _ in 0..4 {
+            drv.check(
+                (drv.cuMemcpyHtoDAsync_v2)(dev_buf.ptr, host_buf.ptr as *const c_void, bytes, stream.stream),
+                "sec pcie wake h2d",
+            )?;
+        }
+    }
+    let active = os::probe_pcie_link(bdf);
+    // SAFETY: `stream` is live on the active secondary context.
+    drv.check(unsafe { (drv.cuStreamSynchronize)(stream.stream) }, "sec pcie wake sync")?;
+    Ok(if active.gen > 0 { active } else { os::probe_pcie_link(bdf) })
 }
 
 fn bench_p2p_copy_gbps(
@@ -633,7 +675,7 @@ fn self_check_memop_v2_graph(drv: &'static CudaDriver, gpu_numa: Option<u32>) ->
 
     drv.check(
         // SAFETY: `stream` is live and non-blocking.
-        unsafe { (drv.cuStreamBeginCapture_v2)(stream.stream, CU_STREAM_CAPTURE_MODE_GLOBAL) },
+        unsafe { (drv.cuStreamBeginCapture_v2)(stream.stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) },
         "memop self-check BeginCapture",
     )?;
     // SAFETY: `dev_doorbell` and `dev_done` are 64B-aligned mapped device words inside the 4096B page.
@@ -759,37 +801,379 @@ fn bench_vram_d2d_gbps(drv: &'static CudaDriver) -> Result<f64, ExecError> {
     Ok(if secs > 0.0 { total_gb / secs } else { 0.0 })
 }
 
+/// Probes the host's last-level cache (LLC) size in bytes from Linux sysfs (`/sys/devices/system/cpu/cpu0/cache`),
+/// returning `0` when unavailable.
+pub(crate) fn probe_llc_bytes() -> usize {
+    probe_llc_bytes_in_dir(Path::new("/sys/devices/system/cpu/cpu0/cache"))
+}
+
+pub(crate) fn probe_llc_bytes_in_dir(cache_dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return 0;
+    };
+    let mut best_level = 0u32;
+    let mut best_bytes = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(level_str) = std::fs::read_to_string(path.join("level")) else {
+            continue;
+        };
+        let Ok(size_str) = std::fs::read_to_string(path.join("size")) else {
+            continue;
+        };
+        let level: u32 = level_str.trim().parse().unwrap_or(0);
+        let bytes = parse_sysfs_cache_size(size_str.trim()).unwrap_or(0);
+        if level > best_level || (level == best_level && bytes > best_bytes) {
+            best_level = level;
+            best_bytes = bytes;
+        }
+    }
+    best_bytes
+}
+
+fn parse_sysfs_cache_size(raw: &str) -> Option<usize> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (num_str, mult) = if let Some(v) = s.strip_suffix('K').or_else(|| s.strip_suffix('k')) {
+        (v, 1024usize)
+    } else if let Some(v) = s.strip_suffix('M').or_else(|| s.strip_suffix('m')) {
+        (v, 1024usize * 1024)
+    } else if let Some(v) = s.strip_suffix('G').or_else(|| s.strip_suffix('g')) {
+        (v, 1024usize * 1024 * 1024)
+    } else {
+        (s, 1usize)
+    };
+    num_str.trim().parse::<usize>().ok()?.checked_mul(mult)
+}
+
+// ---------------------------------------------------------------------------
+// Runtime-dispatched SIMD streaming kernels for DRAM & CPU overlap calibration
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn dram_read_scalar(slice: &[u64]) -> u64 {
+    let mut acc0 = 0u64;
+    let mut acc1 = 0u64;
+    let mut acc2 = 0u64;
+    let mut acc3 = 0u64;
+    let mut i = 0usize;
+    while i + 4 <= slice.len() {
+        acc0 = acc0.wrapping_add(slice[i]);
+        acc1 = acc1.wrapping_add(slice[i + 1]);
+        acc2 = acc2.wrapping_add(slice[i + 2]);
+        acc3 = acc3.wrapping_add(slice[i + 3]);
+        i += 4;
+    }
+    while i < slice.len() {
+        acc0 = acc0.wrapping_add(slice[i]);
+        i += 1;
+    }
+    acc0 ^ acc1 ^ acc2 ^ acc3
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn dram_read_avx512(slice: &[u64]) -> u64 {
+    // Fixed 8-lane (512-bit) chunks with 4-way unrolling: LLVM lowers directly to ZMM `vpaddq`
+    // under `avx512f` while remaining compatible with the workspace 1.85.0 MSRV.
+    let mut a0 = [0u64; 8];
+    let mut a1 = [0u64; 8];
+    let mut a2 = [0u64; 8];
+    let mut a3 = [0u64; 8];
+    let chunks = slice.chunks_exact(32);
+    let rem = chunks.remainder();
+    for ch in chunks {
+        for k in 0..8 {
+            a0[k] = a0[k].wrapping_add(ch[k]);
+            a1[k] = a1[k].wrapping_add(ch[8 + k]);
+            a2[k] = a2[k].wrapping_add(ch[16 + k]);
+            a3[k] = a3[k].wrapping_add(ch[24 + k]);
+        }
+    }
+    let mut out = 0u64;
+    for k in 0..8 {
+        out ^= a0[k].wrapping_add(a1[k]).wrapping_add(a2[k].wrapping_add(a3[k]));
+    }
+    if !rem.is_empty() {
+        out ^= dram_read_scalar(rem);
+    }
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dram_read_avx2(slice: &[u64]) -> u64 {
+    use std::arch::x86_64::{__m256i, _mm256_add_epi64, _mm256_loadu_si256, _mm256_setzero_si256, _mm256_storeu_si256};
+    let mut v0 = _mm256_setzero_si256();
+    let mut v1 = _mm256_setzero_si256();
+    let mut v2 = _mm256_setzero_si256();
+    let mut v3 = _mm256_setzero_si256();
+    let mut i = 0usize;
+    let ptr = slice.as_ptr();
+    while i + 16 <= slice.len() {
+        // SAFETY: `i + 16 <= slice.len()` keeps all 4 unaligned 32B vector loads strictly in bounds.
+        unsafe {
+            v0 = _mm256_add_epi64(v0, _mm256_loadu_si256(ptr.add(i).cast::<__m256i>()));
+            v1 = _mm256_add_epi64(v1, _mm256_loadu_si256(ptr.add(i + 4).cast::<__m256i>()));
+            v2 = _mm256_add_epi64(v2, _mm256_loadu_si256(ptr.add(i + 8).cast::<__m256i>()));
+            v3 = _mm256_add_epi64(v3, _mm256_loadu_si256(ptr.add(i + 12).cast::<__m256i>()));
+        }
+        i += 16;
+    }
+    let sum = _mm256_add_epi64(_mm256_add_epi64(v0, v1), _mm256_add_epi64(v2, v3));
+    let mut lanes = [0u64; 4];
+    // SAFETY: `lanes` holds 4 `u64` elements (32 bytes) for unaligned 256-bit store.
+    unsafe {
+        _mm256_storeu_si256(lanes.as_mut_ptr().cast::<__m256i>(), sum);
+    }
+    let mut out = lanes.iter().fold(0u64, |a, &b| a ^ b);
+    if i < slice.len() {
+        out ^= dram_read_scalar(&slice[i..]);
+    }
+    out
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dram_read_neon(slice: &[u64]) -> u64 {
+    use std::arch::aarch64::{vaddq_u64, vdupq_n_u64, vgetq_lane_u64, vld1q_u64};
+    let mut v0 = vdupq_n_u64(0);
+    let mut v1 = vdupq_n_u64(0);
+    let mut v2 = vdupq_n_u64(0);
+    let mut v3 = vdupq_n_u64(0);
+    let mut i = 0usize;
+    let ptr = slice.as_ptr();
+    while i + 8 <= slice.len() {
+        // SAFETY: `i + 8 <= slice.len()` keeps all 4 16B NEON loads strictly in bounds.
+        unsafe {
+            v0 = vaddq_u64(v0, vld1q_u64(ptr.add(i)));
+            v1 = vaddq_u64(v1, vld1q_u64(ptr.add(i + 2)));
+            v2 = vaddq_u64(v2, vld1q_u64(ptr.add(i + 4)));
+            v3 = vaddq_u64(v3, vld1q_u64(ptr.add(i + 6)));
+        }
+        i += 8;
+    }
+    let sum = vaddq_u64(vaddq_u64(v0, v1), vaddq_u64(v2, v3));
+    let mut out = vgetq_lane_u64::<0>(sum) ^ vgetq_lane_u64::<1>(sum);
+    if i < slice.len() {
+        out ^= dram_read_scalar(&slice[i..]);
+    }
+    out
+}
+
+fn dram_read_sub_chunk(slice: &[u64]) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: Runtime CPUID verified `avx512f` support.
+            return unsafe { dram_read_avx512(slice) };
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: Runtime CPUID verified `avx2` support.
+            return unsafe { dram_read_avx2(slice) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: Runtime feature check verified `neon` support.
+            return unsafe { dram_read_neon(slice) };
+        }
+    }
+    dram_read_scalar(slice)
+}
+
+#[inline]
+fn fmadd_scalar(sub: &[f32], x: &[f32; 8]) -> f32 {
+    let mut a0 = 0.0f32;
+    let mut a1 = 0.0f32;
+    let mut a2 = 0.0f32;
+    let mut a3 = 0.0f32;
+    let mut a4 = 0.0f32;
+    let mut a5 = 0.0f32;
+    let mut a6 = 0.0f32;
+    let mut a7 = 0.0f32;
+    let mut j = 0usize;
+    while j + 8 <= sub.len() {
+        a0 += sub[j] * x[0];
+        a1 += sub[j + 1] * x[1];
+        a2 += sub[j + 2] * x[2];
+        a3 += sub[j + 3] * x[3];
+        a4 += sub[j + 4] * x[4];
+        a5 += sub[j + 5] * x[5];
+        a6 += sub[j + 6] * x[6];
+        a7 += sub[j + 7] * x[7];
+        j += 8;
+    }
+    (a0 + a1) + (a2 + a3) + (a4 + a5) + (a6 + a7)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn fmadd_avx512(sub: &[f32], x: &[f32; 8]) -> f32 {
+    // Fixed 16-lane (512-bit) chunks with 4-way unrolling: LLVM lowers directly to ZMM `vfmadd231ps`
+    // under `avx512f` while remaining compatible with the workspace 1.85.0 MSRV.
+    let x16 = [x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]];
+    let mut a0 = [0.0f32; 16];
+    let mut a1 = [0.0f32; 16];
+    let mut a2 = [0.0f32; 16];
+    let mut a3 = [0.0f32; 16];
+    let chunks = sub.chunks_exact(64);
+    let rem = chunks.remainder();
+    for ch in chunks {
+        for k in 0..16 {
+            a0[k] = ch[k].mul_add(x16[k], a0[k]);
+            a1[k] = ch[16 + k].mul_add(x16[k], a1[k]);
+            a2[k] = ch[32 + k].mul_add(x16[k], a2[k]);
+            a3[k] = ch[48 + k].mul_add(x16[k], a3[k]);
+        }
+    }
+    let mut out = 0.0f32;
+    for k in 0..16 {
+        out += (a0[k] + a1[k]) + (a2[k] + a3[k]);
+    }
+    if !rem.is_empty() {
+        out += fmadd_scalar(rem, x);
+    }
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn fmadd_avx2_fma(sub: &[f32], x: &[f32; 8]) -> f32 {
+    use std::arch::x86_64::{_mm256_add_ps, _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_setzero_ps, _mm256_storeu_ps};
+    // SAFETY: `x` holds 8 `f32` elements (32 bytes).
+    let vx = unsafe { _mm256_loadu_ps(x.as_ptr()) };
+    let mut a0 = _mm256_setzero_ps();
+    let mut a1 = _mm256_setzero_ps();
+    let mut a2 = _mm256_setzero_ps();
+    let mut a3 = _mm256_setzero_ps();
+    let mut j = 0usize;
+    let ptr = sub.as_ptr();
+    while j + 32 <= sub.len() {
+        // SAFETY: `j + 32 <= sub.len()` keeps all 4 32B vector loads strictly in bounds.
+        unsafe {
+            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(ptr.add(j)), vx, a0);
+            a1 = _mm256_fmadd_ps(_mm256_loadu_ps(ptr.add(j + 8)), vx, a1);
+            a2 = _mm256_fmadd_ps(_mm256_loadu_ps(ptr.add(j + 16)), vx, a2);
+            a3 = _mm256_fmadd_ps(_mm256_loadu_ps(ptr.add(j + 24)), vx, a3);
+        }
+        j += 32;
+    }
+    let sum = _mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3));
+    let mut lanes = [0.0f32; 8];
+    // SAFETY: `lanes` holds 8 `f32` elements (32 bytes).
+    unsafe {
+        _mm256_storeu_ps(lanes.as_mut_ptr(), sum);
+    }
+    let mut out: f32 = lanes.iter().copied().sum();
+    if j < sub.len() {
+        out += fmadd_scalar(&sub[j..], x);
+    }
+    out
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn fmadd_neon(sub: &[f32], x: &[f32; 8]) -> f32 {
+    use std::arch::aarch64::{vaddq_f32, vdupq_n_f32, vfmaq_f32, vgetq_lane_f32, vld1q_f32};
+    // SAFETY: `x` holds 8 `f32` elements (two 16B NEON vectors).
+    let (vx0, vx1) = unsafe { (vld1q_f32(x.as_ptr()), vld1q_f32(x.as_ptr().add(4))) };
+    let mut a0 = vdupq_n_f32(0.0);
+    let mut a1 = vdupq_n_f32(0.0);
+    let mut a2 = vdupq_n_f32(0.0);
+    let mut a3 = vdupq_n_f32(0.0);
+    let mut j = 0usize;
+    let ptr = sub.as_ptr();
+    while j + 16 <= sub.len() {
+        // SAFETY: `j + 16 <= sub.len()` keeps all 4 16B NEON loads strictly in bounds.
+        unsafe {
+            a0 = vfmaq_f32(a0, vld1q_f32(ptr.add(j)), vx0);
+            a1 = vfmaq_f32(a1, vld1q_f32(ptr.add(j + 4)), vx1);
+            a2 = vfmaq_f32(a2, vld1q_f32(ptr.add(j + 8)), vx0);
+            a3 = vfmaq_f32(a3, vld1q_f32(ptr.add(j + 12)), vx1);
+        }
+        j += 16;
+    }
+    let sum = vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3));
+    let mut out =
+        vgetq_lane_f32::<0>(sum) + vgetq_lane_f32::<1>(sum) + vgetq_lane_f32::<2>(sum) + vgetq_lane_f32::<3>(sum);
+    if j < sub.len() {
+        out += fmadd_scalar(&sub[j..], x);
+    }
+    out
+}
+
+fn overlap_fmadd_sub_chunk(sub: &[f32], x: &[f32; 8]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: Runtime CPUID verified `avx512f` support.
+            return unsafe { fmadd_avx512(sub, x) };
+        }
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+            // SAFETY: Runtime CPUID verified `avx2` and `fma` support.
+            return unsafe { fmadd_avx2_fma(sub, x) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: Runtime feature check verified `neon` support.
+            return unsafe { fmadd_neon(sub, x) };
+        }
+    }
+    fmadd_scalar(sub, x)
+}
+
 fn bench_dram_bandwidth_gbps(cores: &[u32], mbind_node: Option<u32>, topo: &os::NumaTopology) -> f64 {
     if cores.is_empty() {
         return 0.0;
     }
-    const PER_THREAD_BYTES: usize = 64 * 1024 * 1024;
+    const DEFAULT_PER_THREAD_BYTES: usize = 64 * 1024 * 1024;
     const SUB_CHUNK_BYTES: usize = 256 * 1024;
     const SUB_CHUNK_U64S: usize = SUB_CHUNK_BYTES / 8;
     const WINDOW_MS: u64 = 400;
 
     let n_threads = cores.len();
-    let total_bytes = PER_THREAD_BYTES * n_threads;
+    // Ensure total sweep footprint strictly exceeds 2x LLC (3x LLC target, >= 64 MiB per thread
+    // when RAM allows) so measured bandwidth reflects true DRAM rather than L3 residency.
+    let llc_bytes = probe_llc_bytes();
+    let min_total_for_llc = llc_bytes.saturating_mul(3);
+    let mut per_thread_bytes = DEFAULT_PER_THREAD_BYTES.max(min_total_for_llc.div_ceil(n_threads));
+    // Cap total DRAM probe allocation at <= 25% of currently available host RAM (still >= 4 MiB/thread).
+    if let Some(avail) = os::probe_mem_available_bytes() {
+        let cap_per_thread = ((avail as usize) / 4) / n_threads;
+        if cap_per_thread >= 4 * 1024 * 1024 {
+            per_thread_bytes = per_thread_bytes.min(cap_per_thread);
+        }
+    }
+    per_thread_bytes = per_thread_bytes.div_ceil(SUB_CHUNK_BYTES) * SUB_CHUNK_BYTES;
+    let total_bytes = per_thread_bytes * n_threads;
     // Allocate UNTOUCHED anonymous pages so parallel worker threads perform true local NUMA first-touch.
     let Ok(buf) = NumaHostGuard::alloc_untouched(total_bytes, mbind_node) else {
         return 0.0;
     };
     let base_addr = buf.ptr as usize;
     let start_barrier = Barrier::new(n_threads + 1);
+    let end_barrier = Barrier::new(n_threads + 1);
     let stop = AtomicBool::new(false);
     let bytes_read = AtomicU64::new(0);
     let stop_ref = &stop;
     let bytes_ref = &bytes_read;
 
-    // Use a fixed time window (~400 ms) with 256 KiB sub-chunk accounting instead of a fixed-pass
-    // `end_barrier` so heterogeneous big.LITTLE / P+E cores never skew aggregate bandwidth downward
-    // by stalling fast cores behind the slowest E-core.
+    // Barrier-scoped fixed time window (~400 ms) with 256 KiB sub-chunk accounting:
+    // workers synchronize on BOTH `start_barrier` and `end_barrier` so `elapsed` exactly brackets
+    // all credited `bytes_read` without skewing heterogeneous big.LITTLE / P+E cores.
     let elapsed = thread::scope(|s| {
         let _stop_guard = StopOnDrop(stop_ref);
         for (ti, &core) in cores.iter().enumerate() {
-            let ptr = base_addr + ti * PER_THREAD_BYTES;
+            let ptr = base_addr + ti * per_thread_bytes;
             let local_node = mbind_node.or_else(|| core_numa_node(topo, core));
             let sb = &start_barrier;
+            let eb = &end_barrier;
             s.spawn(move || {
                 pin_current_thread_to_cpu(core);
                 // Bind each worker's page-aligned slice to its own core's NUMA node when `mbind_node` is `None`
@@ -797,59 +1181,46 @@ fn bench_dram_bandwidth_gbps(cores: &[u32], mbind_node: Option<u32>, topo: &os::
                 if mbind_node.is_none() {
                     if let Some(node) = local_node {
                         if node < 64 {
-                            // SAFETY: `[ptr, +PER_THREAD_BYTES)` is a disjoint 64 MiB page-aligned sub-region of `buf`.
+                            // SAFETY: `[ptr, +per_thread_bytes)` is a disjoint page-aligned sub-region of `buf`.
                             let _ = unsafe {
-                                os::mbind_pages(ptr as *mut u8, PER_THREAD_BYTES, os::NumaBindTarget::SingleNode(node))
+                                os::mbind_pages(ptr as *mut u8, per_thread_bytes, os::NumaBindTarget::SingleNode(node))
                             };
                         }
                     }
                 }
                 // Parallel first-touch faulting physical pages onto this worker's local NUMA node.
-                // SAFETY: Each thread owns its disjoint `[ptr, +PER_THREAD_BYTES)` slice until join.
+                // SAFETY: Each thread owns its disjoint `[ptr, +per_thread_bytes)` slice until join.
                 unsafe {
-                    std::ptr::write_bytes(ptr as *mut u8, (ti as u8).wrapping_add(1), PER_THREAD_BYTES);
+                    std::ptr::write_bytes(ptr as *mut u8, (ti as u8).wrapping_add(1), per_thread_bytes);
                 }
-                // SAFETY: `[ptr, +PER_THREAD_BYTES)` is 64 MiB aligned and initialized above.
-                let slice = unsafe { std::slice::from_raw_parts(ptr as *const u64, PER_THREAD_BYTES / 8) };
+                // SAFETY: `[ptr, +per_thread_bytes)` is 256 KiB aligned and initialized above.
+                let slice = unsafe { std::slice::from_raw_parts(ptr as *const u64, per_thread_bytes / 8) };
                 // Warmup read pass (warms TLB, prefetcher, and core turbo clocks before `t0`).
-                let mut warm = 0u64;
-                let mut wi = 0;
-                while wi + 4 <= slice.len() {
-                    warm = warm.wrapping_add(slice[wi] ^ slice[wi + 1] ^ slice[wi + 2] ^ slice[wi + 3]);
-                    wi += 4;
-                }
-                std::hint::black_box(warm);
+                std::hint::black_box(dram_read_sub_chunk(slice));
 
                 sb.wait();
-                let mut acc0 = 0u64;
-                let mut acc1 = 0u64;
-                let mut acc2 = 0u64;
-                let mut acc3 = 0u64;
+                let mut acc = 0u64;
                 let mut local_bytes = 0u64;
                 let mut off = 0usize;
                 while !stop_ref.load(Ordering::Relaxed) {
                     let end = (off + SUB_CHUNK_U64S).min(slice.len());
-                    let mut i = off;
-                    while i + 4 <= end {
-                        acc0 = acc0.wrapping_add(slice[i]);
-                        acc1 = acc1.wrapping_add(slice[i + 1]);
-                        acc2 = acc2.wrapping_add(slice[i + 2]);
-                        acc3 = acc3.wrapping_add(slice[i + 3]);
-                        i += 4;
-                    }
+                    acc ^= dram_read_sub_chunk(&slice[off..end]);
                     local_bytes = local_bytes.saturating_add(((end - off) * 8) as u64);
                     off = if end >= slice.len() { 0 } else { end };
                 }
-                std::hint::black_box(acc0 ^ acc1 ^ acc2 ^ acc3);
+                std::hint::black_box(acc);
                 bytes_ref.fetch_add(local_bytes, Ordering::Relaxed);
+                eb.wait();
             });
         }
 
-        // Exclude thread spawn, pinning, first-touch, warmup, and join from `t0`.
+        // Exclude thread spawn, pinning, first-touch, warmup, and join from `t0`, while bracketing
+        // exact worker completion via `end_barrier`.
         start_barrier.wait();
         let t0 = Instant::now();
         thread::sleep(Duration::from_millis(WINDOW_MS));
         stop_ref.store(true, Ordering::Release);
+        end_barrier.wait();
         t0.elapsed().as_secs_f64()
     });
 
@@ -1000,28 +1371,7 @@ fn bench_pcie_cpu_overlap_gbps_iters(
                 let mut off = 0usize;
                 while !stop_ref.load(Ordering::Acquire) {
                     let end = off + SUB_CHUNK_F32S;
-                    let sub = &data[off..end];
-                    let mut a0 = 0.0f32;
-                    let mut a1 = 0.0f32;
-                    let mut a2 = 0.0f32;
-                    let mut a3 = 0.0f32;
-                    let mut a4 = 0.0f32;
-                    let mut a5 = 0.0f32;
-                    let mut a6 = 0.0f32;
-                    let mut a7 = 0.0f32;
-                    let mut j = 0usize;
-                    while j + 8 <= sub.len() {
-                        a0 += sub[j] * x[0];
-                        a1 += sub[j + 1] * x[1];
-                        a2 += sub[j + 2] * x[2];
-                        a3 += sub[j + 3] * x[3];
-                        a4 += sub[j + 4] * x[4];
-                        a5 += sub[j + 5] * x[5];
-                        a6 += sub[j + 6] * x[6];
-                        a7 += sub[j + 7] * x[7];
-                        j += 8;
-                    }
-                    sum += (a0 + a1) + (a2 + a3) + (a4 + a5) + (a6 + a7);
+                    sum += overlap_fmadd_sub_chunk(&data[off..end], &x);
                     // Credit ONLY sub-chunks completed strictly before `stop` fires.
                     if !stop_ref.load(Ordering::Acquire) {
                         local_bytes += SUB_CHUNK_BYTES as u64;
@@ -1081,16 +1431,31 @@ fn bench_nvme_odirect_gbps_sized(dir: &Path, total_bytes: usize) -> Result<(f64,
     let num_slabs = total_aligned / slab_bytes;
 
     let engine = NvmeDirectEngine::new(IoEngine::Auto, QD as u32, 4096)?;
-    let mut buf = AlignedBuf::new(slab_bytes, 4096)?;
-    fill_incompressible_bytes(buf.as_mut_slice(), 0x4E56_4D45_4341_4C49);
+    let mut buf = Some(AlignedBuf::new(slab_bytes, 4096)?);
+    fill_incompressible_bytes(buf.as_mut().expect("buf live").as_mut_slice(), 0x4E56_4D45_4341_4C49);
 
+    // QD=64 incompressible O_DIRECT write via NvmeDirectEngine (matching read_batch queue depth).
     let write_file = DirectFile::create_readwrite(&probe_path)?;
+    let mut write_reqs: Vec<(u64, *const u8, usize)> = Vec::with_capacity(QD);
     let tw0 = Instant::now();
     for s in 0..num_slabs {
-        let foff = (s * slab_bytes) as u64;
-        // SAFETY: `buf` is a 4096B-aligned `AlignedBuf` of `slab_bytes` bytes.
-        unsafe {
-            engine.write_raw_aligned(&write_file, foff, buf.as_ptr(), slab_bytes)?;
+        write_reqs.clear();
+        let slab_off = (s * slab_bytes) as u64;
+        let base_ptr = buf.as_ref().expect("buf live").as_ptr();
+        for q in 0..QD {
+            let foff = slab_off + (q * SUB_BLOCK_BYTES) as u64;
+            // SAFETY: `q * SUB_BLOCK_BYTES < slab_bytes` stays within disjoint 1 MiB slots of `buf`.
+            let src = unsafe { base_ptr.add(q * SUB_BLOCK_BYTES) };
+            write_reqs.push((foff, src, SUB_BLOCK_BYTES));
+        }
+        // SAFETY: All `write_reqs` point to disjoint 4096B-aligned 1 MiB regions inside `buf`.
+        if let Err(e) = unsafe { engine.write_batch(&write_file, &write_reqs) } {
+            if engine.is_poisoned() {
+                if let Some(leaked) = buf.take() {
+                    retain_in_flight_dma_buf(leaked);
+                }
+            }
+            return Err(e.into());
         }
     }
     write_file.sync_all()?;
@@ -1104,15 +1469,21 @@ fn bench_nvme_odirect_gbps_sized(dir: &Path, total_bytes: usize) -> Result<(f64,
     for s in 0..num_slabs {
         reqs.clear();
         let slab_off = (s * slab_bytes) as u64;
+        let base_mut = buf.as_mut().expect("buf live").as_mut_ptr();
         for q in 0..QD {
             let foff = slab_off + (q * SUB_BLOCK_BYTES) as u64;
             // SAFETY: `q * SUB_BLOCK_BYTES < slab_bytes` stays within disjoint 1 MiB slots of `buf`.
-            let dst = unsafe { buf.as_mut_ptr().add(q * SUB_BLOCK_BYTES) };
+            let dst = unsafe { base_mut.add(q * SUB_BLOCK_BYTES) };
             reqs.push((foff, dst, SUB_BLOCK_BYTES));
         }
         // SAFETY: All `reqs` point to disjoint 4096B-aligned 1 MiB regions inside `buf`.
-        unsafe {
-            engine.read_batch(&read_file, &reqs)?;
+        if let Err(e) = unsafe { engine.read_batch(&read_file, &reqs) } {
+            if engine.is_poisoned() {
+                if let Some(leaked) = buf.take() {
+                    retain_in_flight_dma_buf(leaked);
+                }
+            }
+            return Err(e.into());
         }
     }
     let tr = tr0.elapsed().as_secs_f64();
@@ -1176,13 +1547,23 @@ mod tests {
     fn probe_cpu_isa_parses_arch_features() {
         #[cfg(target_arch = "x86_64")]
         {
-            assert_eq!(os::probe_cpu_isa_from_cpuinfo("flags : fpu avx2 avx512f avx512_bf16\n"), "avx512_bf16");
-            assert_eq!(os::probe_cpu_isa_from_cpuinfo("flags : fpu amx_tile amx_bf16\n"), "amx");
+            assert_eq!(
+                os::probe_cpu_isa_from_cpuinfo(
+                    "flags : fpu avx2 fma f16c avx512f avx512bw avx512vl avx512dq avx512_vnni avx512_bf16\n"
+                ),
+                "avx512_bf16"
+            );
+            assert_eq!(
+                os::probe_cpu_isa_from_cpuinfo(
+                    "flags : fpu avx512f avx512bw avx512vl avx512dq fma f16c avx512_vnni avx512_bf16 amx_tile amx_bf16 amx_int8\n"
+                ),
+                "amx"
+            );
             assert_eq!(os::probe_cpu_isa_from_cpuinfo("flags : fpu sse2\n"), "scalar");
         }
         #[cfg(target_arch = "aarch64")]
         {
-            assert_eq!(os::probe_cpu_isa_from_cpuinfo("Features : fp asimd sve sve2\n"), "sve2");
+            assert_eq!(os::probe_cpu_isa_from_cpuinfo("Features : fp asimd sve sve2 bf16 i8mm\n"), "sve2");
             assert_eq!(os::probe_cpu_isa_from_cpuinfo("Features : fp asimd i8mm bf16\n"), "i8mm");
             assert_eq!(os::probe_cpu_isa_from_cpuinfo("Features : fp asimd\n"), "neon");
             assert_eq!(os::probe_cpu_isa_from_cpuinfo("Features : fp\n"), "scalar");
@@ -1332,6 +1713,9 @@ mod tests {
                 assert_eq!(link.bandwidth_gbps, 0.0);
             }
         }
+        assert!(cfg.calib.is_empty(), "machine recommendations must live exclusively in [calib_roles]");
+        assert!(!cfg.calib_roles.is_empty(), "[calib_roles] must contain hardware-measured recommendations");
+        assert!(!cfg.host.cpu_features.is_empty(), "host.cpu_features must be populated on Linux");
         let toml = cfg.to_toml_string().expect("serialize MachineConfig");
         let parsed = MachineConfig::from_toml_str(&toml).expect("round-trip MachineConfig");
         assert_eq!(parsed, cfg);

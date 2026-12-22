@@ -10,9 +10,9 @@ use std::time::Instant;
 
 use kaze_edge_exec::{Engine, EngineOptions, ExecMemory};
 use kaze_edge_manifest::{
-    normalize_vars, program_reads_buffer_unconditional, safetensors_sources_digest, sha256_file, verify, BufferKind,
-    CalibRole, ConstValue, DType, EvalEnv, Fill, IoEngine, KewFingerprintContext, LogitsLayout, MachineConfig,
-    Manifest, ProgramRole, Protocol, StateSpec, TokensPerSeq, VarRole, Verified, KEW_ALIGN_BYTES,
+    normalize_vars, program_reads_buffer_unconditional, safetensors_sources_digest, verify, BufferKind, CalibRole,
+    ConstValue, DType, EvalEnv, Fill, IoEngine, KewFingerprintContext, LogitsLayout, MachineConfig, Manifest,
+    ProgramRole, Protocol, StateSpec, TokensPerSeq, VarRole, Verified, KEW_ALIGN_BYTES,
 };
 use kaze_edge_mem::{
     parse_byte_size, peek_kew_derive_completed, plan_staged_derive_deferred_weights, read_proc_mem_status,
@@ -118,6 +118,9 @@ pub struct EngineLoadOpts<'a> {
     pub manifest_path: &'a Path,
     pub machine_path: Option<&'a Path>,
     pub gpu: u32,
+    /// Optional explicit logical-to-physical GPU ordinal list (e.g. `[2, 3]` for `--gpu 2,3`).
+    /// When empty, defaults to `[gpu]` (and consecutive physical ordinals if multi-GPU).
+    pub gpu_ordinals: Vec<u32>,
     pub kernels_dir: &'a Path,
     pub ram_budget: Option<&'a str>,
     pub nvme_dir: &'a Path,
@@ -126,6 +129,8 @@ pub struct EngineLoadOpts<'a> {
     pub kv_backing_pages: Option<u64>,
     pub weights_dir: Option<&'a Path>,
     pub draft_weights_dir: Option<&'a Path>,
+    /// Additional named weight overlays (`(prefix, dir)`) beyond `--draft-weights`.
+    pub weight_overlays: Vec<(String, PathBuf)>,
     pub kew_cache_dir: Option<&'a Path>,
     pub numa_node_override: Option<i32>,
     pub cpu_threads_override: Option<usize>,
@@ -301,13 +306,11 @@ pub fn load_verified_manifest(
     Ok((verified, machine))
 }
 
-/// Allocates five-tier arenas, loads weights (`.safetensors` + optional draft overlay +
+/// Allocates five-tier arenas, loads weights (`.safetensors` + optional draft/extra overlays +
 /// optional selective/post-`derive` `--kew-cache`), pins host memory, and initializes [`Engine`].
 pub fn build_engine(opts: &EngineLoadOpts<'_>) -> Result<(Engine, LoadTelemetry), String> {
-    let manifest_sha256 = sha256_file(opts.manifest_path)
-        .map_err(|e| format!("hash manifest `{}`: {e}", opts.manifest_path.display()))?;
     let (verified, machine) = load_verified_manifest(opts.manifest_path, opts.machine_path)?;
-    build_engine_from_verified(verified, machine, Some(manifest_sha256), opts)
+    build_engine_from_verified(verified, machine, opts)
 }
 
 /// Initializes [`Engine`] from an already-verified manifest:
@@ -320,7 +323,6 @@ pub fn build_engine(opts: &EngineLoadOpts<'_>) -> Result<(Engine, LoadTelemetry)
 pub fn build_engine_from_verified(
     verified: Verified,
     machine: Option<MachineConfig>,
-    manifest_sha256: Option<String>,
     opts: &EngineLoadOpts<'_>,
 ) -> Result<(Engine, LoadTelemetry), String> {
     let t_total = Instant::now();
@@ -347,7 +349,11 @@ pub fn build_engine_from_verified(
         Some(s) => parse_byte_size(s).map_err(|e| e.to_string())?,
         None => machine.as_ref().map(|m| m.host.ram_budget_mib * 1024 * 1024).unwrap_or(0),
     };
-    let gpu_numa_node = opts.numa_node_override.or_else(|| machine.as_ref().map(|m| m.gpu.numa_node)).unwrap_or(-1);
+    let primary_gpu = opts.gpu_ordinals.first().copied().unwrap_or(opts.gpu);
+    let gpu_numa_node = opts
+        .numa_node_override
+        .or_else(|| machine.as_ref().map(|m| m.gpu_by_index(primary_gpu).map_or(m.gpu.numa_node, |g| g.numa_node)))
+        .unwrap_or(-1);
     let mem_cfg = MemConfig { ram_budget_bytes, gpu_numa_node };
 
     // Build full `KewFingerprintContext` and peek post-`derive` `.kew` BEFORE allocation
@@ -356,7 +362,7 @@ pub fn build_engine_from_verified(
     let kew_ctx =
         KewFingerprintContext { resolved_calib: Some(&resolved_calib), source_digest: source_digest.as_deref() };
     let skip_source_buffers = if opts.weights_dir.is_some() || opts.kew_cache_dir.is_some() {
-        peek_kew_derive_completed(&verified, opts.weights_dir, opts.kew_cache_dir, manifest_sha256.as_deref(), &kew_ctx)
+        peek_kew_derive_completed(&verified, opts.weights_dir, opts.kew_cache_dir, &kew_ctx)
             .map_err(|e| format!("peek .kew cache failed: {e}"))?
     } else {
         false
@@ -364,11 +370,16 @@ pub fn build_engine_from_verified(
 
     let cap_bytes = opts.expert_cache_mib.map(|mib| mib * 1024 * 1024);
     let mem_pin_mode = opts.pin_mode;
-    let alloc_opts = AllocateOptions { pin_mode: mem_pin_mode, skip_source_buffers, uma_unified_budget_bytes: None };
+    let alloc_opts = AllocateOptions {
+        pin_mode: mem_pin_mode,
+        skip_source_buffers,
+        uma_unified_budget_bytes: None,
+        gpu_ordinals: opts.gpu_ordinals.clone(),
+    };
 
     let t_alloc = Instant::now();
     let mut mgr = MemoryManager::allocate_with_options(
-        opts.gpu as i32,
+        primary_gpu as i32,
         &verified,
         mem_cfg,
         &resolved_calib,
@@ -379,13 +390,15 @@ pub fn build_engine_from_verified(
     mgr.set_nvme_spill_dir(opts.nvme_dir.to_path_buf());
     let alloc_ms = t_alloc.elapsed().as_secs_f64() * 1e3;
 
-    let load_opts = LoadOptions {
-        pin_mode: mem_pin_mode,
-        pre_evict_page_cache: opts.pre_evict_cache,
-        num_threads: None,
-        manifest_sha256,
-    };
-    let overlays: Vec<(&str, &Path)> = opts.draft_weights_dir.map(|d| vec![("draft::", d)]).unwrap_or_default();
+    let load_opts =
+        LoadOptions { pin_mode: mem_pin_mode, pre_evict_page_cache: opts.pre_evict_cache, num_threads: None };
+    let mut overlays: Vec<(&str, &Path)> = Vec::new();
+    if let Some(d) = opts.draft_weights_dir {
+        overlays.push(("draft::", d));
+    }
+    for (prefix, dir) in &opts.weight_overlays {
+        overlays.push((prefix.as_str(), dir.as_path()));
+    }
 
     // Two-phase `Source -> derive -> release -> deferred host weights` staging: when loading
     // pre-derive weights under `PinAfterFill` with host `Source` buffers AND independent
@@ -458,7 +471,7 @@ pub fn build_engine_from_verified(
             let overflowed: Vec<String> = mgr.buffers().keys().filter(|b| mgr.is_overflowed(b)).cloned().collect();
             let t_init = Instant::now();
             let engine =
-                Engine::init_with_options(verified, machine, opts.gpu, opts.kernels_dir, Box::new(mgr), eng_opts)
+                Engine::init_with_options(verified, machine, primary_gpu, opts.kernels_dir, Box::new(mgr), eng_opts)
                     .map_err(|e| e.to_string())?;
             let init_ms = t_init.elapsed().as_secs_f64() * 1e3;
             let merged = merge_weight_load_stats(ws1, ws2);
@@ -473,7 +486,7 @@ pub fn build_engine_from_verified(
             let (engine, (ws2, overflowed, p2_wall_ms)) = Engine::init_with_post_derive_loader(
                 verified,
                 machine,
-                opts.gpu,
+                primary_gpu,
                 opts.kernels_dir,
                 mgr,
                 eng_opts,
@@ -543,8 +556,9 @@ pub fn build_engine_from_verified(
 
         let overflowed_buffers: Vec<String> = mgr.buffers().keys().filter(|b| mgr.is_overflowed(b)).cloned().collect();
         let t_init = Instant::now();
-        let engine = Engine::init_with_options(verified, machine, opts.gpu, opts.kernels_dir, Box::new(mgr), eng_opts)
-            .map_err(|e| e.to_string())?;
+        let engine =
+            Engine::init_with_options(verified, machine, primary_gpu, opts.kernels_dir, Box::new(mgr), eng_opts)
+                .map_err(|e| e.to_string())?;
         let init_ms = t_init.elapsed().as_secs_f64() * 1e3;
         (engine, wstats, overflowed_buffers, init_ms)
     };

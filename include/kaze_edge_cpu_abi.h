@@ -30,9 +30,13 @@ typedef struct KazeCpuCtx {
     uint64_t reserved[2]; // Reserved for future ABI v1 extensions (zero-initialized).
 
     // Static contiguous work partitioning for uniform workloads.
+    // Non-reentrant: nested calls from inside a running task_fn fall back to inline serial
+    // execution on the calling worker thread (preventing pool barrier deadlock).
     void (*parallel_for)(void* pool_handle, uint32_t total_chunks, kaze_cpu_task_fn_t fn, void* user_ctx);
 
     // Lock-free atomic work stealing (`fetch_add(1)`) for skewed workloads such as routed MoE.
+    // Non-reentrant: nested calls from inside a running task_fn fall back to inline serial
+    // execution on the calling worker thread (preventing pool barrier deadlock).
     void (*parallel_steal)(void* pool_handle, uint32_t total_chunks, kaze_cpu_task_fn_t fn, void* user_ctx);
 
     // Returns a 64B-aligned per-worker L1/L2-hot scratch buffer (e.g. for activation quant or partial sums).
@@ -42,6 +46,8 @@ typedef struct KazeCpuCtx {
     uint32_t (*worker_numa_node)(void* pool_handle, uint32_t worker_idx);
 
     // Static contiguous work partitioning restricted to worker threads pinned to `numa_node`.
+    // Non-reentrant: nested calls from inside a running task_fn fall back to inline serial
+    // execution on the calling worker thread (preventing pool barrier deadlock).
     void (*parallel_for_numa)(void* pool_handle, uint32_t numa_node, uint32_t total_chunks, kaze_cpu_task_fn_t fn,
                               void* user_ctx);
 } KazeCpuCtx;

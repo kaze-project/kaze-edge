@@ -35,7 +35,7 @@ use crate::protocol::{
     format_anthropic_block_stop_payload, format_anthropic_message_delta_payload,
     format_anthropic_message_start_payload, format_anthropic_parsed_json_response,
     format_openai_completion_json_response, format_openai_completion_sse_chunk, format_openai_completion_sse_usage,
-    format_openai_parsed_json_response_with_logprobs, format_openai_sse_delta_payload_with_logprob,
+    format_openai_parsed_json_response_with_logprobs, format_openai_sse_delta_payload_with_logprobs,
     format_openai_sse_done_payload, format_openai_sse_reasoning_payload, format_openai_sse_role_payload,
     format_openai_sse_tool_call_args_delta_payload, format_openai_sse_tool_call_payload,
     format_openai_sse_tool_call_start_payload, format_openai_sse_usage_payload, parse_request_priority,
@@ -47,7 +47,7 @@ use crate::{ServeConfig, ServeError};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Request, State};
 use axum::http::header::{
-    HeaderValue, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
+    HeaderName, HeaderValue, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
 };
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -101,10 +101,14 @@ fn next_req_id(prefix: &str) -> String {
 // Per-Session Delta Tokenization Cache & Lightweight `PromptFrontend`
 // ---------------------------------------------------------------------------
 
-struct CachedPromptEntry {
+struct CachedPromptData {
     prompt: String,
     tokens: Vec<u32>,
     boundaries: Vec<SpecialTokenBoundary>,
+}
+
+struct CachedPromptEntry {
+    data: Arc<CachedPromptData>,
     approx_bytes: usize,
     last_used_seq: u64,
 }
@@ -117,40 +121,42 @@ struct PromptTokenCache {
 }
 
 impl PromptTokenCache {
-    fn find_best_base(
-        &self,
-        session_id: &str,
-        new_prompt: &str,
-    ) -> Option<(String, Vec<u32>, Vec<SpecialTokenBoundary>)> {
-        if let Some(entry) = self.entries.get(session_id) {
-            return Some((entry.prompt.clone(), entry.tokens.clone(), entry.boundaries.clone()));
+    fn find_best_base(&mut self, session_id: &str, new_prompt: &str) -> Option<Arc<CachedPromptData>> {
+        if self.entries.contains_key(session_id) {
+            self.seq = self.seq.wrapping_add(1);
+            let seq = self.seq;
+            if let Some(entry) = self.entries.get_mut(session_id) {
+                entry.last_used_seq = seq;
+                return Some(Arc::clone(&entry.data));
+            }
         }
         // Anonymous multi-turn support: pick the cached entry with the longest shared prefix (>= 32 B).
         let new_bytes = new_prompt.as_bytes();
-        let mut best_key: Option<&String> = None;
+        let mut best_key: Option<String> = None;
         let mut best_lcp = 31usize;
         for (k, entry) in &self.entries {
-            let lcp = longest_common_byte_prefix(entry.prompt.as_bytes(), new_bytes);
+            let lcp = longest_common_byte_prefix(entry.data.prompt.as_bytes(), new_bytes);
             if lcp > best_lcp {
                 best_lcp = lcp;
-                best_key = Some(k);
+                best_key = Some(k.clone());
             }
         }
-        best_key.and_then(|k| self.entries.get(k)).map(|e| (e.prompt.clone(), e.tokens.clone(), e.boundaries.clone()))
+        let key = best_key?;
+        self.seq = self.seq.wrapping_add(1);
+        let seq = self.seq;
+        let entry = self.entries.get_mut(&key)?;
+        entry.last_used_seq = seq;
+        Some(Arc::clone(&entry.data))
     }
 
-    fn insert(&mut self, session_id: String, prompt: String, tokens: Vec<u32>, boundaries: Vec<SpecialTokenBoundary>) {
-        let approx_bytes = prompt
-            .len()
-            .saturating_add(tokens.len().saturating_mul(std::mem::size_of::<u32>()))
-            .saturating_add(boundaries.len().saturating_mul(std::mem::size_of::<SpecialTokenBoundary>()));
+    fn insert(&mut self, session_id: String, data: Arc<CachedPromptData>, approx_bytes: usize) {
         if approx_bytes > DELTA_CACHE_MAX_BYTES {
             return;
         }
         if let Some(old) = self.entries.remove(&session_id) {
             self.total_bytes = self.total_bytes.saturating_sub(old.approx_bytes);
         }
-        self.seq += 1;
+        self.seq = self.seq.wrapping_add(1);
         let seq = self.seq;
         while self.entries.len() >= DELTA_CACHE_MAX_ENTRIES
             || self.total_bytes.saturating_add(approx_bytes) > DELTA_CACHE_MAX_BYTES
@@ -164,8 +170,7 @@ impl PromptTokenCache {
             }
         }
         self.total_bytes = self.total_bytes.saturating_add(approx_bytes);
-        self.entries
-            .insert(session_id, CachedPromptEntry { prompt, tokens, boundaries, approx_bytes, last_used_seq: seq });
+        self.entries.insert(session_id, CachedPromptEntry { data, approx_bytes, last_used_seq: seq });
     }
 }
 
@@ -176,6 +181,7 @@ impl PromptTokenCache {
 pub struct PromptFrontend {
     pub model_name: String,
     pub max_context_tokens: Option<usize>,
+    pub created_epoch_secs: u64,
     pub chat_config: ChatConfig,
     pub chat_renderer: Option<Arc<ChatRenderer>>,
     fallback_renderer: Arc<ChatRenderer>,
@@ -194,6 +200,7 @@ impl PromptFrontend {
         Self {
             model_name: desc.model_name,
             max_context_tokens: desc.max_context_tokens,
+            created_epoch_secs: unix_timestamp_secs(),
             chat_config: desc.chat_config,
             chat_renderer: desc.chat_renderer,
             fallback_renderer,
@@ -205,25 +212,40 @@ impl PromptFrontend {
         }
     }
 
-    fn tokenize_with_delta_cache(&self, session_id: &str, prompt: &str) -> Result<Option<Vec<u32>>, ServeError> {
+    fn tokenize_with_delta_cache(
+        &self,
+        cache_session_id: Option<&str>,
+        prompt: &str,
+    ) -> Result<Option<Vec<u32>>, ServeError> {
         let Some(ref tok) = self.edge_tokenizer else {
             return Ok(None);
         };
-        let cached_base = self.delta_cache.lock().ok().and_then(|c| c.find_best_base(session_id, prompt));
-        let (tokens, boundaries) = if let Some((prev_prompt, prev_tokens, prev_bounds)) = cached_base {
-            tok.encode_incremental(prompt, &prev_prompt, &prev_tokens, &prev_bounds)?
+        let Some(session_id) = cache_session_id else {
+            // Pure token-counting paths (`/v1/messages/count_tokens`) never pollute the LRU cache.
+            return Ok(Some(tok.encode(prompt, false)?));
+        };
+        let cached_base = self.delta_cache.lock().ok().and_then(|mut c| c.find_best_base(session_id, prompt));
+        let (tokens, boundaries) = if let Some(base) = cached_base {
+            tok.encode_incremental(prompt, &base.prompt, &base.tokens, &base.boundaries)?
         } else {
             tok.encode_with_boundaries(prompt)?
         };
-        if let Ok(mut cache) = self.delta_cache.lock() {
-            cache.insert(session_id.to_string(), prompt.to_string(), tokens.clone(), boundaries);
+        let approx_bytes = prompt
+            .len()
+            .saturating_add(tokens.len().saturating_mul(std::mem::size_of::<u32>()))
+            .saturating_add(boundaries.len().saturating_mul(std::mem::size_of::<SpecialTokenBoundary>()));
+        if approx_bytes <= DELTA_CACHE_MAX_BYTES {
+            let data = Arc::new(CachedPromptData { prompt: prompt.to_string(), tokens: tokens.clone(), boundaries });
+            if let Ok(mut cache) = self.delta_cache.lock() {
+                cache.insert(session_id.to_string(), data, approx_bytes);
+            }
         }
         Ok(Some(tokens))
     }
 
     fn prepare_chat_prompt(
         &self,
-        session_id: &str,
+        cache_session_id: Option<&str>,
         system: Option<&crate::protocol::MessageContent>,
         messages: &[crate::protocol::ChatMessage],
         opts: &ChatRenderOptions,
@@ -235,7 +257,7 @@ impl PromptFrontend {
         let (canonical, media_attachments) =
             canonicalize_messages_with_media(system, messages, self.chat_config.media_placeholder_token.as_deref())?;
         let prompt = renderer.render_messages_with_kwargs(&canonical, opts, extra_kwargs)?;
-        let prompt_tokens = self.tokenize_with_delta_cache(session_id, &prompt)?;
+        let prompt_tokens = self.tokenize_with_delta_cache(cache_session_id, &prompt)?;
 
         let prompt_prefix_keys = match (&prompt_tokens, media_attachments.is_empty()) {
             (Some(toks), false) => {
@@ -745,16 +767,22 @@ fn build_validated_sampling(
     frequency_penalty: Option<f32>,
     repetition_penalty: Option<f32>,
     min_tokens: Option<usize>,
+    max_tokens: Option<usize>,
     ignore_eos: bool,
     logprobs: bool,
     top_logprobs: usize,
     tokenizer: Option<&EdgeTokenizer>,
 ) -> Result<SamplingRequest, String> {
+    if let Some(k) = top_k {
+        if k < 0 {
+            return Err("top_k must be >= 0".into());
+        }
+    }
     let temperature = temperature.unwrap_or(0.0);
     let default_top_p =
         if temperature > 0.0 { tokenizer.and_then(EdgeTokenizer::default_top_p).unwrap_or(1.0) } else { 1.0 };
     let default_top_k =
-        if temperature > 0.0 { tokenizer.and_then(EdgeTokenizer::default_top_k).unwrap_or(0) } else { 0 };
+        if temperature > 0.0 { tokenizer.and_then(EdgeTokenizer::default_top_k).unwrap_or(0).max(0) } else { 0 };
     let top_p = top_p.unwrap_or(default_top_p);
     let top_k = top_k.unwrap_or(default_top_k);
     let min_p = min_p.unwrap_or(0.0);
@@ -763,6 +791,11 @@ fn build_validated_sampling(
     let repetition_penalty = repetition_penalty.unwrap_or(1.0);
     let min_tokens = min_tokens.unwrap_or(0);
 
+    if let Some(max_tok) = max_tokens {
+        if min_tokens > max_tok {
+            return Err(format!("min_tokens ({min_tokens}) must be <= max_tokens ({max_tok})"));
+        }
+    }
     if !temperature.is_finite() || temperature < 0.0 {
         return Err("temperature must be a finite number >= 0.0".into());
     }
@@ -795,6 +828,105 @@ fn build_validated_sampling(
         ignore_eos,
         logprobs,
         top_logprobs,
+    })
+}
+
+fn with_session_id_header(mut resp: Response, session_id: &str) -> Response {
+    if let Ok(val) = HeaderValue::from_str(session_id) {
+        resp.headers_mut().insert(HeaderName::from_static("x-session-id"), val);
+    }
+    resp
+}
+
+struct CompletedGeneration {
+    text: String,
+    logprobs: Vec<TokenLogprob>,
+    prompt_tokens: usize,
+    cached_tokens: usize,
+    completion_tokens: usize,
+    finish_reason: FinishReason,
+    stop_sequence: Option<String>,
+    parsed: Option<ParsedAssistantOutput>,
+    mean_accept_len: Option<f64>,
+}
+
+enum GenerationCollectError {
+    Backend(String),
+    Interrupted(&'static str),
+}
+
+async fn run_generation_to_completion(
+    mut rx: tokio_mpsc::Receiver<StreamEvent>,
+    collect_logprobs: bool,
+    backpressure_timed_out: &AtomicBool,
+) -> Result<CompletedGeneration, GenerationCollectError> {
+    let mut text = String::new();
+    let mut logprobs = Vec::new();
+    let mut prompt_tokens = 0usize;
+    let mut cached_tokens = 0usize;
+    let mut completion_tokens = 0usize;
+    let mut finish_reason = FinishReason::Stop;
+    let mut stop_sequence = None;
+    let mut parsed = None;
+    let mut mean_accept_len = None;
+    let mut saw_done = false;
+
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            StreamEvent::Started { prompt_tokens: pt, cached_tokens: ct } => {
+                prompt_tokens = pt;
+                cached_tokens = ct;
+            }
+            StreamEvent::Token { text: piece, logprob, .. } => {
+                text.push_str(&piece);
+                if collect_logprobs {
+                    if let Some(lp) = logprob {
+                        logprobs.push(lp);
+                    }
+                }
+            }
+            StreamEvent::Done {
+                finish_reason: fr,
+                stop_sequence: ss,
+                prompt_tokens: pt,
+                completion_tokens: ct,
+                parsed: p,
+                mean_accept_len: mal,
+            } => {
+                finish_reason = fr;
+                stop_sequence = ss;
+                prompt_tokens = pt;
+                completion_tokens = ct;
+                parsed = p;
+                mean_accept_len = mal;
+                saw_done = true;
+                break;
+            }
+            StreamEvent::Error(msg) => {
+                return Err(GenerationCollectError::Backend(msg));
+            }
+        }
+    }
+
+    if !saw_done {
+        let msg = if backpressure_timed_out.load(Ordering::Acquire) {
+            "stream backpressure timeout"
+        } else {
+            "generation interrupted before completion"
+        };
+        return Err(GenerationCollectError::Interrupted(msg));
+    }
+
+    Ok(CompletedGeneration {
+        text,
+        logprobs,
+        prompt_tokens,
+        cached_tokens,
+        completion_tokens,
+        finish_reason,
+        stop_sequence,
+        parsed,
+        mean_accept_len,
     })
 }
 
@@ -847,7 +979,7 @@ async fn handle_models(State(state): State<AppState>) -> impl IntoResponse {
         "data": [{
             "id": state.sched.model_name(),
             "object": "model",
-            "created": unix_timestamp_secs(),
+            "created": state.frontend.created_epoch_secs,
             "owned_by": "kaze-edge",
             "max_model_len": state.frontend.max_context_tokens,
         }]
@@ -859,7 +991,7 @@ async fn handle_model_by_id(State(state): State<AppState>, AxumPath(id): AxumPat
         Json(json!({
             "id": state.sched.model_name(),
             "object": "model",
-            "created": unix_timestamp_secs(),
+            "created": state.frontend.created_epoch_secs,
             "owned_by": "kaze-edge",
             "max_model_len": state.frontend.max_context_tokens,
         }))
@@ -1114,6 +1246,7 @@ async fn handle_openai_chat(State(state): State<AppState>, headers: HeaderMap, b
         parsed.frequency_penalty,
         parsed.repetition_penalty,
         parsed.min_tokens,
+        requested_max_tokens,
         parsed.ignore_eos,
         want_logprobs,
         top_logprobs,
@@ -1139,19 +1272,24 @@ async fn handle_openai_chat(State(state): State<AppState>, headers: HeaderMap, b
         extra_kwargs.insert("reasoning_effort".to_string(), Value::String(effort));
     }
 
-    let effective_tools = if suppress_tool_parsing { Vec::new() } else { parsed.tools };
-    let tool_schemas = extract_tool_param_schemas(&effective_tools);
-    let render_opts = ChatRenderOptions {
-        add_generation_prompt: true,
-        enable_thinking: parsed.enable_thinking,
-        tools: effective_tools,
-    };
+    // Keep `tools` in the rendered prompt even when `tool_choice == "none"` so the KV prefix
+    // cache stays warm across turns; tool parsing/emission remains suppressed via `suppress_tool_parsing`.
+    let tool_schemas =
+        if suppress_tool_parsing { ToolParamSchemas::new() } else { extract_tool_param_schemas(&parsed.tools) };
+    let render_opts =
+        ChatRenderOptions { add_generation_prompt: true, enable_thinking: parsed.enable_thinking, tools: parsed.tools };
 
     let frontend_for_prep = state.frontend.clone();
     let sid_for_prep = session_id.clone();
     let messages_for_prep = parsed.messages;
     let prepared = match tokio::task::spawn_blocking(move || {
-        frontend_for_prep.prepare_chat_prompt(&sid_for_prep, None, &messages_for_prep, &render_opts, &extra_kwargs)
+        frontend_for_prep.prepare_chat_prompt(
+            Some(&sid_for_prep),
+            None,
+            &messages_for_prep,
+            &render_opts,
+            &extra_kwargs,
+        )
     })
     .await
     {
@@ -1177,7 +1315,7 @@ async fn handle_openai_chat(State(state): State<AppState>, headers: HeaderMap, b
     let cancel = Arc::new(AtomicBool::new(false));
     let backpressure_timed_out = Arc::new(AtomicBool::new(false));
     let mut cancel_guard = CancelGuard::new(Arc::clone(&cancel));
-    let (tx, mut rx) = tokio_mpsc::channel(STREAM_CHANNEL_CAPACITY);
+    let (tx, rx) = tokio_mpsc::channel(STREAM_CHANNEL_CAPACITY);
 
     let cmd = GenerateCommand {
         session_id: session_id.clone(),
@@ -1218,86 +1356,42 @@ async fn handle_openai_chat(State(state): State<AppState>, headers: HeaderMap, b
             req_id,
             created,
             model,
-            session_id,
+            session_id.clone(),
             include_usage,
             backpressure_timed_out,
         );
-        return Sse::new(CancelOnDropStream::new(stream, cancel))
+        let resp = Sse::new(CancelOnDropStream::new(stream, cancel))
             .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keepalive"))
             .into_response();
+        return with_session_id_header(resp, &session_id);
     }
 
-    let mut full_text = String::new();
-    let mut collected_logprobs: Vec<TokenLogprob> = Vec::new();
-    let mut prompt_tokens = 0usize;
-    let mut cached_tokens = 0usize;
-    let mut completion_tokens = 0usize;
-    let mut finish_reason = FinishReason::Stop;
-    let mut matched_stop: Option<String> = None;
-    let mut pre_parsed: Option<ParsedAssistantOutput> = None;
-    let mut mean_accept_len: Option<f64> = None;
-    let mut saw_done = false;
-
-    while let Some(ev) = rx.recv().await {
-        match ev {
-            StreamEvent::Started { prompt_tokens: pt, cached_tokens: ct } => {
-                prompt_tokens = pt;
-                cached_tokens = ct;
-            }
-            StreamEvent::Token { text, logprob, .. } => {
-                full_text.push_str(&text);
-                if want_logprobs {
-                    if let Some(lp) = logprob {
-                        collected_logprobs.push(lp);
-                    }
-                }
-            }
-            StreamEvent::Done {
-                finish_reason: fr,
-                stop_sequence,
-                prompt_tokens: pt,
-                completion_tokens: ct,
-                parsed: p,
-                mean_accept_len: mal,
-            } => {
-                finish_reason = fr;
-                matched_stop = stop_sequence;
-                prompt_tokens = pt;
-                completion_tokens = ct;
-                pre_parsed = p;
-                mean_accept_len = mal;
-                saw_done = true;
-                break;
-            }
-            StreamEvent::Error(msg) => {
-                return openai_error_response(StatusCode::INTERNAL_SERVER_ERROR, "server_error", msg);
-            }
+    let done = match run_generation_to_completion(rx, want_logprobs, &backpressure_timed_out).await {
+        Ok(d) => d,
+        Err(GenerationCollectError::Backend(msg)) => {
+            return openai_error_response(StatusCode::INTERNAL_SERVER_ERROR, "server_error", msg);
         }
-    }
-
-    if !saw_done {
-        let msg = if backpressure_timed_out.load(Ordering::Acquire) {
-            "stream backpressure timeout"
-        } else {
-            "generation interrupted before completion"
-        };
-        return openai_error_response(StatusCode::SERVICE_UNAVAILABLE, "server_error", msg);
-    }
+        Err(GenerationCollectError::Interrupted(msg)) => {
+            return openai_error_response(StatusCode::SERVICE_UNAVAILABLE, "server_error", msg);
+        }
+    };
 
     // Single-pass parse: reuse the actor's already-parsed output when present.
-    let parsed_out = pre_parsed.unwrap_or_else(|| {
+    let parsed_out = done.parsed.unwrap_or_else(|| {
         parse_assistant_output_with_schemas(
             &effective_chat_cfg,
-            &full_text,
+            &done.text,
             prepared.starts_in_think,
             &tool_schemas,
             Some(&req_id),
         )
     });
+    let mut finish_reason = done.finish_reason;
     if !suppress_tool_parsing {
         let tool_parser_active = effective_chat_cfg.tool_parser.unwrap_or(ToolParser::None) != ToolParser::None;
         if tool_parser_active {
-            if finish_reason == FinishReason::Stop && matched_stop.is_none() && !parsed_out.tool_calls.is_empty() {
+            if finish_reason == FinishReason::Stop && done.stop_sequence.is_none() && !parsed_out.tool_calls.is_empty()
+            {
                 finish_reason = FinishReason::ToolCalls;
             } else if finish_reason == FinishReason::ToolCalls && parsed_out.tool_calls.is_empty() {
                 finish_reason = FinishReason::Stop;
@@ -1305,7 +1399,7 @@ async fn handle_openai_chat(State(state): State<AppState>, headers: HeaderMap, b
         }
     }
 
-    let lp_slice = want_logprobs.then_some(collected_logprobs.as_slice());
+    let lp_slice = want_logprobs.then_some(done.logprobs.as_slice());
     let mut payload = format_openai_parsed_json_response_with_logprobs(
         &req_id,
         created,
@@ -1313,13 +1407,13 @@ async fn handle_openai_chat(State(state): State<AppState>, headers: HeaderMap, b
         &session_id,
         &parsed_out,
         finish_reason,
-        prompt_tokens,
-        completion_tokens,
-        cached_tokens,
+        done.prompt_tokens,
+        done.completion_tokens,
+        done.cached_tokens,
         lp_slice,
     );
-    attach_kaze_stats(&mut payload, mean_accept_len);
-    Json(payload).into_response()
+    attach_kaze_stats(&mut payload, done.mean_accept_len);
+    with_session_id_header(Json(payload).into_response(), &session_id)
 }
 
 async fn handle_openai_completions(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
@@ -1366,6 +1460,7 @@ async fn handle_openai_completions(State(state): State<AppState>, headers: Heade
         parsed.frequency_penalty,
         parsed.repetition_penalty,
         parsed.min_tokens,
+        parsed.max_tokens,
         parsed.ignore_eos,
         want_logprobs,
         top_logprobs,
@@ -1415,6 +1510,34 @@ async fn handle_openai_completions(State(state): State<AppState>, headers: Heade
     let req_id = next_req_id("cmpl");
     let created = unix_timestamp_secs();
 
+    let echo_prompt = if parsed.echo {
+        if let Some(ref toks) = explicit_tokens {
+            if let Some(tok) = state.frontend.edge_tokenizer.clone() {
+                let toks_owned = toks.clone();
+                match tokio::task::spawn_blocking(move || tok.decode(&toks_owned, false)).await {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(e)) => return map_serve_error_openai(e),
+                    Err(e) => {
+                        return openai_error_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "server_error",
+                            format!("prompt decode task failed: {e}"),
+                        );
+                    }
+                }
+            } else {
+                match state.sched.detokenize_async(toks.clone()).await {
+                    Ok(s) => s,
+                    Err(e) => return map_serve_error_openai(e),
+                }
+            }
+        } else {
+            prompt_str.clone()
+        }
+    } else {
+        String::new()
+    };
+
     let prompt_tokens = if let Some(toks) = explicit_tokens {
         Some(toks)
     } else if state.frontend.edge_tokenizer.is_some() {
@@ -1422,7 +1545,7 @@ async fn handle_openai_completions(State(state): State<AppState>, headers: Heade
         let sid_for_tok = session_id.clone();
         let prompt_for_tok = prompt_str.clone();
         match tokio::task::spawn_blocking(move || {
-            frontend_for_tok.tokenize_with_delta_cache(&sid_for_tok, &prompt_for_tok)
+            frontend_for_tok.tokenize_with_delta_cache(Some(&sid_for_tok), &prompt_for_tok)
         })
         .await
         {
@@ -1446,11 +1569,11 @@ async fn handle_openai_completions(State(state): State<AppState>, headers: Heade
     let cancel = Arc::new(AtomicBool::new(false));
     let backpressure_timed_out = Arc::new(AtomicBool::new(false));
     let mut cancel_guard = CancelGuard::new(Arc::clone(&cancel));
-    let (tx, mut rx) = tokio_mpsc::channel(STREAM_CHANNEL_CAPACITY);
+    let (tx, rx) = tokio_mpsc::channel(STREAM_CHANNEL_CAPACITY);
 
     let cmd = GenerateCommand {
         session_id: session_id.clone(),
-        prompt: prompt_str.clone(),
+        prompt: prompt_str,
         prompt_tokens,
         prompt_prefix_keys: None,
         media_attachments: Vec::new(),
@@ -1479,92 +1602,59 @@ async fn handle_openai_completions(State(state): State<AppState>, headers: Heade
     if parsed.stream {
         cancel_guard.disarm();
         let include_usage = parsed.stream_options.as_ref().and_then(|opts| opts.include_usage).unwrap_or(false);
-        let echo_prefix = parsed.echo.then_some(prompt_str);
+        let echo_prefix = parsed.echo.then_some(echo_prompt);
         let stream = OpenAiCompletionsSseStream::new(
             ReceiverStream::new(rx),
             req_id,
             created,
             model,
-            session_id,
+            session_id.clone(),
             echo_prefix,
             include_usage,
             want_logprobs,
             backpressure_timed_out,
         );
-        return Sse::new(CancelOnDropStream::new(stream, cancel))
+        let resp = Sse::new(CancelOnDropStream::new(stream, cancel))
             .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keepalive"))
             .into_response();
+        return with_session_id_header(resp, &session_id);
     }
 
-    let mut full_text = if parsed.echo { prompt_str.clone() } else { String::new() };
-    let base_offset = if parsed.echo { prompt_str.len() } else { 0 };
-    let mut collected_logprobs: Vec<TokenLogprob> = Vec::new();
-    let mut prompt_tokens_count = 0usize;
-    let mut cached_tokens = 0usize;
-    let mut completion_tokens = 0usize;
-    let mut finish_reason = FinishReason::Stop;
-    let mut mean_accept_len: Option<f64> = None;
-    let mut saw_done = false;
-
-    while let Some(ev) = rx.recv().await {
-        match ev {
-            StreamEvent::Started { prompt_tokens: pt, cached_tokens: ct } => {
-                prompt_tokens_count = pt;
-                cached_tokens = ct;
-            }
-            StreamEvent::Token { text, logprob, .. } => {
-                full_text.push_str(&text);
-                if want_logprobs {
-                    if let Some(lp) = logprob {
-                        collected_logprobs.push(lp);
-                    }
-                }
-            }
-            StreamEvent::Done {
-                finish_reason: fr,
-                prompt_tokens: pt,
-                completion_tokens: ct,
-                mean_accept_len: mal,
-                ..
-            } => {
-                finish_reason = fr;
-                prompt_tokens_count = pt;
-                completion_tokens = ct;
-                mean_accept_len = mal;
-                saw_done = true;
-                break;
-            }
-            StreamEvent::Error(msg) => {
-                return openai_error_response(StatusCode::INTERNAL_SERVER_ERROR, "server_error", msg);
-            }
+    let done = match run_generation_to_completion(rx, want_logprobs, &backpressure_timed_out).await {
+        Ok(d) => d,
+        Err(GenerationCollectError::Backend(msg)) => {
+            return openai_error_response(StatusCode::INTERNAL_SERVER_ERROR, "server_error", msg);
         }
-    }
+        Err(GenerationCollectError::Interrupted(msg)) => {
+            return openai_error_response(StatusCode::SERVICE_UNAVAILABLE, "server_error", msg);
+        }
+    };
 
-    if !saw_done {
-        let msg = if backpressure_timed_out.load(Ordering::Acquire) {
-            "stream backpressure timeout"
-        } else {
-            "generation interrupted before completion"
-        };
-        return openai_error_response(StatusCode::SERVICE_UNAVAILABLE, "server_error", msg);
-    }
+    let base_offset = if parsed.echo { echo_prompt.chars().count() } else { 0 };
+    let full_text = if parsed.echo {
+        let mut combined = echo_prompt;
+        combined.push_str(&done.text);
+        combined
+    } else {
+        done.text
+    };
 
-    let lp_slice = want_logprobs.then_some(collected_logprobs.as_slice());
+    let lp_slice = want_logprobs.then_some(done.logprobs.as_slice());
     let mut payload = format_openai_completion_json_response(
         &req_id,
         created,
         &model,
         &session_id,
         &full_text,
-        finish_reason,
-        prompt_tokens_count,
-        completion_tokens,
-        cached_tokens,
+        done.finish_reason,
+        done.prompt_tokens,
+        done.completion_tokens,
+        done.cached_tokens,
         lp_slice,
         base_offset,
     );
-    attach_kaze_stats(&mut payload, mean_accept_len);
-    Json(payload).into_response()
+    attach_kaze_stats(&mut payload, done.mean_accept_len);
+    with_session_id_header(Json(payload).into_response(), &session_id)
 }
 
 async fn handle_anthropic_count_tokens(State(state): State<AppState>, body: Bytes) -> Response {
@@ -1585,13 +1675,12 @@ async fn handle_anthropic_count_tokens(State(state): State<AppState>, body: Byte
             "messages must be a non-empty array",
         );
     }
-    let tool_choice = match validate_anthropic_tool_choice(parsed.tool_choice.as_ref()) {
+    let _tool_choice = match validate_anthropic_tool_choice(parsed.tool_choice.as_ref()) {
         Ok(tc) => tc,
         Err(msg) => return anthropic_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", msg),
     };
-    let suppress_tools = matches!(tool_choice, ToolChoiceDecision::None);
     let enable_thinking = extract_anthropic_enable_thinking(parsed.thinking.as_ref());
-    let tools = if suppress_tools { Vec::new() } else { canonicalize_anthropic_tools(&parsed.tools) };
+    let tools = canonicalize_anthropic_tools(&parsed.tools);
     let render_opts = ChatRenderOptions { add_generation_prompt: true, enable_thinking, tools };
 
     let frontend_for_prep = state.frontend.clone();
@@ -1599,7 +1688,7 @@ async fn handle_anthropic_count_tokens(State(state): State<AppState>, body: Byte
     let messages_for_prep = parsed.messages;
     let prepared = match tokio::task::spawn_blocking(move || {
         frontend_for_prep.prepare_chat_prompt(
-            "__count_tokens__",
+            None,
             system_for_prep.as_ref(),
             &messages_for_prep,
             &render_opts,
@@ -1673,6 +1762,7 @@ async fn handle_anthropic_messages(State(state): State<AppState>, headers: Heade
         parsed.frequency_penalty,
         parsed.repetition_penalty,
         parsed.min_tokens,
+        Some(max_tokens),
         parsed.ignore_eos,
         false,
         0,
@@ -1688,8 +1778,8 @@ async fn handle_anthropic_messages(State(state): State<AppState>, headers: Heade
     let req_id = next_req_id("msg");
 
     let enable_thinking = extract_anthropic_enable_thinking(parsed.thinking.as_ref());
-    let tools = if suppress_tool_parsing { Vec::new() } else { canonicalize_anthropic_tools(&parsed.tools) };
-    let tool_schemas = extract_tool_param_schemas(&tools);
+    let tools = canonicalize_anthropic_tools(&parsed.tools);
+    let tool_schemas = if suppress_tool_parsing { ToolParamSchemas::new() } else { extract_tool_param_schemas(&tools) };
     let render_opts = ChatRenderOptions { add_generation_prompt: true, enable_thinking, tools };
 
     let frontend_for_prep = state.frontend.clone();
@@ -1698,7 +1788,7 @@ async fn handle_anthropic_messages(State(state): State<AppState>, headers: Heade
     let messages_for_prep = parsed.messages;
     let prepared = match tokio::task::spawn_blocking(move || {
         frontend_for_prep.prepare_chat_prompt(
-            &sid_for_prep,
+            Some(&sid_for_prep),
             system_for_prep.as_ref(),
             &messages_for_prep,
             &render_opts,
@@ -1728,7 +1818,7 @@ async fn handle_anthropic_messages(State(state): State<AppState>, headers: Heade
     let cancel = Arc::new(AtomicBool::new(false));
     let backpressure_timed_out = Arc::new(AtomicBool::new(false));
     let mut cancel_guard = CancelGuard::new(Arc::clone(&cancel));
-    let (tx, mut rx) = tokio_mpsc::channel(STREAM_CHANNEL_CAPACITY);
+    let (tx, rx) = tokio_mpsc::channel(STREAM_CHANNEL_CAPACITY);
 
     let cmd = GenerateCommand {
         session_id: session_id.clone(),
@@ -1769,78 +1859,42 @@ async fn handle_anthropic_messages(State(state): State<AppState>, headers: Heade
             model,
             backpressure_timed_out,
         );
-        return Sse::new(CancelOnDropStream::new(stream, cancel))
+        let resp = Sse::new(CancelOnDropStream::new(stream, cancel))
             .keep_alive(
                 KeepAlive::new()
                     .interval(Duration::from_secs(15))
                     .event(Event::default().event("ping").data(r#"{"type":"ping"}"#)),
             )
             .into_response();
+        return with_session_id_header(resp, &session_id);
     }
 
-    let mut full_text = String::new();
-    let mut prompt_tokens = 0usize;
-    let mut cached_tokens = 0usize;
-    let mut completion_tokens = 0usize;
-    let mut finish_reason = FinishReason::Stop;
-    let mut stop_sequence: Option<String> = None;
-    let mut pre_parsed: Option<ParsedAssistantOutput> = None;
-    let mut mean_accept_len: Option<f64> = None;
-    let mut saw_done = false;
-
-    while let Some(ev) = rx.recv().await {
-        match ev {
-            StreamEvent::Started { prompt_tokens: pt, cached_tokens: ct } => {
-                prompt_tokens = pt;
-                cached_tokens = ct;
-            }
-            StreamEvent::Token { text, .. } => full_text.push_str(&text),
-            StreamEvent::Done {
-                finish_reason: fr,
-                stop_sequence: ss,
-                prompt_tokens: pt,
-                completion_tokens: ct,
-                parsed: p,
-                mean_accept_len: mal,
-            } => {
-                finish_reason = fr;
-                stop_sequence = ss;
-                prompt_tokens = pt;
-                completion_tokens = ct;
-                pre_parsed = p;
-                mean_accept_len = mal;
-                saw_done = true;
-                break;
-            }
-            StreamEvent::Error(msg) => {
-                return anthropic_error_response(StatusCode::INTERNAL_SERVER_ERROR, "api_error", msg);
-            }
+    let done = match run_generation_to_completion(rx, false, &backpressure_timed_out).await {
+        Ok(d) => d,
+        Err(GenerationCollectError::Backend(msg)) => {
+            return anthropic_error_response(StatusCode::INTERNAL_SERVER_ERROR, "api_error", msg);
         }
-    }
+        Err(GenerationCollectError::Interrupted(msg)) => {
+            // Anthropic 503 uses `"overloaded_error"`.
+            return anthropic_error_response(StatusCode::SERVICE_UNAVAILABLE, "overloaded_error", msg);
+        }
+    };
 
-    if !saw_done {
-        let msg = if backpressure_timed_out.load(Ordering::Acquire) {
-            "stream backpressure timeout"
-        } else {
-            "generation interrupted before completion"
-        };
-        // Anthropic 503 uses `"overloaded_error"`.
-        return anthropic_error_response(StatusCode::SERVICE_UNAVAILABLE, "overloaded_error", msg);
-    }
-
-    let parsed_out = pre_parsed.unwrap_or_else(|| {
+    let parsed_out = done.parsed.unwrap_or_else(|| {
         parse_assistant_output_with_schemas(
             &effective_chat_cfg,
-            &full_text,
+            &done.text,
             prepared.starts_in_think,
             &tool_schemas,
             Some(&req_id),
         )
     });
+    let mut finish_reason = done.finish_reason;
     if !suppress_tool_parsing {
         let tool_parser_active = effective_chat_cfg.tool_parser.unwrap_or(ToolParser::None) != ToolParser::None;
         if tool_parser_active {
-            if finish_reason == FinishReason::Stop && stop_sequence.is_none() && !parsed_out.tool_calls.is_empty() {
+            if finish_reason == FinishReason::Stop && done.stop_sequence.is_none() && !parsed_out.tool_calls.is_empty()
+            {
                 finish_reason = FinishReason::ToolCalls;
             } else if finish_reason == FinishReason::ToolCalls && parsed_out.tool_calls.is_empty() {
                 finish_reason = FinishReason::Stop;
@@ -1854,13 +1908,13 @@ async fn handle_anthropic_messages(State(state): State<AppState>, headers: Heade
         &session_id,
         &parsed_out,
         finish_reason,
-        stop_sequence.as_deref(),
-        prompt_tokens,
-        completion_tokens,
-        cached_tokens,
+        done.stop_sequence.as_deref(),
+        done.prompt_tokens,
+        done.completion_tokens,
+        done.cached_tokens,
     );
-    attach_kaze_stats(&mut payload, mean_accept_len);
-    Json(payload).into_response()
+    attach_kaze_stats(&mut payload, done.mean_accept_len);
+    with_session_id_header(Json(payload).into_response(), &session_id)
 }
 
 // ---------------------------------------------------------------------------
@@ -1870,6 +1924,7 @@ async fn handle_anthropic_messages(State(state): State<AppState>, headers: Heade
 struct OpenAiSseStream {
     inner: ReceiverStream<StreamEvent>,
     pending: VecDeque<Event>,
+    pending_logprobs: Vec<TokenLogprob>,
     parser: StreamOutputParser,
     tool_parser_active: bool,
     req_id: String,
@@ -1903,6 +1958,7 @@ impl OpenAiSseStream {
         Self {
             inner,
             pending: VecDeque::new(),
+            pending_logprobs: Vec::new(),
             parser,
             tool_parser_active,
             req_id,
@@ -1918,7 +1974,7 @@ impl OpenAiSseStream {
         }
     }
 
-    fn enqueue_deltas(&mut self, deltas: Vec<StreamDelta>, mut logprob: Option<TokenLogprob>) {
+    fn enqueue_deltas(&mut self, deltas: Vec<StreamDelta>) {
         for delta in deltas {
             match delta {
                 StreamDelta::Reasoning(r) => {
@@ -1933,14 +1989,14 @@ impl OpenAiSseStream {
                     self.pending.push_back(Event::default().data(payload.to_string()));
                 }
                 StreamDelta::Content(c) => {
-                    let lp = logprob.take();
-                    let payload = format_openai_sse_delta_payload_with_logprob(
+                    let lps = std::mem::take(&mut self.pending_logprobs);
+                    let payload = format_openai_sse_delta_payload_with_logprobs(
                         &self.req_id,
                         self.created,
                         &self.model,
                         &c,
                         self.include_role,
-                        lp.as_ref(),
+                        &lps,
                     );
                     self.include_role = false;
                     self.pending.push_back(Event::default().data(payload.to_string()));
@@ -2003,36 +2059,40 @@ impl Stream for OpenAiSseStream {
             match Pin::new(&mut self.inner).poll_next(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(None) => {
-                    if self.backpressure_timed_out.load(Ordering::Acquire) {
-                        let err_payload =
-                            json!({ "error": { "message": "stream backpressure timeout", "type": "server_error" } });
-                        self.pending.push_back(Event::default().data(err_payload.to_string()));
-                        self.pending.push_back(Event::default().data("[DONE]"));
-                        self.finished = true;
-                        continue;
-                    }
+                    let msg = if self.backpressure_timed_out.load(Ordering::Acquire) {
+                        "stream backpressure timeout"
+                    } else {
+                        "generation interrupted before completion"
+                    };
+                    let err_payload = json!({ "error": { "message": msg, "type": "server_error" } });
+                    self.pending.push_back(Event::default().data(err_payload.to_string()));
+                    self.pending.push_back(Event::default().data("[DONE]"));
                     self.finished = true;
-                    return Poll::Ready(None);
+                    continue;
                 }
                 Poll::Ready(Some(StreamEvent::Started { cached_tokens, .. })) => {
                     self.cached_tokens = cached_tokens;
                     continue;
                 }
                 Poll::Ready(Some(StreamEvent::Token { text, logprob, .. })) => {
+                    if let Some(lp) = logprob {
+                        self.pending_logprobs.push(lp);
+                    }
                     let deltas = self.parser.push(&text);
-                    if deltas.is_empty() && logprob.is_some() && text.is_empty() {
-                        let payload = format_openai_sse_delta_payload_with_logprob(
+                    if deltas.is_empty() && text.is_empty() && !self.pending_logprobs.is_empty() {
+                        let lps = std::mem::take(&mut self.pending_logprobs);
+                        let payload = format_openai_sse_delta_payload_with_logprobs(
                             &self.req_id,
                             self.created,
                             &self.model,
                             "",
                             self.include_role,
-                            logprob.as_ref(),
+                            &lps,
                         );
                         self.include_role = false;
                         self.pending.push_back(Event::default().data(payload.to_string()));
                     } else {
-                        self.enqueue_deltas(deltas, logprob);
+                        self.enqueue_deltas(deltas);
                     }
                 }
                 Poll::Ready(Some(StreamEvent::Done {
@@ -2044,7 +2104,20 @@ impl Stream for OpenAiSseStream {
                     ..
                 })) => {
                     let tail = self.parser.finish();
-                    self.enqueue_deltas(tail, None);
+                    self.enqueue_deltas(tail);
+                    if !self.pending_logprobs.is_empty() {
+                        let lps = std::mem::take(&mut self.pending_logprobs);
+                        let payload = format_openai_sse_delta_payload_with_logprobs(
+                            &self.req_id,
+                            self.created,
+                            &self.model,
+                            "",
+                            self.include_role,
+                            &lps,
+                        );
+                        self.include_role = false;
+                        self.pending.push_back(Event::default().data(payload.to_string()));
+                    }
                     // Always emit `"role": "assistant"` even on 0-token EOS responses.
                     if self.include_role {
                         let role_payload = format_openai_sse_role_payload(&self.req_id, self.created, &self.model);
@@ -2161,7 +2234,7 @@ impl OpenAiCompletionsSseStream {
                     None,
                     self.text_offset,
                 );
-                self.text_offset += prefix.len();
+                self.text_offset += prefix.chars().count();
                 self.pending.push_back(Event::default().data(chunk.to_string()));
             }
         }
@@ -2182,16 +2255,16 @@ impl Stream for OpenAiCompletionsSseStream {
             match Pin::new(&mut self.inner).poll_next(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(None) => {
-                    if self.backpressure_timed_out.load(Ordering::Acquire) {
-                        let err_payload =
-                            json!({ "error": { "message": "stream backpressure timeout", "type": "server_error" } });
-                        self.pending.push_back(Event::default().data(err_payload.to_string()));
-                        self.pending.push_back(Event::default().data("[DONE]"));
-                        self.finished = true;
-                        continue;
-                    }
+                    let msg = if self.backpressure_timed_out.load(Ordering::Acquire) {
+                        "stream backpressure timeout"
+                    } else {
+                        "generation interrupted before completion"
+                    };
+                    let err_payload = json!({ "error": { "message": msg, "type": "server_error" } });
+                    self.pending.push_back(Event::default().data(err_payload.to_string()));
+                    self.pending.push_back(Event::default().data("[DONE]"));
                     self.finished = true;
-                    return Poll::Ready(None);
+                    continue;
                 }
                 Poll::Ready(Some(StreamEvent::Started { cached_tokens, .. })) => {
                     self.cached_tokens = cached_tokens;
@@ -2209,7 +2282,7 @@ impl Stream for OpenAiCompletionsSseStream {
                         lp,
                         self.text_offset,
                     );
-                    self.text_offset += text.len();
+                    self.text_offset += text.chars().count();
                     self.pending.push_back(Event::default().data(chunk.to_string()));
                 }
                 Poll::Ready(Some(StreamEvent::Done {
@@ -2441,17 +2514,18 @@ impl Stream for AnthropicSseStream {
             match Pin::new(&mut self.inner).poll_next(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(None) => {
-                    if self.backpressure_timed_out.load(Ordering::Acquire) {
-                        let err_payload = json!({
-                            "type": "error",
-                            "error": { "type": "api_error", "message": "stream backpressure timeout" }
-                        });
-                        self.pending.push_back(Event::default().event("error").data(err_payload.to_string()));
-                        self.finished = true;
-                        continue;
-                    }
+                    let msg = if self.backpressure_timed_out.load(Ordering::Acquire) {
+                        "stream backpressure timeout"
+                    } else {
+                        "generation interrupted before completion"
+                    };
+                    let err_payload = json!({
+                        "type": "error",
+                        "error": { "type": "api_error", "message": msg }
+                    });
+                    self.pending.push_back(Event::default().event("error").data(err_payload.to_string()));
                     self.finished = true;
-                    return Poll::Ready(None);
+                    continue;
                 }
                 Poll::Ready(Some(StreamEvent::Started { prompt_tokens, cached_tokens })) => {
                     self.ensure_started(prompt_tokens, cached_tokens);
@@ -2534,5 +2608,93 @@ mod tests {
             "kv/warm requires device-state demote".into(),
         )));
         assert_eq!(unsup.status(), StatusCode::NOT_IMPLEMENTED);
+    }
+
+    #[tokio::test]
+    async fn sse_streams_emit_error_on_unexpected_rx_drop_and_preserve_buffered_logprobs() {
+        use tokio_stream::StreamExt;
+
+        // 1. OpenAI chat SSE preserves buffered logprobs across partial `<` tag prefix and emits
+        //    explicit error payload when sender drops before `StreamEvent::Done`.
+        let (tx, rx) = tokio_mpsc::channel(8);
+        let cfg = ChatConfig {
+            reasoning_parser: Some(kaze_edge_manifest::ReasoningParser::ThinkTags),
+            tool_parser: Some(ToolParser::XmlFunction),
+            ..ChatConfig::default()
+        };
+        let bp = Arc::new(AtomicBool::new(false));
+        let mut oai_stream = OpenAiSseStream::new(
+            ReceiverStream::new(rx),
+            cfg.clone(),
+            false,
+            ToolParamSchemas::new(),
+            "req_lp".into(),
+            1234,
+            "m".into(),
+            "s".into(),
+            false,
+            Arc::clone(&bp),
+        );
+        let lp1 = TokenLogprob { token: "<".into(), token_id: 1, logprob: -0.25, top_logprobs: Vec::new() };
+        let lp2 = TokenLogprob { token: "ok".into(), token_id: 2, logprob: -0.5, top_logprobs: Vec::new() };
+        tx.send(StreamEvent::Token { token_id: 1, text: "<".into(), logprob: Some(lp1) }).await.unwrap();
+        tx.send(StreamEvent::Token { token_id: 2, text: "ok".into(), logprob: Some(lp2) }).await.unwrap();
+        drop(tx); // Unexpected drop without `Done`!
+
+        let mut events = Vec::new();
+        while let Some(Ok(ev)) = oai_stream.next().await {
+            events.push(format!("{ev:?}"));
+        }
+        let joined = events.join("\n");
+        assert!(joined.contains("-0.25") && joined.contains("-0.5"), "buffered logprobs must both survive: {joined}");
+        assert!(
+            joined.contains("generation interrupted before completion"),
+            "unexpected rx drop must emit explicit OpenAI SSE error event: {joined}"
+        );
+        assert!(joined.contains("[DONE]"), "OpenAI error stream must terminate with [DONE]: {joined}");
+
+        // 2. Anthropic SSE emits `event: error` on unexpected rx drop without `Done`.
+        let (atx, arx) = tokio_mpsc::channel(8);
+        drop(atx);
+        let mut anth_stream = AnthropicSseStream::new(
+            ReceiverStream::new(arx),
+            cfg,
+            false,
+            ToolParamSchemas::new(),
+            "msg_drop".into(),
+            "m".into(),
+            bp,
+        );
+        let mut aevents = Vec::new();
+        while let Some(Ok(ev)) = anth_stream.next().await {
+            aevents.push(format!("{ev:?}"));
+        }
+        let ajoined = aevents.join("\n");
+        assert!(
+            ajoined.contains("generation interrupted before completion"),
+            "unexpected rx drop must emit explicit Anthropic error event: {ajoined}"
+        );
+    }
+
+    #[test]
+    fn prompt_token_cache_is_true_lru_via_arc() {
+        let mut cache = PromptTokenCache::default();
+        let make_data = |s: &str| {
+            let d = Arc::new(CachedPromptData { prompt: s.to_string(), tokens: vec![1, 2, 3], boundaries: Vec::new() });
+            let sz = s.len() + 12;
+            (d, sz)
+        };
+        for i in 0..DELTA_CACHE_MAX_ENTRIES {
+            let (d, sz) = make_data(&format!("prompt_{i:04}_padding_padding_padding_padding"));
+            cache.insert(format!("sess_{i:04}"), d, sz);
+        }
+        // Touch `sess_0000` (oldest inserted) via `find_best_base` -> promotes it to MRU!
+        let hit = cache.find_best_base("sess_0000", "prompt_0000_padding_padding_padding_padding");
+        assert!(hit.is_some());
+        // Insert one more entry -> must evict `sess_0001` (true LRU), keeping `sess_0000`!
+        let (d_new, sz_new) = make_data("prompt_new_padding_padding_padding_padding");
+        cache.insert("sess_new".to_string(), d_new, sz_new);
+        assert!(cache.entries.contains_key("sess_0000"), "LRU hit must protect sess_0000 from eviction");
+        assert!(!cache.entries.contains_key("sess_0001"), "oldest untouched entry sess_0001 must be evicted");
     }
 }

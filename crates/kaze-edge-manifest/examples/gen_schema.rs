@@ -8,5 +8,9 @@
 //! ```
 
 fn main() {
-    print!("{}", kaze_edge_manifest::json_schema_pretty());
+    if std::env::args().nth(1).as_deref() == Some("--contract") {
+        print!("{}", kaze_edge_manifest::render_contract_markdown());
+    } else {
+        print!("{}", kaze_edge_manifest::json_schema_pretty());
+    }
 }

@@ -1,12 +1,12 @@
 //! Buffer sizing, arena memory layout computation, and unified `PackPlan`
 //! lowering helpers shared by `kaze-edge-mem` and `kaze-edge-exec`.
 
-use crate::expr::{ConstValue, Dim, EvalEnv, EvalError};
+use crate::expr::{ConstValue, Dim, EvalEnv, EvalError, IntervalEnv};
 use crate::machine::MachineConfig;
 use crate::protocol::Verified;
 use crate::types::{
     Arena, ArenaTier, BufferKind, BufferSpec, DType, Fill, Launch, Manifest, OpSpec, Pack, PackFieldSrc, ParamType,
-    ScalarType, ScratchSpec,
+    ScratchSpec,
 };
 use std::collections::BTreeMap;
 use thiserror::Error;
@@ -298,45 +298,34 @@ pub struct PackPlan {
 }
 
 impl PackPlan {
-    /// Lowers and validates a manifest [`Pack`] against the owning op's interface `op_params`
-    /// using context-free widths (strictly in `{1, 4, 8}`, strictly `8` for pointers/scratches).
-    ///
-    /// Prefer [`PackPlan::from_pack_with_manifest`] whenever `&Manifest` is available so 64-bit
-    /// `calib`, `constant`, `var`, and `expr` fields resolve to width `8` without truncation.
-    pub fn from_pack(pack: &Pack, op_params: &[ParamType]) -> Result<Self, LayoutError> {
-        if pack.size == 0 {
-            return Err(LayoutError::Pack("pack size must be > 0".to_string()));
-        }
-
-        let mut fields = Vec::with_capacity(pack.fields.len());
-        for f in &pack.fields {
-            let width = resolve_context_free_field_width(f, op_params)?;
-            fields.push(PackFieldPlan { offset: f.at, width, src: f.src.clone() });
-        }
-
-        finalize_pack_plan(pack.size, fields)
-    }
-
-    /// Lowers and validates a manifest [`Pack`] using full manifest type/range context at upper
-    /// bounds, ensuring 64-bit `calib`/`constant`/`var`/`expr` fields resolve to width `8` and
-    /// rejecting any width outside `{1, 4, 8}` or too narrow for its source.
+    /// Lowers and validates a manifest [`Pack`] using full manifest type/range context via
+    /// interval bounds, ensuring 64-bit `calib`/`constant`/`var`/`expr` fields resolve to width `8`
+    /// and rejecting any width outside `{1, 4, 8}` or too narrow for its source.
     pub fn from_pack_with_manifest(
         pack: &Pack,
         op_params: &[ParamType],
         manifest: &Manifest,
     ) -> Result<Self, LayoutError> {
+        let vars_min: BTreeMap<String, u64> = manifest.vars.keys().map(|k| (k.clone(), 1)).collect();
         let vars_max: BTreeMap<String, u64> = manifest.vars.iter().map(|(k, v)| (k.clone(), v.max.max(1))).collect();
+        let calib_min: BTreeMap<String, ConstValue> = manifest.calib.iter().map(|(k, v)| (k.clone(), v.min)).collect();
         let calib_max: BTreeMap<String, ConstValue> = manifest.calib.iter().map(|(k, v)| (k.clone(), v.max)).collect();
-        let env_max = EvalEnv { constants: &manifest.constants, vars: &vars_max, calib: &calib_max };
-        Self::from_pack_with_env(pack, op_params, manifest, &env_max)
+        let env = IntervalEnv {
+            constants: &manifest.constants,
+            vars_min: &vars_min,
+            vars_max: &vars_max,
+            calib_min: &calib_min,
+            calib_max: &calib_max,
+        };
+        Self::from_pack_with_interval(pack, op_params, manifest, &env)
     }
 
-    /// Like [`PackPlan::from_pack_with_manifest`], reusing a pre-built upper-bound [`EvalEnv`].
-    pub fn from_pack_with_env(
+    /// Like [`PackPlan::from_pack_with_manifest`], reusing a pre-built [`IntervalEnv`].
+    pub fn from_pack_with_interval(
         pack: &Pack,
         op_params: &[ParamType],
         manifest: &Manifest,
-        env_max: &EvalEnv<'_>,
+        env: &IntervalEnv<'_>,
     ) -> Result<Self, LayoutError> {
         if pack.size == 0 {
             return Err(LayoutError::Pack("pack size must be > 0".to_string()));
@@ -344,126 +333,11 @@ impl PackPlan {
 
         let mut fields = Vec::with_capacity(pack.fields.len());
         for f in &pack.fields {
-            let width = f.resolve_width(manifest, op_params, env_max).map_err(LayoutError::Pack)?;
+            let width = f.resolve_width(manifest, op_params, env).map_err(LayoutError::Pack)?;
             fields.push(PackFieldPlan { offset: f.at, width, src: f.src.clone() });
         }
 
         finalize_pack_plan(pack.size, fields)
-    }
-}
-
-fn resolve_context_free_field_width(f: &crate::types::PackField, op_params: &[ParamType]) -> Result<u32, LayoutError> {
-    let check_w = |w: u32| -> Result<(), LayoutError> {
-        if matches!(w, 1 | 4 | 8) {
-            Ok(())
-        } else {
-            Err(LayoutError::Pack(format!(
-                "pack field at offset {} has unsupported width {w} (must be 1, 4, or 8)",
-                f.at
-            )))
-        }
-    };
-
-    match &f.src {
-        PackFieldSrc::Param(idx) => {
-            let p = op_params.get(*idx).ok_or_else(|| {
-                LayoutError::Pack(format!(
-                    "pack field at offset {} references out-of-range param {idx} (op has {} params)",
-                    f.at,
-                    op_params.len()
-                ))
-            })?;
-            match p {
-                ParamType::Buf { .. } | ParamType::State { .. } => {
-                    if let Some(w) = f.width {
-                        if w != 8 {
-                            return Err(LayoutError::Pack(format!(
-                                "pack field at offset {} references pointer param {idx}, which strictly requires width 8 (found {w})",
-                                f.at
-                            )));
-                        }
-                    }
-                    Ok(8)
-                }
-                ParamType::Scalar(st) => {
-                    let min_w = st.bytes() as u32;
-                    let w = f.width.unwrap_or(min_w);
-                    check_w(w)?;
-                    if *st == ScalarType::F32 && w != 4 {
-                        return Err(LayoutError::Pack(format!(
-                            "pack field at offset {} references f32 param {idx}, which requires width 4 (found {w})",
-                            f.at
-                        )));
-                    }
-                    if w < min_w {
-                        return Err(LayoutError::Pack(format!(
-                            "pack field at offset {} width {w} is too narrow for `{st}` param {idx} ({min_w} bytes)",
-                            f.at
-                        )));
-                    }
-                    Ok(w)
-                }
-                ParamType::Bytes(_) => Err(LayoutError::Pack(format!(
-                    "pack field at offset {} cannot reference `bytes<N>` param {idx}",
-                    f.at
-                ))),
-            }
-        }
-        PackFieldSrc::Scratch(_) => {
-            if let Some(w) = f.width {
-                if w != 8 {
-                    return Err(LayoutError::Pack(format!(
-                        "pack field at offset {} references scratch pointer, which strictly requires width 8 (found {w})",
-                        f.at
-                    )));
-                }
-            }
-            Ok(8)
-        }
-        PackFieldSrc::I64(_) | PackFieldSrc::U64(_) => {
-            let w = f.width.unwrap_or(8);
-            if w != 8 {
-                return Err(LayoutError::Pack(format!(
-                    "pack field at offset {} 64-bit literal requires width 8 (found {w})",
-                    f.at
-                )));
-            }
-            Ok(8)
-        }
-        PackFieldSrc::I32(_) | PackFieldSrc::U32(_) => {
-            let w = f.width.unwrap_or(4);
-            check_w(w)?;
-            if w < 4 {
-                return Err(LayoutError::Pack(format!(
-                    "pack field at offset {} 32-bit literal requires width >= 4 (found {w})",
-                    f.at
-                )));
-            }
-            Ok(w)
-        }
-        PackFieldSrc::F32(_) => {
-            let w = f.width.unwrap_or(4);
-            if w != 4 {
-                return Err(LayoutError::Pack(format!(
-                    "pack field at offset {} f32 literal requires width 4 (found {w})",
-                    f.at
-                )));
-            }
-            Ok(4)
-        }
-        PackFieldSrc::U8(_) | PackFieldSrc::I8(_) => {
-            let w = f.width.unwrap_or(1);
-            check_w(w)?;
-            Ok(w)
-        }
-        PackFieldSrc::Var(_) | PackFieldSrc::Calib(_) | PackFieldSrc::Constant(_) | PackFieldSrc::Expr(_) => {
-            let w = f.width.unwrap_or(4);
-            check_w(w)?;
-            Ok(w)
-        }
-        PackFieldSrc::TensorMap(_) => {
-            Err(LayoutError::Pack(format!("pack field at offset {} uses unsupported `tensormap` source", f.at)))
-        }
     }
 }
 
@@ -499,8 +373,26 @@ fn finalize_pack_plan(pack_size: u32, mut fields: Vec<PackFieldPlan>) -> Result<
     Ok(PackPlan { size: pack_size, fields })
 }
 
+/// ABI descriptor for one kernel parameter (size in bytes plus whether it is a `bytes<N>`
+/// aggregate struct rather than a naturally aligned scalar or pointer).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AbiParamDesc {
+    pub size_bytes: u64,
+    pub is_aggregate: bool,
+}
+
+/// Returns expected ABI parameter descriptors for a launch (used by offline `.cubin` ELF64
+/// `.nv.info` verification so small `bytes<N>` structs are not forced to 8-byte scalar alignment).
+pub fn abi_param_descriptors(launch: &Launch, op: &OpSpec) -> Vec<AbiParamDesc> {
+    launch
+        .params_of(op)
+        .iter()
+        .map(|p| AbiParamDesc { size_bytes: p.size_bytes(), is_aggregate: matches!(p, ParamType::Bytes(_)) })
+        .collect()
+}
+
 /// Returns the expected ABI parameter byte sizes for a launch (for cross-checking
 /// against `cuFuncGetParamInfo` on `.cubin` or `args_size` on `cpu_cabi`).
 pub fn abi_param_sizes(launch: &Launch, op: &OpSpec) -> Vec<u64> {
-    launch.params_of(op).iter().map(ParamType::size_bytes).collect()
+    abi_param_descriptors(launch, op).into_iter().map(|d| d.size_bytes).collect()
 }

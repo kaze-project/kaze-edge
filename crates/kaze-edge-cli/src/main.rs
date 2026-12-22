@@ -47,7 +47,7 @@ struct Cli {
     command: Command,
 }
 
-/// Shared artifact/config paths (`--machine`, `--kernels`, `--weights`, `--draft-weights`, `--kew-cache`).
+/// Shared artifact/config paths (`--machine`, `--kernels`, `--weights`, `--draft-weights`, `--weight-overlay`, `--kew-cache`).
 #[derive(Debug, Clone, Default, Args)]
 struct ArtifactPathsArgs {
     /// Optional path to machine.toml to validate or apply calibrated constants.
@@ -62,26 +62,50 @@ struct ArtifactPathsArgs {
     /// Optional draft model weights directory bound via `"draft::*"` prefix.
     #[arg(long)]
     draft_weights: Option<PathBuf>,
+    /// Optional additional named weight overlay(s) `<prefix>=<dir>` (repeatable, e.g. `vision::=/path`).
+    #[arg(long = "weight-overlay", value_parser = parse_weight_overlay_arg)]
+    weight_overlays: Vec<(String, PathBuf)>,
     /// Optional selective/post-derive `.kew` cache directory layered over `--weights`.
     #[arg(long)]
     kew_cache: Option<PathBuf>,
 }
 
-/// Parses a single GPU ordinal (`"0"`) or comma-separated multi-GPU list (`"0,1"`), validating
-/// every ordinal and returning the primary (first) GPU ordinal.
-fn parse_gpu_ordinal_arg(raw: &str) -> Result<u32, String> {
-    let mut first: Option<u32> = None;
+/// Parses `<prefix>=<dir>` for repeatable `--weight-overlay`.
+fn parse_weight_overlay_arg(raw: &str) -> Result<(String, PathBuf), String> {
+    let Some((prefix, dir)) = raw.split_once('=') else {
+        return Err(format!("invalid `--weight-overlay` `{raw}`: expected `<prefix>=<dir>`"));
+    };
+    let prefix = prefix.trim();
+    let dir = dir.trim();
+    if prefix.is_empty() || dir.is_empty() {
+        return Err(format!("invalid `--weight-overlay` `{raw}`: prefix and directory must be non-empty"));
+    }
+    Ok((prefix.to_string(), PathBuf::from(dir)))
+}
+
+/// Validated list of distinct GPU ordinals parsed from `--gpu` (single `"0"` or comma-separated `"0,1"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GpuOrdinals(Vec<u32>);
+
+/// Parses a single GPU ordinal (`"0"`) or comma-separated multi-GPU list (`"0,1"` or `"2,3"`),
+/// validating every ordinal and rejecting empty or duplicate entries.
+fn parse_gpu_ordinals_arg(raw: &str) -> Result<GpuOrdinals, String> {
+    let mut out = Vec::new();
     for part in raw.split(',') {
         let trimmed = part.trim();
         if trimmed.is_empty() {
             return Err(format!("invalid empty GPU ordinal in `{raw}`"));
         }
         let ord = trimmed.parse::<u32>().map_err(|_| format!("invalid GPU ordinal `{trimmed}` in `{raw}`"))?;
-        if first.is_none() {
-            first = Some(ord);
+        if out.contains(&ord) {
+            return Err(format!("duplicate GPU ordinal `{ord}` in `{raw}`"));
         }
+        out.push(ord);
     }
-    first.ok_or_else(|| format!("empty GPU specification `{raw}`"))
+    if out.is_empty() {
+        return Err(format!("empty GPU specification `{raw}`"));
+    }
+    Ok(GpuOrdinals(out))
 }
 
 /// Shared artifact paths plus runtime hardware/budget flags (`--gpu`, `--ram-budget`, `--nvme-dir`).
@@ -89,9 +113,9 @@ fn parse_gpu_ordinal_arg(raw: &str) -> Result<u32, String> {
 struct RuntimeBaseArgs {
     #[command(flatten)]
     artifacts: ArtifactPathsArgs,
-    /// Primary GPU ordinal (accepts single `"0"` or comma-separated multi-GPU spec `"0,1"`).
-    #[arg(long, value_parser = parse_gpu_ordinal_arg)]
-    gpu: Option<u32>,
+    /// GPU ordinal(s): accepts single `"0"` or comma-separated multi-GPU mapping `"0,1"` / `"2,3"`.
+    #[arg(long, value_parser = parse_gpu_ordinals_arg)]
+    gpu: Option<GpuOrdinals>,
     #[arg(long)]
     ram_budget: Option<String>,
     #[arg(long)]
@@ -136,12 +160,14 @@ struct ResolvedArtifacts {
     kernels: Option<PathBuf>,
     weights: Option<PathBuf>,
     draft_weights: Option<PathBuf>,
+    weight_overlays: Vec<(String, PathBuf)>,
     kew_cache: Option<PathBuf>,
 }
 
 struct ResolvedRuntimeBase {
     artifacts: ResolvedArtifacts,
     gpu: u32,
+    gpu_ordinals: Vec<u32>,
     ram_budget: Option<String>,
     nvme_dir: PathBuf,
 }
@@ -156,9 +182,11 @@ struct ResolvedRequiredPaths {
     kernels: PathBuf,
     weights: Option<PathBuf>,
     draft_weights: Option<PathBuf>,
+    weight_overlays: Vec<(String, PathBuf)>,
     kew_cache: Option<PathBuf>,
     machine: Option<PathBuf>,
     gpu: u32,
+    gpu_ordinals: Vec<u32>,
     ram_budget: Option<String>,
     nvme_dir: PathBuf,
 }
@@ -182,6 +210,7 @@ impl ArtifactPathsArgs {
             kernels: self.kernels.or_else(|| cfg.kernels.clone()),
             weights: self.weights.or_else(|| cfg.weights.clone()),
             draft_weights: self.draft_weights.or_else(|| cfg.draft_weights.clone()),
+            weight_overlays: self.weight_overlays,
             kew_cache: self.kew_cache.or_else(|| cfg.kew_cache.clone()),
         }
     }
@@ -189,9 +218,12 @@ impl ArtifactPathsArgs {
 
 impl RuntimeBaseArgs {
     fn resolve(self, cfg: &TargetConfig) -> ResolvedRuntimeBase {
+        let gpu_ordinals = self.gpu.map(|g| g.0).unwrap_or_else(|| vec![cfg.gpu.unwrap_or(0)]);
+        let gpu = gpu_ordinals.first().copied().unwrap_or(0);
         ResolvedRuntimeBase {
             artifacts: self.artifacts.resolve(cfg),
-            gpu: self.gpu.or(cfg.gpu).unwrap_or(0),
+            gpu,
+            gpu_ordinals,
             ram_budget: self.ram_budget.or_else(|| cfg.ram_budget.clone()),
             nvme_dir: self.nvme_dir.or_else(|| cfg.nvme_dir.clone()).unwrap_or_else(default_nvme_dir),
         }
@@ -212,9 +244,11 @@ impl CommonPathsArgs {
             kernels,
             weights: opt.base.artifacts.weights,
             draft_weights: opt.base.artifacts.draft_weights,
+            weight_overlays: opt.base.artifacts.weight_overlays,
             kew_cache: opt.base.artifacts.kew_cache,
             machine: opt.base.artifacts.machine,
             gpu: opt.base.gpu,
+            gpu_ordinals: opt.base.gpu_ordinals,
             ram_budget: opt.base.ram_budget,
             nvme_dir: opt.base.nvme_dir,
         })
@@ -264,8 +298,8 @@ enum Command {
     },
     /// Probe local GPU, NUMA, DRAM, PCIe, P2P, UMA, and NVMe characteristics to generate machine.toml.
     Calibrate {
-        #[arg(long, value_parser = parse_gpu_ordinal_arg)]
-        gpu: Option<u32>,
+        #[arg(long, value_parser = parse_gpu_ordinals_arg)]
+        gpu: Option<GpuOrdinals>,
         #[arg(long)]
         nvme_dir: Option<PathBuf>,
         #[arg(long)]
@@ -283,6 +317,9 @@ enum Command {
         /// Optional draft model weights directory bound via `"draft::*"` prefix.
         #[arg(long)]
         draft_weights: Option<PathBuf>,
+        /// Optional additional named weight overlay(s) `<prefix>=<dir>` (repeatable).
+        #[arg(long = "weight-overlay", value_parser = parse_weight_overlay_arg)]
+        weight_overlays: Vec<(String, PathBuf)>,
         /// Output directory for `.kew` shards and `index.json`.
         #[arg(long)]
         out: PathBuf,
@@ -301,14 +338,17 @@ enum Command {
         /// Compiled kernel artifacts directory (required when `--run-derive` is set).
         #[arg(long)]
         kernels: Option<PathBuf>,
-        #[arg(long, value_parser = parse_gpu_ordinal_arg)]
-        gpu: Option<u32>,
+        #[arg(long, value_parser = parse_gpu_ordinals_arg)]
+        gpu: Option<GpuOrdinals>,
         /// Optional host RAM budget enforced during `--run-derive` (e.g. `48G`).
         #[arg(long)]
         ram_budget: Option<String>,
         /// Spill directory for temporary allocations during `--run-derive`.
         #[arg(long)]
         nvme_dir: Option<PathBuf>,
+        /// Emit compact single-line JSON (default output is pretty-printed JSON).
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
     /// Eager tensor & worker trace dumper for bringing up and debugging kernels.
     Dump {
@@ -342,6 +382,9 @@ enum Command {
         /// Include per-step 4-engine worker telemetry trace in JSON output.
         #[arg(long, default_value_t = false)]
         trace_workers: bool,
+        /// Emit compact single-line JSON (default output is pretty-printed JSON).
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
     /// Structured verification suite (`span`, `logits`, `invariants`).
     Test {
@@ -474,6 +517,9 @@ enum Command {
         dump_after_call: Option<String>,
         #[arg(long)]
         program: Option<String>,
+        /// Explicitly cycle `graph_mode: "update_node"` vars across declared buckets in `--program` mode (stress/verification only).
+        #[arg(long, default_value_t = false)]
+        cycle_update_node_vars: bool,
         #[arg(long, default_value_t = false)]
         eager: bool,
         #[arg(long)]
@@ -484,6 +530,9 @@ enum Command {
         resume: bool,
         #[arg(long, default_value_t = false)]
         reset_expert_cache: bool,
+        /// Emit compact single-line JSON (default output is pretty-printed JSON).
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
     /// Launch the lightweight `axum` + `tokio` OpenAI/Anthropic HTTP/SSE server.
     Serve {
@@ -596,7 +645,8 @@ enum TestCommand {
         kl_tol: f64,
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         check_chunk_prefill: bool,
-        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        /// Run optional forced LRU eviction diagnostic invariant (disabled by default to keep default output strictly canonical I1..I5).
+        #[arg(long, num_args = 0..=1, default_missing_value = "true", default_value_t = false)]
         check_lru_eviction: bool,
         /// Verify VMM shrink/regrow invariance (omit for auto: `NotApplicable` / exit 0 on dense models without `BytePool`; pass `--check-vmm-resize` or `=true` to require it, `=false` to disable).
         #[arg(long, num_args = 0..=1, default_missing_value = "true")]
@@ -604,8 +654,14 @@ enum TestCommand {
         /// Verify logits invariance across `--ram-budget` NVMe weight overflow.
         #[arg(long, default_value_t = false)]
         check_ram_budget_overflow: bool,
+        /// Run optional pure-CPU SpillCost admissibility diagnostic invariant.
+        #[arg(long, default_value_t = false)]
+        check_spill_admissibility: bool,
         #[arg(long, default_value_t = false)]
         check_spill_odirect: bool,
+        /// Enable all optional diagnostic invariants in addition to canonical `I1..I5`.
+        #[arg(long, default_value_t = false)]
+        check_all: bool,
         #[arg(long, default_value_t = 64)]
         spill_mib: u64,
         /// Emit compact single-line JSON (default output is pretty-printed JSON).
@@ -711,7 +767,10 @@ impl Command {
             Command::Contract { json }
             | Command::Verify { json, .. }
             | Command::Calibrate { json, .. }
+            | Command::Pack { json, .. }
+            | Command::Dump { json, .. }
             | Command::Bench { json, .. }
+            | Command::Run { json, .. }
             | Command::Workload { json, .. } => *json,
             Command::Test { sub } => match sub {
                 TestCommand::Span { json, .. } | TestCommand::Invariants { json, .. } => *json,
@@ -719,29 +778,42 @@ impl Command {
                     TestLogitsCommand::Record { json, .. } | TestLogitsCommand::Check { json, .. } => *json,
                 },
             },
-            Command::Pack { .. } | Command::Dump { .. } | Command::Run { .. } | Command::Serve { .. } => false,
+            Command::Serve { .. } => false,
         }
     }
 }
 
-fn format_cli_error_json(msg: &str) -> String {
-    serde_json::json!({
-        "pass": false,
-        "status": "error",
-        "error": msg,
-        "errors": [msg],
-    })
-    .to_string()
+fn format_cli_error_json(is_verify: bool, msg: &str) -> String {
+    if is_verify {
+        serde_json::json!({
+            "pass": false,
+            "status": "error",
+            "error": msg,
+            "errors": [msg],
+            "warnings": [],
+            "abi_mismatches": [],
+        })
+        .to_string()
+    } else {
+        serde_json::json!({
+            "pass": false,
+            "status": "error",
+            "error": msg,
+            "errors": [msg],
+        })
+        .to_string()
+    }
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let wants_json = cli.command.wants_json();
+    let is_verify = matches!(cli.command, Command::Verify { .. });
     match dispatch(cli) {
         Ok(code) => ExitCode::from(code as u8),
         Err(msg) => {
             if wants_json {
-                println!("{}", format_cli_error_json(&msg));
+                println!("{}", format_cli_error_json(is_verify, &msg));
             }
             eprintln!("error: {msg}");
             ExitCode::FAILURE
@@ -784,13 +856,15 @@ fn dispatch(cli: Cli) -> Result<i32, String> {
         }
         Command::Calibrate { gpu, nvme_dir, out, json } => {
             let nvme = nvme_dir.or(target_cfg.nvme_dir);
-            cmd_calibrate::run(gpu.or(target_cfg.gpu).unwrap_or(0), nvme.as_deref(), &out, json)?;
+            let primary_gpu = gpu.and_then(|v| v.0.first().copied()).or(target_cfg.gpu).unwrap_or(0);
+            cmd_calibrate::run(primary_gpu, nvme.as_deref(), &out, json)?;
             Ok(0)
         }
         Command::Pack {
             manifest,
             weights,
             draft_weights,
+            weight_overlays,
             out,
             machine,
             only_tier,
@@ -800,6 +874,7 @@ fn dispatch(cli: Cli) -> Result<i32, String> {
             gpu,
             ram_budget,
             nvme_dir,
+            json,
         } => {
             if all && only_tier.is_some() {
                 return Err("`--all` and `--only-tier` are mutually exclusive".to_string());
@@ -818,18 +893,23 @@ fn dispatch(cli: Cli) -> Result<i32, String> {
             let ram_budget = ram_budget.or(target_cfg.ram_budget);
             let nvme = nvme_dir.or(target_cfg.nvme_dir).unwrap_or_else(default_nvme_dir);
             let parsed_tier = only_tier.as_deref().map(parse_arena_tier).transpose()?;
+            let gpu_ordinals = gpu.map(|g| g.0).unwrap_or_else(|| vec![target_cfg.gpu.unwrap_or(0)]);
+            let primary_gpu = gpu_ordinals.first().copied().unwrap_or(0);
             cmd_pack::run(PackOpts {
                 manifest: &manifest_path,
                 weights: &weights_path,
                 draft_weights: draft_weights.as_deref(),
+                weight_overlays: &weight_overlays,
                 out: &out,
                 machine: machine.as_deref(),
                 only_tier: parsed_tier,
                 run_derive,
                 kernels: kernels.as_deref(),
-                gpu: gpu.or(target_cfg.gpu).unwrap_or(0),
+                gpu: primary_gpu,
+                gpu_ordinals: &gpu_ordinals,
                 ram_budget: ram_budget.as_deref(),
                 nvme_dir: &nvme,
+                json,
             })?;
             Ok(0)
         }
@@ -846,6 +926,7 @@ fn dispatch(cli: Cli) -> Result<i32, String> {
             buffers,
             out,
             trace_workers,
+            json,
         } => {
             let eng = engine.resolve(&target_cfg)?;
             cmd_dump::run(DumpOpts {
@@ -853,9 +934,11 @@ fn dispatch(cli: Cli) -> Result<i32, String> {
                 kernels: eng.paths.kernels,
                 weights: eng.paths.weights,
                 draft_weights: eng.paths.draft_weights,
+                weight_overlays: eng.paths.weight_overlays,
                 kew_cache: eng.paths.kew_cache,
                 machine: eng.paths.machine,
                 gpu: eng.paths.gpu,
+                gpu_ordinals: eng.paths.gpu_ordinals,
                 ram_budget: eng.paths.ram_budget,
                 nvme_dir: eng.paths.nvme_dir,
                 expert_cache_mib: eng.expert_cache_mib,
@@ -876,6 +959,7 @@ fn dispatch(cli: Cli) -> Result<i32, String> {
                 buffers,
                 out,
                 trace_workers,
+                json,
             })?;
             Ok(0)
         }
@@ -967,10 +1051,12 @@ fn dispatch(cli: Cli) -> Result<i32, String> {
                 kernels: eng.paths.kernels,
                 weights: eng.paths.weights,
                 draft_weights: eng.paths.draft_weights,
+                weight_overlays: eng.paths.weight_overlays,
                 kew_cache: eng.paths.kew_cache,
                 workload: require_path(workload, target_cfg.workload, "--workload")?,
                 machine: eng.paths.machine,
                 gpu: eng.paths.gpu,
+                gpu_ordinals: eng.paths.gpu_ordinals,
                 ram_budget: eng.paths.ram_budget,
                 nvme_dir: eng.paths.nvme_dir,
                 expert_cache_mib: eng.expert_cache_mib,
@@ -1033,11 +1119,13 @@ fn dispatch(cli: Cli) -> Result<i32, String> {
             dump_buffers,
             dump_after_call,
             program,
+            cycle_update_node_vars,
             eager,
             prompts_jsonl,
             out_jsonl,
             resume,
             reset_expert_cache,
+            json,
         } => {
             let eng = engine.resolve(&target_cfg)?;
             let sampling = SamplingParams::validated(
@@ -1060,10 +1148,12 @@ fn dispatch(cli: Cli) -> Result<i32, String> {
                 kernels: eng.paths.kernels,
                 weights: eng.paths.weights,
                 draft_weights: eng.paths.draft_weights,
+                weight_overlays: eng.paths.weight_overlays,
                 kew_cache: eng.paths.kew_cache,
                 speculative,
                 machine: eng.paths.machine,
                 gpu: eng.paths.gpu,
+                gpu_ordinals: eng.paths.gpu_ordinals,
                 ram_budget: eng.paths.ram_budget,
                 nvme_dir: eng.paths.nvme_dir,
                 expert_cache_mib: eng.expert_cache_mib,
@@ -1094,11 +1184,13 @@ fn dispatch(cli: Cli) -> Result<i32, String> {
                 dump_buffers,
                 dump_after_call,
                 program,
+                cycle_update_node_vars,
                 eager,
                 prompts_jsonl,
                 out_jsonl,
                 resume,
                 reset_expert_cache,
+                json,
             })?;
             Ok(0)
         }
@@ -1125,9 +1217,11 @@ fn dispatch(cli: Cli) -> Result<i32, String> {
                 kernels: eng.paths.kernels,
                 weights: eng.paths.weights,
                 draft_weights: eng.paths.draft_weights,
+                weight_overlays: eng.paths.weight_overlays,
                 kew_cache: eng.paths.kew_cache,
                 machine: eng.paths.machine,
                 gpu: eng.paths.gpu,
+                gpu_ordinals: eng.paths.gpu_ordinals,
                 ram_budget: eng.paths.ram_budget,
                 nvme_dir: eng.paths.nvme_dir,
                 expert_cache_mib: eng.expert_cache_mib,
@@ -1193,9 +1287,11 @@ fn dispatch_test(sub: TestCommand, target_cfg: &TargetConfig) -> Result<i32, Str
                 cand_kernels,
                 weights: resolved.artifacts.weights,
                 draft_weights: resolved.artifacts.draft_weights,
+                weight_overlays: resolved.artifacts.weight_overlays,
                 kew_cache: resolved.artifacts.kew_cache,
                 machine: resolved.artifacts.machine,
                 gpu: resolved.gpu,
+                gpu_ordinals: resolved.gpu_ordinals,
                 ram_budget: resolved.ram_budget,
                 nvme_dir: resolved.nvme_dir,
                 program,
@@ -1229,9 +1325,11 @@ fn dispatch_test(sub: TestCommand, target_cfg: &TargetConfig) -> Result<i32, Str
                     kernels: req.kernels,
                     weights: req.weights,
                     draft_weights: req.draft_weights,
+                    weight_overlays: req.weight_overlays,
                     kew_cache: req.kew_cache,
                     machine: req.machine,
                     gpu: req.gpu,
+                    gpu_ordinals: req.gpu_ordinals,
                     ram_budget: req.ram_budget,
                     nvme_dir: req.nvme_dir,
                     tokenizer: tokenizer.or_else(|| target_cfg.tokenizer.clone()),
@@ -1274,9 +1372,11 @@ fn dispatch_test(sub: TestCommand, target_cfg: &TargetConfig) -> Result<i32, Str
                     kernels: opt.base.artifacts.kernels,
                     weights: opt.base.artifacts.weights,
                     draft_weights: opt.base.artifacts.draft_weights,
+                    weight_overlays: opt.base.artifacts.weight_overlays,
                     kew_cache: opt.base.artifacts.kew_cache,
                     machine: opt.base.artifacts.machine,
                     gpu: opt.base.gpu,
+                    gpu_ordinals: opt.base.gpu_ordinals,
                     ram_budget: opt.base.ram_budget,
                     nvme_dir: opt.base.nvme_dir,
                     tokens,
@@ -1305,7 +1405,9 @@ fn dispatch_test(sub: TestCommand, target_cfg: &TargetConfig) -> Result<i32, Str
             check_lru_eviction,
             check_vmm_resize,
             check_ram_budget_overflow,
+            check_spill_admissibility,
             check_spill_odirect,
+            check_all,
             spill_mib,
             json,
         } => {
@@ -1315,19 +1417,22 @@ fn dispatch_test(sub: TestCommand, target_cfg: &TargetConfig) -> Result<i32, Str
                 kernels: opt.base.artifacts.kernels,
                 weights: opt.base.artifacts.weights,
                 draft_weights: opt.base.artifacts.draft_weights,
+                weight_overlays: opt.base.artifacts.weight_overlays,
                 kew_cache: opt.base.artifacts.kew_cache,
                 machine: opt.base.artifacts.machine,
                 gpu: opt.base.gpu,
+                gpu_ordinals: opt.base.gpu_ordinals,
                 ram_budget: opt.base.ram_budget,
                 nvme_dir: opt.base.nvme_dir,
                 tokens,
                 cos_tol,
                 kl_tol,
                 check_chunk_prefill,
-                check_lru_eviction,
+                check_lru_eviction: check_lru_eviction || check_all,
                 check_vmm_resize,
-                check_ram_budget_overflow,
-                check_spill_odirect,
+                check_ram_budget_overflow: check_ram_budget_overflow || check_all,
+                check_spill_admissibility: check_spill_admissibility || check_all,
+                check_spill_odirect: check_spill_odirect || check_all,
                 spill_mib,
                 json,
             })
@@ -1818,9 +1923,13 @@ ram_budget = "48G"
         .expect("parse multi-gpu bench");
         assert!(multi_gpu_bench.command.wants_json());
         match multi_gpu_bench.command {
-            Command::Bench { engine, .. } => assert_eq!(engine.paths.base.gpu, Some(1)),
+            Command::Bench { engine, .. } => assert_eq!(engine.paths.base.gpu, Some(GpuOrdinals(vec![1, 2]))),
             _ => panic!("expected Bench"),
         }
+        assert!(
+            Cli::try_parse_from(["kaze-edge", "bench", "--gpu", "1,1"]).is_err(),
+            "duplicate GPU ordinal must fail"
+        );
         assert!(Cli::try_parse_from(["kaze-edge", "calibrate", "--out", "m.toml", "--gpu", "0,1", "--json"]).is_ok());
         assert!(Cli::try_parse_from([
             "kaze-edge",
@@ -1842,8 +1951,12 @@ ram_budget = "48G"
             "--json",
         ])
         .is_ok());
-        let err_json: serde_json::Value = serde_json::from_str(&format_cli_error_json("boom")).unwrap();
+        let err_json: serde_json::Value = serde_json::from_str(&format_cli_error_json(false, "boom")).unwrap();
         assert_eq!(err_json["pass"], serde_json::json!(false));
         assert_eq!(err_json["errors"][0], serde_json::json!("boom"));
+        let verify_err_json: serde_json::Value = serde_json::from_str(&format_cli_error_json(true, "bad")).unwrap();
+        assert_eq!(verify_err_json["pass"], serde_json::json!(false));
+        assert_eq!(verify_err_json["warnings"], serde_json::json!([]));
+        assert_eq!(verify_err_json["abi_mismatches"], serde_json::json!([]));
     }
 }

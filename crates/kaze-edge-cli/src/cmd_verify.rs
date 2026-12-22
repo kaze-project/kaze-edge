@@ -43,7 +43,12 @@ fn expected_cpu_args_pack_size(
             let mut max_align: usize = 1;
             for pt in &op.params {
                 let sz = pt.size_bytes() as usize;
-                let align = sz.clamp(1, 8);
+                let align = match sz {
+                    0 | 1 => 1,
+                    2 => 2,
+                    3 | 4 => 4,
+                    _ => 8,
+                };
                 max_align = max_align.max(align);
                 let pad = (align - (size % align)) % align;
                 size = size
@@ -330,7 +335,6 @@ pub fn evaluate_verify(opts: &VerifyOpts<'_>) -> (i32, serde_json::Value) {
                 draft_weights_dir: opts.draft_weights,
                 kew_cache_dir: opts.kew_cache,
                 machine: cfg.as_ref(),
-                manifest_sha256: Some(&manifest_sha256),
                 check_abi: opts.check_abi,
                 module_abi_hook,
             },

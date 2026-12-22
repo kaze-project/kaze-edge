@@ -417,14 +417,30 @@ impl SpecDecodeStep {
         let round_us = t0.elapsed().as_secs_f64() * 1e6;
         let telemetry = engine.last_telemetry().clone();
 
-        let raw_cnt =
-            read_int_buffer(manifest, engine.memory(), &self.accepted_count_buf)?.first().copied().unwrap_or(1);
-        let n_acc = raw_cnt.clamp(1, self.block_k as i64) as usize;
-        let all_toks = read_int_buffer(manifest, engine.memory(), &self.output_tokens_buf)?;
-        let accepted_tokens: Vec<i64> = all_toks.into_iter().take(n_acc).collect();
-        if accepted_tokens.is_empty() {
-            return Err(format!("spec_decode `{}` emitted 0 tokens in `{}`", self.spec_prog, self.output_tokens_buf));
+        let raw_cnts = read_int_buffer(manifest, engine.memory(), &self.accepted_count_buf)?;
+        let Some(&raw_cnt) = raw_cnts.first() else {
+            return Err(format!(
+                "spec_decode `{}` accepted_count buffer `{}` is empty",
+                self.spec_prog, self.accepted_count_buf
+            ));
+        };
+        if raw_cnt < 1 || raw_cnt > self.block_k as i64 {
+            return Err(format!(
+                "spec_decode `{}` reported out-of-range accepted_count={raw_cnt} in `{}` (expected 1..={})",
+                self.spec_prog, self.accepted_count_buf, self.block_k
+            ));
         }
+        let n_acc = raw_cnt as usize;
+        let all_toks = read_int_buffer(manifest, engine.memory(), &self.output_tokens_buf)?;
+        if all_toks.len() < n_acc {
+            return Err(format!(
+                "spec_decode `{}` output_tokens buffer `{}` has {} elements < accepted_count {n_acc}",
+                self.spec_prog,
+                self.output_tokens_buf,
+                all_toks.len()
+            ));
+        }
+        let accepted_tokens: Vec<i64> = all_toks.into_iter().take(n_acc).collect();
         let accepted_count = accepted_tokens.len();
 
         Ok(SpecRoundResult { accepted_tokens, accepted_count, round_us, telemetry })
@@ -449,6 +465,17 @@ impl SpecDecodeStep {
             .unwrap_or(1);
         if batch_b > max_seqs {
             return false;
+        }
+        let prog_supports_batch = |pname: &str| -> bool {
+            manifest.programs.get(pname).and_then(|p| p.step).is_none_or(|s| (s.max_seqs as usize) >= batch_b)
+        };
+        if !prog_supports_batch(&self.spec_prog) {
+            return false;
+        }
+        if let Some(ref dprog) = self.draft_prog {
+            if !prog_supports_batch(dprog) {
+                return false;
+            }
         }
         let total_rows = self.block_k.saturating_mul(batch_b);
         if let Some(max_tok) = max_total_tokens(manifest, protocol) {
@@ -589,8 +616,21 @@ impl SpecDecodeStep {
         let all_toks = read_int_buffer(manifest, engine.memory(), &self.output_tokens_buf)?;
         let mut per_seq_accepted = Vec::with_capacity(batch_b);
         for (s, _entry) in entries.iter().enumerate() {
-            let raw_cnt = raw_cnts.get(s).copied().unwrap_or(1);
-            let n_acc = raw_cnt.clamp(1, self.block_k as i64) as usize;
+            let Some(&raw_cnt) = raw_cnts.get(s) else {
+                return Err(format!(
+                    "spec_decode `{}` accepted_count buffer `{}` missing entry for seq {s} (len={})",
+                    self.spec_prog,
+                    self.accepted_count_buf,
+                    raw_cnts.len()
+                ));
+            };
+            if raw_cnt < 1 || raw_cnt > self.block_k as i64 {
+                return Err(format!(
+                    "spec_decode `{}` reported out-of-range accepted_count={raw_cnt} for seq {s} in `{}` (expected 1..={})",
+                    self.spec_prog, self.accepted_count_buf, self.block_k
+                ));
+            }
+            let n_acc = raw_cnt as usize;
             let row_base = s * self.block_k;
             let end = row_base.saturating_add(n_acc);
             if end > all_toks.len() {

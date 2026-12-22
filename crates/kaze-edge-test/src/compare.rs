@@ -205,6 +205,11 @@ pub fn bf16_to_f32(bits: u16) -> f32 {
 #[inline]
 pub fn f32_to_bf16(v: f32) -> u16 {
     let bits = v.to_bits();
+    if (bits & 0x7fff_ffff) > 0x7f80_0000 {
+        // Always emit canonical quiet NaN (`0x7fc0`) for any NaN input; never round a signaling
+        // or high-payload NaN into infinity (`0x7f80`/`0xff80`) or `-0.0` (`0x8000`).
+        return 0x7fc0;
+    }
     // Round-to-nearest-even
     let lsb = (bits >> 16) & 1;
     let rounding = 0x7fffu32 + lsb;
@@ -282,11 +287,13 @@ pub fn fp8_e5m2_to_f32(bits: u8) -> f32 {
     }
 }
 
-/// OCP UE8M0 scale exponent (`2^(bits - 127)`, `0xff` = NaN).
+/// OCP UE8M0 scale exponent (`2^(bits - 127)`, `0xff` = NaN; `bits == 0` is `2^-127` = `0x0040_0000`).
 #[inline]
 pub fn fp8_e8m0_to_f32(bits: u8) -> f32 {
     if bits == 0xff {
         f32::NAN
+    } else if bits == 0 {
+        f32::from_bits(0x0040_0000)
     } else {
         f32::from_bits((bits as u32) << 23)
     }
@@ -481,7 +488,8 @@ pub fn compare_logits_f64(a: &[f64], b: &[f64]) -> LogitsMetrics {
     let mut has_any_nan = false;
     let mut has_any_pos_inf = false;
     let mut has_mismatched_neg_inf = false;
-    let mut all_neg_inf = v > 0;
+    let mut all_a_neg_inf = v > 0;
+    let mut all_b_neg_inf = v > 0;
     let mut top_a = [(0.0f64, 0usize); 20];
     let mut len_a = 0usize;
     let mut top_b = [(0.0f64, 0usize); 20];
@@ -500,12 +508,16 @@ pub fn compare_logits_f64(a: &[f64], b: &[f64]) -> LogitsMetrics {
             has_mismatched_neg_inf = true;
         }
         if xa != f64::NEG_INFINITY {
-            all_neg_inf = false;
+            all_a_neg_inf = false;
+        }
+        if xb != f64::NEG_INFINITY {
+            all_b_neg_inf = false;
         }
         insert_top_k(&mut top_a, &mut len_a, xa, i);
         insert_top_k(&mut top_b, &mut len_b, xb, i);
     }
 
+    let all_neg_inf = all_a_neg_inf || all_b_neg_inf;
     let invalid_dist = v == 0 || has_any_nan || has_any_pos_inf || has_mismatched_neg_inf || all_neg_inf;
 
     let argmax_ref = if len_a > 0 { top_a[0].1 } else { 0 };
@@ -596,7 +608,7 @@ pub fn compare_logits_f64(a: &[f64], b: &[f64]) -> LogitsMetrics {
         top1_regret,
         prob_ref_of_ref_argmax,
         prob_ref_of_cand_argmax,
-        cosine_similarity: tensor_m.cosine_similarity,
+        cosine_similarity: if all_neg_inf { f64::NAN } else { tensor_m.cosine_similarity },
         max_abs_diff: tensor_m.max_abs_diff,
         nan_only_one_side: tensor_m.nan_only_one_side,
         nan_both_sides: tensor_m.nan_both_sides,

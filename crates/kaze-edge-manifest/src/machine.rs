@@ -80,8 +80,11 @@ pub struct HostInfo {
     pub numa_nodes: u32,
     pub gpu_local_cores: Vec<u32>,
     /// Probed CPU SIMD ISA tier (x86_64: `avx2`, `avx_vnni`, `avx512`, `avx512_vnni`, `avx512_bf16`, `amx`;
-    /// aarch64: `neon`, `bf16`, `i8mm`, `sve`, `sve2`; fallback: `scalar`).
+    /// aarch64: `neon`, `dotprod`, `bf16`, `i8mm`, `sve`, `sve2`; fallback: `scalar`).
     pub isa: String,
+    /// Raw probed CPU feature flags from `/proc/cpuinfo` (sorted, deduplicated; empty when unprobed).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cpu_features: Vec<String>,
     /// `0` means unrestricted; overridden by CLI `--ram-budget <GiB>` to simulate AI PC host RAM caps.
     #[serde(default)]
     pub ram_budget_mib: u64,
@@ -159,7 +162,8 @@ impl MachineConfig {
 
     /// Resolves every entry declared in `manifest.calib` against `machine.toml`:
     ///
-    /// 1. Exact manifest name in `[calib]` (validated strictly without clamping).
+    /// 1. Explicit manifest-name override in `[calib]` (validated strictly without clamping,
+    ///    except when it is an auto-duplicated `role.machine_key()` matching `[calib_roles]`).
     /// 2. If `spec.role` is declared: `[calib_roles]` by [`CalibRole`], then `[calib]`
     ///    by [`CalibRole::machine_key`] (dtype-validated and clamped to `[spec.min, spec.max]`).
     /// 3. Fallback to `spec.default`.
@@ -169,7 +173,10 @@ impl MachineConfig {
     ) -> Result<BTreeMap<String, ConstValue>, MachineError> {
         let mut resolved = BTreeMap::new();
         for (name, spec) in manifest_calib {
-            let val = if let Some(&exact) = self.calib.get(name) {
+            let exact_override = self.calib.get(name).copied().filter(|exact| {
+                !spec.role.is_some_and(|role| name == role.machine_key() && self.calib_roles.get(&role) == Some(exact))
+            });
+            let val = if let Some(exact) = exact_override {
                 validate_calib_value(name, exact, spec)?;
                 exact
             } else if let Some(role) = spec.role {
@@ -214,7 +221,10 @@ pub fn validate_calib_dtype(name: &str, value: ConstValue, dtype: CalibDType) ->
         CalibDType::I32 => value.as_i64().is_some_and(|v| v >= i32::MIN as i64 && v <= i32::MAX as i64),
         CalibDType::U64 => value.as_u64().is_some(),
         CalibDType::I64 => value.as_i64().is_some(),
-        CalibDType::F32 => value.as_f64().is_finite(),
+        CalibDType::F32 => {
+            let f = value.as_f64();
+            f.is_finite() && (f as f32).is_finite()
+        }
     };
     if !type_ok {
         return Err(MachineError::CalibTypeMismatch { name: name.to_string(), value, dtype });

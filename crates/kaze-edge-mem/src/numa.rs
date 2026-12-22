@@ -7,9 +7,9 @@ pub use crate::os::{
     fadvise_dontneed, mbind_pages, mmap_anonymous, mmap_file_readonly, munmap_region, numa_node_physical_cores,
     numa_nodes_by_distance, page_align_up, page_size, parse_cpulist, parse_mem_available_bytes,
     parse_numa_distances_for_online_nodes, parse_pcie_link_speed_gen, physical_cores_from_cpus,
-    pin_current_thread_to_cpu, probe_cpu_isa, probe_host_ram, probe_mem_available_bytes, probe_pcie_link,
-    probe_pcie_link_in_dir, query_page_numa_node, read_exact_at, read_proc_mem_status, DynLib, HostRamInfo,
-    NumaBindTarget, NumaTopology, PcieLinkInfo, ProcMemStatus,
+    pin_current_thread_to_cpu, probe_cpu_features, probe_cpu_features_from_cpuinfo, probe_cpu_isa, probe_host_ram,
+    probe_mem_available_bytes, probe_pcie_link, probe_pcie_link_in_dir, query_page_numa_node, read_exact_at,
+    read_proc_mem_status, DynLib, HostRamInfo, NumaBindTarget, NumaTopology, PcieLinkInfo, ProcMemStatus,
 };
 use crate::MemError;
 

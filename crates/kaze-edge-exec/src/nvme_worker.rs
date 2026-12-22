@@ -6,7 +6,7 @@
 //! fast-path when the source buffer did not overflow `--ram-budget`), honors cooperative
 //! `cancelable` cancellation on step quiesce, and releases `signal.buf` back to the GPU Graph.
 
-use std::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -42,6 +42,8 @@ pub struct NvmeWorkerConfig {
     /// Optional dedicated physical core outside pinned CPU compute worker cores (None = OS-scheduled).
     pub pin_core: Option<u32>,
     pub spin_budget: u64,
+    /// Optional shared engine cooperative cancellation flag mirrored into `ctrl.cancel`.
+    pub shared_cancel: Option<Arc<AtomicU32>>,
 }
 
 struct NvmeControl {
@@ -51,6 +53,7 @@ struct NvmeControl {
     parked: AtomicBool,
     quiesce_waiters: AtomicBool,
     cancel: AtomicBool,
+    shared_cancel: Option<Arc<AtomicU32>>,
     shutdown: AtomicBool,
     has_error: AtomicBool,
     last_monotonic: AtomicU64,
@@ -97,6 +100,7 @@ impl NvmeWorkerReactor {
             parked: AtomicBool::new(false),
             quiesce_waiters: AtomicBool::new(false),
             cancel: AtomicBool::new(false),
+            shared_cancel: cfg.shared_cancel.clone(),
             shutdown: AtomicBool::new(false),
             has_error: AtomicBool::new(false),
             last_monotonic: AtomicU64::new(0),
@@ -138,11 +142,20 @@ impl NvmeWorkerReactor {
 
     pub fn arm(&self, _step_id: u64) {
         self.ctrl.quiesce_req.store(false, Ordering::Release);
-        self.ctrl.cancel.store(false, Ordering::Release);
+        let pre_cancelled =
+            self.cancelable && self.ctrl.shared_cancel.as_ref().is_some_and(|f| f.load(Ordering::Acquire) != 0);
+        self.ctrl.cancel.store(pre_cancelled, Ordering::Release);
         self.ctrl.armed.store(true, Ordering::SeqCst);
         if self.ctrl.parked.load(Ordering::SeqCst) {
             let _g = self.ctrl.state_mu.lock().unwrap_or_else(|e| e.into_inner());
             self.ctrl.state_cv.notify_all();
+        }
+    }
+
+    /// Cooperatively cancels any in-flight or imminent `O_DIRECT` gather when `cancelable == true`.
+    pub fn request_cancel(&self) {
+        if self.cancelable {
+            self.ctrl.cancel.store(true, Ordering::Release);
         }
     }
 
@@ -286,7 +299,14 @@ fn nvme_reactor_loop(cfg: NvmeWorkerConfig, ctrl: Arc<NvmeControl>) {
             // Ensure all GPU/CPU writes to `req_buf` prior to doorbell are visible.
             fence(Ordering::Acquire);
 
-            let cancel_opt = if cfg.cancelable { Some(&ctrl.cancel) } else { None };
+            let cancel_opt = if cfg.cancelable {
+                if cfg.shared_cancel.as_ref().is_some_and(|f| f.load(Ordering::Acquire) != 0) {
+                    ctrl.cancel.store(true, Ordering::Release);
+                }
+                Some(&ctrl.cancel)
+            } else {
+                None
+            };
             let t_io = Instant::now();
             let res = execute_nvme_gather(&cfg, &mut offsets, cancel_opt);
             let elapsed_ns = t_io.elapsed().as_nanos() as u64;
@@ -521,12 +541,7 @@ mod tests {
         mgr.load_weights_with_options(
             &verified,
             &wdir,
-            LoadOptions {
-                pin_mode: PinMode::PinAfterFill,
-                pre_evict_page_cache: false,
-                num_threads: Some(2),
-                manifest_sha256: None,
-            },
+            LoadOptions { pin_mode: PinMode::PinAfterFill, pre_evict_page_cache: false, num_threads: Some(2) },
         )
         .expect("load overflowed weight to O_DIRECT NVMe");
         mgr.pin_all_host_pinned().expect("pin host_pinned");
@@ -556,6 +571,7 @@ mod tests {
             signal_value: SignalValue::Special(SignalSpecialValue::WatchSeq),
             pin_core: None,
             spin_budget: 4096,
+            shared_cancel: None,
         })
         .expect("spawn nvme reactor");
 
@@ -632,6 +648,7 @@ mod tests {
             signal_value: SignalValue::Const(1),
             pin_core: None,
             spin_budget: 1024,
+            shared_cancel: None,
         })
         .err()
         .expect("must reject 4B-aligned req_host_ptr");
@@ -656,6 +673,7 @@ mod tests {
             signal_value: SignalValue::Const(1),
             pin_core: None,
             spin_budget: 1024,
+            shared_cancel: None,
         })
         .err()
         .expect("must reject 4B-aligned watch_host_ptr for MonotonicU64");
@@ -681,6 +699,7 @@ mod tests {
             signal_value: SignalValue::Const(1),
             pin_core: None,
             spin_budget: 1024,
+            shared_cancel: None,
         })
         .err()
         .expect("NonzeroU32 with clear_on_ack=false must fail closed");
@@ -707,6 +726,7 @@ mod tests {
             signal_value: SignalValue::Special(SignalSpecialValue::WatchSeq),
             pin_core: None,
             spin_budget: 1024,
+            shared_cancel: None,
         })
         .expect("spawn offset NVMe reactor");
         // SAFETY: `req_addr`, `watch_addr`, `done_addr` are aligned `host_mapped` buffers.

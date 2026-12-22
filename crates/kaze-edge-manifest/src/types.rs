@@ -108,10 +108,6 @@ pub struct ChatConfig {
     /// Reasoning / thinking parser identifier (`"none"`, `"think_tags"`, `"auto"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_parser: Option<ReasoningParser>,
-    /// Optional closing tag token string that signals tool-call completion for VRAM TTL pinning
-    /// (e.g. `"</tool_call>"`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_call_end_token: Option<String>,
     /// Optional opening delimiter for reasoning blocks (e.g. `"<think>"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_open: Option<String>,
@@ -310,15 +306,6 @@ pub enum PinStrategy {
     None,
 }
 
-/// Behavior when WDDM / OS limits prevent direct pinning.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum WddmFallback {
-    #[default]
-    Staging,
-    Error,
-}
-
 /// Direct NVMe I/O engine preference.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -370,8 +357,6 @@ pub enum Arena {
         numa: NumaPolicy,
         #[serde(default)]
         pin_strategy: PinStrategy,
-        #[serde(default)]
-        wddm_fallback: WddmFallback,
         #[serde(default = "default_true")]
         respect_ram_budget: bool,
         #[serde(default, skip_serializing_if = "is_false")]
@@ -552,6 +537,8 @@ pub enum StateSpec {
         bytes_per_token: u64,
         page_tokens: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        dtype: Option<DType>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         min_pages: Option<Expr>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         initial_pages: Option<Expr>,
@@ -571,6 +558,8 @@ pub enum StateSpec {
         arena: String,
         bytes_per_seq: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        dtype: Option<DType>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         initial_seqs: Option<Expr>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_seqs: Option<Expr>,
@@ -587,6 +576,8 @@ pub enum StateSpec {
     BytePool {
         arena: String,
         min_bytes: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dtype: Option<DType>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_bytes: Option<Expr>,
         #[serde(default)]
@@ -606,6 +597,14 @@ impl StateSpec {
             StateSpec::PagedTokens { .. } => StateKind::PagedTokens,
             StateSpec::PerSeq { .. } => StateKind::PerSeq,
             StateSpec::BytePool { .. } => StateKind::BytePool,
+        }
+    }
+
+    pub fn dtype(&self) -> Option<DType> {
+        match self {
+            StateSpec::PagedTokens { dtype, .. }
+            | StateSpec::PerSeq { dtype, .. }
+            | StateSpec::BytePool { dtype, .. } => *dtype,
         }
     }
 
@@ -1227,20 +1226,14 @@ pub struct BufferSpec {
 #[serde(rename_all = "snake_case")]
 pub enum ModuleTarget {
     Cubin,
-    Hsaco,
-    Metallib,
     CpuCabi,
-    TvmFfi,
 }
 
 impl fmt::Display for ModuleTarget {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             ModuleTarget::Cubin => "cubin",
-            ModuleTarget::Hsaco => "hsaco",
-            ModuleTarget::Metallib => "metallib",
             ModuleTarget::CpuCabi => "cpu_cabi",
-            ModuleTarget::TvmFfi => "tvm_ffi",
         })
     }
 }
@@ -1525,26 +1518,6 @@ pub struct GemmAlgo {
     pub cluster_shape: u16,
 }
 
-/// Optional 128-byte TMA descriptor packed into a `bytes<n>` param (Hopper/Blackwell targets).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct TensorMapSpec {
-    pub param: usize,
-    pub dtype: DType,
-    pub shape: Vec<u64>,
-    pub box_shape: Vec<u32>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub strides: Vec<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub swizzle: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub interleave: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub l2_promotion: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub oob_fill: Option<String>,
-}
-
 /// Source of a single field inside a [`Pack`] image.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PackFieldSrc {
@@ -1561,7 +1534,6 @@ pub enum PackFieldSrc {
     F32(f32),
     U8(u8),
     I8(i8),
-    TensorMap(TensorMapSpec),
 }
 
 /// One field of a `bytes<n>` `pack` argument, strictly fail-closed on unknown fields.
@@ -1589,7 +1561,6 @@ impl PackField {
             | PackFieldSrc::Constant(_)
             | PackFieldSrc::Expr(_) => Some(4),
             PackFieldSrc::U8(_) | PackFieldSrc::I8(_) => Some(1),
-            PackFieldSrc::TensorMap(_) => Some(128),
         })
     }
 
@@ -1600,13 +1571,13 @@ impl PackField {
     /// - `Calib` defaults to `spec.dtype.bytes()` (`8` for `u64`/`i64`, `4` for `u32`/`i32`/`f32`).
     /// - `Constant` defaults to `8` when `> u32::MAX` or `< i32::MIN` (or `> i32::MAX` for negative-signed).
     /// - `Var` defaults to `8` when `vspec.max > u32::MAX`.
-    /// - `Expr` defaults to `8` when its upper bound under `env_max` exceeds `u32::MAX`.
+    /// - `Expr` defaults to `8` when its interval upper bound under `env` exceeds `u32::MAX`.
     /// - Any explicit `width` outside `{1, 4, 8}` or narrower than required is rejected.
     pub fn resolve_width(
         &self,
         manifest: &Manifest,
         op_params: &[ParamType],
-        env_max: &crate::expr::EvalEnv<'_>,
+        env: &crate::expr::IntervalEnv<'_>,
     ) -> Result<u32, String> {
         let check_w = |w: u32| -> Result<(), String> {
             if matches!(w, 1 | 4 | 8) {
@@ -1753,9 +1724,9 @@ impl PackField {
                 Ok(w)
             }
             PackFieldSrc::Expr(e) => {
-                let max_v = e
-                    .eval(env_max)
-                    .map_err(|err| format!("pack field at offset {} expr upper-bound error: {err}", self.at))?;
+                let (_, max_v) = e
+                    .eval_interval(env)
+                    .map_err(|err| format!("pack field at offset {} expr interval error: {err}", self.at))?;
                 let nat = if max_v > u32::MAX as u64 { 8 } else { 4 };
                 let w = self.width.unwrap_or(nat);
                 check_w(w)?;
@@ -1800,9 +1771,6 @@ impl PackField {
                 check_w(w)?;
                 Ok(w)
             }
-            PackFieldSrc::TensorMap(_) => {
-                Err(format!("pack field at offset {} uses unsupported `tensormap` source", self.at))
-            }
         }
     }
 }
@@ -1839,8 +1807,6 @@ struct RawPackField {
     u8: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     i8: Option<i8>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    tensormap: Option<TensorMapSpec>,
 }
 
 impl Serialize for PackField {
@@ -1861,7 +1827,6 @@ impl Serialize for PackField {
             f32: None,
             u8: None,
             i8: None,
-            tensormap: None,
         };
         match &self.src {
             PackFieldSrc::Param(v) => raw.param = Some(*v),
@@ -1877,7 +1842,6 @@ impl Serialize for PackField {
             PackFieldSrc::F32(v) => raw.f32 = Some(*v),
             PackFieldSrc::U8(v) => raw.u8 = Some(*v),
             PackFieldSrc::I8(v) => raw.i8 = Some(*v),
-            PackFieldSrc::TensorMap(v) => raw.tensormap = Some(v.clone()),
         }
         raw.serialize(serializer)
     }
@@ -1926,9 +1890,6 @@ impl<'de> Deserialize<'de> for PackField {
         if let Some(v) = raw.i8 {
             candidates.push(PackFieldSrc::I8(v));
         }
-        if let Some(v) = raw.tensormap {
-            candidates.push(PackFieldSrc::TensorMap(v));
-        }
 
         if candidates.len() != 1 {
             return Err(serde::de::Error::custom(format!(
@@ -1976,10 +1937,9 @@ impl JsonSchema for PackField {
             variant("f32", gen.subschema_for::<f32>()),
             variant("u8", gen.subschema_for::<u8>()),
             variant("i8", gen.subschema_for::<i8>()),
-            variant("tensormap", gen.subschema_for::<TensorMapSpec>()),
         ];
         schemars::json_schema!({
-            "description": "One field of a `bytes<n>` `pack` argument specifying `at`, optional `width`, and strictly one of the 14 value sources.",
+            "description": "One field of a `bytes<n>` `pack` argument specifying `at`, optional `width`, and strictly one of the 13 value sources.",
             "oneOf": variants
         })
     }

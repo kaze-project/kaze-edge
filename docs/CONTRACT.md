@@ -2,24 +2,27 @@
 
 Single-page machine-verified contract for `kaze-edge` (`schema_version: "edge-1"`, `control_plane_version: 1`). Generated and CI-verified against `RuntimeContract::current()`.
 
-## 6-Verb Control Plane
+## Control Plane Verbs (v1)
 
 | Verb | Command | Exit Codes |
 |---|---|---|
 | `contract` | `kaze-edge contract --json` | `0` |
+| `calibrate` | `kaze-edge calibrate --gpu <g> --out <machine.toml> [--json]` | `0` ok, `1` error |
 | `verify` | `kaze-edge verify <manifest> [--kernels <dir>] [--machine <m>] [--check-abi] --json` | `0` pass, `1` fail |
-| `test invariants` | `kaze-edge test invariants --manifest <m> --kernels <k> --gpu <g> [--machine <m>] --weights <w> [--draft-weights <d>] --json` | `0` pass, `1` fail, `2` skip |
+| `test invariants` | `kaze-edge test invariants --manifest <m> --kernels <k> --gpu <g> [--machine <m>] --weights <w> [--draft-weights <d>] [--check-all] --json` | `0` pass, `1` fail, `2` skip |
 | `test span` | `kaze-edge test span --ref <mA> --cand <mB> --kernels <kA> --cand-kernels <kB> --gpu <g> [--machine <m>] --weights <w> [--draft-weights <d>] --json` | `0` pass, `1` fail, `2` inconclusive |
 | `test logits` | `kaze-edge test logits {record\|check} ... --json` | `0` pass, `1` fail |
 | `bench` | `kaze-edge bench --manifest <mA> --kernels <kA> --compare <mB> --compare-kernels <kB> --workload <wl> --gpu <g> --abba-rounds <N> [--machine <m>] --weights <w> [--draft-weights <d>] [--screen-first --screen-min-delta-pct <f64>] [--fail-on-dropped] [--watchdog-secs <u64>] --json` | `0` ok, `1` error |
 | `serve` / `workload` | `kaze-edge serve --trace --trace-dir <dir> [--trace-port <p>] [--trace-spans] [--trace-gpu-kernels]` / `kaze-edge workload --manifest <m> [--machine <m>] --trace <dir> --out <workloads/serve.toml> --json` | `0` ok, `1` error |
 
-## JSON Schemas
+## JSON Schemas & ABI Notes
 
 - **`verify --json`** (always valid JSON on both pass and fail):
   `{"pass": bool, "errors": [...], "warnings": [...], "abi_mismatches": [{"op": "...", "param_idx": 0, "manifest_bytes": 4, "binary_bytes": 8, "offset": 24}]}`
-- **`test invariants --json`** (canonical IDs `I1_chunk_invariance`, `I2_program_equivalence`, `I3_graph_equivalence`, `I4_batch_isolation`, `I5_vmm_elasticity`; status `"pass"|"not_applicable"|"fail"|"skip"`):
+- **`cpu_cabi` ABI symbol check (`--check-abi`)**: compiled `.so` modules may export `uint32_t <entry>__abi_args_size(void)` so `verify --check-abi` cross-checks packed `args_pack` byte size before execution.
+- **`test invariants --json`** (canonical IDs `I1_chunk_invariance`, `I2_program_equivalence`, `I3_graph_equivalence`, `I4_batch_isolation`, `I5_vmm_elasticity`; optional diagnostic checks enabled via `--check-device-sampling`, `--check-prefill-chunking`, `--check-kv-lifecycle`, `--check-cpu-gpu-equivalence`, or `--check-all`; status `"pass"|"not_applicable"|"fail"|"skip"`):
   `{"pass": bool, "invariants": [{"id": "I1_chunk_invariance", "status": "pass", ...}]}`
+  Note: `hard_constraints.byte_pool_min_bytes` (`64 MiB`) is the production `I5` elasticity floor for real models; synthetic test manifests may declare smaller `min_bytes`.
 - **`test span --json`**:
   `{"pass": bool, "verdict": "pass"|"fail"|"inconclusive", "spans": [...]}`
 - **`test logits check --json`**:

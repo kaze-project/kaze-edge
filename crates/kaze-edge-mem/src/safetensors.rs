@@ -170,33 +170,19 @@ impl AsyncH2dPipeline {
             .ok_or_else(|| MemError::InvalidArgument("h2d pipeline slab was retained after fatal I/O error".into()))
     }
 
-    /// Enqueues one or more asynchronous H2D copies from the current slab slot onto the copy
-    /// stream, records the slot's completion event, and flips to the opposite slab slot.
-    pub(crate) fn submit_slot_transfers(
-        &mut self,
-        transfers: &[(&VramBuffer, u64, usize, usize)],
-        h2d_ns: &mut u128,
-    ) -> Result<(), MemError> {
-        if transfers.is_empty() {
-            return Ok(());
-        }
+    /// Runs `enqueue(slab_slice, copy_stream)` on the current pinned staging slot, records the
+    /// slot completion event, and flips to the opposite slab slot.
+    pub(crate) fn submit_slot_with<F>(&mut self, h2d_ns: &mut u128, enqueue: F) -> Result<(), MemError>
+    where
+        F: FnOnce(&[u8], CUstream) -> Result<(), MemError>,
+    {
         let slot = self.cur_slot;
         let t0 = Instant::now();
         {
             let slab = self.slabs[slot].as_ref().ok_or_else(|| {
                 MemError::InvalidArgument("h2d pipeline slab was retained after fatal I/O error".into())
             })?;
-            let slice = slab.as_slice();
-            for &(vbuf, voff, soff, slen) in transfers {
-                if slen == 0 {
-                    continue;
-                }
-                // SAFETY: `self.stream` is a live `CUstream` and `self.slabs[slot]` stays pinned
-                // and untouched until `self.events[slot]` completes (also synchronized in `Drop`).
-                unsafe {
-                    vbuf.copy_from_host_async(voff, &slice[soff..soff + slen], self.stream)?;
-                }
-            }
+            enqueue(slab.as_slice(), self.stream)?;
         }
         let _guard = self.ctx.make_current_guard()?;
         let drv = self.ctx.driver();
@@ -209,6 +195,31 @@ impl AsyncH2dPipeline {
         self.in_flight[slot] = true;
         self.cur_slot ^= 1;
         Ok(())
+    }
+
+    /// Enqueues one or more asynchronous H2D copies from the current slab slot onto the copy
+    /// stream, records the slot's completion event, and flips to the opposite slab slot.
+    pub(crate) fn submit_slot_transfers(
+        &mut self,
+        transfers: &mut [(&mut VramBuffer, u64, usize, usize)],
+        h2d_ns: &mut u128,
+    ) -> Result<(), MemError> {
+        if transfers.is_empty() {
+            return Ok(());
+        }
+        self.submit_slot_with(h2d_ns, |slice, stream| {
+            for (vbuf, voff, soff, slen) in transfers.iter_mut() {
+                if *slen == 0 {
+                    continue;
+                }
+                // SAFETY: `stream` is a live `CUstream` and the active slab stays pinned
+                // and untouched until its completion event finishes (also synchronized in `Drop`).
+                unsafe {
+                    vbuf.copy_from_host_async(*voff, &slice[*soff..*soff + *slen], stream)?;
+                }
+            }
+            Ok(())
+        })
     }
 
     /// Synchronizes all outstanding async H2D copies before returning to callers.
@@ -545,6 +556,131 @@ impl SafetensorsIndex {
             return Ok(next_cursor);
         }
 
+        let div = meta.dtype.packing_divisor();
+
+        // 1D sub-byte segment slicing (`shape == [n]` with `cols == None` and `div > 1`):
+        // aligns 1:1 with `kaze-edge-manifest` `verify/artifacts.rs`, requiring element-level
+        // `[r0, r1)` (and optional `interleave.rows`) to be aligned to `packing_divisor()`.
+        if meta.shape.len() == 1 && seg.cols.is_none() && div > 1 {
+            let total_elems = meta.shape[0];
+            if total_elems % div != 0 {
+                return Err(MemError::Weights(format!(
+                    "buffer `{buf_name}` bind[{bi}] (`{}`): 1D sub-byte tensor ({}) length {total_elems} must be a multiple of {div} for segment slicing",
+                    seg.tensor, meta.dtype
+                )));
+            }
+            let [r0, r1] = seg.rows.unwrap_or([0, total_elems]);
+            if r0 >= r1 || r1 > total_elems {
+                return Err(MemError::Weights(format!(
+                    "buffer `{buf_name}` bind[{bi}] (`{}`): 1D slice rows=[{r0},{r1}) out of bounds for [{total_elems}]",
+                    seg.tensor
+                )));
+            }
+            if r0 % div != 0 || r1 % div != 0 {
+                return Err(MemError::Weights(format!(
+                    "buffer `{buf_name}` bind[{bi}] (`{}`): 1D sub-byte segment ({}) slice [{r0}, {r1}) must be aligned to {div} elements",
+                    seg.tensor, meta.dtype
+                )));
+            }
+            let r0_byte_off = meta
+                .dtype
+                .checked_bytes_for_elems(r0)
+                .ok_or_else(|| MemError::Weights(format!("buffer `{buf_name}` bind[{bi}]: 1D row offset overflow")))?;
+            let start_off = meta.file_offset.checked_add(r0_byte_off).ok_or_else(|| {
+                MemError::Weights(format!("buffer `{buf_name}` bind[{bi}]: 1D start offset overflow"))
+            })?;
+            let sel_elems = r1 - r0;
+
+            if let Some(inter) = &seg.interleave {
+                let meta2 = self.lookup_checked(buf_name, bi, &inter.with, buf_dtype)?;
+                if meta2.shape != meta.shape || meta2.dtype != meta.dtype {
+                    return Err(MemError::Weights(format!(
+                        "buffer `{buf_name}` bind[{bi}]: interleave tensor `{}` shape/dtype mismatch with `{}`",
+                        inter.with, seg.tensor
+                    )));
+                }
+                let block_rows = inter.rows;
+                if block_rows == 0 {
+                    return Err(MemError::Weights(format!(
+                        "buffer `{buf_name}` bind[{bi}]: interleave rows must be > 0"
+                    )));
+                }
+                if block_rows % div != 0 {
+                    return Err(MemError::Weights(format!(
+                        "buffer `{buf_name}` bind[{bi}] (`{}`): 1D sub-byte interleave rows {block_rows} must be a multiple of {div}",
+                        seg.tensor
+                    )));
+                }
+                if sel_elems % block_rows != 0 {
+                    return Err(MemError::Weights(format!(
+                        "buffer `{buf_name}` bind[{bi}]: selected elements {sel_elems} not divisible by interleave rows {block_rows}"
+                    )));
+                }
+                let start_off2 = meta2.file_offset.checked_add(r0_byte_off).ok_or_else(|| {
+                    MemError::Weights(format!("buffer `{buf_name}` bind[{bi}]: interleave offset overflow"))
+                })?;
+                let num_blocks = sel_elems / block_rows;
+                let block_bytes = meta.dtype.checked_bytes_for_elems(block_rows).ok_or_else(|| {
+                    MemError::Weights(format!("buffer `{buf_name}` bind[{bi}]: 1D interleave block_bytes overflow"))
+                })?;
+                let mut cur = dst_cursor;
+                for blk in 0..num_blocks {
+                    let blk_off = blk.checked_mul(block_bytes).ok_or_else(|| {
+                        MemError::Weights(format!("buffer `{buf_name}` bind[{bi}]: interleave block offset overflow"))
+                    })?;
+                    let src1 = start_off.checked_add(blk_off).ok_or_else(|| {
+                        MemError::Weights(format!("buffer `{buf_name}` bind[{bi}]: interleave src1 offset overflow"))
+                    })?;
+                    let src2 = start_off2.checked_add(blk_off).ok_or_else(|| {
+                        MemError::Weights(format!("buffer `{buf_name}` bind[{bi}]: interleave src2 offset overflow"))
+                    })?;
+                    out.push(CopyOp {
+                        shard_idx: meta.shard_idx,
+                        src_file_offset: src1,
+                        dst_offset: cur,
+                        row_bytes: block_bytes,
+                        rows: 1,
+                        src_pitch: block_bytes,
+                        dst_pitch: block_bytes,
+                    });
+                    cur = cur.checked_add(block_bytes).ok_or_else(|| {
+                        MemError::Weights(format!("buffer `{buf_name}` bind[{bi}]: interleave dst offset overflow"))
+                    })?;
+                    out.push(CopyOp {
+                        shard_idx: meta2.shard_idx,
+                        src_file_offset: src2,
+                        dst_offset: cur,
+                        row_bytes: block_bytes,
+                        rows: 1,
+                        src_pitch: block_bytes,
+                        dst_pitch: block_bytes,
+                    });
+                    cur = cur.checked_add(block_bytes).ok_or_else(|| {
+                        MemError::Weights(format!("buffer `{buf_name}` bind[{bi}]: interleave dst offset overflow"))
+                    })?;
+                }
+                return Ok(cur);
+            }
+
+            let total_bytes = meta
+                .dtype
+                .checked_bytes_for_elems(sel_elems)
+                .ok_or_else(|| MemError::Weights(format!("buffer `{buf_name}` bind[{bi}]: 1D slice size overflow")))?;
+            let next_cursor = dst_cursor.checked_add(total_bytes).ok_or_else(|| {
+                MemError::Weights(format!("buffer `{buf_name}` bind[{bi}]: destination cursor overflow"))
+            })?;
+            out.push(CopyOp {
+                shard_idx: meta.shard_idx,
+                src_file_offset: start_off,
+                dst_offset: dst_cursor,
+                row_bytes: total_bytes,
+                rows: 1,
+                src_pitch: total_bytes,
+                dst_pitch: total_bytes,
+            });
+            return Ok(next_cursor);
+        }
+
         let (total_rows, total_cols) = shape_as_matrix(&meta.shape)?;
 
         let [r0, r1] = seg.rows.unwrap_or([0, total_rows]);
@@ -556,7 +692,6 @@ impl SafetensorsIndex {
             )));
         }
 
-        let div = meta.dtype.packing_divisor();
         if div > 1 {
             if total_cols % div != 0 {
                 return Err(MemError::Weights(format!(
@@ -966,7 +1101,7 @@ impl SafetensorsIndex {
     /// Returns `(read_ms, h2d_ms)` with disk I/O cleanly separated from H2D copy time.
     pub fn load_many_into_vram(
         &self,
-        items: &[(Vec<CopyOp>, &VramBuffer, u64)],
+        items: &mut [(Vec<CopyOp>, &mut VramBuffer, u64)],
         ctx: &Arc<CudaContext>,
         gpu_numa_node: i32,
         num_threads: usize,
@@ -974,24 +1109,77 @@ impl SafetensorsIndex {
         if items.is_empty() {
             return Ok((0, 0));
         }
-        let total_vram_bytes: usize =
-            items.iter().map(|(_, vb, _)| vb.bytes() as usize).fold(0usize, usize::saturating_add);
+
+        // Precompute exact destination extents for every item and fail closed on any OOB `vram_base_off`.
+        let mut item_extents: Vec<(u64, u64, u64)> = Vec::with_capacity(items.len()); // (min_dst, max_end, total_written)
+        let mut total_copy_bytes: usize = 0;
+        for (copies, vbuf, vram_base_off) in items.iter() {
+            let mut min_dst = u64::MAX;
+            let mut max_end = 0u64;
+            let mut total_written = 0u64;
+            for op in copies {
+                if op.rows == 0 || op.row_bytes == 0 {
+                    continue;
+                }
+                if op.rows > 1 && op.dst_pitch < op.row_bytes {
+                    return Err(MemError::Weights(format!(
+                        "VRAM copy has dst_pitch ({}) < row_bytes ({}) for {} rows",
+                        op.dst_pitch, op.row_bytes, op.rows
+                    )));
+                }
+                let span = (op.rows - 1)
+                    .checked_mul(op.dst_pitch)
+                    .and_then(|v| v.checked_add(op.row_bytes))
+                    .ok_or_else(|| MemError::Weights("VRAM copy destination span overflow".into()))?;
+                let end = op
+                    .dst_offset
+                    .checked_add(span)
+                    .ok_or_else(|| MemError::Weights("VRAM copy destination end overflow".into()))?;
+                let bytes = op
+                    .checked_total_bytes()
+                    .ok_or_else(|| MemError::Weights("VRAM copy total_bytes overflow".into()))?;
+                min_dst = min_dst.min(op.dst_offset);
+                max_end = max_end.max(end);
+                total_written = total_written
+                    .checked_add(bytes)
+                    .ok_or_else(|| MemError::Weights("VRAM copy item total_bytes overflow".into()))?;
+            }
+            if max_end > 0 {
+                let vram_end = vram_base_off
+                    .checked_add(max_end)
+                    .ok_or_else(|| MemError::Weights("VRAM base offset + copy extent overflow".into()))?;
+                if vram_end > vbuf.bytes() {
+                    return Err(MemError::Weights(format!(
+                        "VRAM copy [{vram_base_off}, {vram_end}) exceeds VramBuffer size ({} B)",
+                        vbuf.bytes()
+                    )));
+                }
+                total_copy_bytes = total_copy_bytes.saturating_add(usize::try_from(max_end).unwrap_or(usize::MAX));
+            }
+            item_extents.push((min_dst, max_end, total_written));
+        }
+        if total_copy_bytes == 0 {
+            return Ok((0, 0));
+        }
+
         let half_cap = H2D_STAGE_BYTES / 2; // 16 MiB per slab -> 32 MiB total double-buffer
-        let slot_len = total_vram_bytes.clamp(4096, half_cap);
+        let slot_len = total_copy_bytes.clamp(4096, half_cap);
         let mut pipe = AsyncH2dPipeline::new(Arc::clone(ctx), slot_len, 4096, gpu_numa_node)?;
         let slot_cap = pipe.slot_bytes();
 
         let mut total_read_ns: u128 = 0;
         let mut total_h2d_ns: u128 = 0;
 
-        // Partition into small buffers (<= slot_cap) batched together in parallel into one slab,
-        // and large buffers (> slot_cap) streamed double-buffered in `slot_cap` chunks.
+        // Partition into small dense sub-extents (<= slot_cap, starting at dst_offset 0 with no
+        // internal gaps) batched together in parallel into one slab, and larger or sparse items
+        // streamed double-buffered per CopyOp (always honoring `vram_base_off`!).
         let mut batch_copies: Vec<CopyOp> = Vec::new();
-        let mut batch_transfers: Vec<(&VramBuffer, u64, usize, usize)> = Vec::new();
+        let mut batch_transfers: Vec<(usize, u64, usize, usize)> = Vec::new();
         let mut batch_cursor: usize = 0;
 
-        let flush_batch = |batch_copies: &mut Vec<CopyOp>,
-                           batch_transfers: &mut Vec<(&VramBuffer, u64, usize, usize)>,
+        let flush_batch = |items: &mut [(Vec<CopyOp>, &mut VramBuffer, u64)],
+                           batch_copies: &mut Vec<CopyOp>,
+                           batch_transfers: &mut Vec<(usize, u64, usize, usize)>,
                            batch_cursor: &mut usize,
                            pipe: &mut AsyncH2dPipeline,
                            total_read_ns: &mut u128,
@@ -1005,7 +1193,18 @@ impl SafetensorsIndex {
             self.load_into_slice(batch_copies, &mut slab.as_mut_slice()[..*batch_cursor], num_threads)?;
             *total_read_ns += t_read.elapsed().as_nanos();
 
-            pipe.submit_slot_transfers(batch_transfers, total_h2d_ns)?;
+            pipe.submit_slot_with(total_h2d_ns, |slice, stream| {
+                for &(item_idx, voff, soff, slen) in batch_transfers.iter() {
+                    if slen == 0 {
+                        continue;
+                    }
+                    // SAFETY: `stream` is live and active slab stays pinned until its event completes.
+                    unsafe {
+                        items[item_idx].1.copy_from_host_async(voff, &slice[soff..soff + slen], stream)?;
+                    }
+                }
+                Ok(())
+            })?;
 
             batch_copies.clear();
             batch_transfers.clear();
@@ -1013,12 +1212,19 @@ impl SafetensorsIndex {
             Ok(())
         };
 
-        for (copies, vbuf, vram_base_off) in items {
-            let bbytes = usize::try_from(vbuf.bytes())
-                .map_err(|_| MemError::Weights("VRAM buffer size exceeds usize".into()))?;
-            if bbytes <= slot_cap {
-                if batch_cursor.checked_add(bbytes).is_none_or(|n| n > slot_cap) {
+        for item_idx in 0..items.len() {
+            let (min_dst, max_end, total_written) = item_extents[item_idx];
+            if max_end == 0 {
+                continue;
+            }
+            let extent_usize_opt = usize::try_from(max_end).ok();
+            let can_batch =
+                min_dst == 0 && total_written == max_end && extent_usize_opt.is_some_and(|ext| ext <= slot_cap);
+            if can_batch {
+                let extent = extent_usize_opt.expect("checked");
+                if batch_cursor.checked_add(extent).is_none_or(|n| n > slot_cap) {
                     flush_batch(
+                        items,
                         &mut batch_copies,
                         &mut batch_transfers,
                         &mut batch_cursor,
@@ -1028,7 +1234,11 @@ impl SafetensorsIndex {
                     )?;
                 }
                 let soff = batch_cursor;
+                let (copies, _, vram_base_off) = &items[item_idx];
                 for op in copies {
+                    if op.rows == 0 || op.row_bytes == 0 {
+                        continue;
+                    }
                     let mut shifted = op.clone();
                     shifted.dst_offset = shifted
                         .dst_offset
@@ -1036,11 +1246,12 @@ impl SafetensorsIndex {
                         .ok_or_else(|| MemError::Weights("VRAM batch dst_offset overflow".into()))?;
                     batch_copies.push(shifted);
                 }
-                batch_transfers.push((vbuf, *vram_base_off, soff, bbytes));
-                batch_cursor += bbytes;
+                batch_transfers.push((item_idx, *vram_base_off, soff, extent));
+                batch_cursor += extent;
             } else {
-                // Flush pending small batch first, then stream this large buffer double-buffered.
+                // Flush pending small batch first, then stream this large/sparse item double-buffered.
                 flush_batch(
+                    items,
                     &mut batch_copies,
                     &mut batch_transfers,
                     &mut batch_cursor,
@@ -1048,7 +1259,9 @@ impl SafetensorsIndex {
                     &mut total_read_ns,
                     &mut total_h2d_ns,
                 )?;
-                for op in copies {
+                let (copies, vbuf, vram_base_off) = &mut items[item_idx];
+                let vram_base_off = *vram_base_off;
+                for op in copies.iter() {
                     if op.rows == 0 || op.row_bytes == 0 {
                         continue;
                     }
@@ -1087,7 +1300,7 @@ impl SafetensorsIndex {
                             )?;
                             total_read_ns += t_read.elapsed().as_nanos();
 
-                            pipe.submit_slot_transfers(&[(vbuf, dst_vram, 0, take)], &mut total_h2d_ns)?;
+                            pipe.submit_slot_transfers(&mut [(vbuf, dst_vram, 0, take)], &mut total_h2d_ns)?;
                             off += take;
                         }
                     } else {
@@ -1106,7 +1319,7 @@ impl SafetensorsIndex {
                         if rb <= slot_cap {
                             let max_rows_per_chunk = (slot_cap / rb).max(1) as u64;
                             let packed_dst = op.dst_pitch == op.row_bytes;
-                            let mut row_transfers: Vec<(&VramBuffer, u64, usize, usize)> = Vec::new();
+                            let mut row_transfers: Vec<(u64, usize, usize)> = Vec::new();
                             let mut r = 0u64;
                             while r < op.rows {
                                 let chunk_rows = (op.rows - r).min(max_rows_per_chunk);
@@ -1132,7 +1345,10 @@ impl SafetensorsIndex {
                                         .and_then(|v| op.dst_offset.checked_add(v))
                                         .and_then(|v| vram_base_off.checked_add(v))
                                         .ok_or_else(|| MemError::Weights("VRAM 2D dst offset overflow".into()))?;
-                                    pipe.submit_slot_transfers(&[(vbuf, dst_vram, 0, chunk_bytes)], &mut total_h2d_ns)?;
+                                    pipe.submit_slot_transfers(
+                                        &mut [(vbuf, dst_vram, 0, chunk_bytes)],
+                                        &mut total_h2d_ns,
+                                    )?;
                                 } else {
                                     row_transfers.clear();
                                     for dr in 0..chunk_rows {
@@ -1142,9 +1358,17 @@ impl SafetensorsIndex {
                                             .and_then(|v| op.dst_offset.checked_add(v))
                                             .and_then(|v| vram_base_off.checked_add(v))
                                             .ok_or_else(|| MemError::Weights("VRAM 2D dst offset overflow".into()))?;
-                                        row_transfers.push((vbuf, dst_vram, (dr as usize) * rb, rb));
+                                        row_transfers.push((dst_vram, (dr as usize) * rb, rb));
                                     }
-                                    pipe.submit_slot_transfers(&row_transfers, &mut total_h2d_ns)?;
+                                    pipe.submit_slot_with(&mut total_h2d_ns, |slice, stream| {
+                                        for &(dst_vram, soff, slen) in &row_transfers {
+                                            // SAFETY: `stream` is live and active slab stays pinned until event completion.
+                                            unsafe {
+                                                vbuf.copy_from_host_async(dst_vram, &slice[soff..soff + slen], stream)?;
+                                            }
+                                        }
+                                        Ok(())
+                                    })?;
                                 }
                                 r += chunk_rows;
                             }
@@ -1169,7 +1393,7 @@ impl SafetensorsIndex {
                                         .map_err(|e| MemError::Weights(format!("pread 2D row chunk: {e}")))?;
                                     total_read_ns += t_read.elapsed().as_nanos();
                                     pipe.submit_slot_transfers(
-                                        &[(vbuf, row_dst_base + off as u64, 0, take)],
+                                        &mut [(vbuf, row_dst_base + off as u64, 0, take)],
                                         &mut total_h2d_ns,
                                     )?;
                                     off += take;
@@ -1185,6 +1409,7 @@ impl SafetensorsIndex {
         }
 
         flush_batch(
+            items,
             &mut batch_copies,
             &mut batch_transfers,
             &mut batch_cursor,
@@ -1571,4 +1796,150 @@ fn discover_shards(path: &Path) -> Result<Vec<PathBuf>, MemError> {
     }
     files.sort();
     Ok(files)
+}
+
+#[cfg(test)]
+mod safetensors_unit_tests {
+    use super::*;
+    use std::io::Write;
+    use std::sync::atomic::AtomicU64;
+
+    static ST_UNIT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn write_st(path: &Path, tensors: &[(&str, &str, &[u64], &[u8])]) {
+        let mut header = serde_json::Map::new();
+        let mut cur = 0usize;
+        for &(name, dtype, shape, data) in tensors {
+            let end = cur + data.len();
+            header.insert(
+                name.to_string(),
+                serde_json::json!({ "dtype": dtype, "shape": shape, "data_offsets": [cur, end] }),
+            );
+            cur = end;
+        }
+        let hdr_bytes = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+        let mut f = File::create(path).unwrap();
+        f.write_all(&(hdr_bytes.len() as u64).to_le_bytes()).unwrap();
+        f.write_all(&hdr_bytes).unwrap();
+        for &(_, _, _, data) in tensors {
+            f.write_all(data).unwrap();
+        }
+    }
+
+    #[test]
+    fn clip_copies_to_window_handles_strided_2d_and_multi_op_boundaries() {
+        let seq = ST_UNIT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("kaze_edge_st_clip_unit_{}_{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mat: Vec<u8> = (0u8..80).collect();
+        let vec_b: Vec<u8> = (100u8..137).collect();
+        write_st(&dir.join("s.safetensors"), &[("mat", "U8", &[8, 10], &mat), ("vec_b", "U8", &[37], &vec_b)]);
+        let st = SafetensorsIndex::open(&dir).unwrap();
+
+        let spec: BufferSpec = serde_json::from_str(
+            r#"{
+                "arena": "ram_pool", "dtype": "u8", "shape": [73], "kind": "weight",
+                "bind": [{ "tensor": "mat", "rows": [1, 7], "cols": [2, 8] }, "vec_b"]
+            }"#,
+        )
+        .unwrap();
+        let copies = st.plan_buffer_copies("mixed", &spec, 73).unwrap();
+        let mut expected = vec![0u8; 73];
+        st.load_into_slice(&copies, &mut expected, 2).unwrap();
+
+        let mut streamed = vec![0u8; 73];
+        let mut win_start = 0u64;
+        while win_start < 73 {
+            let win_end = (win_start + 11).min(73);
+            let clipped = clip_copies_to_window(&copies, win_start, win_end);
+            if !clipped.is_empty() {
+                st.load_into_slice(&clipped, &mut streamed[win_start as usize..win_end as usize], 2).unwrap();
+            }
+            win_start = win_end;
+        }
+        assert_eq!(streamed, expected);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sub_byte_1d_segment_slicing_aligns_with_verify_rules() {
+        let seq = ST_UNIT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("kaze_edge_st_1d_subbyte_{}_{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1D U4 tensor of 16 elements = 8 packed bytes.
+        let raw: Vec<u8> = vec![0x10, 0x32, 0x54, 0x76, 0x98, 0xBA, 0xDC, 0xFE];
+        write_st(&dir.join("s.safetensors"), &[("v_u4", "U4", &[16], &raw)]);
+        let st = SafetensorsIndex::open(&dir).unwrap();
+
+        // Aligned 1D sub-byte slice [4, 12) -> 8 elements = 4 bytes = raw[2..6].
+        let ok_spec: BufferSpec = serde_json::from_str(
+            r#"{ "arena": "vram", "dtype": "u4", "shape": [8], "kind": "weight",
+                 "bind": [{ "tensor": "v_u4", "rows": [4, 12] }] }"#,
+        )
+        .unwrap();
+        let copies = st.plan_buffer_copies("b_ok", &ok_spec, 4).unwrap();
+        let mut out = vec![0u8; 4];
+        st.load_into_slice(&copies, &mut out, 1).unwrap();
+        assert_eq!(out, &raw[2..6]);
+
+        // Unaligned 1D sub-byte slice [3, 11) MUST fail closed.
+        let bad_spec: BufferSpec = serde_json::from_str(
+            r#"{ "arena": "vram", "dtype": "u4", "shape": [8], "kind": "weight",
+                 "bind": [{ "tensor": "v_u4", "rows": [3, 11] }] }"#,
+        )
+        .unwrap();
+        assert!(st.plan_buffer_copies("b_bad", &bad_spec, 4).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gpu_load_many_into_vram_honors_nonzero_vram_base_off() {
+        let gpu = std::env::var("KAZE_EDGE_TEST_GPU").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let Ok(ctx) = CudaContext::new(gpu) else {
+            return;
+        };
+        let seq = ST_UNIT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("kaze_edge_st_vram_off_{}_{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let p1: Vec<u8> = (0..4096usize).map(|i| ((i * 7 + 1) & 0xFF) as u8).collect();
+        let p2: Vec<u8> = (0..4096usize).map(|i| ((i * 13 + 5) & 0xFF) as u8).collect();
+        write_st(&dir.join("s.safetensors"), &[("t1", "U8", &[4096], &p1), ("t2", "U8", &[4096], &p2)]);
+        let st = SafetensorsIndex::open(&dir).unwrap();
+        let mk_copy = |name: &str| {
+            let m = st.get(name).unwrap();
+            vec![CopyOp {
+                shard_idx: m.shard_idx,
+                src_file_offset: m.file_offset,
+                dst_offset: 0,
+                row_bytes: m.byte_len,
+                rows: 1,
+                src_pitch: m.byte_len,
+                dst_pitch: m.byte_len,
+            }]
+        };
+        let mut vb1 = VramBuffer::alloc_zeroed(Arc::clone(&ctx), 8192).unwrap();
+        let mut vb2 = VramBuffer::alloc_zeroed(Arc::clone(&ctx), 8192).unwrap();
+        let mut items = vec![(mk_copy("t1"), &mut vb1, 4096u64), (mk_copy("t2"), &mut vb2, 2048u64)];
+        st.load_many_into_vram(&mut items, &ctx, ctx.numa_node(), 2).expect("nonzero vram_base_off must succeed");
+        drop(items);
+
+        let mut got1 = vec![0u8; 8192];
+        let mut got2 = vec![0u8; 8192];
+        vb1.copy_to_host(0, &mut got1).unwrap();
+        vb2.copy_to_host(0, &mut got2).unwrap();
+        assert!(got1[..4096].iter().all(|&b| b == 0));
+        assert_eq!(&got1[4096..8192], p1.as_slice());
+        assert!(got2[..2048].iter().all(|&b| b == 0));
+        assert_eq!(&got2[2048..6144], p2.as_slice());
+        assert!(got2[6144..8192].iter().all(|&b| b == 0));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -239,6 +239,9 @@ pub fn parse_assistant_output_with_options(
 /// Parses a complete raw assistant completion using `cfg`, `starts_in_think`, declared
 /// `tool_schemas` (preventing XML string-to-JSON coercion on `"string"` parameters), and
 /// optional request-scoped `id_prefix`.
+///
+/// Implemented directly over [`StreamOutputParser`] + [`StreamOutputParser::finish`] so
+/// streaming and non-streaming parsing have 100% behavioral parity.
 pub fn parse_assistant_output_with_schemas(
     cfg: &ChatConfig,
     raw: &str,
@@ -246,88 +249,51 @@ pub fn parse_assistant_output_with_schemas(
     tool_schemas: &ToolParamSchemas,
     id_prefix: Option<&str>,
 ) -> ParsedAssistantOutput {
-    let reasoning_kind = ReasoningParserKind::from_config(cfg);
-    let tool_kind = ToolParserKind::from_config(cfg);
-    let delims = ParserDelimiters::from_config(cfg);
-    let allow_close_at_bracket =
-        cfg.tool_open.as_deref().is_some_and(|s| !s.is_empty()) && cfg.tool_close.as_deref().is_none_or(str::is_empty);
+    let mut parser =
+        StreamOutputParser::with_options(cfg, starts_in_think, tool_schemas.clone(), id_prefix.map(str::to_string));
+    let mut reasoning_buf = String::new();
+    let mut content_buf = String::new();
+    let mut tool_calls = Vec::new();
+    let mut active_calls: BTreeMap<usize, ParsedToolCall> = BTreeMap::new();
 
-    let (reasoning, remaining) = match reasoning_kind {
-        ReasoningParserKind::None => (None, raw.to_string()),
-        ReasoningParserKind::ThinkTags => extract_think_tags(raw, starts_in_think, &delims),
-    };
-
-    let (content, tool_calls) = match tool_kind {
-        ToolParserKind::None => (remaining, Vec::new()),
-        ToolParserKind::XmlFunction | ToolParserKind::JsonTag | ToolParserKind::JsonArray | ToolParserKind::Auto => {
-            extract_tool_calls(&remaining, tool_kind, &delims, allow_close_at_bracket, tool_schemas, id_prefix)
-        }
-    };
-
-    ParsedAssistantOutput { reasoning, content, tool_calls }
-}
-
-fn extract_think_tags(raw: &str, starts_in_think: bool, delims: &ParserDelimiters) -> (Option<String>, String) {
-    let think_open = delims.reasoning_open.as_str();
-    let think_close = delims.reasoning_close.as_str();
-    // When the prompt already ended with `reasoning_open`, scan for closing `reasoning_close` FIRST
-    // so any literal opening tag appearing inside reasoning or after closing cannot hijack parsing.
-    if starts_in_think {
-        if let Some(close_idx) = raw.find(think_close) {
-            let think_body = &raw[..close_idx];
-            let after_close = strip_single_leading_newline(&raw[close_idx + think_close.len()..]);
-            let reasoning = (!think_body.is_empty()).then(|| think_body.to_string());
-            return (reasoning, after_close.to_string());
-        }
-        let reasoning = (!raw.is_empty()).then(|| raw.to_string());
-        return (reasoning, String::new());
-    }
-
-    if let Some(open_idx) = raw.find(think_open) {
-        let before = &raw[..open_idx];
-        if before.trim().is_empty() {
-            let after_open = &raw[open_idx + think_open.len()..];
-            if let Some(close_rel) = after_open.find(think_close) {
-                let think_body = &after_open[..close_rel];
-                let after_close = &after_open[close_rel + think_close.len()..];
-                let mut content = String::new();
-                content.push_str(before);
-                content.push_str(strip_single_leading_newline(after_close));
-                let reasoning = (!think_body.is_empty()).then(|| think_body.to_string());
-                return (reasoning, content);
+    let mut absorb = |deltas: Vec<StreamDelta>, allow_tool_complete: bool| {
+        for d in deltas {
+            match d {
+                StreamDelta::Reasoning(r) => reasoning_buf.push_str(&r),
+                StreamDelta::Content(c) => content_buf.push_str(&c),
+                StreamDelta::ToolCall(tc) => {
+                    if allow_tool_complete {
+                        tool_calls.push(tc);
+                    }
+                }
+                StreamDelta::ToolCallStart { index, id, name } => {
+                    active_calls.insert(index, ParsedToolCall { id, name, arguments: String::new() });
+                }
+                StreamDelta::ToolCallArgumentsDelta { index, delta } => {
+                    if let Some(tc) = active_calls.get_mut(&index) {
+                        tc.arguments.push_str(&delta);
+                    }
+                }
+                StreamDelta::ToolCallEnd { index } => {
+                    if let Some(tc) = active_calls.remove(&index) {
+                        if allow_tool_complete {
+                            tool_calls.push(tc);
+                        }
+                    }
+                }
             }
-            // Unclosed reasoning tag: everything after opening tag is reasoning.
-            let reasoning = (!after_open.is_empty()).then(|| after_open.to_string());
-            return (reasoning, before.to_string());
         }
-    }
+    };
 
-    // Never match bare closing tag when `starts_in_think == false` so visible answers mentioning
-    // literal closing tags stay in `content` (matching `StreamOutputParser` 1-to-1).
-    (None, raw.to_string())
-}
+    absorb(parser.push(raw), true);
+    // `finish()` only emits `ToolCallEnd` to close truncated/unclosed tool calls without
+    // incrementing `completed_tool_calls`, so disallow promoting those to completed `tool_calls`.
+    absorb(parser.finish(), false);
+    tool_calls.truncate(parser.tool_call_count());
 
-/// Finds the byte offset of the closing `delims.tool_close` tag inside `after_open`.
-/// - For JSON object/array payloads (starting with `{` or `[`), skips any closing tag appearing
-///   inside quoted JSON string literals (properly honoring `\"` and `\\` escapes).
-/// - For XML function payloads (starting with `<function=`), anchors closure strictly on
-///   `</function>\s*<tool_close>` (skipping embedded literal tags inside code parameters).
-fn find_tool_call_close(after_open: &str, kind: ToolParserKind, delims: &ParserDelimiters) -> Option<usize> {
-    let trimmed = after_open.trim_start();
-    let check_json_strings = (matches!(kind, ToolParserKind::JsonTag | ToolParserKind::Auto)
-        && trimmed.starts_with('{'))
-        || (matches!(kind, ToolParserKind::JsonArray | ToolParserKind::Auto) && trimmed.starts_with('['));
-    if check_json_strings {
-        return find_json_tool_call_close(after_open, delims.tool_close.as_str());
-    }
-
-    let check_xml =
-        matches!(kind, ToolParserKind::XmlFunction | ToolParserKind::Auto) && trimmed.starts_with(FUNC_PREFIX);
-    if check_xml {
-        return find_xml_tool_call_close(after_open, delims.tool_open.as_str(), delims.tool_close.as_str());
-    }
-
-    after_open.find(delims.tool_close.as_str())
+    let reasoning = (!reasoning_buf.is_empty()).then_some(reasoning_buf);
+    let content = if tool_calls.is_empty() { content_buf } else { content_buf.trim().to_string() };
+    ParsedAssistantOutput { reasoning, content, tool_calls }
 }
 
 fn find_json_tool_call_close(after_open: &str, tool_close: &str) -> Option<usize> {
@@ -359,26 +325,6 @@ fn find_json_tool_call_close(after_open: &str, tool_close: &str) -> Option<usize
         } else {
             i += 1;
         }
-    }
-    None
-}
-
-/// Finds the byte offset of the earliest raw JSON tool array start (`[` followed after optional
-/// ASCII whitespace by `{`).
-fn find_raw_json_array_start(s: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'[' {
-            let mut j = i + 1;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b'{' {
-                return Some(i);
-            }
-        }
-        i += 1;
     }
     None
 }
@@ -457,117 +403,6 @@ fn find_xml_tool_call_close(after_open: &str, tool_open: &str, tool_close: &str)
         search_from = fc_end;
     }
     fallback
-}
-
-fn extract_tool_calls(
-    input: &str,
-    kind: ToolParserKind,
-    delims: &ParserDelimiters,
-    allow_close_at_bracket: bool,
-    tool_schemas: &ToolParamSchemas,
-    id_prefix: Option<&str>,
-) -> (String, Vec<ParsedToolCall>) {
-    let mut visible = String::with_capacity(input.len());
-    let mut calls = Vec::new();
-    let mut rest = input;
-    let tool_open = delims.tool_open.as_str();
-    let tool_close = delims.tool_close.as_str();
-
-    loop {
-        let tag_open_pos = rest.find(tool_open);
-        let raw_arr_pos = if kind == ToolParserKind::JsonArray { find_raw_json_array_start(rest) } else { None };
-
-        match (tag_open_pos, raw_arr_pos) {
-            (Some(open_idx), Some(arr_idx)) if open_idx <= arr_idx => {
-                visible.push_str(&rest[..open_idx]);
-                let after_open = &rest[open_idx + tool_open.len()..];
-                if let Some(close_rel) = find_tool_call_close(after_open, kind, delims) {
-                    let block = &after_open[..close_rel];
-                    let parsed = parse_tool_block_multi(block, kind, calls.len(), tool_schemas, id_prefix);
-                    if !parsed.is_empty() {
-                        calls.extend(parsed);
-                    } else {
-                        visible.push_str(&rest[open_idx..open_idx + tool_open.len() + close_rel + tool_close.len()]);
-                    }
-                    rest = strip_single_leading_newline(&after_open[close_rel + tool_close.len()..]);
-                    continue;
-                }
-                if allow_close_at_bracket
-                    && matches!(kind, ToolParserKind::JsonArray | ToolParserKind::Auto)
-                    && after_open.trim_start().starts_with('[')
-                {
-                    if let Some(arr_end) = find_balanced_json_array_end(after_open) {
-                        let block = &after_open[..arr_end];
-                        let parsed = parse_json_array_block(block, calls.len(), id_prefix).unwrap_or_default();
-                        if !parsed.is_empty() {
-                            calls.extend(parsed);
-                            rest = strip_single_leading_newline(&after_open[arr_end..]);
-                            continue;
-                        }
-                    }
-                }
-                // Unclosed tool tag: leave raw tail visible so nothing is silently dropped.
-                visible.push_str(&rest[open_idx..]);
-                rest = "";
-                break;
-            }
-            (Some(open_idx), None) => {
-                visible.push_str(&rest[..open_idx]);
-                let after_open = &rest[open_idx + tool_open.len()..];
-                if let Some(close_rel) = find_tool_call_close(after_open, kind, delims) {
-                    let block = &after_open[..close_rel];
-                    let parsed = parse_tool_block_multi(block, kind, calls.len(), tool_schemas, id_prefix);
-                    if !parsed.is_empty() {
-                        calls.extend(parsed);
-                    } else {
-                        visible.push_str(&rest[open_idx..open_idx + tool_open.len() + close_rel + tool_close.len()]);
-                    }
-                    rest = strip_single_leading_newline(&after_open[close_rel + tool_close.len()..]);
-                    continue;
-                }
-                if allow_close_at_bracket
-                    && matches!(kind, ToolParserKind::JsonArray | ToolParserKind::Auto)
-                    && after_open.trim_start().starts_with('[')
-                {
-                    if let Some(arr_end) = find_balanced_json_array_end(after_open) {
-                        let block = &after_open[..arr_end];
-                        let parsed = parse_json_array_block(block, calls.len(), id_prefix).unwrap_or_default();
-                        if !parsed.is_empty() {
-                            calls.extend(parsed);
-                            rest = strip_single_leading_newline(&after_open[arr_end..]);
-                            continue;
-                        }
-                    }
-                }
-                visible.push_str(&rest[open_idx..]);
-                rest = "";
-                break;
-            }
-            (_, Some(arr_idx)) => {
-                visible.push_str(&rest[..arr_idx]);
-                let from_bracket = &rest[arr_idx..];
-                if let Some(arr_end) = find_balanced_json_array_end(from_bracket) {
-                    let block = &from_bracket[..arr_end];
-                    if let Some(parsed) = parse_json_array_block(block, calls.len(), id_prefix) {
-                        calls.extend(parsed);
-                        rest = strip_single_leading_newline(&from_bracket[arr_end..]);
-                    } else {
-                        visible.push_str(block);
-                        rest = &from_bracket[arr_end..];
-                    }
-                    continue;
-                }
-                visible.push_str(from_bracket);
-                rest = "";
-                break;
-            }
-            (None, None) => break,
-        }
-    }
-    visible.push_str(rest);
-
-    let cleaned = if calls.is_empty() { visible } else { visible.trim().to_string() };
-    (cleaned, calls)
 }
 
 fn parse_tool_block_multi(
@@ -1559,10 +1394,7 @@ impl StreamOutputParser {
                     if let Some(close_pos) = pending_val.find(PARAM_CLOSE) {
                         let after_close = &pending_val[close_pos + PARAM_CLOSE.len()..];
                         let after_ws = after_close.trim_start();
-                        let confirmed = after_ws.starts_with(FUNC_CLOSE)
-                            || parse_next_param_key(after_ws).is_some_and(|next_k| {
-                                declared_params.as_ref().is_none_or(|m| m.is_empty() || m.contains_key(next_k))
-                            });
+                        let confirmed = after_ws.starts_with(FUNC_CLOSE) || parse_next_param_key(after_ws).is_some();
                         if confirmed {
                             let body_slice = &pending_val[..close_pos];
                             let clean_body = body_slice
@@ -1658,10 +1490,7 @@ impl StreamOutputParser {
                         let pos = search_from + rel;
                         let after = &buf[pos + PARAM_CLOSE.len()..];
                         let after_ws = after.trim_start();
-                        let is_anchored = after_ws.starts_with(FUNC_CLOSE)
-                            || parse_next_param_key(after_ws).is_some_and(|next_k| {
-                                declared_params.as_ref().is_none_or(|m| m.is_empty() || m.contains_key(next_k))
-                            });
+                        let is_anchored = after_ws.starts_with(FUNC_CLOSE) || parse_next_param_key(after_ws).is_some();
                         if is_anchored {
                             confirmed_pos = Some(pos);
                             break;
@@ -1708,6 +1537,9 @@ impl StreamOutputParser {
                     if trimmed_len > 0 {
                         xml.buf.drain(..trimmed_len);
                     }
+                    if xml.buf.is_empty() {
+                        return false;
+                    }
                     let tool_close = self.delimiters.tool_close.as_str();
                     if xml.buf.starts_with(tool_close) {
                         let remainder = xml.buf[tool_close.len()..].to_string();
@@ -1724,7 +1556,21 @@ impl StreamOutputParser {
                         self.trim_next_newline = true;
                         return true;
                     }
-                    return false;
+                    if tool_close.starts_with(&xml.buf) {
+                        return false;
+                    }
+                    // Stray non-whitespace characters after `</function>` that cannot begin
+                    // `tool_close`: never swallow the rest of the stream forever! Close the open
+                    // JSON object without marking the unclosed tool call completed, and hand the
+                    // stray text straight back to `StreamState::Content`.
+                    let remainder = std::mem::take(&mut xml.buf);
+                    let close_delta = if xml.opened_brace { "}" } else { "{}" };
+                    out.push(StreamDelta::ToolCallArgumentsDelta { index: xml.index, delta: close_delta.to_string() });
+                    out.push(StreamDelta::ToolCallEnd { index: xml.index });
+                    self.reset_tool_buf();
+                    self.pending = remainder;
+                    self.state = StreamState::Content;
+                    return true;
                 }
             }
         }
@@ -2025,7 +1871,7 @@ mod tests {
         let cfg = ChatConfig {
             reasoning_parser: Some(ReasoningParser::ThinkTags),
             tool_parser: Some(ToolParser::XmlFunction),
-            tool_call_end_token: Some("</tool_call>".into()),
+            tool_close: Some("</tool_call>".into()),
             ..ChatConfig::default()
         };
         let tools = vec![json!({
@@ -2264,7 +2110,7 @@ mod tests {
         let cfg = ChatConfig {
             reasoning_parser: Some(ReasoningParser::ThinkTags),
             tool_parser: Some(ToolParser::XmlFunction),
-            tool_call_end_token: Some("</tool_call>".into()),
+            tool_close: Some("</tool_call>".into()),
             ..ChatConfig::default()
         };
         let full = "<think>plan A</think>\nDone.<tool_call>\n<function=ping>\n<parameter=host>\n127.0.0.1\n</parameter>\n</function>\n</tool_call>";
@@ -2297,7 +2143,7 @@ mod tests {
             let cfg = ChatConfig {
                 reasoning_parser: Some(ReasoningParser::None),
                 tool_parser: Some(tool_parser),
-                tool_call_end_token: Some("</tool_call>".into()),
+                tool_close: Some("</tool_call>".into()),
                 ..ChatConfig::default()
             };
             let expected = parse_assistant_output(&cfg, raw);
@@ -2327,7 +2173,7 @@ mod tests {
         let cfg = ChatConfig {
             reasoning_parser: Some(ReasoningParser::ThinkTags),
             tool_parser: Some(ToolParser::XmlFunction),
-            tool_call_end_token: Some("</tool_call>".into()),
+            tool_close: Some("</tool_call>".into()),
             ..ChatConfig::default()
         };
 
@@ -2528,5 +2374,57 @@ mod tests {
             serde_json::from_str::<Value>(&cj_acc.calls[0].arguments).unwrap(),
             serde_json::from_str::<Value>(&cj_out.tool_calls[0].arguments).unwrap()
         );
+    }
+
+    #[test]
+    fn xml_undeclared_parameter_close_anchor_and_awaiting_close_stray_text() {
+        let cfg = ChatConfig {
+            reasoning_parser: Some(ReasoningParser::None),
+            tool_parser: Some(ToolParser::XmlFunction),
+            tool_close: Some("</tool_call>".into()),
+            ..ChatConfig::default()
+        };
+        // Only `path` is declared in schema; `extra_flag` is undeclared yet MUST act as a valid
+        // closing anchor for `</parameter>` right before `<parameter=extra_flag>`.
+        let mut schemas = ToolParamSchemas::new();
+        let mut read_schema = BTreeMap::new();
+        read_schema.insert("path".to_string(), "string".to_string());
+        schemas.insert("read_file".to_string(), read_schema);
+
+        let raw = concat!(
+            "<tool_call>\n<function=read_file>\n",
+            "<parameter=path>\nCargo.toml\n</parameter>\n",
+            "<parameter=extra_flag>\ntrue\n</parameter>\n",
+            "</function>\n</tool_call>"
+        );
+        let parsed = parse_assistant_output_with_schemas(&cfg, raw, false, &schemas, Some("req1"));
+        assert_eq!(parsed.tool_calls.len(), 1);
+        let args: Value = serde_json::from_str(&parsed.tool_calls[0].arguments).expect("valid args json");
+        assert_eq!(args["path"], "Cargo.toml");
+        assert_eq!(args["extra_flag"], true);
+
+        // Stray text after `</function>` without `</tool_call>` must NOT swallow infinitely:
+        // it must close the XML block and emit the stray text as visible Content.
+        let stray_raw = concat!(
+            "<tool_call>\n<function=ping>\n<parameter=n>\n1\n</parameter>\n</function>\n",
+            "Oops forgot closing tag!"
+        );
+        let mut stream = StreamOutputParser::with_options(&cfg, false, ToolParamSchemas::new(), Some("req2".into()));
+        let mut acc = CollectedStream::default();
+        for ch in stray_raw.chars() {
+            let mut b = [0u8; 4];
+            acc.absorb(stream.push(ch.encode_utf8(&mut b)));
+        }
+        acc.absorb(stream.finish());
+        assert!(
+            acc.content.contains("Oops forgot closing tag!"),
+            "stray text after </function> must be surfaced as Content: content={:?}",
+            acc.content
+        );
+        assert!(!stream.has_tool_calls(), "unclosed tool_call lacking </tool_call> must not count as completed");
+        let non_stream =
+            parse_assistant_output_with_schemas(&cfg, stray_raw, false, &ToolParamSchemas::new(), Some("req2"));
+        assert_eq!(non_stream.tool_calls.len(), 0);
+        assert!(non_stream.content.contains("Oops forgot closing tag!"));
     }
 }

@@ -11,24 +11,27 @@ use kaze_edge_manifest::{
     safetensors_sources_digest, verify, ArenaTier, ConstValue, KewFingerprintContext, MachineConfig, Manifest,
 };
 use kaze_edge_mem::{
-    pack_kew_from_memory_with_context, pack_kew_selective_with_context, parse_byte_size, LoadOptions, MemConfig,
-    MemoryManager, PackMode, PinMode, DEFAULT_MAX_SHARD_BYTES,
+    pack_kew_from_memory_with_context, pack_kew_selective_with_context, parse_byte_size, AllocateOptions, LoadOptions,
+    MemConfig, MemoryManager, PackMode, PinMode, DEFAULT_MAX_SHARD_BYTES,
 };
 
-use kaze_edge_runtime::{round2, round3};
+use kaze_edge_runtime::{format_json_output, round2, round3};
 
 pub struct PackOpts<'a> {
     pub manifest: &'a Path,
     pub weights: &'a Path,
     pub draft_weights: Option<&'a Path>,
+    pub weight_overlays: &'a [(String, std::path::PathBuf)],
     pub out: &'a Path,
     pub machine: Option<&'a Path>,
     pub only_tier: Option<ArenaTier>,
     pub run_derive: bool,
     pub kernels: Option<&'a Path>,
     pub gpu: u32,
+    pub gpu_ordinals: &'a [u32],
     pub ram_budget: Option<&'a str>,
     pub nvme_dir: &'a Path,
+    pub json: bool,
 }
 
 pub fn parse_arena_tier(raw: &str) -> Result<ArenaTier, String> {
@@ -78,8 +81,15 @@ pub fn run(opts: PackOpts<'_>) -> Result<(), String> {
         KewFingerprintContext { resolved_calib: Some(&resolved_calib), source_digest: source_digest.as_deref() };
 
     let t0 = Instant::now();
-    let overlays: Vec<(&str, &Path)> = opts.draft_weights.map(|d| vec![("draft::", d)]).unwrap_or_default();
+    let mut overlays: Vec<(&str, &Path)> = Vec::new();
+    if let Some(d) = opts.draft_weights {
+        overlays.push(("draft::", d));
+    }
+    for (prefix, dir) in opts.weight_overlays {
+        overlays.push((prefix.as_str(), dir.as_path()));
+    }
 
+    let primary_gpu = opts.gpu_ordinals.first().copied().unwrap_or(opts.gpu);
     let idx = if opts.run_derive {
         let kernels_dir = opts.kernels.ok_or_else(|| {
             "`--run-derive` requires `--kernels <DIR>` to execute `derive: true` programs on GPU".to_string()
@@ -88,25 +98,29 @@ pub fn run(opts: PackOpts<'_>) -> Result<(), String> {
             Some(s) => parse_byte_size(s).map_err(|e| e.to_string())?,
             None => machine.as_ref().map(|cfg| cfg.host.ram_budget_mib * 1024 * 1024).unwrap_or(0),
         };
-        let gpu_numa_node = machine.as_ref().map(|cfg| cfg.gpu.numa_node).unwrap_or(-1);
+        let gpu_numa_node = machine
+            .as_ref()
+            .map(|cfg| cfg.gpu_by_index(primary_gpu).map_or(cfg.gpu.numa_node, |g| g.numa_node))
+            .unwrap_or(-1);
         let mem_cfg = MemConfig { ram_budget_bytes, gpu_numa_node };
 
-        let mut mgr = MemoryManager::allocate_with_pin_mode(
-            opts.gpu as i32,
+        let alloc_opts = AllocateOptions {
+            pin_mode: PinMode::PinAfterFill,
+            skip_source_buffers: false,
+            uma_unified_budget_bytes: None,
+            gpu_ordinals: opts.gpu_ordinals.to_vec(),
+        };
+        let mut mgr = MemoryManager::allocate_with_options(
+            primary_gpu as i32,
             &verified,
             mem_cfg,
             &resolved_calib,
             None,
-            PinMode::PinAfterFill,
+            alloc_opts,
         )
         .map_err(|e| e.to_string())?;
         mgr.set_nvme_spill_dir(opts.nvme_dir.to_path_buf());
-        let load_opts = LoadOptions {
-            pin_mode: PinMode::PinAfterFill,
-            pre_evict_page_cache: false,
-            num_threads: None,
-            manifest_sha256: None,
-        };
+        let load_opts = LoadOptions { pin_mode: PinMode::PinAfterFill, pre_evict_page_cache: false, num_threads: None };
         if overlays.is_empty() {
             mgr.load_weights_with_options(&verified, opts.weights, load_opts)
                 .map_err(|e| format!("weight load before derive failed: {e}"))?;
@@ -120,7 +134,7 @@ pub fn run(opts: PackOpts<'_>) -> Result<(), String> {
         let mut engine = Engine::init_with_options(
             verified,
             machine.clone(),
-            opts.gpu,
+            primary_gpu,
             kernels_dir,
             Box::new(shared.clone()),
             EngineOptions::default(),
@@ -136,7 +150,6 @@ pub fn run(opts: PackOpts<'_>) -> Result<(), String> {
             DEFAULT_MAX_SHARD_BYTES,
             mode,
             true,
-            None,
             &kew_ctx,
         )
         .map_err(|e| format!("pack (post-derive) failed: {e}"))?;
@@ -152,7 +165,6 @@ pub fn run(opts: PackOpts<'_>) -> Result<(), String> {
             opts.out,
             DEFAULT_MAX_SHARD_BYTES,
             mode,
-            None,
             &kew_ctx,
         )
         .map_err(|e| format!("pack failed: {e}"))?
@@ -163,27 +175,26 @@ pub fn run(opts: PackOpts<'_>) -> Result<(), String> {
     let total_gib = (total_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
     let throughput_gib_s = if elapsed_s > 0.0 { total_gib / elapsed_s } else { 0.0 };
     let all_4k_aligned = idx.buffers.values().all(|b| b.offset % 4096 == 0 && b.disk_bytes % 4096 == 0);
-    println!(
-        "{}",
-        serde_json::json!({
-            "status": "ok",
-            "out": opts.out.display().to_string(),
-            "mode": match opts.only_tier {
-                Some(t) => format!("only_tier:{t}"),
-                None => "all".to_string(),
-            },
-            "partial": idx.partial,
-            "derive_completed": idx.derive_completed,
-            "manifest_sha256": idx.manifest_sha256,
-            "shards": idx.shards.len(),
-            "buffers": idx.buffers.len(),
-            "total_bytes": total_bytes,
-            "total_gib": round3(total_gib),
-            "all_4k_aligned": all_4k_aligned,
-            "elapsed_ms": round2(elapsed_s * 1e3),
-            "throughput_gib_s": round3(throughput_gib_s),
-        })
-    );
+    let report = serde_json::json!({
+        "pass": true,
+        "status": "ok",
+        "out": opts.out.display().to_string(),
+        "mode": match opts.only_tier {
+            Some(t) => format!("only_tier:{t}"),
+            None => "all".to_string(),
+        },
+        "partial": idx.partial,
+        "derive_completed": idx.derive_completed,
+        "manifest_sha256": idx.manifest_sha256,
+        "shards": idx.shards.len(),
+        "buffers": idx.buffers.len(),
+        "total_bytes": total_bytes,
+        "total_gib": round3(total_gib),
+        "all_4k_aligned": all_4k_aligned,
+        "elapsed_ms": round2(elapsed_s * 1e3),
+        "throughput_gib_s": round3(throughput_gib_s),
+    });
+    println!("{}", format_json_output(&report, opts.json)?);
     Ok(())
 }
 
@@ -198,14 +209,17 @@ mod tests {
             manifest: dummy,
             weights: dummy,
             draft_weights: None,
+            weight_overlays: &[],
             out: dummy,
             machine: None,
             only_tier: Some(ArenaTier::NvmeDirect),
             run_derive: true,
             kernels: Some(dummy),
             gpu: 0,
+            gpu_ordinals: &[0],
             ram_budget: None,
             nvme_dir: dummy,
+            json: false,
         })
         .unwrap_err();
         assert!(err.contains("--run-derive") && err.contains("--only-tier"), "unexpected error: {err}");

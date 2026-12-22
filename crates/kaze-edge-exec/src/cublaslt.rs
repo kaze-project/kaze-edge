@@ -7,10 +7,10 @@ use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{c_int, c_void};
 use std::hash::{Hash, Hasher};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use kaze_edge_manifest::GemmAlgo;
-use kaze_edge_mem::cuda_driver::{CUdeviceptr, CUstream, CudaDriver};
+use kaze_edge_mem::cuda_driver::{CUdeviceptr, CUstream, CudaContext};
 use kaze_edge_mem::os::DynLib;
 
 use crate::ExecError;
@@ -410,10 +410,10 @@ struct CublasCacheInner {
 }
 
 /// Per-stream cuBLASLt handle plus dedicated pre-allocated 32 MiB device workspace and single
-/// unified descriptor+layout+algorithm cache.
+/// unified descriptor+layout+algorithm cache, bound to an owning [`CudaContext`].
 pub struct CublasLtStreamCtx {
     pub lib: &'static CublasLtLib,
-    drv: &'static CudaDriver,
+    ctx: Arc<CudaContext>,
     pub handle: cublasLtHandle_t,
     pub workspace: CUdeviceptr,
     pub workspace_bytes: usize,
@@ -428,15 +428,17 @@ unsafe impl Sync for CublasLtStreamCtx {}
 impl CublasLtStreamCtx {
     pub const WORKSPACE_BYTES: usize = 32 * 1024 * 1024;
 
-    pub fn new(drv: &'static CudaDriver) -> Result<Self, ExecError> {
+    pub fn new(ctx: Arc<CudaContext>) -> Result<Self, ExecError> {
+        let _ctx_guard = ctx.make_current_guard()?;
+        let drv = ctx.driver();
         let lib = CublasLtLib::global()?;
         let mut handle: cublasLtHandle_t = std::ptr::null_mut();
-        // SAFETY: `&mut handle` is valid writable storage for `cublasLtCreate`.
+        // SAFETY: `&mut handle` is valid writable storage for `cublasLtCreate` under active `ctx`.
         check_lt(unsafe { (lib.cublasLtCreate)(&mut handle) }, "cublasLtCreate")?;
 
         let mut ws: CUdeviceptr = 0;
         if let Err(e) = drv.check(
-            // SAFETY: Active CUDA context and valid `&mut ws` out-pointer.
+            // SAFETY: Active CUDA context (`_ctx_guard`) and valid `&mut ws` out-pointer.
             unsafe { (drv.cuMemAlloc_v2)(&mut ws, Self::WORKSPACE_BYTES) },
             "cuMemAlloc_v2(cublasLt workspace)",
         ) {
@@ -449,7 +451,7 @@ impl CublasLtStreamCtx {
 
         Ok(Self {
             lib,
-            drv,
+            ctx,
             handle,
             workspace: ws,
             workspace_bytes: Self::WORKSPACE_BYTES,
@@ -981,16 +983,18 @@ struct GemmTnSpec<'a> {
 
 impl Drop for CublasLtStreamCtx {
     fn drop(&mut self) {
+        let _ctx_guard = self.ctx.make_current_guard();
+        let drv = self.ctx.driver();
         // Destroy all cached descriptors/layouts BEFORE freeing workspace VRAM and destroying handle.
         let inner = self.cache.get_mut().unwrap_or_else(|e| e.into_inner());
         for (_, mut plan) in std::mem::take(&mut inner.plans) {
             // SAFETY: `self` is dropping exclusively and each plan owns its cuBLASLt descriptors.
             unsafe { plan.destroy(self.lib) };
         }
-        // SAFETY: Frees owned workspace VRAM and cuBLASLt handle once on drop.
+        // SAFETY: Frees owned workspace VRAM and cuBLASLt handle once on drop under `self.ctx`.
         unsafe {
             if self.workspace != 0 {
-                let _ = (self.drv.cuMemFree_v2)(self.workspace);
+                let _ = (drv.cuMemFree_v2)(self.workspace);
             }
             if !self.handle.is_null() {
                 let _ = (self.lib.cublasLtDestroy)(self.handle);
@@ -1026,9 +1030,9 @@ mod tests {
     #[test]
     fn cublaslt_bf16_tn_and_fp8_tn_gpu_smoke() {
         let gpu: u32 = std::env::var("KAZE_EDGE_TEST_GPU").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
-        let ctx = CudaContext::retain(gpu).expect("retain test GPU");
+        let ctx = Arc::new(CudaContext::retain(gpu).expect("retain test GPU"));
         let drv = ctx.driver();
-        let blt = CublasLtStreamCtx::new(drv).expect("init cublasLt");
+        let blt = CublasLtStreamCtx::new(Arc::clone(&ctx)).expect("init cublasLt");
 
         let mut stream: CUstream = std::ptr::null_mut();
         drv.check(

@@ -122,6 +122,7 @@ pub enum ActorCommand {
     Generate { cmd: Box<GenerateCommand>, reply_tx: oneshot::Sender<Result<(), ServeError>> },
     CountTokens { prompt: String, reply_tx: oneshot::Sender<Result<usize, ServeError>> },
     Tokenize { prompt: String, reply_tx: oneshot::Sender<Result<Vec<u32>, ServeError>> },
+    Detokenize { tokens: Vec<u32>, reply_tx: oneshot::Sender<Result<String, ServeError>> },
     Warm { session_id: String, reply_tx: oneshot::Sender<Result<Value, ServeError>> },
     Blur { session_id: String, reply_tx: oneshot::Sender<Result<Value, ServeError>> },
     VramResize { reserve_mib: u64, reply_tx: oneshot::Sender<Result<VramControlResponse, ServeError>> },
@@ -182,6 +183,10 @@ impl SchedulerHandle {
 
     pub async fn tokenize_async(&self, prompt: String) -> Result<Vec<u32>, ServeError> {
         self.call_async(|reply_tx| ActorCommand::Tokenize { prompt, reply_tx }).await
+    }
+
+    pub async fn detokenize_async(&self, tokens: Vec<u32>) -> Result<String, ServeError> {
+        self.call_async(|reply_tx| ActorCommand::Detokenize { tokens, reply_tx }).await
     }
 
     pub fn kv_warm(&self, session_id: String) -> Result<Value, ServeError> {
@@ -489,6 +494,26 @@ impl AsyncIoWorker {
     }
 }
 
+#[derive(Default)]
+struct ActionExecReport {
+    cow_heritage: BTreeMap<String, Vec<(u32, u32)>>,
+    had_compaction: bool,
+    mutated_backend: bool,
+}
+
+fn remap_cow_pairs(pairs: &mut [(u32, u32)], moves: &[(u32, u32)]) {
+    for &(mv_src, mv_dst) in moves {
+        for (c_src, c_dst) in pairs.iter_mut() {
+            if *c_src == mv_src {
+                *c_src = mv_dst;
+            }
+            if *c_dst == mv_src {
+                *c_dst = mv_dst;
+            }
+        }
+    }
+}
+
 struct SchedulerActor {
     backend: Arc<dyn ServeBackend>,
     desc: BackendDescriptor,
@@ -640,18 +665,6 @@ impl SchedulerActor {
         self.effective_max_resident_slots() <= 1
     }
 
-    fn flush_pending_compactions(&mut self) -> Result<(), ServeError> {
-        let kv_moves = self.pool.take_kv_compaction_moves();
-        if !kv_moves.is_empty() {
-            self.backend.apply_physical_op(PhysicalLayoutOp::CompactKvPages { moves: &kv_moves })?;
-        }
-        let slot_moves = self.pool.take_slot_compaction_moves();
-        if !slot_moves.is_empty() {
-            self.backend.apply_physical_op(PhysicalLayoutOp::CompactRecurrentSlots { moves: &slot_moves })?;
-        }
-        Ok(())
-    }
-
     fn live_expert_residency(&self) -> Option<f64> {
         self.pool.vmm().expert_residency_ratio(self.desc.total_routed_expert_bytes)
     }
@@ -704,7 +717,7 @@ impl SchedulerActor {
     }
 
     /// Executes `actions` and resynchronizes VMM + `state_capacity` + `offload_policy` on error.
-    fn execute_pool_actions_with_resync(&mut self, actions: &[PoolAction]) -> Result<(), ServeError> {
+    fn execute_pool_actions_with_resync(&mut self, actions: &[PoolAction]) -> Result<ActionExecReport, ServeError> {
         self.execute_pool_actions_with_resync_and_bind(actions, None)
     }
 
@@ -713,11 +726,11 @@ impl SchedulerActor {
     fn execute_pool_actions_with_resync_and_bind(
         &mut self,
         actions: &[PoolAction],
-        pending_bind: Option<(&str, &SessionPhysicalBinding, &[(u32, u32)], &mut bool)>,
-    ) -> Result<(), ServeError> {
+        pending_bind: Option<(&str, &SessionPhysicalBinding, &mut bool)>,
+    ) -> Result<ActionExecReport, ServeError> {
         match self.execute_pool_actions_inner(actions, pending_bind) {
-            Ok(()) => Ok(()),
-            Err(e) => {
+            Ok(report) => Ok(report),
+            Err((e, _mutated)) => {
                 self.stats.pool_action_errors += 1;
                 self.resync_vmm_after_action_error();
                 Err(e)
@@ -728,10 +741,7 @@ impl SchedulerActor {
     /// Executes pool actions in non-HTTP-returning paths (teardown/tick) without silently
     /// discarding failures: always resyncs VMM/scalars/policy and records `pool_action_errors`.
     fn run_pool_actions_checked(&mut self, actions: &[PoolAction]) {
-        if !actions.is_empty()
-            || !self.pool.pending_kv_compaction_moves().is_empty()
-            || !self.pool.pending_slot_compaction_moves().is_empty()
-        {
+        if !actions.is_empty() {
             let _ = self.execute_pool_actions_with_resync(actions);
         }
     }
@@ -866,14 +876,18 @@ impl SchedulerActor {
                             self.stats.pool_action_errors += 1;
                             let msg = e.to_string();
                             if is_current_gen && self.prefill_reqs.contains_key(&session_id) {
-                                let _ = self.pool.downgrade_session_prefix(&session_id, &[], now);
+                                if let Ok(dg_acts) = self.pool.downgrade_session_prefix(&session_id, &[], now) {
+                                    self.run_pool_actions_checked(&dg_acts);
+                                }
                                 self.abort_prefill_with_error(&session_id, msg, now);
                                 let _ =
                                     self.backend.session_control(SessionControlOp::Release { session_id: &session_id });
                             } else if is_current_gen && self.decode_reqs.contains_key(&session_id) {
                                 self.abort_decode_with_error(&session_id, msg, now);
                             } else if self.pool.session(&session_id).is_some() {
-                                let _ = self.pool.downgrade_session_prefix(&session_id, &[], now);
+                                if let Ok(dg_acts) = self.pool.downgrade_session_prefix(&session_id, &[], now) {
+                                    self.run_pool_actions_checked(&dg_acts);
+                                }
                                 if let Ok(acts) = self.pool.abort_prefill_session(&session_id, now) {
                                     self.finish_and_run_pool_actions(&session_id, &acts);
                                 }
@@ -924,13 +938,31 @@ impl SchedulerActor {
             };
             if post_physical < cached_tokens {
                 let keys_to_keep = self.prefill_reqs[session_id].prefix_keys[..post_physical].to_vec();
-                let _ = self.pool.downgrade_session_prefix(session_id, &keys_to_keep, now);
+                let dg_acts = match self.pool.downgrade_session_prefix(session_id, &keys_to_keep, now) {
+                    Ok(acts) => acts,
+                    Err(e) => {
+                        self.abort_prefill_with_error(session_id, e.to_string(), now);
+                        return;
+                    }
+                };
+                let dg_report = if dg_acts.is_empty() {
+                    ActionExecReport::default()
+                } else {
+                    match self.execute_pool_actions_with_resync(&dg_acts) {
+                        Ok(rep) => rep,
+                        Err(e) => {
+                            self.abort_prefill_with_error(session_id, e.to_string(), now);
+                            return;
+                        }
+                    }
+                };
                 cached_tokens = post_physical;
                 if let Some(updated_binding) = self.pool.session_binding(session_id) {
+                    let cow_slice = dg_report.cow_heritage.get(session_id).map(Vec::as_slice).unwrap_or(&[]);
                     if let Err(e) = self.backend.apply_physical_op(PhysicalLayoutOp::BindSession {
                         session_id,
                         binding: &updated_binding,
-                        cow_copies: &[],
+                        cow_copies: cow_slice,
                     }) {
                         self.abort_prefill_with_error(session_id, e.to_string(), now);
                         return;
@@ -1184,7 +1216,9 @@ impl SchedulerActor {
             let _ = self.backend.session_control(SessionControlOp::AbortPrefill { session_id: sid });
             self.stats.requests_cancelled += 1;
             if req.awaiting_promote {
-                let _ = self.pool.downgrade_session_prefix(sid, &[], now);
+                if let Ok(dg_acts) = self.pool.downgrade_session_prefix(sid, &[], now) {
+                    self.run_pool_actions_checked(&dg_acts);
+                }
             }
             if let Ok(acts) = self.pool.abort_prefill_session(sid, now) {
                 self.finish_and_run_pool_actions(sid, &acts);
@@ -1338,6 +1372,13 @@ impl SchedulerActor {
                 let res = self.backend.tokenize(&prompt);
                 let _ = reply_tx.send(res);
             }
+            ActorCommand::Detokenize { tokens, reply_tx } => {
+                let mut out = String::new();
+                for tid in tokens {
+                    out.push_str(&self.backend.detokenize(tid));
+                }
+                let _ = reply_tx.send(Ok(out));
+            }
             ActorCommand::Warm { session_id, reply_tx } => {
                 let t0 = Instant::now();
                 self.stats.kv_warm_calls += 1;
@@ -1399,8 +1440,19 @@ impl SchedulerActor {
             self.pool.on_tab_blur(session_id, now)?
         };
         let action_vals: Vec<Value> = actions.iter().map(describe_pool_action).collect();
-        if let Err(e) = self.execute_pool_actions(&actions) {
-            self.pool = rollback_pool;
+        if let Err((e, mutated_backend)) = self.execute_pool_actions_inner(&actions, None) {
+            if !mutated_backend {
+                self.pool = rollback_pool;
+            } else if is_warm
+                && self.pool.session(session_id).is_some_and(|s| matches!(s.state, SessionState::Warming { .. }))
+            {
+                if let Ok(dg_acts) = self.pool.downgrade_session_prefix(session_id, &[], now) {
+                    self.run_pool_actions_checked(&dg_acts);
+                }
+                if let Ok(unwind_acts) = self.pool.abort_prefill_session(session_id, now) {
+                    self.run_pool_actions_checked(&unwind_acts);
+                }
+            }
             self.stats.pool_action_errors += 1;
             self.resync_vmm_after_action_error();
             return Err(e);
@@ -1420,8 +1472,10 @@ impl SchedulerActor {
         let reserve_bytes = reserve_mib.saturating_mul(1024 * 1024);
         let rollback_pool = self.pool.clone();
         let actions = self.pool.set_reserved_vram_bytes(reserve_bytes, now)?;
-        if let Err(e) = self.execute_pool_actions(&actions) {
-            self.pool = rollback_pool;
+        if let Err((e, mutated_backend)) = self.execute_pool_actions_inner(&actions, None) {
+            if !mutated_backend {
+                self.pool = rollback_pool;
+            }
             self.stats.pool_action_errors += 1;
             self.resync_vmm_after_action_error();
             return Err(e);
@@ -1714,18 +1768,22 @@ impl SchedulerActor {
             });
         }
         let mut activation_bound = false;
-        if let Err(e) = self.execute_pool_actions_with_resync_and_bind(
+        let act_report = match self.execute_pool_actions_with_resync_and_bind(
             &act.actions,
-            Some((&req.session_id, &act.binding, &act.cow_copies, &mut activation_bound)),
+            Some((&req.session_id, &act.binding, &mut activation_bound)),
         ) {
-            let _ =
-                self.backend.session_control(SessionControlOp::ClearPendingPrefixHint { session_id: &req.session_id });
-            self.sessions_awaiting_promote.remove(&req.session_id);
-            if let Ok(rollback_acts) = self.pool.abort_prefill_session(&req.session_id, now) {
-                self.run_pool_actions_checked(&rollback_acts);
+            Ok(rep) => rep,
+            Err(e) => {
+                let _ = self
+                    .backend
+                    .session_control(SessionControlOp::ClearPendingPrefixHint { session_id: &req.session_id });
+                self.sessions_awaiting_promote.remove(&req.session_id);
+                if let Ok(rollback_acts) = self.pool.abort_prefill_session(&req.session_id, now) {
+                    self.run_pool_actions_checked(&rollback_acts);
+                }
+                return Err(e);
             }
-            return Err(e);
-        }
+        };
 
         let awaiting_promote = self.sessions_awaiting_promote.contains(&req.session_id);
         if !awaiting_promote {
@@ -1737,6 +1795,7 @@ impl SchedulerActor {
         // over-reports an unpromoted cold snapshot or a VMM-shrink-invalidated slot.
         let mut cached_tokens = act.prefix_match.matched_tokens.min(max_prefix_cap);
         let mut downgraded_prefix = false;
+        let mut dg_cow_heritage: Vec<(u32, u32)> = Vec::new();
         if cached_tokens > 0 && !awaiting_promote {
             let post_physical = self
                 .backend
@@ -1744,7 +1803,31 @@ impl SchedulerActor {
                 .live_reusable_len
                 .min(cached_tokens);
             if post_physical < cached_tokens {
-                let _ = self.pool.downgrade_session_prefix(&req.session_id, &req.prefix_keys[..post_physical], now);
+                let dg_acts =
+                    match self.pool.downgrade_session_prefix(&req.session_id, &req.prefix_keys[..post_physical], now) {
+                        Ok(acts) => acts,
+                        Err(e) => {
+                            if let Ok(rollback_acts) = self.pool.abort_prefill_session(&req.session_id, now) {
+                                self.run_pool_actions_checked(&rollback_acts);
+                            }
+                            return Err(e.into());
+                        }
+                    };
+                if !dg_acts.is_empty() {
+                    match self.execute_pool_actions_with_resync(&dg_acts) {
+                        Ok(rep) => {
+                            if let Some(pairs) = rep.cow_heritage.get(&req.session_id) {
+                                dg_cow_heritage.extend_from_slice(pairs);
+                            }
+                        }
+                        Err(e) => {
+                            if let Ok(rollback_acts) = self.pool.abort_prefill_session(&req.session_id, now) {
+                                self.run_pool_actions_checked(&rollback_acts);
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
                 cached_tokens = post_physical;
                 downgraded_prefix = true;
             }
@@ -1752,18 +1835,26 @@ impl SchedulerActor {
 
         if !activation_bound || downgraded_prefix {
             let final_binding = self.pool.session_binding(&req.session_id).unwrap_or(act.binding);
-            let cow_slice: &[(u32, u32)] = if activation_bound { &[] } else { &act.cow_copies };
+            let mut combined_cow: Vec<(u32, u32)> = Vec::new();
+            if !activation_bound {
+                if let Some(pairs) = act_report.cow_heritage.get(&req.session_id) {
+                    combined_cow.extend_from_slice(pairs);
+                }
+            }
+            combined_cow.extend_from_slice(&dg_cow_heritage);
             if let Err(e) = self.backend.apply_physical_op(PhysicalLayoutOp::BindSession {
                 session_id: &req.session_id,
                 binding: &final_binding,
-                cow_copies: cow_slice,
+                cow_copies: &combined_cow,
             }) {
                 let _ = self
                     .backend
                     .session_control(SessionControlOp::ClearPendingPrefixHint { session_id: &req.session_id });
                 self.sessions_awaiting_promote.remove(&req.session_id);
                 if awaiting_promote {
-                    let _ = self.pool.downgrade_session_prefix(&req.session_id, &[], now);
+                    if let Ok(dg_acts) = self.pool.downgrade_session_prefix(&req.session_id, &[], now) {
+                        self.run_pool_actions_checked(&dg_acts);
+                    }
                 }
                 if let Ok(rollback_acts) = self.pool.abort_prefill_session(&req.session_id, now) {
                     self.run_pool_actions_checked(&rollback_acts);
@@ -2060,43 +2151,33 @@ impl SchedulerActor {
             };
 
             let prev_slot = self.pool.session_slot(&sid);
-            let prev_pt_meta = self.pool.session_page_table(&sid).map(|pt| (pt.len(), pt.last().copied()));
+            let prev_pt_len = self.pool.session_page_table(&sid).map(|pt| pt.len());
             match self.pool.ensure_session_kv_capacity(&sid, needed_tokens, now) {
                 Ok(grow_acts) => {
-                    let kv_compact_remap: BTreeMap<u32, u32> = if !self.pool.pending_kv_compaction_moves().is_empty() {
-                        self.pool.pending_kv_compaction_moves().iter().copied().collect()
+                    let report = if grow_acts.is_empty() {
+                        ActionExecReport::default()
                     } else {
-                        BTreeMap::new()
-                    };
-                    let had_compaction =
-                        !kv_compact_remap.is_empty() || !self.pool.pending_slot_compaction_moves().is_empty();
-                    if !grow_acts.is_empty() {
-                        if let Err(e) = self.execute_pool_actions_with_resync(&grow_acts) {
-                            self.abort_decode_with_error(&sid, e.to_string(), now);
-                            continue;
-                        }
-                    }
-                    if let Err(e) = self.flush_pending_compactions() {
-                        self.abort_decode_with_error(&sid, e.to_string(), now);
-                        continue;
-                    }
-                    let cur_slot = self.pool.session_slot(&sid);
-                    let cur_pt_meta = self.pool.session_page_table(&sid).map(|pt| (pt.len(), pt.last().copied()));
-                    if cur_slot != prev_slot || cur_pt_meta != prev_pt_meta || had_compaction {
-                        if let Some(nb) = self.pool.session_binding(&sid) {
-                            let mut cow_copies = Vec::new();
-                            if let Some((prev_len, Some(old_last))) = prev_pt_meta {
-                                if let Some(&new_last) = nb.page_table.get(prev_len.saturating_sub(1)) {
-                                    let remapped_old = kv_compact_remap.get(&old_last).copied().unwrap_or(old_last);
-                                    if remapped_old != new_last {
-                                        cow_copies.push((remapped_old, new_last));
-                                    }
-                                }
+                        match self.execute_pool_actions_with_resync(&grow_acts) {
+                            Ok(rep) => rep,
+                            Err(e) => {
+                                self.abort_decode_with_error(&sid, e.to_string(), now);
+                                continue;
                             }
+                        }
+                    };
+                    let cow_for_sid = report.cow_heritage.get(&sid).map(Vec::as_slice).unwrap_or(&[]);
+                    let cur_slot = self.pool.session_slot(&sid);
+                    let cur_pt_len = self.pool.session_page_table(&sid).map(|pt| pt.len());
+                    if cur_slot != prev_slot
+                        || cur_pt_len != prev_pt_len
+                        || !cow_for_sid.is_empty()
+                        || report.had_compaction
+                    {
+                        if let Some(nb) = self.pool.session_binding(&sid) {
                             if let Err(e) = self.backend.apply_physical_op(PhysicalLayoutOp::BindSession {
                                 session_id: &sid,
                                 binding: &nb,
-                                cow_copies: &cow_copies,
+                                cow_copies: cow_for_sid,
                             }) {
                                 self.abort_decode_with_error(&sid, e.to_string(), now);
                                 continue;
@@ -2417,90 +2498,129 @@ impl SchedulerActor {
         }
     }
 
-    fn execute_pool_actions(&mut self, actions: &[PoolAction]) -> Result<(), ServeError> {
-        self.execute_pool_actions_inner(actions, None)
-    }
-
     fn execute_pool_actions_inner(
         &mut self,
         actions: &[PoolAction],
-        mut pending_bind: Option<(&str, &SessionPhysicalBinding, &[(u32, u32)], &mut bool)>,
-    ) -> Result<(), ServeError> {
+        mut pending_bind: Option<(&str, &SessionPhysicalBinding, &mut bool)>,
+    ) -> Result<ActionExecReport, (ServeError, bool)> {
         let kv_state_name = self.pool.vmm().config().kv_state_name.clone();
-        let gdn_state_name = self.pool.vmm().config().gdn_state_name.clone();
         let expert_state_name = self.pool.vmm().config().expert_cache_state_name.clone();
         let offload_async_io = self.pool.supports_device_state_demote();
         let mut expert_changed = false;
         let mut batch_released_bindings: BTreeMap<String, SessionPhysicalBinding> = BTreeMap::new();
+        let mut report = ActionExecReport::default();
 
         let mut i = 0usize;
         while i < actions.len() {
             match &actions[i] {
+                PoolAction::CowCopyKvPages { session_id, copies } => {
+                    if !copies.is_empty() {
+                        self.backend
+                            .apply_physical_op(PhysicalLayoutOp::CowCopyKvPages { copies })
+                            .map_err(|e| (e, report.mutated_backend))?;
+                        report.mutated_backend = true;
+                        report.cow_heritage.entry(session_id.clone()).or_default().extend(copies.iter().copied());
+                    }
+                }
+                PoolAction::CompactKvPages(moves) => {
+                    if !moves.is_empty() {
+                        self.backend
+                            .apply_physical_op(PhysicalLayoutOp::CompactKvPages { moves })
+                            .map_err(|e| (e, report.mutated_backend))?;
+                        report.mutated_backend = true;
+                        report.had_compaction = true;
+                        for pairs in report.cow_heritage.values_mut() {
+                            remap_cow_pairs(pairs, moves);
+                        }
+                    }
+                }
+                PoolAction::CompactRecurrentSlots(moves) => {
+                    if !moves.is_empty() {
+                        self.backend
+                            .apply_physical_op(PhysicalLayoutOp::CompactRecurrentSlots { moves })
+                            .map_err(|e| (e, report.mutated_backend))?;
+                        report.mutated_backend = true;
+                        report.had_compaction = true;
+                    }
+                }
                 PoolAction::VmmResize(r) => {
                     self.stats.vmm_resizes += 1;
                     match r {
                         VmmResizeAction::ShrinkState { state_name, target_bytes, shrink_tail_first, .. } => {
                             if kv_state_name.as_deref() == Some(state_name.as_str()) {
-                                let kv_moves = self.pool.take_kv_compaction_moves();
-                                if !kv_moves.is_empty() {
-                                    self.backend
-                                        .apply_physical_op(PhysicalLayoutOp::CompactKvPages { moves: &kv_moves })?;
-                                }
-                                if let Some((psid, pbind, pcow, bound_flag)) = pending_bind.as_mut() {
-                                    if !**bound_flag {
+                                if let Some((psid, pbind, bound_flag)) = pending_bind.as_mut() {
+                                    let cow_pending_later = actions[i + 1..].iter().any(|a| {
+                                        matches!(a, PoolAction::CowCopyKvPages { session_id, .. } if session_id == *psid)
+                                    });
+                                    if !**bound_flag && !cow_pending_later {
                                         let cur_bind =
                                             self.pool.session_binding(psid).unwrap_or_else(|| (*pbind).clone());
-                                        self.backend.apply_physical_op(PhysicalLayoutOp::BindSession {
-                                            session_id: psid,
-                                            binding: &cur_bind,
-                                            cow_copies: pcow,
-                                        })?;
+                                        let cow_slice =
+                                            report.cow_heritage.get(*psid).map(Vec::as_slice).unwrap_or(&[]);
+                                        self.backend
+                                            .apply_physical_op(PhysicalLayoutOp::BindSession {
+                                                session_id: psid,
+                                                binding: &cur_bind,
+                                                cow_copies: cow_slice,
+                                            })
+                                            .map_err(|e| (e, report.mutated_backend))?;
+                                        report.mutated_backend = true;
                                         **bound_flag = true;
                                     }
                                 }
                             }
-                            if gdn_state_name.as_deref() == Some(state_name.as_str()) {
-                                let slot_moves = self.pool.take_slot_compaction_moves();
-                                if !slot_moves.is_empty() {
-                                    self.backend.apply_physical_op(PhysicalLayoutOp::CompactRecurrentSlots {
-                                        moves: &slot_moves,
-                                    })?;
-                                }
-                            }
-                            let actual = self.backend.apply_vmm_op(VmmBackendOp::ResizeState {
-                                state_name,
-                                target_bytes: *target_bytes,
-                                shrink_tail_first: *shrink_tail_first,
-                            })?;
+                            let actual = self
+                                .backend
+                                .apply_vmm_op(VmmBackendOp::ResizeState {
+                                    state_name,
+                                    target_bytes: *target_bytes,
+                                    shrink_tail_first: *shrink_tail_first,
+                                })
+                                .map_err(|e| (e, report.mutated_backend))?;
+                            report.mutated_backend = true;
                             if actual > *target_bytes {
-                                return Err(ServeError::Backend(format!(
-                                    "VMM shrink for state `{state_name}` clamped above target: requested <= {target_bytes} B, actual {actual} B"
-                                )));
+                                return Err((
+                                    ServeError::Backend(format!(
+                                        "VMM shrink for state `{state_name}` clamped above target: requested <= {target_bytes} B, actual {actual} B"
+                                    )),
+                                    report.mutated_backend,
+                                ));
                             }
                             if expert_state_name.as_deref() == Some(state_name.as_str()) {
                                 expert_changed = true;
                             }
                         }
                         VmmResizeAction::GrowState { state_name, target_bytes, .. } => {
-                            let actual = self.backend.apply_vmm_op(VmmBackendOp::ResizeState {
-                                state_name,
-                                target_bytes: *target_bytes,
-                                shrink_tail_first: false,
-                            })?;
+                            let actual = self
+                                .backend
+                                .apply_vmm_op(VmmBackendOp::ResizeState {
+                                    state_name,
+                                    target_bytes: *target_bytes,
+                                    shrink_tail_first: false,
+                                })
+                                .map_err(|e| (e, report.mutated_backend))?;
+                            report.mutated_backend = true;
                             if actual < *target_bytes {
-                                return Err(ServeError::Backend(format!(
-                                    "VMM grow for state `{state_name}` clamped below target: requested >= {target_bytes} B, actual {actual} B"
-                                )));
+                                return Err((
+                                    ServeError::Backend(format!(
+                                        "VMM grow for state `{state_name}` clamped below target: requested >= {target_bytes} B, actual {actual} B"
+                                    )),
+                                    report.mutated_backend,
+                                ));
                             }
                             if expert_state_name.as_deref() == Some(state_name.as_str()) {
                                 expert_changed = true;
                             }
                         }
                         VmmResizeAction::UpdateStateCapacityScalar { state_name, active_bytes } => {
-                            let _ = self.backend.apply_vmm_op(VmmBackendOp::SyncStateCapacity {
-                                state_name,
-                                active_bytes: *active_bytes,
-                            })?;
+                            let _ = self
+                                .backend
+                                .apply_vmm_op(VmmBackendOp::SyncStateCapacity {
+                                    state_name,
+                                    active_bytes: *active_bytes,
+                                })
+                                .map_err(|e| (e, report.mutated_backend))?;
+                            report.mutated_backend = true;
                         }
                     }
                 }
@@ -2515,14 +2635,20 @@ impl SchedulerActor {
                                 gdn_bytes: *gdn_bytes,
                                 binding,
                             },
-                        )?;
+                        )
+                        .map_err(|e| (e, report.mutated_backend))?;
+                        report.mutated_backend = true;
                     } else {
-                        let _ = self.backend.transfer_session(SessionTransferOp::WriteThroughDram {
-                            session_id,
-                            kv_bytes: *kv_bytes,
-                            gdn_bytes: *gdn_bytes,
-                            binding: binding.as_ref(),
-                        })?;
+                        let _ = self
+                            .backend
+                            .transfer_session(SessionTransferOp::WriteThroughDram {
+                                session_id,
+                                kv_bytes: *kv_bytes,
+                                gdn_bytes: *gdn_bytes,
+                                binding: binding.as_ref(),
+                            })
+                            .map_err(|e| (e, report.mutated_backend))?;
+                        report.mutated_backend = true;
                         let _ = self.pool.on_write_through_complete(session_id);
                     }
                 }
@@ -2538,15 +2664,20 @@ impl SchedulerActor {
                     // the restored snapshot intact in DRAM (matching `SessionState::DramCold`).
                     if self.sessions_awaiting_promote.remove(session_id) {
                         self.pending_promote_gens.remove(session_id);
+                        i += 1;
                         continue;
                     }
-                    let _ = self.backend.transfer_session(SessionTransferOp::DemoteToDram {
-                        session_id,
-                        kv_bytes: *kv_bytes,
-                        gdn_bytes: *gdn_bytes,
-                        already_written_through: *already_written_through,
-                        binding: binding.as_ref(),
-                    })?;
+                    let _ = self
+                        .backend
+                        .transfer_session(SessionTransferOp::DemoteToDram {
+                            session_id,
+                            kv_bytes: *kv_bytes,
+                            gdn_bytes: *gdn_bytes,
+                            already_written_through: *already_written_through,
+                            binding: binding.as_ref(),
+                        })
+                        .map_err(|e| (e, report.mutated_backend))?;
+                    report.mutated_backend = true;
                 }
                 PoolAction::SpillToNvme { session_id, path, total_bytes, .. } => {
                     self.stats.nvme_spills += 1;
@@ -2563,26 +2694,36 @@ impl SchedulerActor {
                                 total_bytes: *total_bytes,
                                 binding,
                             },
-                        )?;
+                        )
+                        .map_err(|e| (e, report.mutated_backend))?;
+                        report.mutated_backend = true;
                     } else {
-                        let _ = self.backend.transfer_session(SessionTransferOp::SpillToNvme {
-                            session_id,
-                            path: Path::new(path),
-                            total_bytes: *total_bytes,
-                            binding: binding.as_ref(),
-                        })?;
+                        let _ = self
+                            .backend
+                            .transfer_session(SessionTransferOp::SpillToNvme {
+                                session_id,
+                                path: Path::new(path),
+                                total_bytes: *total_bytes,
+                                binding: binding.as_ref(),
+                            })
+                            .map_err(|e| (e, report.mutated_backend))?;
+                        report.mutated_backend = true;
                     }
                 }
                 PoolAction::PromoteFromNvme { session_id, path, total_bytes } => {
                     self.stats.nvme_restores += 1;
-                    if let Some((psid, pbind, pcow, bound_flag)) = pending_bind.as_mut() {
+                    if let Some((psid, pbind, bound_flag)) = pending_bind.as_mut() {
                         if !**bound_flag && *psid == session_id.as_str() {
                             let cur_bind = self.pool.session_binding(psid).unwrap_or_else(|| (*pbind).clone());
-                            self.backend.apply_physical_op(PhysicalLayoutOp::BindSession {
-                                session_id: psid,
-                                binding: &cur_bind,
-                                cow_copies: pcow,
-                            })?;
+                            let cow_slice = report.cow_heritage.get(*psid).map(Vec::as_slice).unwrap_or(&[]);
+                            self.backend
+                                .apply_physical_op(PhysicalLayoutOp::BindSession {
+                                    session_id: psid,
+                                    binding: &cur_bind,
+                                    cow_copies: cow_slice,
+                                })
+                                .map_err(|e| (e, report.mutated_backend))?;
+                            report.mutated_backend = true;
                             **bound_flag = true;
                         }
                     }
@@ -2610,50 +2751,68 @@ impl SchedulerActor {
                                 binding,
                                 then_promote_dram,
                             },
-                        )?;
+                        )
+                        .map_err(|e| (e, report.mutated_backend))?;
+                        report.mutated_backend = true;
                         *self.pending_promote_counts.entry(session_id.clone()).or_insert(0) += 1;
                         self.sessions_awaiting_promote.insert(session_id.clone());
                         self.pending_promote_gens.insert(session_id.clone(), promote_gen);
                     } else {
-                        let _ = self.backend.transfer_session(SessionTransferOp::RestoreFromNvme {
-                            session_id,
-                            path: Path::new(path),
-                            total_bytes: *total_bytes,
-                            binding: binding.as_ref(),
-                        })?;
+                        let _ = self
+                            .backend
+                            .transfer_session(SessionTransferOp::RestoreFromNvme {
+                                session_id,
+                                path: Path::new(path),
+                                total_bytes: *total_bytes,
+                                binding: binding.as_ref(),
+                            })
+                            .map_err(|e| (e, report.mutated_backend))?;
+                        report.mutated_backend = true;
                     }
                 }
                 PoolAction::PromoteFromDram { session_id, kv_bytes, gdn_bytes } => {
                     self.stats.dram_promotions += 1;
                     let binding = self.pool.session_binding(session_id);
                     let mut already_bound = false;
-                    if let Some((psid, pbind, pcow, bound_flag)) = pending_bind.as_mut() {
+                    if let Some((psid, pbind, bound_flag)) = pending_bind.as_mut() {
                         if !**bound_flag && *psid == session_id.as_str() {
                             let cur_bind = binding.clone().unwrap_or_else(|| (*pbind).clone());
-                            self.backend.apply_physical_op(PhysicalLayoutOp::BindSession {
-                                session_id: psid,
-                                binding: &cur_bind,
-                                cow_copies: pcow,
-                            })?;
+                            let cow_slice = report.cow_heritage.get(*psid).map(Vec::as_slice).unwrap_or(&[]);
+                            self.backend
+                                .apply_physical_op(PhysicalLayoutOp::BindSession {
+                                    session_id: psid,
+                                    binding: &cur_bind,
+                                    cow_copies: cow_slice,
+                                })
+                                .map_err(|e| (e, report.mutated_backend))?;
+                            report.mutated_backend = true;
                             **bound_flag = true;
                             already_bound = true;
                         }
                     }
                     if !already_bound {
                         if let Some(ref b) = binding {
-                            self.backend.apply_physical_op(PhysicalLayoutOp::BindSession {
-                                session_id,
-                                binding: b,
-                                cow_copies: &[],
-                            })?;
+                            let cow_slice = report.cow_heritage.get(session_id).map(Vec::as_slice).unwrap_or(&[]);
+                            self.backend
+                                .apply_physical_op(PhysicalLayoutOp::BindSession {
+                                    session_id,
+                                    binding: b,
+                                    cow_copies: cow_slice,
+                                })
+                                .map_err(|e| (e, report.mutated_backend))?;
+                            report.mutated_backend = true;
                         }
                     }
-                    let _ = self.backend.transfer_session(SessionTransferOp::PromoteToVram {
-                        session_id,
-                        kv_bytes: *kv_bytes,
-                        gdn_bytes: *gdn_bytes,
-                        binding: binding.as_ref(),
-                    })?;
+                    let _ = self
+                        .backend
+                        .transfer_session(SessionTransferOp::PromoteToVram {
+                            session_id,
+                            kv_bytes: *kv_bytes,
+                            gdn_bytes: *gdn_bytes,
+                            binding: binding.as_ref(),
+                        })
+                        .map_err(|e| (e, report.mutated_backend))?;
+                    report.mutated_backend = true;
                 }
                 PoolAction::DropColdSession { session_id, .. } => {
                     if self.pending_io_counts.contains_key(session_id) {
@@ -2662,18 +2821,17 @@ impl SchedulerActor {
                     } else {
                         let _ = self.backend.session_control(SessionControlOp::Release { session_id });
                     }
+                    report.mutated_backend = true;
                 }
                 PoolAction::EvictRadixComponent { .. } => {}
             }
             i += 1;
         }
 
-        self.flush_pending_compactions()?;
-
         if expert_changed {
-            self.sync_offload_policy_if_changed()?;
+            self.sync_offload_policy_if_changed().map_err(|e| (e, report.mutated_backend))?;
         }
-        Ok(())
+        Ok(report)
     }
 
     fn build_status_snapshot(&self) -> PoolStatusResponse {

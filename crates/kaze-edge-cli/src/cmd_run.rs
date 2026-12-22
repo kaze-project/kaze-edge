@@ -15,9 +15,9 @@ use crate::config::CliPinMode;
 use kaze_edge_runtime::{
     build_engine, build_step_vars_for_program, dtype_elems_for_bytes, dump_outputs_for_step, encode_prompt_tokens,
     find_decode_program, find_device_output_tokens_buffer, find_logits_buffer, find_prefill_program,
-    find_slot_owner_buffer, is_eos_token, load_tokenizer_and_chat, max_context_limit, max_total_tokens,
-    parse_after_hooks, parse_i64_csv, program_supports_device_sampling, program_tokens_per_seq, read_int_buffer,
-    read_logits_last_row_into, read_proc_rss_hwm_mib, round2, round3, run_engine_spill_cost_check,
+    find_slot_owner_buffer, format_json_output, is_eos_token, load_tokenizer_and_chat, max_context_limit,
+    max_total_tokens, parse_after_hooks, parse_i64_csv, program_supports_device_sampling, program_tokens_per_seq,
+    read_int_buffer, read_logits_last_row_into, read_proc_rss_hwm_mib, round2, round3, run_engine_spill_cost_check,
     run_program_with_after_hooks, ElasticCliVmmController, EngineLoadOpts, HistoryTail, LoadTelemetry, SpecDecodeStep,
     StepFillPlan,
 };
@@ -28,10 +28,12 @@ pub struct RunOpts {
     pub kernels: PathBuf,
     pub weights: Option<PathBuf>,
     pub draft_weights: Option<PathBuf>,
+    pub weight_overlays: Vec<(String, PathBuf)>,
     pub kew_cache: Option<PathBuf>,
     pub speculative: bool,
     pub machine: Option<PathBuf>,
     pub gpu: u32,
+    pub gpu_ordinals: Vec<u32>,
     pub ram_budget: Option<String>,
     pub nvme_dir: PathBuf,
     pub expert_cache_mib: Option<u64>,
@@ -62,11 +64,13 @@ pub struct RunOpts {
     pub dump_buffers: Option<String>,
     pub dump_after_call: Option<String>,
     pub program: Option<String>,
+    pub cycle_update_node_vars: bool,
     pub eager: bool,
     pub prompts_jsonl: Option<PathBuf>,
     pub out_jsonl: Option<PathBuf>,
     pub resume: bool,
     pub reset_expert_cache: bool,
+    pub json: bool,
 }
 
 struct StepDumpCtx<'a> {
@@ -850,6 +854,7 @@ pub fn run(opts: RunOpts) -> Result<(), String> {
         manifest_path: &opts.manifest,
         machine_path: opts.machine.as_deref(),
         gpu: opts.gpu,
+        gpu_ordinals: opts.gpu_ordinals.clone(),
         kernels_dir: &opts.kernels,
         ram_budget: opts.ram_budget.as_deref(),
         nvme_dir: &opts.nvme_dir,
@@ -858,6 +863,7 @@ pub fn run(opts: RunOpts) -> Result<(), String> {
         kv_backing_pages: opts.kv_backing_pages,
         weights_dir: opts.weights.as_deref(),
         draft_weights_dir: opts.draft_weights.as_deref(),
+        weight_overlays: opts.weight_overlays.clone(),
         kew_cache_dir: opts.kew_cache.as_deref(),
         numa_node_override: opts.numa_node,
         cpu_threads_override: opts.cpu_threads,
@@ -942,7 +948,7 @@ fn run_explicit_program(
     }
     let block_k = program_tokens_per_seq(manifest, explicit_prog);
     let max_ctx = max_context_limit(manifest, protocol);
-    let mut fill_plan = StepFillPlan::new(manifest, protocol, engine.memory());
+    let mut fill_plan = StepFillPlan::from_engine(engine);
     let ngram_width = fill_plan.ngram_width();
     let mut history: Vec<i64> = Vec::with_capacity(opts.steps.saturating_mul(block_k));
 
@@ -953,15 +959,18 @@ fn run_explicit_program(
 
         let mut vars =
             build_step_vars_for_program(manifest, protocol, Some(explicit_prog), block_k as u64, 1, end_pos as u64);
-        // Cycle `update_node` vars across declared buckets (or strictly `1..=vspec.max` when unbucketed).
-        for (vname, vspec) in &manifest.vars {
-            if vspec.graph_mode == GraphMode::UpdateNode {
-                let val = if vspec.buckets.is_empty() {
-                    ((step as u64) % 4 + 1).min(vspec.max.max(1))
-                } else {
-                    vspec.buckets[step % vspec.buckets.len()]
-                };
-                vars.insert(vname.clone(), val);
+        if opts.cycle_update_node_vars {
+            // Explicit stress/verification mode: cycle `update_node` vars across declared buckets
+            // (or strictly `1..=vspec.max` when unbucketed).
+            for (vname, vspec) in &manifest.vars {
+                if vspec.graph_mode == GraphMode::UpdateNode {
+                    let val = if vspec.buckets.is_empty() {
+                        ((step as u64) % 4 + 1).min(vspec.max.max(1))
+                    } else {
+                        vspec.buckets[step % vspec.buckets.len()]
+                    };
+                    vars.insert(vname.clone(), val);
+                }
             }
         }
         let step_tokens: Vec<i64> = (0..block_k).map(|k| prompt_tokens[(base_pos + k) % prompt_tokens.len()]).collect();
@@ -1006,6 +1015,7 @@ fn run_explicit_program(
         None,
         spill_json,
         None,
+        opts.json,
     );
     Ok(())
 }
@@ -1052,7 +1062,7 @@ fn run_single_turn(
     let spec_steps = SpecDecodeStep::discover_all(manifest, protocol);
     let logits_buf = find_logits_buffer(manifest, protocol);
     let mut rng = Rng::new(opts.sampling.seed);
-    let mut fill_plan = StepFillPlan::new(manifest, protocol, engine.memory());
+    let mut fill_plan = StepFillPlan::from_engine(engine);
     let mut vmm_ctrl =
         ElasticCliVmmController::try_from_engine(engine, opts.kv_resident.is_some(), opts.preserve_expert_cache);
     let mut logits_scratch: Vec<u8> = Vec::new();
@@ -1309,6 +1319,7 @@ fn run_single_turn(
         cache_preservation_json,
         spill_json,
         speculative_json,
+        opts.json,
     );
     Ok(())
 }
@@ -1555,6 +1566,7 @@ fn run_batch(opts: RunOpts) -> Result<(), String> {
         manifest_path: &opts.manifest,
         machine_path: opts.machine.as_deref(),
         gpu: opts.gpu,
+        gpu_ordinals: opts.gpu_ordinals.clone(),
         kernels_dir: &opts.kernels,
         ram_budget: opts.ram_budget.as_deref(),
         nvme_dir: &opts.nvme_dir,
@@ -1563,6 +1575,7 @@ fn run_batch(opts: RunOpts) -> Result<(), String> {
         kv_backing_pages: opts.kv_backing_pages,
         weights_dir: opts.weights.as_deref(),
         draft_weights_dir: opts.draft_weights.as_deref(),
+        weight_overlays: opts.weight_overlays.clone(),
         kew_cache_dir: opts.kew_cache.as_deref(),
         numa_node_override: opts.numa_node,
         cpu_threads_override: opts.cpu_threads,
@@ -1588,7 +1601,7 @@ fn run_batch(opts: RunOpts) -> Result<(), String> {
     let want_speculative =
         (opts.speculative || opts.draft_weights.is_some() || decode_name.is_none()) && !spec_steps.is_empty();
 
-    let mut fill_plan = StepFillPlan::new(&manifest, protocol.as_ref(), engine.memory());
+    let mut fill_plan = StepFillPlan::from_engine(&engine);
     let mut vmm_ctrl =
         ElasticCliVmmController::try_from_engine(&engine, opts.kv_resident.is_some(), opts.preserve_expert_cache);
     let mut logits_scratch: Vec<u8> = Vec::new();
@@ -1865,29 +1878,27 @@ fn run_batch(opts: RunOpts) -> Result<(), String> {
     let wall_s = t_batch_start.elapsed().as_secs_f64();
     let agg_tok_s = if total_decode_ms > 0.0 { (total_decode_tokens as f64) / (total_decode_ms * 1e-3) } else { 0.0 };
     let (rss_now_mib, hwm_now_mib) = read_proc_rss_hwm_mib();
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&serde_json::json!({
-            "status": "ok",
-            "mode": "batch_jsonl",
-            "model": manifest.model,
-            "prompts_total": total_prompts,
-            "prompts_processed": processed,
-            "prompts_skipped_resume": skipped_resume,
-            "out_jsonl": out_path.display().to_string(),
-            "load_ms": round2(load_telemetry.total_ms),
-            "prefill_total_ms": round2(total_prefill_ms),
-            "decode_total_ms": round2(total_decode_ms),
-            "decode_tokens_total": total_decode_tokens,
-            "decode_tok_s": round2(agg_tok_s),
-            "wall_s": round2(wall_s),
-            "graph_captures": engine.stats().graph_captures,
-            "graph_launches": engine.stats().graph_launches,
-            "rss_mib": round2(rss_now_mib),
-            "hwm_mib": round2(hwm_now_mib),
-        }))
-        .map_err(|e| e.to_string())?
-    );
+    let batch_summary = serde_json::json!({
+        "pass": true,
+        "status": "ok",
+        "mode": "batch_jsonl",
+        "model": manifest.model,
+        "prompts_total": total_prompts,
+        "prompts_processed": processed,
+        "prompts_skipped_resume": skipped_resume,
+        "out_jsonl": out_path.display().to_string(),
+        "load_ms": round2(load_telemetry.total_ms),
+        "prefill_total_ms": round2(total_prefill_ms),
+        "decode_total_ms": round2(total_decode_ms),
+        "decode_tokens_total": total_decode_tokens,
+        "decode_tok_s": round2(agg_tok_s),
+        "wall_s": round2(wall_s),
+        "graph_captures": engine.stats().graph_captures,
+        "graph_launches": engine.stats().graph_launches,
+        "rss_mib": round2(rss_now_mib),
+        "hwm_mib": round2(hwm_now_mib),
+    });
+    println!("{}", format_json_output(&batch_summary, opts.json)?);
     Ok(())
 }
 
@@ -1906,6 +1917,7 @@ fn print_run_summary(
     cache_preservation: Option<serde_json::Value>,
     spill_cost: Option<serde_json::Value>,
     speculative: Option<serde_json::Value>,
+    compact_json: bool,
 ) {
     let st = engine.stats();
     let (rss_now_mib, hwm_now_mib) = read_proc_rss_hwm_mib();
@@ -1914,6 +1926,7 @@ fn print_run_summary(
     let prefill_tok_s = if prefill_ms > 0.0 { (prompt_tokens.len() as f64) / (prefill_ms * 1e-3) } else { 0.0 };
 
     let mut out = serde_json::json!({
+        "pass": true,
         "status": "ok",
         "model": manifest.model,
         "numa_node": engine.gpu_numa_node,
@@ -1975,7 +1988,7 @@ fn print_run_summary(
     if let Some(spec_val) = speculative {
         out["speculative"] = spec_val;
     }
-    println!("{}", serde_json::to_string_pretty(&out).unwrap_or_else(|_| out.to_string()));
+    println!("{}", format_json_output(&out, compact_json).unwrap_or_else(|_| out.to_string()));
 }
 
 #[cfg(test)]

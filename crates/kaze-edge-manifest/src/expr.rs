@@ -80,7 +80,7 @@ impl fmt::Display for ConstValue {
 }
 
 /// A closed, control-flow-free integer scalar expression:
-/// `int` / `constant` / `var` / `calib` / `ceil_div` / `mul` / `add` / `clamp`.
+/// `int` / `constant` / `var` / `calib` / `ceil_div` / `mul` / `add` / `window`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum Expr {
@@ -100,8 +100,8 @@ pub enum Expr {
     Mul { mul: (Box<Expr>, Box<Expr>) },
     /// `a + b`, e.g. `{"add": [{"ceil_div": ["tokens", 64]}, "seqs"]}`.
     Add { add: (Box<Expr>, Box<Expr>) },
-    /// `min(max(x - start, 0), len)`, e.g. `{"clamp": ["tokens", 4096, 4096]}`.
-    Clamp { clamp: (Box<Expr>, Box<Expr>, Box<Expr>) },
+    /// Windowed slice length `min(max(x - start, 0), len)`, e.g. `{"window": ["tokens", 4096, 4096]}`.
+    Window { window: (Box<Expr>, Box<Expr>, Box<Expr>) },
 }
 
 /// One buffer/scratch shape dimension: integer constant, constant/var identifier, or calib reference.
@@ -122,6 +122,19 @@ pub struct EvalEnv<'a> {
     pub constants: &'a BTreeMap<String, ConstValue>,
     pub vars: &'a BTreeMap<String, u64>,
     pub calib: &'a BTreeMap<String, ConstValue>,
+}
+
+/// Interval evaluation environment binding constants plus `[min, max]` ranges for vars and calibs.
+///
+/// Used by static verification to compute sound `[lo, hi]` enclosures even across
+/// anti-monotonic operators (`ceil_div` denominator, `window` start offset).
+#[derive(Debug, Clone, Copy)]
+pub struct IntervalEnv<'a> {
+    pub constants: &'a BTreeMap<String, ConstValue>,
+    pub vars_min: &'a BTreeMap<String, u64>,
+    pub vars_max: &'a BTreeMap<String, u64>,
+    pub calib_min: &'a BTreeMap<String, ConstValue>,
+    pub calib_max: &'a BTreeMap<String, ConstValue>,
 }
 
 /// Errors returned while evaluating an [`Expr`] or [`Dim`].
@@ -178,11 +191,81 @@ impl Expr {
             }
             Expr::Mul { mul: (a, b) } => a.eval(env)?.checked_mul(b.eval(env)?).ok_or(EvalError::Overflow),
             Expr::Add { add: (a, b) } => a.eval(env)?.checked_add(b.eval(env)?).ok_or(EvalError::Overflow),
-            Expr::Clamp { clamp: (val, start, len) } => {
+            Expr::Window { window: (val, start, len) } => {
                 let x = val.eval(env)?;
                 let s = start.eval(env)?;
                 let l = len.eval(env)?;
                 Ok(x.saturating_sub(s).min(l))
+            }
+        }
+    }
+
+    /// Evaluates a sound `[lo, hi]` interval enclosure over all variable/calib assignments
+    /// within `env` using checked integer arithmetic.
+    pub fn eval_interval(&self, env: &IntervalEnv<'_>) -> Result<(u64, u64), EvalError> {
+        match self {
+            Expr::Int(v) => Ok((*v, *v)),
+            Expr::Ident(name) => resolve_ident_interval(name, env),
+            Expr::Constant { constant } => {
+                let v = env
+                    .constants
+                    .get(constant)
+                    .ok_or_else(|| EvalError::UnknownConstant(constant.clone()))?
+                    .as_u64()
+                    .ok_or_else(|| EvalError::NonInteger(constant.clone()))?;
+                Ok((v, v))
+            }
+            Expr::Var { var } => {
+                let lo = env.vars_min.get(var).copied().ok_or_else(|| EvalError::UnknownVar(var.clone()))?;
+                let hi = env.vars_max.get(var).copied().ok_or_else(|| EvalError::UnknownVar(var.clone()))?;
+                Ok((lo.min(hi), lo.max(hi)))
+            }
+            Expr::Calib { calib } => {
+                let lo = env
+                    .calib_min
+                    .get(calib)
+                    .ok_or_else(|| EvalError::UnknownCalib(calib.clone()))?
+                    .as_u64()
+                    .ok_or_else(|| EvalError::NonInteger(calib.clone()))?;
+                let hi = env
+                    .calib_max
+                    .get(calib)
+                    .ok_or_else(|| EvalError::UnknownCalib(calib.clone()))?
+                    .as_u64()
+                    .ok_or_else(|| EvalError::NonInteger(calib.clone()))?;
+                Ok((lo.min(hi), lo.max(hi)))
+            }
+            Expr::CeilDiv { ceil_div: (num, den) } => {
+                let (d_lo, d_hi) = den.eval_interval(env)?;
+                if d_lo == 0 {
+                    return Err(EvalError::DivByZero);
+                }
+                let (n_lo, n_hi) = num.eval_interval(env)?;
+                let lo = if n_lo == 0 { 0 } else { (n_lo - 1) / d_hi + 1 };
+                let hi = if n_hi == 0 { 0 } else { (n_hi - 1) / d_lo + 1 };
+                Ok((lo, hi))
+            }
+            Expr::Mul { mul: (a, b) } => {
+                let (a_lo, a_hi) = a.eval_interval(env)?;
+                let (b_lo, b_hi) = b.eval_interval(env)?;
+                let lo = a_lo.checked_mul(b_lo).ok_or(EvalError::Overflow)?;
+                let hi = a_hi.checked_mul(b_hi).ok_or(EvalError::Overflow)?;
+                Ok((lo, hi))
+            }
+            Expr::Add { add: (a, b) } => {
+                let (a_lo, a_hi) = a.eval_interval(env)?;
+                let (b_lo, b_hi) = b.eval_interval(env)?;
+                let lo = a_lo.checked_add(b_lo).ok_or(EvalError::Overflow)?;
+                let hi = a_hi.checked_add(b_hi).ok_or(EvalError::Overflow)?;
+                Ok((lo, hi))
+            }
+            Expr::Window { window: (val, start, len) } => {
+                let (x_lo, x_hi) = val.eval_interval(env)?;
+                let (s_lo, s_hi) = start.eval_interval(env)?;
+                let (l_lo, l_hi) = len.eval_interval(env)?;
+                let lo = x_lo.saturating_sub(s_hi).min(l_lo);
+                let hi = x_hi.saturating_sub(s_lo).min(l_hi);
+                Ok((lo, hi))
             }
         }
     }
@@ -196,7 +279,7 @@ impl Expr {
                 a.referenced_idents(out);
                 b.referenced_idents(out);
             }
-            Expr::Clamp { clamp: (a, b, c) } => {
+            Expr::Window { window: (a, b, c) } => {
                 a.referenced_idents(out);
                 b.referenced_idents(out);
                 c.referenced_idents(out);
@@ -213,7 +296,7 @@ impl Expr {
                 a.referenced_explicit_vars(out);
                 b.referenced_explicit_vars(out);
             }
-            Expr::Clamp { clamp: (a, b, c) } => {
+            Expr::Window { window: (a, b, c) } => {
                 a.referenced_explicit_vars(out);
                 b.referenced_explicit_vars(out);
                 c.referenced_explicit_vars(out);
@@ -230,7 +313,7 @@ impl Expr {
                 a.referenced_explicit_constants(out);
                 b.referenced_explicit_constants(out);
             }
-            Expr::Clamp { clamp: (a, b, c) } => {
+            Expr::Window { window: (a, b, c) } => {
                 a.referenced_explicit_constants(out);
                 b.referenced_explicit_constants(out);
                 c.referenced_explicit_constants(out);
@@ -247,7 +330,7 @@ impl Expr {
                 a.referenced_calibs(out);
                 b.referenced_calibs(out);
             }
-            Expr::Clamp { clamp: (a, b, c) } => {
+            Expr::Window { window: (a, b, c) } => {
                 a.referenced_calibs(out);
                 b.referenced_calibs(out);
                 c.referenced_calibs(out);
@@ -270,6 +353,29 @@ impl Dim {
                 .ok_or_else(|| EvalError::NonInteger(calib.clone())),
         }
     }
+
+    /// Evaluates a sound `[lo, hi]` interval enclosure for this shape dimension.
+    pub fn eval_interval(&self, env: &IntervalEnv<'_>) -> Result<(u64, u64), EvalError> {
+        match self {
+            Dim::Const(v) => Ok((*v, *v)),
+            Dim::Ident(name) => resolve_ident_interval(name, env),
+            Dim::Calib { calib } => {
+                let lo = env
+                    .calib_min
+                    .get(calib)
+                    .ok_or_else(|| EvalError::UnknownCalib(calib.clone()))?
+                    .as_u64()
+                    .ok_or_else(|| EvalError::NonInteger(calib.clone()))?;
+                let hi = env
+                    .calib_max
+                    .get(calib)
+                    .ok_or_else(|| EvalError::UnknownCalib(calib.clone()))?
+                    .as_u64()
+                    .ok_or_else(|| EvalError::NonInteger(calib.clone()))?;
+                Ok((lo.min(hi), lo.max(hi)))
+            }
+        }
+    }
 }
 
 fn resolve_ident(name: &str, env: &EvalEnv<'_>) -> Result<u64, EvalError> {
@@ -278,5 +384,17 @@ fn resolve_ident(name: &str, env: &EvalEnv<'_>) -> Result<u64, EvalError> {
         (Some(c), None) => c.as_u64().ok_or_else(|| EvalError::NonInteger(name.to_string())),
         (None, Some(&v)) => Ok(v),
         (None, None) => Err(EvalError::UnknownIdent(name.to_string())),
+    }
+}
+
+fn resolve_ident_interval(name: &str, env: &IntervalEnv<'_>) -> Result<(u64, u64), EvalError> {
+    match (env.constants.get(name), env.vars_min.get(name), env.vars_max.get(name)) {
+        (Some(_), Some(_), _) | (Some(_), _, Some(_)) => Err(EvalError::AmbiguousIdent(name.to_string())),
+        (Some(c), None, None) => {
+            let v = c.as_u64().ok_or_else(|| EvalError::NonInteger(name.to_string()))?;
+            Ok((v, v))
+        }
+        (None, Some(&lo), Some(&hi)) => Ok((lo.min(hi), lo.max(hi))),
+        _ => Err(EvalError::UnknownIdent(name.to_string())),
     }
 }

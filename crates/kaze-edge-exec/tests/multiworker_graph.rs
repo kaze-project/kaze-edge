@@ -544,12 +544,7 @@ fn three_workers_single_graph_and_update_node_replay() {
     mgr.load_weights_with_options(
         &verified,
         &wdir,
-        LoadOptions {
-            pin_mode: PinMode::PinAfterFill,
-            pre_evict_page_cache: false,
-            num_threads: Some(2),
-            manifest_sha256: None,
-        },
+        LoadOptions { pin_mode: PinMode::PinAfterFill, pre_evict_page_cache: false, num_threads: Some(2) },
     )
     .expect("load weights with NVMe overflow");
     mgr.pin_all_host_pinned().expect("pin host_pinned");
@@ -1020,12 +1015,7 @@ extern "C" __global__ void paged_kv_probe(
         PinMode::PinAfterFill,
     )
     .expect("alloc staged MemoryManager");
-    let load_opts = LoadOptions {
-        pin_mode: PinMode::PinAfterFill,
-        pre_evict_page_cache: false,
-        num_threads: Some(2),
-        manifest_sha256: None,
-    };
+    let load_opts = LoadOptions { pin_mode: PinMode::PinAfterFill, pre_evict_page_cache: false, num_threads: Some(2) };
     smgr.load_weights_hybrid_filtered(
         &sv,
         &st_dir,

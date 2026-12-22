@@ -1092,64 +1092,98 @@ pub fn probe_cpu_isa() -> String {
     probe_cpu_isa_from_cpuinfo(&cpuinfo)
 }
 
-/// Parses the intersection of CPU feature tokens across every matching `prefix` line
-/// (`flags` on `x86_64`, `Features` on `aarch64`) in `/proc/cpuinfo` so hybrid P+E / big.LITTLE
-/// hosts never advertise an instruction set missing from any core.
-fn intersect_cpuinfo_features<'a>(cpuinfo: &'a str, prefix: &str) -> std::collections::BTreeSet<&'a str> {
-    let mut common: Option<std::collections::BTreeSet<&'a str>> = None;
+/// Probes the sorted, deduplicated intersection of host CPU feature flags across all cores
+/// from Linux `/proc/cpuinfo` (`flags` on `x86_64`, `Features` on `aarch64`).
+/// Returns an empty `Vec` on unsupported architectures or when `/proc/cpuinfo` is unreadable.
+pub fn probe_cpu_features() -> Vec<String> {
+    let Ok(cpuinfo) = std::fs::read_to_string("/proc/cpuinfo") else {
+        return Vec::new();
+    };
+    probe_cpu_features_from_cpuinfo(&cpuinfo)
+}
+
+/// Parses the sorted, deduplicated intersection of CPU feature tokens from raw `/proc/cpuinfo`.
+pub fn probe_cpu_features_from_cpuinfo(cpuinfo: &str) -> Vec<String> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        intersect_cpuinfo_features(cpuinfo, "flags").into_iter().collect()
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        intersect_cpuinfo_features(cpuinfo, "features").into_iter().collect()
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = cpuinfo;
+        Vec::new()
+    }
+}
+
+/// Parses the intersection of CPU feature tokens (case-insensitively normalized to lowercase)
+/// across every matching `prefix` line (`flags` on `x86_64`, `features` on `aarch64`) in
+/// `/proc/cpuinfo` so hybrid P+E / big.LITTLE hosts never advertise an instruction set missing
+/// from any core.
+fn intersect_cpuinfo_features(cpuinfo: &str, prefix_lower: &str) -> std::collections::BTreeSet<String> {
+    let mut common: Option<std::collections::BTreeSet<String>> = None;
     for line in cpuinfo.lines() {
         let trimmed = line.trim_start();
         let Some((lhs, rhs)) = trimmed.split_once(':') else {
             continue;
         };
-        if lhs.trim() != prefix {
+        if !lhs.trim().eq_ignore_ascii_case(prefix_lower) {
             continue;
         }
-        let toks: std::collections::BTreeSet<&'a str> = rhs.split_whitespace().collect();
+        let toks: std::collections::BTreeSet<String> = rhs.split_whitespace().map(|t| t.to_ascii_lowercase()).collect();
         common = Some(match common {
             None => toks,
-            Some(prev) => prev.intersection(&toks).copied().collect(),
+            Some(prev) => prev.intersection(&toks).cloned().collect(),
         });
     }
     common.unwrap_or_default()
 }
 
+/// Maps intersected `/proc/cpuinfo` `flags` on `x86_64` to the highest matching CPU ISA tier.
+/// Matches `kaze-edge-template/kernels.toml` required feature subsets 1:1 to prevent `SIGILL`.
 #[cfg(any(target_arch = "x86_64", test))]
 pub(crate) fn probe_cpu_isa_from_cpuinfo_x86_64(cpuinfo: &str) -> String {
     let feats = intersect_cpuinfo_features(cpuinfo, "flags");
-    let has = |f: &str| feats.contains(f);
-    if has("amx_tile") && has("amx_bf16") {
+    let has_all = |req: &[&str]| req.iter().all(|f| feats.contains(*f));
+    let avx2_base = has_all(&["avx2", "fma", "f16c"]);
+    let avx512_base = has_all(&["avx512f", "avx512bw", "avx512vl", "avx512dq", "fma", "f16c"]);
+    if avx512_base && has_all(&["avx512_vnni", "avx512_bf16", "amx_tile", "amx_bf16", "amx_int8"]) {
         "amx".to_string()
-    } else if has("avx512_bf16") {
+    } else if avx512_base && has_all(&["avx512_vnni", "avx512_bf16"]) {
         "avx512_bf16".to_string()
-    } else if has("avx512_vnni") {
+    } else if avx512_base && has_all(&["avx512_vnni"]) {
         "avx512_vnni".to_string()
-    } else if has("avx512f") {
+    } else if avx512_base {
         "avx512".to_string()
-    } else if has("avx_vnni") {
+    } else if avx2_base && has_all(&["avx_vnni"]) {
         "avx_vnni".to_string()
-    } else if has("avx2") {
+    } else if avx2_base {
         "avx2".to_string()
     } else {
         "scalar".to_string()
     }
 }
 
+/// Maps intersected `/proc/cpuinfo` `Features` on `aarch64` to the highest matching CPU ISA tier.
+/// Matches `kaze-edge-template/kernels.toml` required feature subsets 1:1 to prevent `SIGILL`.
 #[cfg(any(target_arch = "aarch64", test))]
 pub(crate) fn probe_cpu_isa_from_cpuinfo_aarch64(cpuinfo: &str) -> String {
-    let feats = intersect_cpuinfo_features(cpuinfo, "Features");
-    let has = |f: &str| feats.contains(f);
-    if has("sve2") {
+    let feats = intersect_cpuinfo_features(cpuinfo, "features");
+    let has_all = |req: &[&str]| req.iter().all(|f| feats.contains(*f));
+    if has_all(&["sve2", "bf16", "i8mm"]) {
         "sve2".to_string()
-    } else if has("sve") {
+    } else if has_all(&["sve"]) {
         "sve".to_string()
-    } else if has("i8mm") {
+    } else if has_all(&["i8mm", "bf16"]) {
         "i8mm".to_string()
-    } else if has("bf16") {
+    } else if has_all(&["bf16"]) {
         "bf16".to_string()
-    } else if has("asimddp") {
+    } else if has_all(&["asimddp"]) {
         "dotprod".to_string()
-    } else if has("asimd") || has("neon") {
+    } else if feats.contains("asimd") || feats.contains("neon") {
         "neon".to_string()
     } else {
         "scalar".to_string()
@@ -1179,25 +1213,56 @@ mod cpu_isa_tests {
     use super::*;
 
     #[test]
-    fn x86_hybrid_intersects_across_all_cores() {
-        let cpuinfo = "\
+    fn x86_hybrid_intersects_and_requires_full_subsets() {
+        let hybrid = "\
 processor\t: 0
-flags\t\t: fpu avx2 avx512f avx512_vnni avx512_bf16
+flags\t\t: fpu avx2 fma f16c avx512f avx512bw avx512vl avx512dq avx512_vnni avx512_bf16
 processor\t: 1
-flags\t\t: fpu avx2 avx_vnni
+flags\t\t: fpu avx2 fma f16c avx_vnni
 ";
-        assert_eq!(probe_cpu_isa_from_cpuinfo_x86_64(cpuinfo), "avx2");
+        assert_eq!(probe_cpu_isa_from_cpuinfo_x86_64(hybrid), "avx2");
+
+        // Missing `fma` / `f16c` must fall back to scalar (never emit SIGILL-prone avx2).
+        assert_eq!(probe_cpu_isa_from_cpuinfo_x86_64("flags : fpu avx2 avx_vnni\n"), "scalar");
+        // Missing `avx512dq` must fall back from avx512_bf16 to avx2.
+        assert_eq!(
+            probe_cpu_isa_from_cpuinfo_x86_64(
+                "flags : avx2 fma f16c avx512f avx512bw avx512vl avx512_vnni avx512_bf16\n"
+            ),
+            "avx2"
+        );
+        // Full `avx512_bf16` without `amx_int8` stays at `avx512_bf16`, never `amx`.
+        assert_eq!(
+            probe_cpu_isa_from_cpuinfo_x86_64(
+                "flags : avx2 fma f16c avx512f avx512bw avx512vl avx512dq avx512_vnni avx512_bf16 amx_tile amx_bf16\n"
+            ),
+            "avx512_bf16"
+        );
+        // Full `amx` subset.
+        assert_eq!(
+            probe_cpu_isa_from_cpuinfo_x86_64(
+                "flags : avx2 fma f16c avx512f avx512bw avx512vl avx512dq avx512_vnni avx512_bf16 amx_tile amx_bf16 amx_int8\n"
+            ),
+            "amx"
+        );
+        assert_eq!(probe_cpu_isa_from_cpuinfo_x86_64("flags : avx2 fma f16c avx_vnni\n"), "avx_vnni");
     }
 
     #[test]
-    fn aarch64_hybrid_intersects_and_recognizes_dotprod() {
-        let gb10 = "\
+    fn aarch64_hybrid_intersects_and_requires_full_subsets() {
+        let full_sve2 = "\
 processor\t: 0
 Features\t: fp asimd asimddp bf16 i8mm sve sve2
 processor\t: 1
 Features\t: fp asimd asimddp bf16 i8mm sve sve2
 ";
-        assert_eq!(probe_cpu_isa_from_cpuinfo_aarch64(gb10), "sve2");
+        assert_eq!(probe_cpu_isa_from_cpuinfo_aarch64(full_sve2), "sve2");
+
+        // `sve2` without `bf16`/`i8mm` falls back to `sve` (not `sve2`).
+        assert_eq!(probe_cpu_isa_from_cpuinfo_aarch64("Features : fp asimd sve sve2\n"), "sve");
+        // `i8mm` without `bf16` falls back to `dotprod` / `neon`.
+        assert_eq!(probe_cpu_isa_from_cpuinfo_aarch64("Features : fp asimd asimddp i8mm\n"), "dotprod");
+        assert_eq!(probe_cpu_isa_from_cpuinfo_aarch64("Features : fp asimd bf16 i8mm\n"), "i8mm");
 
         let hybrid_dotprod = "\
 processor\t: 0
@@ -1206,5 +1271,17 @@ processor\t: 1
 Features\t: fp asimd asimddp
 ";
         assert_eq!(probe_cpu_isa_from_cpuinfo_aarch64(hybrid_dotprod), "dotprod");
+    }
+
+    #[test]
+    fn cpu_features_are_sorted_deduplicated_and_intersected() {
+        let text = "\
+processor : 0
+flags : z_flag AVX2 fma fma a_flag
+processor : 1
+flags : fma avx2 a_flag extra
+";
+        let feats: Vec<String> = intersect_cpuinfo_features(text, "flags").into_iter().collect();
+        assert_eq!(feats, vec!["a_flag", "avx2", "fma"]);
     }
 }
