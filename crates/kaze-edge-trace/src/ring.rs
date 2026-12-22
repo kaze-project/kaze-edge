@@ -6,6 +6,7 @@
 //! synchronized via Acquire/Release cursor transitions.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 /// Fixed byte size of one serialized [`StepTraceRow`] inside the lock-free ring (`32 * 8 = 256 B`).
 pub const STEP_ROW_WORDS: usize = 32;
@@ -212,11 +213,7 @@ impl RingSlot {
     }
 }
 
-/// Bounded lock-free SPSC ring of [`StepTraceRow`]s.
-///
-/// Safety / concurrency contract: single producer (`try_push`), single consumer (`try_pop`).
-/// Never blocks; drops on full ring and increments `dropped()`.
-pub struct StepTraceRing {
+struct RingInner {
     head: CachePaddedUsize,
     tail: CachePaddedUsize,
     dropped: CachePaddedU64,
@@ -225,9 +222,8 @@ pub struct StepTraceRing {
     slots: Box<[RingSlot]>,
 }
 
-impl StepTraceRing {
-    /// Creates a new ring with capacity rounded up to a power of two (minimum `16`).
-    pub fn with_capacity(requested: usize) -> Self {
+impl RingInner {
+    fn new(requested: usize) -> Self {
         let cap = requested.max(16).next_power_of_two();
         let mut slots = Vec::with_capacity(cap);
         for _ in 0..cap {
@@ -243,44 +239,134 @@ impl StepTraceRing {
         }
     }
 
+    fn len(&self) -> usize {
+        let head = self.head.0.load(Ordering::Acquire);
+        let tail = self.tail.0.load(Ordering::Acquire);
+        head.wrapping_sub(tail)
+    }
+
+    fn dropped(&self) -> u64 {
+        self.dropped.0.load(Ordering::Relaxed)
+    }
+}
+
+/// Read-only handle for lock-free observation of ring capacity and dropped-row count.
+#[derive(Clone)]
+pub struct TraceRingStats {
+    inner: Arc<RingInner>,
+}
+
+impl TraceRingStats {
     pub fn capacity(&self) -> usize {
-        self.cap
+        self.inner.cap
     }
 
     pub fn dropped(&self) -> u64 {
-        self.dropped.0.load(Ordering::Relaxed)
+        self.inner.dropped()
+    }
+}
+
+/// Exclusive single-producer endpoint of a bounded lock-free SPSC [`StepTraceRing`].
+///
+/// Intentionally non-`Clone` and takes `&mut self` on [`Self::try_push`] so Rust's borrow checker
+/// statically prevents concurrent multi-producer access from racing on the SPSC ring head.
+pub struct TraceProducer {
+    inner: Arc<RingInner>,
+}
+
+impl TraceProducer {
+    pub fn capacity(&self) -> usize {
+        self.inner.cap
+    }
+
+    pub fn dropped(&self) -> u64 {
+        self.inner.dropped()
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn stats(&self) -> TraceRingStats {
+        TraceRingStats { inner: Arc::clone(&self.inner) }
     }
 
     /// Wait-free single-producer push. Returns `false` (and increments `dropped()`) if full.
-    pub fn try_push(&self, row: &StepTraceRow) -> bool {
-        let head = self.head.0.load(Ordering::Relaxed);
-        let tail = self.tail.0.load(Ordering::Acquire);
-        if head.wrapping_sub(tail) >= self.cap {
-            self.dropped.0.fetch_add(1, Ordering::Relaxed);
+    pub fn try_push(&mut self, row: &StepTraceRow) -> bool {
+        let head = self.inner.head.0.load(Ordering::Relaxed);
+        let tail = self.inner.tail.0.load(Ordering::Acquire);
+        if head.wrapping_sub(tail) >= self.inner.cap {
+            self.inner.dropped.0.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        let slot = &self.slots[head & self.mask];
+        let slot = &self.inner.slots[head & self.inner.mask];
         let words = row.encode_words();
         for (dst, &w) in slot.words.iter().zip(words.iter()) {
             dst.store(w, Ordering::Relaxed);
         }
-        self.head.0.store(head.wrapping_add(1), Ordering::Release);
+        self.inner.head.0.store(head.wrapping_add(1), Ordering::Release);
         true
+    }
+}
+
+/// Exclusive single-consumer endpoint of a bounded lock-free SPSC [`StepTraceRing`].
+///
+/// Intentionally non-`Clone` and takes `&mut self` on [`Self::try_pop`] so only one consumer
+/// thread can pop from the ring at a time.
+pub struct TraceConsumer {
+    inner: Arc<RingInner>,
+}
+
+impl TraceConsumer {
+    pub fn capacity(&self) -> usize {
+        self.inner.cap
+    }
+
+    pub fn dropped(&self) -> u64 {
+        self.inner.dropped()
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn stats(&self) -> TraceRingStats {
+        TraceRingStats { inner: Arc::clone(&self.inner) }
     }
 
     /// Wait-free single-consumer pop. Returns `None` if empty.
-    pub fn try_pop(&self) -> Option<StepTraceRow> {
-        let tail = self.tail.0.load(Ordering::Relaxed);
-        let head = self.head.0.load(Ordering::Acquire);
+    pub fn try_pop(&mut self) -> Option<StepTraceRow> {
+        let tail = self.inner.tail.0.load(Ordering::Relaxed);
+        let head = self.inner.head.0.load(Ordering::Acquire);
         if tail == head {
             return None;
         }
-        let slot = &self.slots[tail & self.mask];
+        let slot = &self.inner.slots[tail & self.inner.mask];
         let mut words = [0u64; STEP_ROW_WORDS];
         for (dst, src) in words.iter_mut().zip(slot.words.iter()) {
             *dst = src.load(Ordering::Relaxed);
         }
-        self.tail.0.store(tail.wrapping_add(1), Ordering::Release);
+        self.inner.tail.0.store(tail.wrapping_add(1), Ordering::Release);
         Some(StepTraceRow::decode_words(&words))
+    }
+}
+
+/// Bounded lock-free SPSC ring factory returning owned `(TraceProducer, TraceConsumer)` halves.
+pub struct StepTraceRing;
+
+impl StepTraceRing {
+    /// Creates a new SPSC ring with capacity rounded up to a power of two (minimum `16`) and
+    /// splits it into exclusive owned `(TraceProducer, TraceConsumer)` endpoints.
+    pub fn with_capacity(requested: usize) -> (TraceProducer, TraceConsumer) {
+        let inner = Arc::new(RingInner::new(requested));
+        (TraceProducer { inner: Arc::clone(&inner) }, TraceConsumer { inner })
     }
 }

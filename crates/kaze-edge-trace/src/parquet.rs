@@ -4,11 +4,13 @@
 //! Writes atomically via `<path>.part` -> `std::fs::rename` so readers never observe partial files.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const PARQUET_MAGIC: &[u8; 4] = b"PAR1";
+const MAX_THRIFT_DEPTH: usize = 32;
 
 // Thrift Compact Protocol wire types
 const CT_STOP: u8 = 0;
@@ -409,6 +411,12 @@ fn encode_file_metadata(num_rows: i64, cols: &[WrittenColumnMeta], meta: &TraceF
     w.buf
 }
 
+fn part_path_for(path: &Path) -> PathBuf {
+    let mut os: OsString = path.as_os_str().to_os_string();
+    os.push(".part");
+    PathBuf::from(os)
+}
+
 fn write_columns_atomic(
     path: &Path,
     num_rows: usize,
@@ -420,55 +428,61 @@ fn write_columns_atomic(
             std::fs::create_dir_all(parent).map_err(|e| format!("create trace dir `{}`: {e}", parent.display()))?;
         }
     }
-    let part_path = Path::new(&format!("{}.part", path.display())).to_path_buf();
-    {
-        let file = File::create(&part_path).map_err(|e| format!("create `{}`: {e}", part_path.display()))?;
-        let mut w = BufWriter::new(file);
-        w.write_all(PARQUET_MAGIC).map_err(|e| format!("write magic: {e}"))?;
-        let mut offset: u64 = 4;
+    let part_path = part_path_for(path);
+    let write_res = (|| -> Result<(), String> {
+        {
+            let file = File::create(&part_path).map_err(|e| format!("create `{}`: {e}", part_path.display()))?;
+            let mut w = BufWriter::new(file);
+            w.write_all(PARQUET_MAGIC).map_err(|e| format!("write magic: {e}"))?;
+            let mut offset: u64 = 4;
 
-        let mut written_meta = Vec::with_capacity(cols.len());
-        for col in cols {
-            if num_rows == 0 {
+            let mut written_meta = Vec::with_capacity(cols.len());
+            for col in cols {
+                if num_rows == 0 {
+                    written_meta.push(WrittenColumnMeta {
+                        name: col.name,
+                        physical_type: col.data.physical_type(),
+                        is_utf8: col.data.is_utf8(),
+                        num_values: 0,
+                        data_page_offset: offset as i64,
+                        total_size: 0,
+                    });
+                    continue;
+                }
+                let payload = col.data.encode_plain();
+                let page_hdr = encode_data_page_header(col.data.len(), payload.len())?;
+                let data_page_offset = offset as i64;
+                w.write_all(&page_hdr).map_err(|e| format!("write page header `{}`: {e}", col.name))?;
+                w.write_all(&payload).map_err(|e| format!("write page payload `{}`: {e}", col.name))?;
+                let total_size = (page_hdr.len() + payload.len()) as u64;
+                offset += total_size;
                 written_meta.push(WrittenColumnMeta {
                     name: col.name,
                     physical_type: col.data.physical_type(),
                     is_utf8: col.data.is_utf8(),
-                    num_values: 0,
-                    data_page_offset: offset as i64,
-                    total_size: 0,
+                    num_values: col.data.len() as i64,
+                    data_page_offset,
+                    total_size: total_size as i64,
                 });
-                continue;
             }
-            let payload = col.data.encode_plain();
-            let page_hdr = encode_data_page_header(col.data.len(), payload.len())?;
-            let data_page_offset = offset as i64;
-            w.write_all(&page_hdr).map_err(|e| format!("write page header `{}`: {e}", col.name))?;
-            w.write_all(&payload).map_err(|e| format!("write page payload `{}`: {e}", col.name))?;
-            let total_size = (page_hdr.len() + payload.len()) as u64;
-            offset += total_size;
-            written_meta.push(WrittenColumnMeta {
-                name: col.name,
-                physical_type: col.data.physical_type(),
-                is_utf8: col.data.is_utf8(),
-                num_values: col.data.len() as i64,
-                data_page_offset,
-                total_size: total_size as i64,
-            });
-        }
 
-        let footer = encode_file_metadata(num_rows as i64, &written_meta, meta);
-        let footer_len = u32::try_from(footer.len()).map_err(|_| "Parquet footer exceeds u32".to_string())?;
-        w.write_all(&footer).map_err(|e| format!("write footer: {e}"))?;
-        w.write_all(&footer_len.to_le_bytes()).map_err(|e| format!("write footer len: {e}"))?;
-        w.write_all(PARQUET_MAGIC).map_err(|e| format!("write trailing magic: {e}"))?;
-        w.flush().map_err(|e| format!("flush `{}`: {e}", part_path.display()))?;
-        let inner = w.into_inner().map_err(|e| format!("finish `{}`: {e}", part_path.display()))?;
-        inner.sync_all().map_err(|e| format!("sync `{}`: {e}", part_path.display()))?;
+            let footer = encode_file_metadata(num_rows as i64, &written_meta, meta);
+            let footer_len = u32::try_from(footer.len()).map_err(|_| "Parquet footer exceeds u32".to_string())?;
+            w.write_all(&footer).map_err(|e| format!("write footer: {e}"))?;
+            w.write_all(&footer_len.to_le_bytes()).map_err(|e| format!("write footer len: {e}"))?;
+            w.write_all(PARQUET_MAGIC).map_err(|e| format!("write trailing magic: {e}"))?;
+            w.flush().map_err(|e| format!("flush `{}`: {e}", part_path.display()))?;
+            let inner = w.into_inner().map_err(|e| format!("finish `{}`: {e}", part_path.display()))?;
+            inner.sync_all().map_err(|e| format!("sync `{}`: {e}", part_path.display()))?;
+        }
+        std::fs::rename(&part_path, path)
+            .map_err(|e| format!("atomic rename `{}` -> `{}`: {e}", part_path.display(), path.display()))?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&part_path);
     }
-    std::fs::rename(&part_path, path)
-        .map_err(|e| format!("atomic rename `{}` -> `{}`: {e}", part_path.display(), path.display()))?;
-    Ok(())
+    write_res
 }
 
 /// Atomically writes `steps.parquet` (14 columns: 8 `kaze-core` + 6 edge 5-tier scalars) via `.part` rename.
@@ -525,6 +539,10 @@ impl<'a> CompactReader<'a> {
         Self { buf, pos: 0 }
     }
 
+    fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
+
     fn read_u8(&mut self) -> Result<u8, String> {
         let b = *self.buf.get(self.pos).ok_or_else(|| "unexpected EOF in Thrift Compact stream".to_string())?;
         self.pos += 1;
@@ -570,7 +588,7 @@ impl<'a> CompactReader<'a> {
     }
 
     fn read_string(&mut self) -> Result<String, String> {
-        let len = self.read_varint()? as usize;
+        let len = usize::try_from(self.read_varint()?).map_err(|_| "Thrift string length overflow".to_string())?;
         let bytes = self.read_bytes(len)?;
         std::str::from_utf8(bytes).map(|s| s.to_string()).map_err(|e| format!("invalid UTF-8 string: {e}"))
     }
@@ -595,13 +613,32 @@ impl<'a> CompactReader<'a> {
         let b = self.read_u8()?;
         let etype = b & 0x0f;
         let sz_nibble = (b >> 4) & 0x0f;
-        let len = if sz_nibble < 15 { usize::from(sz_nibble) } else { self.read_varint()? as usize };
+        let len = if sz_nibble < 15 {
+            usize::from(sz_nibble)
+        } else {
+            usize::try_from(self.read_varint()?).map_err(|_| "Thrift list length overflow".to_string())?
+        };
+        if len > self.remaining() {
+            return Err(format!("Thrift list length {len} exceeds remaining {} bytes", self.remaining()));
+        }
         Ok((etype, len))
     }
 
     fn skip_value(&mut self, ftype: u8) -> Result<(), String> {
+        self.skip_value_depth(ftype, 0, false)
+    }
+
+    fn skip_value_depth(&mut self, ftype: u8, depth: usize, in_container: bool) -> Result<(), String> {
+        if depth >= MAX_THRIFT_DEPTH {
+            return Err(format!("Thrift Compact nesting depth exceeds limit {MAX_THRIFT_DEPTH}"));
+        }
         match ftype {
-            CT_TRUE | CT_FALSE => Ok(()),
+            CT_TRUE | CT_FALSE => {
+                if in_container {
+                    let _ = self.read_u8()?;
+                }
+                Ok(())
+            }
             CT_I8 => {
                 let _ = self.read_u8()?;
                 Ok(())
@@ -615,26 +652,30 @@ impl<'a> CompactReader<'a> {
                 Ok(())
             }
             CT_BINARY => {
-                let len = self.read_varint()? as usize;
+                let len =
+                    usize::try_from(self.read_varint()?).map_err(|_| "Thrift binary length overflow".to_string())?;
                 let _ = self.read_bytes(len)?;
                 Ok(())
             }
             CT_LIST | CT_SET => {
                 let (et, len) = self.read_list_header()?;
                 for _ in 0..len {
-                    self.skip_value(et)?;
+                    self.skip_value_depth(et, depth + 1, true)?;
                 }
                 Ok(())
             }
             CT_MAP => {
-                let len = self.read_varint()? as usize;
+                let len = usize::try_from(self.read_varint()?).map_err(|_| "Thrift map length overflow".to_string())?;
                 if len > 0 {
                     let kv = self.read_u8()?;
+                    if len.saturating_mul(2) > self.remaining() {
+                        return Err(format!("Thrift map length {len} exceeds remaining {} bytes", self.remaining()));
+                    }
                     let kt = (kv >> 4) & 0x0f;
                     let vt = kv & 0x0f;
                     for _ in 0..len {
-                        self.skip_value(kt)?;
-                        self.skip_value(vt)?;
+                        self.skip_value_depth(kt, depth + 1, true)?;
+                        self.skip_value_depth(vt, depth + 1, true)?;
                     }
                 }
                 Ok(())
@@ -642,7 +683,7 @@ impl<'a> CompactReader<'a> {
             CT_STRUCT => {
                 let mut last = 0i16;
                 while let Some((_, ft)) = self.read_field_header(&mut last)? {
-                    self.skip_value(ft)?;
+                    self.skip_value_depth(ft, depth + 1, false)?;
                 }
                 Ok(())
             }
@@ -665,11 +706,13 @@ struct ParsedColumnChunk {
 struct ParsedSchemaColumn {
     name: String,
     physical_type: Option<i32>,
+    repetition_type: Option<i32>,
 }
 
 #[derive(Debug, Default)]
 struct ParsedFooter {
     schema: Vec<ParsedSchemaColumn>,
+    has_non_required_group: bool,
     num_rows: i64,
     row_groups: Vec<Vec<ParsedColumnChunk>>,
     kv_meta: BTreeMap<String, String>,
@@ -683,12 +726,12 @@ fn parse_column_metadata(r: &mut CompactReader<'_>) -> Result<ParsedColumnChunk,
             (1, CT_I32) => c.physical_type = r.read_zigzag_i32()?,
             (3, CT_LIST) => {
                 let (et, len) = r.read_list_header()?;
-                let mut parts = Vec::with_capacity(len);
+                let mut parts = Vec::with_capacity(len.min(r.remaining()));
                 for _ in 0..len {
                     if et == CT_BINARY {
                         parts.push(r.read_string()?);
                     } else {
-                        r.skip_value(et)?;
+                        r.skip_value_depth(et, 1, true)?;
                     }
                 }
                 c.name = parts.join(".");
@@ -746,18 +789,21 @@ fn parse_footer(buf: &[u8]) -> Result<ParsedFooter, String> {
                 if et != CT_STRUCT {
                     return Err("Parquet FileMetaData.schema list must contain structs".to_string());
                 }
-                for _ in 0..len {
+                for idx in 0..len {
                     let mut col = ParsedSchemaColumn::default();
                     let mut slast = 0i16;
                     while let Some((sfid, sft)) = r.read_field_header(&mut slast)? {
                         match (sfid, sft) {
                             (1, CT_I32) => col.physical_type = Some(r.read_zigzag_i32()?),
+                            (3, CT_I32) => col.repetition_type = Some(r.read_zigzag_i32()?),
                             (4, CT_BINARY) => col.name = r.read_string()?,
                             _ => r.skip_value(sft)?,
                         }
                     }
                     if col.physical_type.is_some() && !col.name.is_empty() {
                         out.schema.push(col);
+                    } else if idx > 0 && col.repetition_type.is_some_and(|rt| rt != REP_REQUIRED) {
+                        out.has_non_required_group = true;
                     }
                 }
             }
@@ -851,7 +897,29 @@ fn read_parquet_columns(path: &Path) -> Result<(TraceFileMetadata, usize, BTreeM
         .checked_sub(8)
         .and_then(|end| end.checked_sub(footer_len))
         .ok_or_else(|| format!("Parquet `{}` footer length {footer_len} exceeds file size", path.display()))?;
+    if footer_start < 4 {
+        return Err(format!(
+            "Parquet `{}` footer length {footer_len} overlaps leading PAR1 magic (footer_start={footer_start})",
+            path.display()
+        ));
+    }
     let footer = parse_footer(&raw[footer_start..raw.len() - 8])?;
+    if footer.has_non_required_group {
+        return Err(format!(
+            "Parquet `{}` contains optional/repeated schema group (definition/repetition levels are not supported)",
+            path.display()
+        ));
+    }
+    for scol in &footer.schema {
+        if scol.repetition_type != Some(REP_REQUIRED) {
+            return Err(format!(
+                "Parquet `{}` column `{}` uses unsupported repetition_type {:?} (nullable/repeated definition levels are not supported)",
+                path.display(),
+                scol.name,
+                scol.repetition_type
+            ));
+        }
+    }
     let meta = TraceFileMetadata::from_kv_map(footer.kv_meta);
     let total_rows =
         usize::try_from(footer.num_rows).map_err(|_| format!("negative num_rows in `{}`", path.display()))?;
@@ -868,6 +936,13 @@ fn read_parquet_columns(path: &Path) -> Result<(TraceFileMetadata, usize, BTreeM
                 ));
             }
             let start = usize::try_from(chunk.data_page_offset).map_err(|_| "negative data_page_offset".to_string())?;
+            if start < 4 {
+                return Err(format!(
+                    "Parquet `{}` column `{}` data_page_offset {start} overlaps leading PAR1 magic",
+                    path.display(),
+                    chunk.name
+                ));
+            }
             let chunk_len =
                 usize::try_from(chunk.total_compressed_size).map_err(|_| "negative chunk size".to_string())?;
             let end = start.checked_add(chunk_len).ok_or_else(|| "chunk bounds overflow".to_string())?;
@@ -875,7 +950,14 @@ fn read_parquet_columns(path: &Path) -> Result<(TraceFileMetadata, usize, BTreeM
                 return Err(format!("Parquet `{}` column `{}` exceeds data region", path.display(), chunk.name));
             }
             let mut cursor = start;
-            let expected = usize::try_from(chunk.num_values).unwrap_or(0);
+            let expected = usize::try_from(chunk.num_values).map_err(|_| {
+                format!(
+                    "Parquet `{}` column `{}` has negative num_values {}",
+                    path.display(),
+                    chunk.name,
+                    chunk.num_values
+                )
+            })?;
             let mut decoded_count = 0usize;
             while decoded_count < expected && cursor < end {
                 let ph = parse_page_header(&raw[cursor..end])?;
@@ -895,8 +977,16 @@ fn read_parquet_columns(path: &Path) -> Result<(TraceFileMetadata, usize, BTreeM
                 }
                 let payload = &raw[pstart..pend];
                 decode_plain_into(&mut columns, &chunk.name, chunk.physical_type, ph.num_values, payload)?;
-                decoded_count += ph.num_values;
+                decoded_count =
+                    decoded_count.checked_add(ph.num_values).ok_or_else(|| "page num_values overflow".to_string())?;
                 cursor = pend;
+            }
+            if decoded_count != expected {
+                return Err(format!(
+                    "Parquet `{}` column `{}` decoded {decoded_count} values, expected {expected}",
+                    path.display(),
+                    chunk.name
+                ));
             }
             // Handle 0-row column cleanly so callers still see empty column entries.
             if expected == 0 && !columns.contains_key(&chunk.name) {
@@ -938,8 +1028,11 @@ fn decode_plain_into(
     match physical_type {
         PT_BOOLEAN => {
             let need = num_values.div_ceil(8);
-            if payload.len() < need {
-                return Err(format!("truncated BOOLEAN column `{name}`"));
+            if payload.len() != need {
+                return Err(format!(
+                    "BOOLEAN column `{name}` payload length {} does not match expected {need} bytes (nullable/extra level bytes unsupported)",
+                    payload.len()
+                ));
             }
             let entry = columns.entry(name.to_string()).or_insert_with(|| ColumnData::Bool(Vec::new()));
             let ColumnData::Bool(vec) = entry else {
@@ -951,40 +1044,52 @@ fn decode_plain_into(
             Ok(())
         }
         PT_INT32 => {
-            if payload.len() < num_values * 4 {
-                return Err(format!("truncated INT32 column `{name}`"));
+            let need = num_values.checked_mul(4).ok_or_else(|| format!("INT32 column `{name}` size overflow"))?;
+            if payload.len() != need {
+                return Err(format!(
+                    "INT32 column `{name}` payload length {} does not match expected {need} bytes (nullable/extra level bytes unsupported)",
+                    payload.len()
+                ));
             }
             let entry = columns.entry(name.to_string()).or_insert_with(|| ColumnData::I32(Vec::new()));
             let ColumnData::I32(vec) = entry else {
                 return Err(format!("column `{name}` physical type mismatch"));
             };
-            for c in payload[..num_values * 4].chunks_exact(4) {
+            for c in payload.chunks_exact(4) {
                 vec.push(i32::from_le_bytes([c[0], c[1], c[2], c[3]]));
             }
             Ok(())
         }
         PT_INT64 => {
-            if payload.len() < num_values * 8 {
-                return Err(format!("truncated INT64 column `{name}`"));
+            let need = num_values.checked_mul(8).ok_or_else(|| format!("INT64 column `{name}` size overflow"))?;
+            if payload.len() != need {
+                return Err(format!(
+                    "INT64 column `{name}` payload length {} does not match expected {need} bytes (nullable/extra level bytes unsupported)",
+                    payload.len()
+                ));
             }
             let entry = columns.entry(name.to_string()).or_insert_with(|| ColumnData::I64(Vec::new()));
             let ColumnData::I64(vec) = entry else {
                 return Err(format!("column `{name}` physical type mismatch"));
             };
-            for c in payload[..num_values * 8].chunks_exact(8) {
+            for c in payload.chunks_exact(8) {
                 vec.push(i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]));
             }
             Ok(())
         }
         PT_FLOAT => {
-            if payload.len() < num_values * 4 {
-                return Err(format!("truncated FLOAT column `{name}`"));
+            let need = num_values.checked_mul(4).ok_or_else(|| format!("FLOAT column `{name}` size overflow"))?;
+            if payload.len() != need {
+                return Err(format!(
+                    "FLOAT column `{name}` payload length {} does not match expected {need} bytes (nullable/extra level bytes unsupported)",
+                    payload.len()
+                ));
             }
             let entry = columns.entry(name.to_string()).or_insert_with(|| ColumnData::F32(Vec::new()));
             let ColumnData::F32(vec) = entry else {
                 return Err(format!("column `{name}` physical type mismatch"));
             };
-            for c in payload[..num_values * 4].chunks_exact(4) {
+            for c in payload.chunks_exact(4) {
                 vec.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
             }
             Ok(())
@@ -996,7 +1101,7 @@ fn decode_plain_into(
             };
             let mut pos = 0usize;
             for _ in 0..num_values {
-                if pos + 4 > payload.len() {
+                if pos.checked_add(4).is_none_or(|e| e > payload.len()) {
                     return Err(format!("truncated BYTE_ARRAY length in column `{name}`"));
                 }
                 let len =
@@ -1007,6 +1112,12 @@ fn decode_plain_into(
                 let s = std::str::from_utf8(sl).map_err(|e| format!("invalid UTF-8 in column `{name}`: {e}"))?;
                 vec.push(s.to_string());
                 pos = end;
+            }
+            if pos != payload.len() {
+                return Err(format!(
+                    "BYTE_ARRAY column `{name}` has {} trailing unread bytes (nullable/extra level bytes unsupported)",
+                    payload.len() - pos
+                ));
             }
             Ok(())
         }

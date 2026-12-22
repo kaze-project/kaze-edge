@@ -28,7 +28,8 @@ pub struct WorkloadCompileReport {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct BucketKey {
     program: String,
-    shape: String,
+    rows_per_seq: u64,
+    seqs: u64,
     kv_bucket: u64,
 }
 
@@ -191,13 +192,19 @@ pub fn snap_kv_bucket(kv: u64, manifest_buckets: &[u64]) -> u64 {
     snap_kv_bucket_bounded(kv, manifest_buckets, None)
 }
 
+fn sanitize_ident(s: &str) -> String {
+    let clean: String = s.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    clean.trim_matches('_').to_string()
+}
+
 fn sanitize_scenario_name(program: &str, shape: &str, kv_bucket: u64) -> String {
-    let clean_shape: String = shape.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
-    let trimmed = clean_shape.trim_matches('_');
-    if trimmed.is_empty() {
-        format!("{program}_kv{kv_bucket}")
+    let clean_prog = sanitize_ident(program);
+    let prog = if clean_prog.is_empty() { "prog" } else { clean_prog.as_str() };
+    let clean_shape = sanitize_ident(shape);
+    if clean_shape.is_empty() {
+        format!("{prog}_kv{kv_bucket}")
     } else {
-        format!("{program}_{trimmed}_kv{kv_bucket}")
+        format!("{prog}_{clean_shape}_kv{kv_bucket}")
     }
 }
 
@@ -304,18 +311,24 @@ pub fn compile_trace_to_workload_with_machine(
             if let Some(mc) = max_context_limit {
                 rows_per_seq = rows_per_seq.min(mc.max(1));
             }
+            let raw_kv_actual = (step.kv as u64).max(raw_rows_per_seq);
             let raw_kv = (step.kv as u64).max(rows_per_seq);
             let kv_bucket = snap_kv_bucket_bounded(raw_kv, &manifest_kv_buckets, max_context_limit).max(rows_per_seq);
             let kv_bucket = max_context_limit.map_or(kv_bucket, |mc| kv_bucket.min(mc.max(1)));
-            let rel_err = (kv_bucket.abs_diff(raw_kv) as f64) / (kv_bucket.max(1) as f64);
-            let step_fidelity = (1.0 - rel_err.min(1.0)).clamp(0.0, 1.0);
 
-            let shape_norm = if step.shape.trim().is_empty() || rows_per_seq != raw_rows_per_seq || seqs != raw_seqs {
-                format!("rows={rows_per_seq},seqs={seqs}")
-            } else {
-                step.shape.clone()
-            };
-            let key = BucketKey { program: step.program.clone(), shape: shape_norm, kv_bucket };
+            let was_clamped = rows_per_seq != raw_rows_per_seq
+                || seqs != raw_seqs
+                || max_context_limit.is_some_and(|mc| raw_kv_actual > mc.max(1));
+            if was_clamped {
+                dropped += 1;
+            }
+            let kv_fid = (kv_bucket.min(raw_kv_actual) as f64) / (kv_bucket.max(raw_kv_actual).max(1) as f64);
+            let rows_fid =
+                (rows_per_seq.min(raw_rows_per_seq) as f64) / (rows_per_seq.max(raw_rows_per_seq).max(1) as f64);
+            let seqs_fid = (seqs.min(raw_seqs) as f64) / (seqs.max(raw_seqs).max(1) as f64);
+            let step_fidelity = (kv_fid * rows_fid * seqs_fid).clamp(0.0, 1.0);
+
+            let key = BucketKey { program: step.program.clone(), rows_per_seq, seqs, kv_bucket };
             let entry = buckets.entry(key).or_insert_with(|| BucketAccum {
                 phase: phase.to_string(),
                 rows: rows_per_seq,
@@ -346,14 +359,15 @@ pub fn compile_trace_to_workload_with_machine(
     for (key, acc) in &buckets {
         let mean_fid = if acc.count > 0 { acc.fidelity_sum / (acc.count as f64) } else { 0.0 };
         kept_fidelity_sum += acc.fidelity_sum;
-        let bucket_label = format!("{}:{}:kv={}", key.program, key.shape, key.kv_bucket);
+        let canonical_shape = format!("rows={},seqs={}", key.rows_per_seq, key.seqs);
+        let bucket_label = format!("{}:{canonical_shape}:kv={}", key.program, key.kv_bucket);
         if mean_fid < worst_fidelity - 1e-12 || ((mean_fid - worst_fidelity).abs() <= 1e-12 && acc.count > worst_weight)
         {
             worst_fidelity = mean_fid;
             worst_weight = acc.count;
             worst_bucket = bucket_label;
         }
-        let base_name = sanitize_scenario_name(&key.program, &key.shape, key.kv_bucket);
+        let base_name = sanitize_scenario_name(&key.program, &canonical_shape, key.kv_bucket);
         let mut unique_name = base_name.clone();
         let mut suffix = 1usize;
         while !emitted_names.insert(unique_name.clone()) {
@@ -403,8 +417,8 @@ pub fn compile_trace_to_workload_with_machine(
             );
         }
         toml_out.push_str("[[scenarios]]\n");
-        toml_out.push_str(&format!("name = \"{}\"\n", sc.name));
-        toml_out.push_str(&format!("phase = \"{}\"\n", sc.phase));
+        toml_out.push_str(&format!("name = {}\n", toml::Value::String(sc.name.clone())));
+        toml_out.push_str(&format!("phase = {}\n", toml::Value::String(sc.phase.clone())));
         toml_out.push_str(&format!("rows = {}\n", sc.rows));
         toml_out.push_str(&format!("seqs = {}\n", sc.seqs));
         toml_out.push_str(&format!("context = {}\n", sc.context));

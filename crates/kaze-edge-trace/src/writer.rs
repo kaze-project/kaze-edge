@@ -5,21 +5,29 @@
 //! `.parquet.part` rename, supports explicit `rotate_now()` (`POST /kaze/trace/rotate`), and
 //! drains + flushes cleanly on `Drop`.
 
+use std::collections::VecDeque;
+use std::fs::OpenOptions;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::cupti::{probe_cupti, CuptiProbeStatus};
 use crate::parquet::{write_spans_parquet, write_steps_parquet, SpanRecord, StepRecord, TraceFileMetadata};
-use crate::ring::{StepTraceRing, StepTraceRow};
+use crate::ring::{StepTraceRing, StepTraceRow, TraceConsumer, TraceProducer, TraceRingStats};
 
 /// Default lock-free SPSC ring capacity (4096 rows = 1 MiB flat allocation).
 pub const DEFAULT_TRACE_RING_CAPACITY: usize = 4096;
 
 /// Default quarter-hour rotation window (900 seconds = 15 minutes).
 pub const DEFAULT_ROTATION_INTERVAL_SECS: u64 = 900;
+
+/// Maximum buffered step records retained in writer RAM before forcing an early flush/drop.
+const MAX_BUFFERED_STEPS: usize = 65_536;
+/// Maximum buffered span records retained in writer RAM before forcing an early flush/drop.
+const MAX_BUFFERED_SPANS: usize = 262_144;
 
 /// Configuration for [`OnlineTraceSession`].
 #[derive(Debug, Clone)]
@@ -51,9 +59,39 @@ impl TraceWriterConfig {
     }
 }
 
-enum WriterCommand {
-    RotateNow(mpsc::Sender<Result<String, String>>),
-    Shutdown,
+struct WriterWakeState {
+    pending_data: bool,
+    rotate_waiters: VecDeque<mpsc::Sender<Result<String, String>>>,
+    shutdown: bool,
+}
+
+struct WriterWake {
+    state: Mutex<WriterWakeState>,
+    cvar: Condvar,
+    data_notified: AtomicBool,
+}
+
+impl WriterWake {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(WriterWakeState {
+                pending_data: false,
+                rotate_waiters: VecDeque::new(),
+                shutdown: false,
+            }),
+            cvar: Condvar::new(),
+            data_notified: AtomicBool::new(false),
+        }
+    }
+
+    fn notify_data(&self) {
+        if !self.data_notified.swap(true, Ordering::SeqCst) {
+            if let Ok(mut guard) = self.state.lock() {
+                guard.pending_data = true;
+                self.cvar.notify_one();
+            }
+        }
+    }
 }
 
 /// Converts Unix epoch seconds (UTC) into `(year, month, day, hour, minute, second)` using
@@ -87,20 +125,33 @@ pub fn format_rotated_parquet_path(trace_dir: &Path, rank: u32, unix_secs: i64, 
         .join(format!("{hour:02}{min:02}{sec:02}.{suffix}"))
 }
 
-fn unique_rotated_pair(trace_dir: &Path, rank: u32, unix_secs: i64) -> (PathBuf, PathBuf) {
+fn claim_unique_rotated_pair(trace_dir: &Path, rank: u32, unix_secs: i64) -> Result<(PathBuf, PathBuf), String> {
+    let try_claim = |steps_path: &Path| -> Result<bool, String> {
+        if let Some(parent) = steps_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("create trace dir `{}`: {e}", parent.display()))?;
+            }
+        }
+        match OpenOptions::new().create_new(true).write(true).open(steps_path) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(format!("reserve `{}`: {e}", steps_path.display())),
+        }
+    };
+
     let base_steps = format_rotated_parquet_path(trace_dir, rank, unix_secs, "steps.parquet");
-    if !base_steps.exists() {
+    if try_claim(&base_steps)? {
         let base_spans = format_rotated_parquet_path(trace_dir, rank, unix_secs, "spans.parquet");
-        return (base_steps, base_spans);
+        return Ok((base_steps, base_spans));
     }
     for bump in 1..10_000i64 {
         let cand_steps = format_rotated_parquet_path(trace_dir, rank, unix_secs, &format!("{bump}.steps.parquet"));
-        if !cand_steps.exists() {
+        if try_claim(&cand_steps)? {
             let cand_spans = format_rotated_parquet_path(trace_dir, rank, unix_secs, &format!("{bump}.spans.parquet"));
-            return (cand_steps, cand_spans);
+            return Ok((cand_steps, cand_spans));
         }
     }
-    (base_steps, format_rotated_parquet_path(trace_dir, rank, unix_secs, "spans.parquet"))
+    Err(format!("exhausted unique rotated trace filenames for unix_secs={unix_secs} under `{}`", trace_dir.display()))
 }
 
 fn now_unix_ns() -> i64 {
@@ -109,18 +160,22 @@ fn now_unix_ns() -> i64 {
 
 /// Handle to the running zero-privilege online trace writer.
 ///
-/// Producer calls `record_row` (wait-free, zero heap alloc) from the scheduler actor thread, while
-/// HTTP `/kaze/trace/rotate` calls `rotate_now()`. Dropping `OnlineTraceSession` flushes all
-/// remaining buffered rows atomically before joining the background thread.
+/// Producer calls `push_step` (zero heap alloc on the ring hot path, synchronized single-producer
+/// ownership via [`TraceProducer`]), while HTTP `/kaze/trace/rotate` calls `rotate_now()`.
+/// Dropping `OnlineTraceSession` wakes the background thread immediately via `Condvar` and
+/// flushes all remaining buffered rows atomically before joining.
 pub struct OnlineTraceSession {
-    ring: Arc<StepTraceRing>,
+    producer: Mutex<TraceProducer>,
+    ring_stats: TraceRingStats,
+    flush_errors: Arc<AtomicU64>,
+    dropped_on_flush_error: Arc<AtomicU64>,
     seq_counter: AtomicI64,
     mono_origin: Instant,
     clock_offset_ns: i64,
-    cmd_tx: mpsc::Sender<WriterCommand>,
+    wake: Arc<WriterWake>,
     stopped: AtomicBool,
     cupti_status: Option<CuptiProbeStatus>,
-    worker: std::sync::Mutex<Option<JoinHandle<()>>>,
+    worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl OnlineTraceSession {
@@ -141,9 +196,14 @@ impl OnlineTraceSession {
 
         let mono_origin = Instant::now();
         let clock_offset_ns = now_unix_ns();
-        let ring = Arc::new(StepTraceRing::with_capacity(cfg.ring_capacity));
-        let ring_worker = Arc::clone(&ring);
-        let (cmd_tx, cmd_rx) = mpsc::channel::<WriterCommand>();
+        let (producer, consumer) = StepTraceRing::with_capacity(cfg.ring_capacity);
+        let ring_stats = producer.stats();
+        let wake = Arc::new(WriterWake::new());
+        let wake_worker = Arc::clone(&wake);
+        let flush_errors = Arc::new(AtomicU64::new(0));
+        let flush_errors_worker = Arc::clone(&flush_errors);
+        let dropped_on_flush_error = Arc::new(AtomicU64::new(0));
+        let dropped_on_flush_error_worker = Arc::clone(&dropped_on_flush_error);
 
         let meta = TraceFileMetadata {
             model: cfg.model.clone(),
@@ -160,19 +220,32 @@ impl OnlineTraceSession {
         let join = thread::Builder::new()
             .name("kaze-edge-trace".to_string())
             .spawn(move || {
-                writer_loop(&ring_worker, &cmd_rx, &trace_dir, rank, record_spans, rot_secs, &meta);
+                writer_loop(
+                    consumer,
+                    &wake_worker,
+                    &trace_dir,
+                    rank,
+                    record_spans,
+                    rot_secs,
+                    &meta,
+                    &flush_errors_worker,
+                    &dropped_on_flush_error_worker,
+                );
             })
             .map_err(|e| format!("spawn kaze-edge-trace thread: {e}"))?;
 
         Ok(Self {
-            ring,
+            producer: Mutex::new(producer),
+            ring_stats,
+            flush_errors,
+            dropped_on_flush_error,
             seq_counter: AtomicI64::new(0),
             mono_origin,
             clock_offset_ns,
-            cmd_tx,
+            wake,
             stopped: AtomicBool::new(false),
             cupti_status,
-            worker: std::sync::Mutex::new(Some(join)),
+            worker: Mutex::new(Some(join)),
         })
     }
 
@@ -185,38 +258,64 @@ impl OnlineTraceSession {
     }
 
     pub fn dropped_rows(&self) -> u64 {
-        self.ring.dropped()
+        self.ring_stats.dropped().saturating_add(self.dropped_on_flush_error.load(Ordering::Relaxed))
+    }
+
+    pub fn flush_errors(&self) -> u64 {
+        self.flush_errors.load(Ordering::Relaxed)
     }
 
     pub fn cupti_status(&self) -> Option<&CuptiProbeStatus> {
         self.cupti_status.as_ref()
     }
 
-    /// Wait-free hot-path push of one step row. Automatically assigns monotonic `seq` and shifts
-    /// relative monotonic timestamps to `unix_ns` via `clock_offset_ns` if `align_timestamps` is true.
+    /// Hot-path push of one step row. Automatically assigns monotonic `seq`, shifts relative
+    /// monotonic timestamps to `unix_ns` via `clock_offset_ns` if `align_timestamps` is true, and
+    /// wakes the background writer immediately via `Condvar` when transitioning out of idle.
     pub fn push_step(&self, mut row: StepTraceRow, align_timestamps: bool) -> bool {
         row.seq = self.seq_counter.fetch_add(1, Ordering::Relaxed);
         if align_timestamps {
             row.start_ns = self.clock_offset_ns.saturating_add(row.start_ns);
             row.end_ns = self.clock_offset_ns.saturating_add(row.end_ns);
         }
-        self.ring.try_push(&row)
+        let pushed = match self.producer.lock() {
+            Ok(mut prod) => prod.try_push(&row),
+            Err(_) => false,
+        };
+        if pushed {
+            self.wake.notify_data();
+        }
+        pushed
     }
 
     /// Synchronously drains buffered rows and atomically rotates out a `.steps.parquet` file
     /// (called by `POST /kaze/trace/rotate`).
     pub fn rotate_now(&self) -> Result<String, String> {
+        if self.stopped.load(Ordering::Acquire) {
+            return Err("trace writer thread is not running".to_string());
+        }
         let (tx, rx) = mpsc::channel();
-        self.cmd_tx.send(WriterCommand::RotateNow(tx)).map_err(|_| "trace writer thread is not running".to_string())?;
+        {
+            let mut guard = self.wake.state.lock().map_err(|_| "trace writer lock poisoned".to_string())?;
+            if guard.shutdown {
+                return Err("trace writer thread is not running".to_string());
+            }
+            guard.rotate_waiters.push_back(tx);
+            self.wake.cvar.notify_one();
+        }
         rx.recv().map_err(|_| "trace writer dropped rotate reply".to_string())?
     }
 
-    /// Signals shutdown, flushes all remaining rows, and joins the background writer thread.
+    /// Signals shutdown, wakes the background writer immediately, flushes all remaining rows, and
+    /// joins the background writer thread.
     pub fn shutdown(&self) {
         if self.stopped.swap(true, Ordering::AcqRel) {
             return;
         }
-        let _ = self.cmd_tx.send(WriterCommand::Shutdown);
+        if let Ok(mut guard) = self.wake.state.lock() {
+            guard.shutdown = true;
+            self.wake.cvar.notify_one();
+        }
         if let Ok(mut guard) = self.worker.lock() {
             if let Some(h) = guard.take() {
                 let _ = h.join();
@@ -289,15 +388,24 @@ fn push_spans_from_row(r: &StepTraceRow, out: &mut Vec<SpanRecord>) {
     }
 }
 
-fn drain_ring_into(ring: &StepTraceRing, steps: &mut Vec<StepRecord>, spans: &mut Vec<SpanRecord>, record_spans: bool) {
-    while let Some(row) = ring.try_pop() {
+fn drain_ring_into(
+    consumer: &mut TraceConsumer,
+    steps: &mut Vec<StepRecord>,
+    spans: &mut Vec<SpanRecord>,
+    record_spans: bool,
+) {
+    while let Some(row) = consumer.try_pop() {
         if record_spans {
             push_spans_from_row(&row, spans);
         }
         steps.push(row_to_step_record(&row));
+        if steps.len() >= MAX_BUFFERED_STEPS || spans.len() >= MAX_BUFFERED_SPANS {
+            break;
+        }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn flush_buffers(
     trace_dir: &Path,
     rank: u32,
@@ -306,29 +414,54 @@ fn flush_buffers(
     steps: &mut Vec<StepRecord>,
     spans: &mut Vec<SpanRecord>,
     force_empty: bool,
+    flush_errors: &AtomicU64,
+    dropped_on_flush_error: &AtomicU64,
 ) -> Result<Option<String>, String> {
     if steps.is_empty() && !force_empty {
         return Ok(None);
     }
     let unix_secs = now_unix_ns() / 1_000_000_000;
-    let (steps_path, spans_path) = unique_rotated_pair(trace_dir, rank, unix_secs);
-    write_steps_parquet(&steps_path, steps, meta)?;
-    if record_spans && (!spans.is_empty() || force_empty) {
-        write_spans_parquet(&spans_path, spans, meta)?;
+    let res = (|| -> Result<String, String> {
+        let (steps_path, spans_path) = claim_unique_rotated_pair(trace_dir, rank, unix_secs)?;
+        if let Err(e) = write_steps_parquet(&steps_path, steps, meta) {
+            let _ = std::fs::remove_file(&steps_path);
+            return Err(e);
+        }
+        if record_spans && (!spans.is_empty() || force_empty) {
+            write_spans_parquet(&spans_path, spans, meta)?;
+        }
+        Ok(steps_path.display().to_string())
+    })();
+    match res {
+        Ok(path_str) => {
+            steps.clear();
+            spans.clear();
+            Ok(Some(path_str))
+        }
+        Err(e) => {
+            flush_errors.fetch_add(1, Ordering::Relaxed);
+            let lost = steps.len() as u64;
+            if lost > 0 {
+                dropped_on_flush_error.fetch_add(lost, Ordering::Relaxed);
+                steps.clear();
+            }
+            spans.clear();
+            Err(e)
+        }
     }
-    steps.clear();
-    spans.clear();
-    Ok(Some(steps_path.display().to_string()))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn writer_loop(
-    ring: &StepTraceRing,
-    cmd_rx: &mpsc::Receiver<WriterCommand>,
+    mut consumer: TraceConsumer,
+    wake: &WriterWake,
     trace_dir: &Path,
     rank: u32,
     record_spans: bool,
     rotation_interval_secs: u64,
     meta: &TraceFileMetadata,
+    flush_errors: &AtomicU64,
+    dropped_on_flush_error: &AtomicU64,
 ) {
     let mut steps_buf: Vec<StepRecord> = Vec::with_capacity(1024);
     let mut spans_buf: Vec<SpanRecord> = Vec::new();
@@ -336,28 +469,120 @@ fn writer_loop(
     let mut current_bucket = (now_unix_ns() / 1_000_000_000) / rot_i64;
 
     loop {
-        drain_ring_into(ring, &mut steps_buf, &mut spans_buf, record_spans);
+        wake.data_notified.store(false, Ordering::SeqCst);
+        drain_ring_into(&mut consumer, &mut steps_buf, &mut spans_buf, record_spans);
 
-        let now_bucket = (now_unix_ns() / 1_000_000_000) / rot_i64;
-        if now_bucket != current_bucket {
-            let _ = flush_buffers(trace_dir, rank, record_spans, meta, &mut steps_buf, &mut spans_buf, false);
+        let now_secs = now_unix_ns() / 1_000_000_000;
+        let now_bucket = now_secs / rot_i64;
+        if now_bucket != current_bucket
+            || steps_buf.len() >= MAX_BUFFERED_STEPS
+            || spans_buf.len() >= MAX_BUFFERED_SPANS
+        {
+            let _ = flush_buffers(
+                trace_dir,
+                rank,
+                record_spans,
+                meta,
+                &mut steps_buf,
+                &mut spans_buf,
+                false,
+                flush_errors,
+                dropped_on_flush_error,
+            );
             current_bucket = now_bucket;
         }
 
-        match cmd_rx.recv_timeout(Duration::from_millis(25)) {
-            Ok(WriterCommand::RotateNow(reply)) => {
-                drain_ring_into(ring, &mut steps_buf, &mut spans_buf, record_spans);
-                let res = flush_buffers(trace_dir, rank, record_spans, meta, &mut steps_buf, &mut spans_buf, true)
-                    .map(|p| p.unwrap_or_default());
-                let _ = reply.send(res);
-                current_bucket = (now_unix_ns() / 1_000_000_000) / rot_i64;
+        if !consumer.is_empty() {
+            continue;
+        }
+
+        let (rotate_waiters, should_shutdown) = {
+            let Ok(mut guard) = wake.state.lock() else {
+                break;
+            };
+            if !guard.rotate_waiters.is_empty() || guard.shutdown {
+                let waiters = std::mem::take(&mut guard.rotate_waiters);
+                let shut = guard.shutdown;
+                (waiters, shut)
+            } else if guard.pending_data || wake.data_notified.load(Ordering::SeqCst) || !consumer.is_empty() {
+                guard.pending_data = false;
+                continue;
+            } else if steps_buf.is_empty() && spans_buf.is_empty() {
+                // Completely idle with zero buffered rows: park cleanly on Condvar (~0% CPU)
+                // until data arrives, rotate_now() is requested, or shutdown() runs.
+                match wake.cvar.wait(guard) {
+                    Ok(mut g) => {
+                        g.pending_data = false;
+                    }
+                    Err(_) => break,
+                }
+                continue;
+            } else {
+                let next_bucket_secs = (current_bucket.saturating_add(1)).saturating_mul(rot_i64);
+                let secs_left = next_bucket_secs.saturating_sub(now_secs).max(1) as u64;
+                match wake.cvar.wait_timeout(guard, Duration::from_secs(secs_left)) {
+                    Ok((mut g, _)) => {
+                        g.pending_data = false;
+                    }
+                    Err(_) => break,
+                }
+                continue;
             }
-            Ok(WriterCommand::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                drain_ring_into(ring, &mut steps_buf, &mut spans_buf, record_spans);
-                let _ = flush_buffers(trace_dir, rank, record_spans, meta, &mut steps_buf, &mut spans_buf, false);
-                return;
+        };
+
+        for reply in rotate_waiters {
+            loop {
+                drain_ring_into(&mut consumer, &mut steps_buf, &mut spans_buf, record_spans);
+                if consumer.is_empty() {
+                    break;
+                }
+                let _ = flush_buffers(
+                    trace_dir,
+                    rank,
+                    record_spans,
+                    meta,
+                    &mut steps_buf,
+                    &mut spans_buf,
+                    false,
+                    flush_errors,
+                    dropped_on_flush_error,
+                );
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            let res = flush_buffers(
+                trace_dir,
+                rank,
+                record_spans,
+                meta,
+                &mut steps_buf,
+                &mut spans_buf,
+                true,
+                flush_errors,
+                dropped_on_flush_error,
+            )
+            .map(|p| p.unwrap_or_default());
+            let _ = reply.send(res);
+            current_bucket = (now_unix_ns() / 1_000_000_000) / rot_i64;
+        }
+
+        if should_shutdown {
+            loop {
+                drain_ring_into(&mut consumer, &mut steps_buf, &mut spans_buf, record_spans);
+                let _ = flush_buffers(
+                    trace_dir,
+                    rank,
+                    record_spans,
+                    meta,
+                    &mut steps_buf,
+                    &mut spans_buf,
+                    false,
+                    flush_errors,
+                    dropped_on_flush_error,
+                );
+                if consumer.is_empty() {
+                    break;
+                }
+            }
+            return;
         }
     }
 }
