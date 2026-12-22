@@ -67,6 +67,10 @@ typedef int32_t (*kaze_cpu_op_fn_t)(const uint8_t* args_pack, uint32_t args_size
 // rejected at load time.
 uint32_t kaze_edge_cpu_abi_version(void);
 
+// OPTIONAL per-entry ABI verification symbol checked by `kaze-edge verify --check-abi` and at
+// module load time: export `uint32_t <entry>__abi_args_size(void)` returning `sizeof(<ArgsStruct>)`
+// so manifest `pack.size` mismatches are caught offline before execution.
+
 #ifdef __cplusplus
 }
 #endif

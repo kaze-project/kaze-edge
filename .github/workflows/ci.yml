@@ -1,0 +1,31 @@
+name: ci
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+jobs:
+  rust-and-abi:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install C/C++ lint tools
+        run: sudo apt-get update && sudo apt-get install -y clang-format clang-tidy gcc g++
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Verify formatting
+        run: cargo fmt --all -- --check
+      - name: Verify Clippy lints
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run pure-CPU workspace tests (incl. JSON Schema & CONTRACT.md goldens)
+        run: cargo test --workspace -- --test-threads=1
+      - name: Verify C11/C++17 ABI header and minimal_offload C/CUDA lints
+        run: |
+          clang-format --dry-run --Werror include/kaze_edge_cpu_abi.h examples/minimal_offload/kernels/minimal_cpu.c examples/minimal_offload/kernels/minimal_gpu.cu
+          clang-tidy include/kaze_edge_cpu_abi.h examples/minimal_offload/kernels/minimal_cpu.c -- -std=c11 -Iinclude
+          clang-tidy include/kaze_edge_cpu_abi.h -- -std=c++17 -x c++ -Iinclude
+          gcc -std=c11 -Wall -Wextra -Werror -fsyntax-only include/kaze_edge_cpu_abi.h
+          g++ -std=c++17 -Wall -Wextra -Werror -fsyntax-only -x c++ include/kaze_edge_cpu_abi.h

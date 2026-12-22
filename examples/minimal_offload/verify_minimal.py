@@ -62,8 +62,8 @@ def main() -> None:
     if not Path(manifest).is_file():
         raise SystemExit(f"Missing {manifest}. Run `python3 examples/minimal_offload/build.py` first.")
 
-    # 1. Verify
-    vcmd = [args.bin, "verify", manifest, "--kernels", kernels]
+    # 1. Verify (with offline `.cubin` + `cpu_cabi` `.so` ABI check)
+    vcmd = [args.bin, "verify", manifest, "--kernels", kernels, "--check-abi"]
     if args.machine and Path(args.machine).exists():
         vcmd.extend(["--machine", args.machine])
     print("==> Step 1: kaze-edge verify")

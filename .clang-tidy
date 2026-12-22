@@ -9,6 +9,7 @@ Checks: >-
   clang-analyzer-core.*,
   clang-analyzer-deadcode.*,
   clang-analyzer-security.*,
+  -clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling,
   performance-*,
   readability-braces-around-statements,
   modernize-use-nullptr

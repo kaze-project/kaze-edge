@@ -2,7 +2,7 @@
 
 `kaze-edge-mem` manages the five physical memory arenas (across single/multi-GPU and UMA hosts), the single unified `dlopen` CUDA driver (`CudaDriver`/`CudaContext`), OS isolation probes, and weight loading; `kaze-edge-exec` loads verified device/CPU modules, captures single-graph CUDA Graphs, coordinates multi-GPU peer copies and transient VMM states, drives resident async workers, and records per-step four-engine telemetry.
 
-**Crate DAG boundary**: `kaze-edge-manifest`, `kaze-edge-pool`, `kaze-edge-test`, and `kaze-edge-serve` are 100% pure-CPU (`#![forbid(unsafe_code)]`, zero GPU or OS crate dependencies). Only `kaze-edge-mem`, `kaze-edge-exec`, and the binary wiring in `kaze-edge-cli` interact with CUDA/OS layers.
+**Crate DAG boundary**: `kaze-edge-manifest`, `kaze-edge-pool`, `kaze-edge-test`, and `kaze-edge-serve` are 100% pure-CPU (`#![forbid(unsafe_code)]`, zero GPU or OS crate dependencies). `kaze-edge-runtime` orchestrates `kaze-edge-exec` and `kaze-edge-pool` with `#![forbid(unsafe_code)]`, `kaze-edge-trace` provides zero-privilege Parquet tracing, and `kaze-edge-cli` wires the binary CLI. Only `kaze-edge-mem` and `kaze-edge-exec` (plus optional `kaze-edge-trace --features cupti`) interact with CUDA/OS layers.
 
 ---
 

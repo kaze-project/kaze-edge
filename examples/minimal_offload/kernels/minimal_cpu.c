@@ -54,6 +54,10 @@ uint32_t kaze_edge_cpu_abi_version(void) {
     return KAZE_EDGE_CPU_ABI_VERSION;
 }
 
+uint32_t kaze_cpu_minimal_op__abi_args_size(void) {
+    return (uint32_t)sizeof(MinimalCpuArgs);
+}
+
 int32_t kaze_cpu_minimal_op(const uint8_t* args_pack, uint32_t args_size, const KazeCpuCtx* ctx) {
     if (args_pack == NULL || ctx == NULL) {
         return -1;

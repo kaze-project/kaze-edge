@@ -96,17 +96,19 @@ python3 examples/minimal_offload/build.py && python3 examples/minimal_offload/ve
 
 ## Workspace Layout
 
-Pure-CPU core crates (`manifest`, `pool`, `test`, `serve`) and the `cli` frontend all enforce `#![forbid(unsafe_code)]`; hardware and OS execution stays isolated in `mem` and `exec`.
+Pure-CPU core crates (`manifest`, `pool`, `test`, `serve`), `runtime`, and the `cli` frontend all enforce `#![forbid(unsafe_code)]`; hardware and OS execution stays isolated in `mem` and `exec` (and optional `trace --features cupti`).
 
 | Path | Layer | Role |
 | :--- | :--- | :--- |
-| [`crates/kaze-edge-manifest`](crates/kaze-edge-manifest) | Pure CPU | `edge-1` schema, `Verified` / `Protocol` typestates, 8 fail-closed verifier rules, `.kew` index & `schemars` golden |
+| [`crates/kaze-edge-manifest`](crates/kaze-edge-manifest) | Pure CPU | `edge-1` schema, `Verified` / `Protocol` typestates, 8 fail-closed verifier rules, offline `.cubin` ABI parser, `.kew` index, `RuntimeContract` & `schemars` golden |
 | [`crates/kaze-edge-mem`](crates/kaze-edge-mem) | CUDA / Linux OS | Five-tier arenas, multi-GPU P2P, UMA folding, unified `dlopen` CUDA driver, `os/linux.rs` seam, `Pin-After-Fill`, `.safetensors` & `.kew`, `O_DIRECT` NVMe |
 | [`crates/kaze-edge-exec`](crates/kaze-edge-exec) | CUDA / C-ABI | CUDA/cuBLASLt executor, multi-GPU `extern:peer_copy`, `arch_sources`, transient VMM, single-graph MemOp `_v2` + `update_node`, `KazeCpuCtx` & async workers, 4-engine telemetry |
 | [`crates/kaze-edge-pool`](crates/kaze-edge-pool) | Pure CPU | Deterministic elastic VMM ledger, CoW `PhysicalPageAllocator` + `SlotTable`, multimodal Radix prefix tree, concurrency gate, session lifecycle & `SpillCost` |
 | [`crates/kaze-edge-test`](crates/kaze-edge-test) | Pure CPU | Static Span Diff, span-by-span replay harness, sub-byte-aware logits KL/regret gate, reference-free invariants |
-| [`crates/kaze-edge-serve`](crates/kaze-edge-serve) | Pure CPU | `axum` + `tokenizers` + `minijinja` local Agent HTTP/SSE server (OpenAI + Anthropic + multimodal VLM + tool/reasoning parsers + `/v1/kv/*`, `/v1/vram`) |
-| [`crates/kaze-edge-cli`](crates/kaze-edge-cli) | CLI Wiring | `kaze-edge` binary (`calibrate`, `pack`, `verify`, `dump`, `test`, `bench`, `run`, `serve`) & `kaze-edge.toml` config resolution |
+| [`crates/kaze-edge-serve`](crates/kaze-edge-serve) | Pure CPU | `axum` + `tokenizers` + `minijinja` local Agent HTTP/SSE server (OpenAI + Anthropic + multimodal VLM + tool/reasoning parsers + `/v1/kv/*`, `/v1/vram`, `/stats`, `/kaze/trace/rotate`) |
+| [`crates/kaze-edge-runtime`](crates/kaze-edge-runtime) | Orchestration | `EngineServeBackend`, engine loader, fill staging, batched `spec_decode`, `SnapshotCatalog`, VMM controller & CPU `sampler` |
+| [`crates/kaze-edge-trace`](crates/kaze-edge-trace) | Online Trace | Lock-free SPSC `StepTraceRing`, quarter-hour rotated Apache Parquet writer/reader, monotonic `workload --trace` compiler |
+| [`crates/kaze-edge-cli`](crates/kaze-edge-cli) | CLI Frontend | `kaze-edge` binary (`contract`, `verify`, `calibrate`, `pack`, `dump`, `test`, `bench`, `run`, `serve`, `workload`) & `kaze-edge.toml` config resolution |
 | [`include/kaze_edge_cpu_abi.h`](include/kaze_edge_cpu_abi.h) | C11 / C++17 ABI | Frozen host CPU SIMD `.so` kernel contract |
 | [`schema/manifest-edge-v1.schema.json`](schema/manifest-edge-v1.schema.json) | JSON Schema | Auto-generated `edge-1` manifest golden checked in workspace tests |
 | [`examples/minimal_offload`](examples/minimal_offload/README.md) | Smoke Fixture | Synthetic 2-layer MoE offload + CUDA Graph + `compute-sanitizer` fixture |
@@ -119,11 +121,12 @@ Pure-CPU core crates (`manifest`, `pool`, `test`, `serve`) and the `cli` fronten
 | :--- | :--- |
 | [Documentation Index](docs/README.md) | Overview and reading order across all engineering contracts |
 | [Architecture & First Principles](docs/architecture.md) | Ecological niche vs. `kaze`, memory hierarchy, single-graph execution, scheduling |
+| [Control Plane Contract (v1)](docs/CONTRACT.md) | CI-verified 6-Verb CLI & JSON schemas (`kaze-edge contract --json`) |
 | [Manifest (`edge-1`) & Verifier](docs/manifest.md) | Schema reference, `Verified → Protocol` typestates, Rules 1–8 |
 | [CPU Kernel C-ABI](docs/cpu-abi.md) | `KazeCpuCtx` layout, `parallel_steal`, NUMA callbacks, build hygiene |
 | [Runtime & Five-Tier Memory](docs/runtime.md) | Physical arenas, multi-GPU, UMA folding, VMM, `.kew` caching, 4-engine telemetry |
 | [Elastic Pool & Edge Scheduler](docs/pool.md) | Elastic VMM accounting, CoW paging, Radix prefix tree, concurrency & spilling |
-| [CLI, Testing & Benchmarking](docs/cli-and-testing.md) | 8 CLI subcommands, `kaze-edge.toml`, `test {span, logits, invariants}`, ABBA `bench` |
+| [CLI, Testing & Benchmarking](docs/cli-and-testing.md) | 10 CLI subcommands, `kaze-edge.toml`, `test {span, logits, invariants}`, ABBA `bench`, `workload` |
 | [Local Agent Serving](docs/serve.md) | OpenAI/Anthropic APIs, multimodal VLM, tool/reasoning parsers, `/v1/kv/*` & `/v1/vram` |
 | [Hardware & Runtime Lessons](docs/lessons.md) | CUDA Graph, VMM, NUMA, and concurrency invariants |
 | [Scope & Roadmap](docs/roadmap.md) | Completed `edge-1` capabilities, planned extensions, explicit non-goals |
