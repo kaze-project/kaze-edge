@@ -235,9 +235,21 @@ struct FillTarget {
     cap_bytes: u64,
     cap_elems: usize,
     width: usize,
+    vector: bool,
     pos_layout: PositionLayout,
     reset_before_exec: bool,
     cache: TargetFillCache,
+}
+
+impl FillTarget {
+    fn page_stride(&self, seqs: usize) -> Result<usize, String> {
+        // A vector holds all pages for a single sequence. A [B, 1] matrix always has stride one.
+        let stride = if self.vector && seqs == 1 { self.cap_elems } else { self.width.max(1) };
+        if seqs > self.cap_elems / stride {
+            return Err(format!("page_table `{}` cannot hold {seqs} rows of stride {stride}", self.name));
+        }
+        Ok(stride)
+    }
 }
 
 /// Borrowed per-sequence and per-token inputs for ragged multi-slot (`B >= 1`), 3D mRoPE,
@@ -398,6 +410,7 @@ impl StepFillPlan {
                 let reset_before_exec = manifest.buffers.get(&fb.name).is_some_and(|b| b.reset_before_exec.is_some());
                 targets.push(FillTarget {
                     name: fb.name.clone(),
+                    vector: fb.shape.len() == 1,
                     fill,
                     dtype: fb.dtype,
                     cap_bytes,
@@ -422,6 +435,7 @@ impl StepFillPlan {
                         manifest.buffers.get(&tbl.name).is_some_and(|b| b.reset_before_exec.is_some());
                     targets.push(FillTarget {
                         name: tbl.name.clone(),
+                        vector: tbl.shape.len() == 1,
                         fill: Fill::PageTable,
                         dtype: tbl.dtype,
                         cap_bytes,
@@ -441,6 +455,7 @@ impl StepFillPlan {
                         manifest.buffers.get(&tbl.name).is_some_and(|b| b.reset_before_exec.is_some());
                     targets.push(FillTarget {
                         name: tbl.name.clone(),
+                        vector: tbl.shape.len() == 1,
                         fill: Fill::LineTable,
                         dtype: tbl.dtype,
                         cap_bytes,
@@ -484,6 +499,7 @@ impl StepFillPlan {
                 };
                 targets.push(FillTarget {
                     name: bname.clone(),
+                    vector: bspec.shape.len() == 1,
                     fill,
                     dtype: bspec.dtype,
                     cap_bytes,
@@ -537,6 +553,24 @@ impl StepFillPlan {
     #[inline]
     pub fn ngram_width(&self) -> usize {
         self.ngram_width
+    }
+
+    /// Reserve disjoint fixed-stride page rows for standalone CLI runs. Use the final
+    /// context for all chunks so sequence i never moves as its prefix grows.
+    pub fn contiguous_page_tables(&self, seqs: usize, context: usize) -> Result<Vec<Vec<u32>>, String> {
+        if !self.has_fill(Fill::PageTable) {
+            return Ok(Vec::new());
+        }
+        let stride = context.div_ceil(self.kv_page_tokens.max(1)).max(1);
+        for target in self.targets.iter().filter(|t| t.fill == Fill::PageTable) {
+            let capacity = target.page_stride(seqs)?;
+            if stride > capacity {
+                return Err(format!("page_table `{}` needs {stride} pages per row but holds {capacity}", target.name));
+            }
+        }
+        let total = seqs.checked_mul(stride).ok_or("page table count overflow")?;
+        u32::try_from(total).map_err(|_| "page table count exceeds u32")?;
+        Ok((0..seqs).map(|s| ((s * stride) as u32..((s + 1) * stride) as u32).collect()).collect())
     }
 
     /// Returns `true` if this fill plan contains a target buffer for `fill`.
@@ -898,15 +932,13 @@ impl StepFillPlan {
                 }
                 Fill::PageTable => {
                     if !fills.page_tables.is_empty() {
-                        // Treat a 1D `[max_pages]` page table during single-sequence (`seqs == 1`) execution
-                        // as a single row of length `cap_elems` so all logical pages `0..pt.len()` are staged.
-                        let stride =
-                            if t.width <= 1 && seqs == 1 && t.cap_elems > 1 { t.cap_elems } else { t.width.max(1) };
-                        let max_rows = (t.cap_elems / stride).max(1);
-                        let row_cnt = seqs.min(max_rows);
-                        for s in 0..row_cnt {
-                            let pt = fills.page_tables.get(s).copied().unwrap_or(&[]);
-                            if stride > 1 && pt.len() > stride {
+                        let stride = t.page_stride(seqs)?;
+                        let row_cnt = seqs;
+                        if fills.page_tables.len() != row_cnt {
+                            return Err(format!("page_table `{}` requires {row_cnt} sequence rows", t.name));
+                        }
+                        for (s, pt) in fills.page_tables.iter().enumerate() {
+                            if pt.len() > stride {
                                 return Err(format!(
                                     "page_table for sequence {s} has {} pages exceeding buffer `{}` stride {stride}",
                                     pt.len(),
@@ -919,15 +951,7 @@ impl StepFillPlan {
                                 TargetFillCache::PageTable { stride: cs, rows, max_page_id, .. }
                                     if *cs == stride
                                         && rows.len() == row_cnt
-                                        && (0..row_cnt).all(|s| {
-                                            let pt = fills.page_tables.get(s).copied().unwrap_or(&[]);
-                                            if stride == 1 {
-                                                let v = pt.first().copied().unwrap_or(0);
-                                                rows[s].as_slice() == [v]
-                                            } else {
-                                                rows[s].as_slice() == pt
-                                            }
-                                        }) =>
+                                        && rows.iter().zip(fills.page_tables).all(|(row, pt)| row == pt) =>
                                 {
                                     Some(*max_page_id)
                                 }
@@ -964,60 +988,33 @@ impl StepFillPlan {
                                 }
                             } else {
                                 reserve_dtype_bytes(t.dtype, row_cnt.saturating_mul(stride), scratch);
-                                for s in 0..row_cnt {
-                                    let pt = fills.page_tables.get(s).copied().unwrap_or(&[]);
-                                    if stride == 1 {
-                                        let pid = pt.first().copied().unwrap_or(0);
-                                        if !pt.is_empty() {
-                                            observed_max = Some(observed_max.map_or(pid, |m| m.max(pid)));
-                                        }
+                                for &pt in fills.page_tables {
+                                    for &pid in pt {
+                                        observed_max = Some(observed_max.map_or(pid, |m| m.max(pid)));
                                         push_int_le(t.dtype, i64::from(pid), scratch)?;
-                                    } else {
-                                        for p_idx in 0..stride {
-                                            let pid = pt.get(p_idx).copied().unwrap_or(0);
-                                            if p_idx < pt.len() {
-                                                observed_max = Some(observed_max.map_or(pid, |m| m.max(pid)));
-                                            }
-                                            push_int_le(t.dtype, i64::from(pid), scratch)?;
-                                        }
+                                    }
+                                    for _ in pt.len()..stride {
+                                        push_int_le(t.dtype, 0, scratch)?;
                                     }
                                 }
                                 write_buf(&t.name, scratch)?;
                             }
                             *last_max_page_id = observed_max;
                             if !t.reset_before_exec {
-                                let new_row0_hw = if stride == 1 {
-                                    1
-                                } else {
-                                    fills.page_tables.first().map_or(0, |pt| pt.len()).min(stride)
-                                };
+                                let new_row0_hw = fills.page_tables[0].len();
                                 match &mut t.cache {
                                     TargetFillCache::PageTable { stride: cs, rows, row0_high_water, max_page_id } => {
                                         *cs = stride;
                                         *row0_high_water = new_row0_hw;
                                         *max_page_id = observed_max;
                                         rows.resize_with(row_cnt, Vec::new);
-                                        for (s, dst_row) in rows.iter_mut().enumerate() {
+                                        for (dst_row, &pt) in rows.iter_mut().zip(fills.page_tables) {
                                             dst_row.clear();
-                                            let pt = fills.page_tables.get(s).copied().unwrap_or(&[]);
-                                            if stride == 1 {
-                                                dst_row.push(pt.first().copied().unwrap_or(0));
-                                            } else {
-                                                dst_row.extend_from_slice(pt);
-                                            }
+                                            dst_row.extend_from_slice(pt);
                                         }
                                     }
                                     _ => {
-                                        let rows = (0..row_cnt)
-                                            .map(|s| {
-                                                let pt = fills.page_tables.get(s).copied().unwrap_or(&[]);
-                                                if stride == 1 {
-                                                    vec![pt.first().copied().unwrap_or(0)]
-                                                } else {
-                                                    pt.to_vec()
-                                                }
-                                            })
-                                            .collect();
+                                        let rows = fills.page_tables.iter().map(|pt| pt.to_vec()).collect();
                                         t.cache = TargetFillCache::PageTable {
                                             stride,
                                             rows,
@@ -1376,19 +1373,9 @@ impl StepFillPlan {
         let seq_lens = [seq_len];
         let histories = [history];
         let samplings = [sampling];
-        let auto_page_tables: Vec<Vec<u32>> = if self.has_fill(Fill::PageTable) {
-            let max_pos_end = positions.iter().copied().max().map_or(0usize, |p| (p.max(0) as usize).saturating_add(1));
-            let eff_seq_len = (seq_len.max(0) as usize).max(max_pos_end).max(rps);
-            let pages_per_seq = eff_seq_len.div_ceil(self.kv_page_tokens.max(1)).max(1);
-            (0..seqs)
-                .map(|s| {
-                    let base = s.saturating_mul(pages_per_seq);
-                    (0..pages_per_seq).map(|p| (base + p) as u32).collect()
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let max_pos_end = positions.iter().copied().max().map_or(0usize, |p| (p.max(0) as usize).saturating_add(1));
+        let eff_seq_len = (seq_len.max(0) as usize).max(max_pos_end).max(rps);
+        let auto_page_tables = self.contiguous_page_tables(seqs, eff_seq_len)?;
         let auto_pt_slices: Vec<&[u32]> = auto_page_tables.iter().map(Vec::as_slice).collect();
         let ragged = RaggedBatchFills {
             tokens,
@@ -1637,6 +1624,15 @@ mod tests {
         // Row 0 -> [0, 1, 2, 0..], Row 1 -> [3, 4, 5, 0..] (non-overlapping physical pages!)
         assert_eq!(&pt_u32[0..4], &[0, 1, 2, 0]);
         assert_eq!(&pt_u32[8..12], &[3, 4, 5, 0]);
+
+        assert_eq!(plan2d.contiguous_page_tables(2, 10).unwrap(), [vec![0, 1, 2], vec![3, 4, 5]]);
+        assert!(plan2d.contiguous_page_tables(3, 4).is_err());
+        assert!(plan2d.contiguous_page_tables(2, 33).is_err());
+        let pt = plan2d.targets.iter_mut().find(|t| t.fill == Fill::PageTable).unwrap();
+        pt.width = 1;
+        pt.cap_elems = 2;
+        assert!(plan2d.contiguous_page_tables(1, 5).is_err());
+        assert!(plan2d.contiguous_page_tables(2, 5).is_err());
 
         // 1D `[8]` single-seq page table with `page_tokens = 4`: seq_len = 10 -> `[0, 1, 2]`.
         let m1d = Manifest::from_json_str(
