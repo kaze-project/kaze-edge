@@ -166,6 +166,37 @@ fn dump_and_compare_dirs_roundtrip() {
 }
 
 #[test]
+fn dump_comparison_requires_exact_discrete_outputs() {
+    let root = temp_dir("dump-discrete");
+    let dir_a = root.join("ref");
+    let dir_b = root.join("cand");
+    let write = |dir: &std::path::Path, dtype: DType, bytes: &[u8]| {
+        let count = if dtype.is_sub_byte() { 2 } else { 1 };
+        let entry = write_tensor_dump(dir, "out_tokens", dtype, vec![count], bytes, None, false).unwrap();
+        write_dump_index(dir, &DumpIndex { tensors: vec![entry], ..Default::default() }).unwrap();
+    };
+    let compare = || compare_dump_dirs(&dir_a, &dir_b).unwrap();
+    write(&dir_a, DType::I32, &100i32.to_le_bytes());
+    write(&dir_b, DType::I32, &101i32.to_le_bytes());
+    let rep = compare();
+    assert_eq!(rep.integer_mismatches, ["out_tokens"]);
+    assert_eq!(rep.tensors["out_tokens"].n_diff, 1);
+    assert!(!rep.passes_thresholds(0.985, 0.05));
+    write(&dir_b, DType::I64, &100i64.to_le_bytes());
+    assert!(compare().passes_thresholds(0.985, 0.05));
+    write(&dir_b, DType::F32, &100f32.to_le_bytes());
+    assert!(!compare().passes_thresholds(0.985, 0.05));
+    write(&dir_a, DType::U64, &(1u64 << 53).to_le_bytes());
+    write(&dir_b, DType::I64, &((1i64 << 53) + 1).to_le_bytes());
+    assert_eq!(compare().tensors["out_tokens"].n_diff, 1);
+    assert!(!compare().passes_thresholds(0.985, 0.05));
+    write(&dir_a, DType::U4, &[0xff]);
+    write(&dir_b, DType::U4, &[0xef]);
+    assert!(!compare().passes_thresholds(0.985, 0.05));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn e2e_logits_gate_reads_npy_and_bin_and_tracks_flips_and_regret() {
     let root = temp_dir("e2e-gate");
     let rdir = root.join("ref");

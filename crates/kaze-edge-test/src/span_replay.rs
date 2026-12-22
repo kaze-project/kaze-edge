@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::compare::{
-    checked_bytes_for_elems_usize, checked_elems_from_bytes, compare_f64_slices, compare_tensors_bytes,
-    decode_int_to_i128, decode_to_f64, TensorMetrics,
+    checked_bytes_for_elems_usize, checked_elems_from_bytes, compare_tensors_bytes, compare_typed_tensors,
+    TensorMetrics,
 };
 use crate::diff::{
     call_access, diff_manifests, frontier_inputs, frontier_outputs, module_signature, op_changes,
@@ -146,31 +146,14 @@ pub fn evaluate_span_output(
     let elems_b = checked_elems_from_bytes(dtype_b, cand_bytes.len());
     let len_ok = matches!((elems_a, elems_b), (Some(ea), Some(eb)) if ea == eb);
 
-    let mut metrics = if dtype_a == dtype_b {
-        compare_tensors_bytes(dtype_a, ref_bytes, cand_bytes)
-    } else {
-        let a = decode_to_f64(dtype_a, ref_bytes);
-        let b = decode_to_f64(dtype_b, cand_bytes);
-        compare_f64_slices(&a, &b)
-    };
+    let (metrics, exact) = compare_typed_tensors(dtype_a, dtype_b, ref_bytes, cand_bytes);
 
     let noise_floor_rel_l2 =
         self_replay_bytes.map(|self_bytes| compare_tensors_bytes(dtype_a, ref_bytes, self_bytes).rel_l2_error);
 
     let dtype = if dtype_a == dtype_b { dtype_a.to_string() } else { format!("{dtype_a}->{dtype_b}") };
 
-    if dtype_a.is_integer() || dtype_b.is_integer() {
-        let both_int = dtype_a.is_integer() && dtype_b.is_integer();
-        if both_int && dtype_a != dtype_b {
-            if let (Some(ia), Some(ib)) =
-                (decode_int_to_i128(dtype_a, ref_bytes), decode_int_to_i128(dtype_b, cand_bytes))
-            {
-                let common = ia.len().min(ib.len());
-                let diff_common = (0..common).filter(|&i| ia[i] != ib[i]).count();
-                metrics.n_diff = diff_common + ia.len().abs_diff(ib.len());
-            }
-        }
-        let pass = len_ok && both_int && metrics.n_diff == 0;
+    if let Some(pass) = exact {
         return SpanOutputComparison { buffer, dtype, metrics, noise_floor_rel_l2, effective_rel_l2_tol: 0.0, pass };
     }
 

@@ -348,6 +348,37 @@ pub fn compare_tensors_bytes(dtype: DType, ref_bytes: &[u8], cand_bytes: &[u8]) 
     m
 }
 
+/// Compute tensor metrics and, when either side is discrete, an exact verdict.
+/// Integer encodings can differ across implementations, and f64 cannot
+/// distinguish adjacent integer values above 2^53.
+pub(crate) fn compare_typed_tensors(
+    dtype_a: DType,
+    dtype_b: DType,
+    a: &[u8],
+    b: &[u8],
+) -> (TensorMetrics, Option<bool>) {
+    let mut metrics = if dtype_a == dtype_b {
+        compare_tensors_bytes(dtype_a, a, b)
+    } else {
+        compare_f64_slices(&decode_to_f64(dtype_a, a), &decode_to_f64(dtype_b, b))
+    };
+    if !dtype_a.is_integer() && !dtype_b.is_integer() {
+        return (metrics, None);
+    }
+    if dtype_a != dtype_b {
+        let (Some(ia), Some(ib)) = (decode_int_to_i128(dtype_a, a), decode_int_to_i128(dtype_b, b)) else {
+            return (metrics, Some(false));
+        };
+        metrics.n_diff = ia.iter().zip(&ib).filter(|(x, y)| x != y).count() + ia.len().abs_diff(ib.len());
+    }
+    let equal = metrics.n_diff == 0
+        && matches!(
+            (checked_elems_from_bytes(dtype_a, a.len()), checked_elems_from_bytes(dtype_b, b.len())),
+            (Some(na), Some(nb)) if na == nb
+        );
+    (metrics, Some(equal))
+}
+
 /// Compares two `f64` slices (length = `min(a.len(), b.len())`).
 pub fn compare_f64_slices(a: &[f64], b: &[f64]) -> TensorMetrics {
     let n = a.len().min(b.len());

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::compare::{
     checked_bytes_for_elems_usize, checked_elems_from_bytes, compare_logits_bytes, compare_logits_f64,
-    compare_tensors_bytes, compute_median, compute_percentile, decode_to_f64, LogitsMetrics, TensorMetrics,
+    compare_typed_tensors, compute_median, compute_percentile, decode_to_f64, LogitsMetrics, TensorMetrics,
 };
 use crate::TestError;
 
@@ -105,6 +105,9 @@ pub struct DirCompareReport {
     pub length_mismatches: Vec<String>,
     #[serde(default)]
     pub length_mismatch: bool,
+    /// Integer outputs require exact element equality, including across integer dtypes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub integer_mismatches: Vec<String>,
 }
 
 impl DirCompareReport {
@@ -118,6 +121,7 @@ impl DirCompareReport {
             || !rel_l2_threshold.is_finite()
             || rel_l2_threshold < 0.0
             || !self.missing_in_cand.is_empty()
+            || !self.integer_mismatches.is_empty()
             || self.length_mismatch
             || self.tensors.is_empty()
         {
@@ -210,6 +214,7 @@ pub fn compare_dump_dirs(ref_dir: &Path, cand_dir: &Path) -> Result<DirCompareRe
     let mut logits = BTreeMap::new();
     let mut missing = Vec::new();
     let mut length_mismatches = Vec::new();
+    let mut integer_mismatches = Vec::new();
 
     for rentry in &ref_idx.tensors {
         let Some(centry) = cand_map.get(rentry.name.as_str()) else {
@@ -253,20 +258,18 @@ pub fn compare_dump_dirs(ref_dir: &Path, cand_dir: &Path) -> Result<DirCompareRe
 
         let is_logits = rentry.is_logits == Some(true) || rentry.name.contains("logits");
 
-        if dt_ref == dt_cand {
-            let tm = compare_tensors_bytes(dt_ref, &rbytes, &cbytes);
-            tensors.insert(rentry.name.clone(), tm);
-            if is_logits {
-                let lm = compare_logits_bytes(dt_ref, &rbytes, &cbytes);
-                logits.insert(rentry.name.clone(), lm);
-            }
-        } else {
-            let ra = crate::compare::decode_to_f64(dt_ref, &rbytes);
-            let ca = crate::compare::decode_to_f64(dt_cand, &cbytes);
-            tensors.insert(rentry.name.clone(), crate::compare::compare_f64_slices(&ra, &ca));
-            if is_logits {
-                logits.insert(rentry.name.clone(), crate::compare::compare_logits_f64(&ra, &ca));
-            }
+        let (metrics, exact) = compare_typed_tensors(dt_ref, dt_cand, &rbytes, &cbytes);
+        if exact == Some(false) {
+            integer_mismatches.push(rentry.name.clone());
+        }
+        tensors.insert(rentry.name.clone(), metrics);
+        if is_logits {
+            let lm = if dt_ref == dt_cand {
+                compare_logits_bytes(dt_ref, &rbytes, &cbytes)
+            } else {
+                compare_logits_f64(&decode_to_f64(dt_ref, &rbytes), &decode_to_f64(dt_cand, &cbytes))
+            };
+            logits.insert(rentry.name.clone(), lm);
         }
     }
 
@@ -279,6 +282,7 @@ pub fn compare_dump_dirs(ref_dir: &Path, cand_dir: &Path) -> Result<DirCompareRe
         missing_in_cand: missing,
         length_mismatches,
         length_mismatch,
+        integer_mismatches,
     })
 }
 
