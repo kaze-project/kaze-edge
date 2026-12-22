@@ -182,6 +182,16 @@ pub struct ParsedAssistantOutput {
     pub reasoning: Option<String>,
     pub content: String,
     pub tool_calls: Vec<ParsedToolCall>,
+    /// Blocks in emission order, with tool arguments stored only in `tool_calls`.
+    pub blocks: Vec<AssistantBlock>,
+}
+
+/// A complete block in stream order. Byte ranges index the parsed reasoning or content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssistantBlock {
+    Thinking(std::ops::Range<usize>),
+    Text(std::ops::Range<usize>),
+    ToolUse(usize),
 }
 
 /// Incremental delta emitted by [`StreamOutputParser`] for real-time SSE streaming.
@@ -249,56 +259,77 @@ pub fn parse_assistant_output_with_schemas(
     tool_schemas: &ToolParamSchemas,
     id_prefix: Option<&str>,
 ) -> ParsedAssistantOutput {
-    enum EmittedCall {
-        Atomic(ParsedToolCall),
-        Streamed { index: usize, call: ParsedToolCall },
-    }
     let mut parser =
         StreamOutputParser::with_options(cfg, starts_in_think, tool_schemas.clone(), id_prefix.map(str::to_string));
-    let mut reasoning_buf = String::new();
-    let mut content_buf = String::new();
-    let mut emitted_calls = Vec::new();
-    let mut active_calls: BTreeMap<usize, ParsedToolCall> = BTreeMap::new();
-
-    let mut absorb = |deltas: Vec<StreamDelta>| {
-        for d in deltas {
-            match d {
-                StreamDelta::Reasoning(r) => reasoning_buf.push_str(&r),
-                StreamDelta::Content(c) => content_buf.push_str(&c),
-                StreamDelta::ToolCall(tc) => emitted_calls.push(EmittedCall::Atomic(tc)),
-                StreamDelta::ToolCallStart { index, id, name } => {
-                    active_calls.insert(index, ParsedToolCall { id, name, arguments: String::new() });
+    let mut out = ParsedAssistantOutput::default();
+    let mut active_calls = BTreeMap::new();
+    let mut deltas = parser.push(raw);
+    deltas.extend(parser.finish());
+    for delta in deltas {
+        let call = match delta {
+            StreamDelta::Reasoning(r) => {
+                if r.is_empty() {
+                    continue;
                 }
-                StreamDelta::ToolCallArgumentsDelta { index, delta } => {
-                    if let Some(tc) = active_calls.get_mut(&index) {
-                        tc.arguments.push_str(&delta);
-                    }
+                let reasoning = out.reasoning.get_or_insert_with(String::new);
+                let start = reasoning.len();
+                reasoning.push_str(&r);
+                match out.blocks.last_mut() {
+                    Some(AssistantBlock::Thinking(range)) => range.end = reasoning.len(),
+                    _ => out.blocks.push(AssistantBlock::Thinking(start..reasoning.len())),
                 }
-                StreamDelta::ToolCallEnd { index } => {
-                    if let Some(call) = active_calls.remove(&index) {
-                        emitted_calls.push(EmittedCall::Streamed { index, call });
-                    }
-                }
+                continue;
             }
-        }
-    };
-
-    absorb(parser.push(raw));
-    absorb(parser.finish());
-    // Retain ONLY tool calls that genuinely completed (`</tool_call>` matched), matching
-    // `StreamOutputParser::has_tool_calls()` / `tool_call_count()` even if an earlier unclosed
-    // tool block was closed by stray trailing text or EOF truncation.
-    let tool_calls: Vec<ParsedToolCall> = emitted_calls
-        .into_iter()
-        .filter_map(|e| match e {
-            EmittedCall::Atomic(tc) => Some(tc),
-            EmittedCall::Streamed { index, call } => parser.is_tool_call_completed(index).then_some(call),
-        })
-        .collect();
-
-    let reasoning = (!reasoning_buf.is_empty()).then_some(reasoning_buf);
-    let content = if tool_calls.is_empty() { content_buf } else { content_buf.trim().to_string() };
-    ParsedAssistantOutput { reasoning, content, tool_calls }
+            StreamDelta::Content(c) => {
+                if c.is_empty() {
+                    continue;
+                }
+                let start = out.content.len();
+                out.content.push_str(&c);
+                match out.blocks.last_mut() {
+                    Some(AssistantBlock::Text(range)) => range.end = out.content.len(),
+                    _ => out.blocks.push(AssistantBlock::Text(start..out.content.len())),
+                }
+                continue;
+            }
+            StreamDelta::ToolCall(tc) => tc,
+            StreamDelta::ToolCallStart { index, id, name } => {
+                active_calls.insert(index, ParsedToolCall { id, name, arguments: String::new() });
+                continue;
+            }
+            StreamDelta::ToolCallArgumentsDelta { index, delta } => {
+                if let Some(tc) = active_calls.get_mut(&index) {
+                    tc.arguments.push_str(&delta);
+                }
+                continue;
+            }
+            StreamDelta::ToolCallEnd { index } => {
+                // Closing an unfinished stream at EOF does not complete the tool call.
+                let Some(call) = active_calls.remove(&index).filter(|_| parser.is_tool_call_completed(index)) else {
+                    continue;
+                };
+                call
+            }
+        };
+        out.blocks.push(AssistantBlock::ToolUse(out.tool_calls.len()));
+        out.tool_calls.push(call);
+    }
+    if !out.tool_calls.is_empty() {
+        // Trim only the outer text boundary, preserving whitespace between blocks.
+        let left = out.content.len() - out.content.trim_start().len();
+        out.content.truncate(out.content.trim_end().len());
+        out.content.drain(..left.min(out.content.len()));
+        out.blocks.retain_mut(|block| {
+            if let AssistantBlock::Text(range) = block {
+                range.start = range.start.saturating_sub(left);
+                range.end = range.end.saturating_sub(left).min(out.content.len());
+                range.start < range.end
+            } else {
+                true
+            }
+        });
+    }
+    out
 }
 
 fn find_json_tool_call_close(after_open: &str, tool_close: &str) -> Option<usize> {

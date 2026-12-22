@@ -4,7 +4,7 @@
 //! canonical message conversion, and JSON/SSE formatters.
 
 use crate::backend::{MediaAttachment, TokenLogprob};
-use crate::parsers::{ParsedAssistantOutput, ParsedToolCall};
+use crate::parsers::{AssistantBlock, ParsedAssistantOutput, ParsedToolCall};
 use crate::ServeError;
 use kaze_edge_manifest::Sha256;
 use kaze_edge_pool::{FinishReason, PoolAction, PrefixKey, RequestPriority, SessionState};
@@ -1595,29 +1595,28 @@ pub fn format_anthropic_parsed_json_response(
     cached_tokens: usize,
 ) -> Value {
     let mut blocks = Vec::new();
-    if let Some(ref thinking) = parsed.reasoning {
-        if !thinking.is_empty() {
-            blocks.push(json!({
-                "type": "thinking",
-                "thinking": thinking,
-                "signature": ""
-            }));
+    for block in &parsed.blocks {
+        match block {
+            AssistantBlock::Thinking(range) => {
+                if let Some(s) = parsed.reasoning.as_deref().and_then(|r| r.get(range.clone())) {
+                    blocks.push(json!({"type":"thinking","thinking":s,"signature":""}));
+                }
+            }
+            AssistantBlock::Text(range) => {
+                if let Some(s) = parsed.content.get(range.clone()) {
+                    blocks.push(json!({"type":"text","text":s}));
+                }
+            }
+            AssistantBlock::ToolUse(i) => {
+                if let Some(tc) = parsed.tool_calls.get(*i) {
+                    let input: Value = serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
+                    blocks.push(json!({"type":"tool_use","id":tc.id,"name":tc.name,"input":input}));
+                }
+            }
         }
     }
-    if !parsed.content.is_empty() || (blocks.is_empty() && parsed.tool_calls.is_empty()) {
-        blocks.push(json!({
-            "type": "text",
-            "text": parsed.content
-        }));
-    }
-    for tc in &parsed.tool_calls {
-        let input: Value = serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
-        blocks.push(json!({
-            "type": "tool_use",
-            "id": tc.id,
-            "name": tc.name,
-            "input": input
-        }));
+    if blocks.is_empty() {
+        blocks.push(json!({"type":"text","text":parsed.content}));
     }
 
     let (stop_reason, stop_seq_val) = if finish_reason == FinishReason::Stop {
@@ -1902,6 +1901,30 @@ mod tests {
     }
 
     #[test]
+    fn anthropic_json_keeps_text_and_tools_in_stream_order() {
+        let cfg = kaze_edge_manifest::ChatConfig {
+            reasoning_parser: Some(kaze_edge_manifest::ReasoningParser::ThinkTags),
+            tool_parser: Some(kaze_edge_manifest::ToolParser::JsonTag),
+            ..Default::default()
+        };
+        let raw = r#"<think>x</think>前<tool_call>{"name":"f","arguments":{}}</tool_call> 后<tool_call>{"name":"g","arguments":{"a":1}}</tool_call>!"#;
+        let parsed = crate::parse_assistant_output(&cfg, raw);
+        let payload =
+            format_anthropic_parsed_json_response("r", "m", "s", &parsed, FinishReason::ToolCalls, None, 1, 2, 0);
+        let blocks = payload["content"].as_array().unwrap();
+        assert_eq!(
+            blocks.iter().map(|b| b["type"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["thinking", "text", "tool_use", "text", "tool_use", "text"]
+        );
+        assert_eq!(blocks[1]["text"], "前");
+        assert_eq!(blocks[2]["name"], "f");
+        assert_eq!(blocks[3]["text"], " 后");
+        assert_eq!(blocks[4]["input"], json!({"a":1}));
+        assert_eq!(blocks[5]["text"], "!");
+        assert_eq!(parsed.content, "前 后!");
+    }
+
+    #[test]
     fn canonicalize_anthropic_tools_and_thinking_and_stop_sequence_formatting() {
         let tools = canonicalize_anthropic_tools(&[json!({
             "name": "search",
@@ -1927,7 +1950,7 @@ mod tests {
         assert_eq!(delta["delta"]["stop_sequence"], "\nUser:");
         assert_eq!(delta["usage"]["output_tokens"], 7);
 
-        let parsed = ParsedAssistantOutput { reasoning: None, content: "Hello".into(), tool_calls: Vec::new() };
+        let parsed = crate::parse_assistant_output(&Default::default(), "Hello");
         let resp = format_anthropic_parsed_json_response(
             "msg_1",
             "test-model",

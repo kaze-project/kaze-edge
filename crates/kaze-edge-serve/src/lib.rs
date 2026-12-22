@@ -35,7 +35,7 @@ pub use chat::{ChatRenderOptions, ChatRenderer};
 pub use http::{build_router, run_server, start_server, AppState, CancelOnDropStream, PromptFrontend, ServeHandle};
 pub use parsers::{
     extract_tool_param_schemas, parse_assistant_output, parse_assistant_output_with_options,
-    parse_assistant_output_with_schemas, prompt_ends_with_open_reasoning, prompt_ends_with_open_think,
+    parse_assistant_output_with_schemas, prompt_ends_with_open_reasoning, prompt_ends_with_open_think, AssistantBlock,
     ParsedAssistantOutput, ParsedToolCall, ParserDelimiters, ReasoningParserKind, StreamDelta, StreamOutputParser,
     ToolParamSchemas, ToolParserKind, DEFAULT_TOOL_CLOSE_TAG, DEFAULT_TOOL_OPEN_TAG, REASONING_CLOSE_TAG,
     REASONING_OPEN_TAG,
