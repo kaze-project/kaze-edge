@@ -1228,22 +1228,24 @@ impl MemoryManager {
         alloc_opts: AllocateOptions,
     ) -> Result<Self, MemError> {
         let manifest = verified.manifest();
+        let mut requested_devices: BTreeSet<u32> = manifest.arenas.values().filter_map(Arena::device).collect();
+        // Validate logical slots before probing physical devices, even on hosts without a driver.
+        if !alloc_opts.gpu_ordinals.is_empty() {
+            requested_devices.insert(0);
+            if let Some(&ldev) = requested_devices.iter().find(|&&d| d as usize >= alloc_opts.gpu_ordinals.len()) {
+                return Err(MemError::InvalidArgument(format!(
+                    "manifest arena requests logical CUDA device {ldev}, but `gpu_ordinals` has length {}",
+                    alloc_opts.gpu_ordinals.len()
+                )));
+            }
+        }
+
         let driver = CudaDriver::load()?;
         let device_count = driver.device_count()?;
-        let requested_devices: BTreeSet<u32> = manifest.arenas.values().filter_map(Arena::device).collect();
-        let is_multi_gpu_manifest = requested_devices.iter().any(|&d| d > 0);
-
         let (ctx, device_contexts) = if !alloc_opts.gpu_ordinals.is_empty() {
             // Explicit logical-to-physical mapping: logical `Arena::device` `i` -> `gpu_ordinals[i]`.
-            let mut logical_devs = requested_devices.clone();
-            logical_devs.insert(0);
-            for &ldev in &logical_devs {
-                let Some(&phys) = alloc_opts.gpu_ordinals.get(ldev as usize) else {
-                    return Err(MemError::InvalidArgument(format!(
-                        "manifest arena requests logical CUDA device {ldev}, but `gpu_ordinals` has length {}",
-                        alloc_opts.gpu_ordinals.len()
-                    )));
-                };
+            for &ldev in &requested_devices {
+                let phys = alloc_opts.gpu_ordinals[ldev as usize];
                 if phys >= device_count {
                     return Err(MemError::InvalidArgument(format!(
                         "gpu_ordinals[{ldev}] maps to physical CUDA device {phys}, but only {device_count} CUDA device(s) available"
@@ -1256,7 +1258,7 @@ impl MemoryManager {
             phys_cache.insert(primary_phys, Arc::clone(&primary_ctx));
 
             let mut dev_ctxs: BTreeMap<u32, Arc<CudaContext>> = BTreeMap::new();
-            for &ldev in &logical_devs {
+            for &ldev in &requested_devices {
                 let phys = alloc_opts.gpu_ordinals[ldev as usize];
                 let dctx = match phys_cache.entry(phys) {
                     std::collections::btree_map::Entry::Occupied(e) => Arc::clone(e.get()),
@@ -1289,6 +1291,7 @@ impl MemoryManager {
                     "requested CUDA device {primary_ordinal}, but only {device_count} CUDA device(s) available"
                 )));
             }
+            let is_multi_gpu_manifest = requested_devices.iter().any(|&d| d > 0);
             if is_multi_gpu_manifest {
                 for &d in &requested_devices {
                     if d >= device_count {
@@ -5627,18 +5630,20 @@ mod tests {
         }"#;
         let m = kaze_edge_manifest::Manifest::from_json_str(manifest_json).unwrap();
         let v = kaze_edge_manifest::verify(&m, None).unwrap();
-        let gpu = std::env::var("KAZE_EDGE_TEST_GPU").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
         // Providing only 1 ordinal when manifest references logical device 1 must fail closed!
         let err = MemoryManager::allocate_with_options(
-            gpu,
+            0,
             &v,
             MemConfig::default(),
             &BTreeMap::new(),
             None,
-            AllocateOptions { gpu_ordinals: vec![gpu as u32], ..AllocateOptions::default() },
+            AllocateOptions { gpu_ordinals: vec![0], ..AllocateOptions::default() },
         )
         .err()
         .expect("logical device 1 beyond gpu_ordinals.len()==1 must fail closed");
-        assert!(err.to_string().contains("gpu_ordinals"), "got: {err}");
+        assert!(
+            matches!(&err, MemError::InvalidArgument(msg) if msg.contains("logical CUDA device 1") && msg.contains("gpu_ordinals")),
+            "got: {err}"
+        );
     }
 }
