@@ -26,7 +26,7 @@ use crate::parsers::{
 };
 use crate::protocol::{
     build_multimodal_prefix_keys, describe_pool_action, describe_session_state, PoolStatusResponse, ServeStatsSnapshot,
-    SessionStatusEntry, VmmStatusSnapshot, VramControlResponse,
+    SessionStatusEntry, SpecDecodeStats, VmmStatusSnapshot, VramControlResponse,
 };
 use crate::{ServeConfig, ServeError};
 use kaze_edge_manifest::ToolParser;
@@ -79,8 +79,8 @@ pub enum StreamEvent {
         completion_tokens: usize,
         /// Pre-parsed output when non-streaming single-pass parsing ran inside the actor.
         parsed: Option<ParsedAssistantOutput>,
-        /// Mean accepted tokens per speculative decode step (`Some` only when `spec_decode` ran).
-        mean_accept_len: Option<f64>,
+        /// Per-request counters, present only when speculative decoding ran.
+        spec_stats: Option<SpecDecodeStats>,
     },
     Error(String),
 }
@@ -275,8 +275,7 @@ struct InFlightRequest {
     tool_call_id_prefix: Option<String>,
     parse_output_on_finish: bool,
     decode_steps_done: usize,
-    spec_decode_steps: u64,
-    spec_accepted_tokens: u64,
+    spec_stats: Option<SpecDecodeStats>,
     generated_text: String,
     ready_at: Instant,
     /// `true` while an async `PromoteFromNvme` job is still restoring this session's state,
@@ -1186,7 +1185,7 @@ impl SchedulerActor {
                     prompt_tokens: w.tokens.len(),
                     completion_tokens: 0,
                     parsed: None,
-                    mean_accept_len: None,
+                    spec_stats: None,
                 });
             } else {
                 idx += 1;
@@ -1243,7 +1242,7 @@ impl SchedulerActor {
                 prompt_tokens: req.tokens.len(),
                 completion_tokens: 0,
                 parsed: None,
-                mean_accept_len: None,
+                spec_stats: None,
             });
         }
     }
@@ -1295,15 +1294,13 @@ impl SchedulerActor {
             if let Ok(acts) = self.pool.on_finish(sid, FinishReason::Cancelled, now) {
                 self.finish_and_run_pool_actions(sid, &acts);
             }
-            let mean_accept_len =
-                (req.spec_decode_steps > 0).then(|| req.spec_accepted_tokens as f64 / req.spec_decode_steps as f64);
             let _ = req.stream_tx.try_send(StreamEvent::Done {
                 finish_reason: FinishReason::Cancelled,
                 stop_sequence: None,
                 prompt_tokens,
                 completion_tokens: req.decode_steps_done,
                 parsed: None,
-                mean_accept_len,
+                spec_stats: req.spec_stats,
             });
         }
     }
@@ -1728,7 +1725,7 @@ impl SchedulerActor {
                     prompt_tokens: next.tokens.len(),
                     completion_tokens: 0,
                     parsed: None,
-                    mean_accept_len: None,
+                    spec_stats: None,
                 });
                 continue;
             }
@@ -1928,8 +1925,7 @@ impl SchedulerActor {
             tool_call_id_prefix: req.tool_call_id_prefix,
             parse_output_on_finish: req.parse_output_on_finish,
             decode_steps_done: 0,
-            spec_decode_steps: 0,
-            spec_accepted_tokens: 0,
+            spec_stats: None,
             generated_text: String::new(),
             ready_at: Instant::now(),
             awaiting_promote,
@@ -2133,7 +2129,7 @@ impl SchedulerActor {
                         prompt_tokens: finished_pf.tokens.len(),
                         completion_tokens: 0,
                         parsed: None,
-                        mean_accept_len: None,
+                        spec_stats: None,
                     });
                     return;
                 }
@@ -2341,10 +2337,11 @@ impl SchedulerActor {
         let acc = u64::from(meta.spec_accepted_tokens.max(1));
         self.stats.spec_decode_steps += 1;
         self.stats.spec_accepted_tokens = self.stats.spec_accepted_tokens.saturating_add(acc);
-        self.stats.mean_accept_len = self.stats.spec_accepted_tokens as f64 / self.stats.spec_decode_steps as f64;
+        self.stats.mean_accept_len = self.stats.spec_stats().mean_accept_len();
         if let Some(req) = self.decode_reqs.get_mut(sid) {
-            req.spec_decode_steps += 1;
-            req.spec_accepted_tokens = req.spec_accepted_tokens.saturating_add(acc);
+            let stats = req.spec_stats.get_or_insert_default();
+            stats.spec_decode_steps += 1;
+            stats.spec_accepted_tokens = stats.spec_accepted_tokens.saturating_add(acc);
         }
     }
 
@@ -2506,15 +2503,13 @@ impl SchedulerActor {
                 self.stats.requests_completed += 1;
             }
 
-            let mean_accept_len = (done_req.spec_decode_steps > 0)
-                .then(|| done_req.spec_accepted_tokens as f64 / done_req.spec_decode_steps as f64);
             let done_ev = StreamEvent::Done {
                 finish_reason: reason,
                 stop_sequence: matched_stop,
                 prompt_tokens,
                 completion_tokens: done_req.decode_steps_done,
                 parsed: parsed_for_done,
-                mean_accept_len,
+                spec_stats: done_req.spec_stats,
             };
             if backpressure_overflow {
                 let _ = enqueue_stream_event(
@@ -3124,7 +3119,7 @@ mod tests {
                 prompt_tokens: 4,
                 completion_tokens: 512,
                 parsed: None,
-                mean_accept_len: None,
+                spec_stats: None,
             },
         );
         assert!(matches!(done_out, SendOutcome::Buffered));

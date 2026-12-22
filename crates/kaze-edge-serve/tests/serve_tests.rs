@@ -5584,8 +5584,24 @@ fn zero_gpu_tok0_and_speculative_kaze_stats_across_openai_anthropic_and_stats_en
                             step_trace: Some(StepTraceSample { kv: 999, ..StepTraceSample::default() }),
                         },
                     });
+                } else if item.max_burst > 1 && item.step_idx == 1 && item.max_tokens > 8 {
+                    // Longer requests get one additional speculative round accepting a single token.
+                    out.push(BatchDecodeResult {
+                        session_id: item.session_id.clone(),
+                        outputs: vec![DecodeStepOutput {
+                            token_id: 101,
+                            text: " first".into(),
+                            finish_reason: None,
+                            logprob: None,
+                        }],
+                        exec_meta: DecodeExecutionMeta {
+                            is_speculative: true,
+                            spec_accepted_tokens: 1,
+                            ..Default::default()
+                        },
+                    });
                 } else if item.max_burst > 1 {
-                    // Speculative verify round accepting 3 tokens (total 1 + 3 = 4).
+                    // Last speculative round accepts three tokens.
                     let mut tr = StepTraceSample { kv: 64, graph: true, accept_len: 3, ..StepTraceSample::default() };
                     tr.set_program("spec_decode");
                     out.push(BatchDecodeResult {
@@ -5694,7 +5710,8 @@ fn zero_gpu_tok0_and_speculative_kaze_stats_across_openai_anthropic_and_stats_en
         })),
     );
     assert_eq!(s1, 200, "spec OpenAI request failed: {r1}");
-    assert_eq!(r1["kaze_stats"]["mean_accept_len"].as_f64(), Some(3.0));
+    let one_round = json!({"spec_decode_steps": 1, "spec_accepted_tokens": 3, "mean_accept_len": 3.0});
+    assert_eq!(r1["kaze_stats"], one_round);
 
     // 3. Speculative Anthropic request -> must also include `kaze_stats.mean_accept_len == 3.0`.
     let (s2, r2) = http_json(
@@ -5710,7 +5727,7 @@ fn zero_gpu_tok0_and_speculative_kaze_stats_across_openai_anthropic_and_stats_en
         })),
     );
     assert_eq!(s2, 200, "spec Anthropic request failed: {r2}");
-    assert_eq!(r2["kaze_stats"]["mean_accept_len"].as_f64(), Some(3.0));
+    assert_eq!(r2["kaze_stats"], one_round);
 
     // 4. `/stats` reports exact cumulative counters + `kaze_stats.mean_accept_len`.
     let (ss1, stats1) = http_json(addr, "GET", "/stats", &[], None);
@@ -5720,7 +5737,10 @@ fn zero_gpu_tok0_and_speculative_kaze_stats_across_openai_anthropic_and_stats_en
     assert_eq!(stats1["spec_decode_steps"], 2);
     assert_eq!(stats1["spec_accepted_tokens"], 6);
     assert_eq!(stats1["mean_accept_len"].as_f64(), Some(3.0));
-    assert_eq!(stats1["kaze_stats"]["mean_accept_len"].as_f64(), Some(3.0));
+    assert_eq!(
+        stats1["kaze_stats"],
+        json!({"spec_decode_steps": 2, "spec_accepted_tokens": 6, "mean_accept_len": 3.0})
+    );
 
     // 5. Trace sink recorded ONLY the 3 real GPU launches (excluding all 3 zero-GPU tok0),
     //    and `POST /kaze/trace/rotate` returns 200 with the rotated file path.
@@ -5735,6 +5755,36 @@ fn zero_gpu_tok0_and_speculative_kaze_stats_across_openai_anthropic_and_stats_en
     assert_eq!(rs, 200, "POST /kaze/trace/rotate failed: {rbody}");
     assert_eq!(rbody["status"], "ok");
     assert_eq!(rbody["rotated"], "/tmp/rotated_1.steps.parquet");
+
+    // The final SSE event carries counts exactly once, regardless of the API or usage option.
+    for (path, body) in [
+        (
+            "/v1/chat/completions",
+            json!({"messages": [{"role": "user", "content": "chat"}], "stream_options": {"include_usage": true}}),
+        ),
+        ("/v1/completions", json!({"prompt": "text"})),
+        ("/v1/messages", json!({"messages": [{"role": "user", "content": "message"}]})),
+    ] {
+        let mut body = body;
+        body["stream"] = json!(true);
+        body["max_tokens"] = json!(10);
+        let (status, raw) = http_request_raw(addr, "POST", path, &[], Some(&body.to_string()));
+        assert_eq!(status, 200, "{path}: {raw}");
+        let reported: Vec<Value> = raw
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter(|data| *data != "[DONE]")
+            .map(|data| serde_json::from_str::<Value>(data).expect("valid SSE JSON"))
+            .filter_map(|event| event.get("kaze_stats").cloned())
+            .collect();
+        assert_eq!(
+            reported,
+            vec![json!({"spec_decode_steps": 2, "spec_accepted_tokens": 4, "mean_accept_len": 2.0})],
+            "{path}: {raw}"
+        );
+    }
+    let (_, stats) = http_json(addr, "GET", "/stats", &[], None);
+    assert_eq!(stats["kaze_stats"]["mean_accept_len"], 18.0 / 8.0);
 
     server.shutdown();
 }

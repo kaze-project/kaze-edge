@@ -1646,11 +1646,30 @@ pub fn format_anthropic_parsed_json_response(
     })
 }
 
-/// Attaches optional `"kaze_stats": {"mean_accept_len": <f64>}` to an OpenAI or Anthropic
-/// JSON payload when speculative decoding ran for the request (`mean_accept_len` is `Some`).
-pub fn attach_kaze_stats(payload: &mut Value, mean_accept_len: Option<f64>) {
-    if let (Some(mal), Some(obj)) = (mean_accept_len, payload.as_object_mut()) {
-        obj.insert("kaze_stats".to_string(), json!({ "mean_accept_len": mal }));
+/// Exact counters for combining acceptance rates across requests of different lengths.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SpecDecodeStats {
+    pub spec_decode_steps: u64,
+    pub spec_accepted_tokens: u64,
+}
+
+impl SpecDecodeStats {
+    pub fn mean_accept_len(self) -> f64 {
+        self.spec_accepted_tokens as f64 / self.spec_decode_steps.max(1) as f64
+    }
+}
+
+/// Per-request statistics are omitted when no speculative rounds ran.
+pub fn attach_kaze_stats(payload: &mut Value, stats: Option<SpecDecodeStats>) {
+    if let (Some(s), Some(obj)) = (stats, payload.as_object_mut()) {
+        obj.insert(
+            "kaze_stats".to_string(),
+            json!({
+                "spec_decode_steps": s.spec_decode_steps,
+                "spec_accepted_tokens": s.spec_accepted_tokens,
+                "mean_accept_len": s.mean_accept_len(),
+            }),
+        );
     }
 }
 
@@ -1802,6 +1821,12 @@ pub struct ServeStatsSnapshot {
     pub nvme_restores: u64,
     pub anti_avalanche_deferrals: u64,
     pub pool_action_errors: u64,
+}
+
+impl ServeStatsSnapshot {
+    pub fn spec_stats(&self) -> SpecDecodeStats {
+        SpecDecodeStats { spec_decode_steps: self.spec_decode_steps, spec_accepted_tokens: self.spec_accepted_tokens }
+    }
 }
 
 #[cfg(test)]
