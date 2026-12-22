@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use kaze_edge_manifest::StateInfo;
 use kaze_edge_mem::{OdirectStreamReader, OdirectStreamWriter, PageAlignedBytes, RamBudgetGuard, RamBudgetLedger};
-use kaze_edge_pool::{SessionPhysicalBinding, DEFAULT_MAX_TRACKED_SESSIONS};
+use kaze_edge_pool::{PrefixKey, SessionPhysicalBinding, DEFAULT_MAX_TRACKED_SESSIONS};
 use kaze_edge_serve::{EdgeTokenizer, MediaAttachment, ServeError, StreamDecoder, TokenLogprob};
 
 use crate::engine_load::StreamChunkedChecksum;
@@ -143,7 +143,7 @@ pub(crate) enum MropePositions {
     /// Explicit per-token `[t, h, w]` coordinates covering the full prompt (`[0..prompt_len)`).
     FullPrompt(Vec<[i32; 3]>),
     /// Per-vision-token relative `[dt, h, w]` coordinates applied strictly to `media_mask != 0`
-    /// tokens, tracking the maximum applied coordinate across prefill chunks for `mrope_pos_delta`.
+    /// tokens. The maximum includes cached media spans even when prefill only executes the tail.
     VisionSpan { coords: Vec<[i32; 3]>, max_applied_coord: i32 },
 }
 
@@ -554,11 +554,9 @@ pub(crate) struct ActiveSlot {
     pub(crate) positions_3d: Option<MropePositions>,
     /// Position offset applied to 1D decode positions after a 3D mRoPE multimodal prefill.
     pub(crate) mrope_pos_delta: i32,
-    /// Total visual token count produced by `encode_vision` for the active turn.
-    pub(crate) media_tokens: usize,
-    /// `true` when `encode_vision` or `SetPositions3d` staged fresh vision metadata for the
-    /// upcoming `token_offset == 0` prefill (cleared on consumption so a subsequent text-only
-    /// turn starting at `token_offset == 0` resets stale vision state).
+    /// Only the active request owns raw media. Never serialize it into a cold snapshot.
+    pub(crate) vision: Option<Arc<PreparedVision>>,
+    /// Fresh metadata applies to the next turn, including a prefill starting at a cache hit.
     pub(crate) vision_fresh_for_next_prefill: bool,
     pub(crate) pending_token: i64,
     pub(crate) pending_logprob: Option<TokenLogprob>,
@@ -573,6 +571,33 @@ pub(crate) struct ActiveSlot {
     pub(crate) rng: Rng,
     pub(crate) stream_decoder: Option<StreamDecoder>,
     pub(crate) last_used_seq: u64,
+}
+
+impl ActiveSlot {
+    /// Begin a turn in its own coordinate frame. A nonzero cache hit can skip the
+    /// first prompt chunk, so physical token offset alone cannot identify a new turn.
+    pub(crate) fn begin_prefill(&mut self, seed: u64, tokenizer: Option<&Arc<EdgeTokenizer>>) {
+        self.in_prefill = true;
+        self.has_pending = false;
+        self.first_token_emitted = false;
+        self.pending_logprob = None;
+        self.active_seed = seed;
+        self.rng = Rng::new(seed);
+        self.stream_decoder = tokenizer.map(|t| StreamDecoder::new(Arc::clone(t)));
+        self.mrope_pos_delta = 0;
+        if !std::mem::take(&mut self.vision_fresh_for_next_prefill) {
+            self.positions_3d = None;
+            self.vision = None;
+        }
+    }
+
+    pub(crate) fn prefill_position_delta(&self, start_offset: usize) -> i32 {
+        if start_offset > 0 && self.vision.is_none() {
+            self.mrope_pos_delta
+        } else {
+            0
+        }
+    }
 }
 
 pub(crate) struct CheckpointRestoreData {
@@ -766,7 +791,7 @@ impl SnapshotCatalog {
             prompt_len: 0,
             positions_3d: None,
             mrope_pos_delta: 0,
-            media_tokens: 0,
+            vision: None,
             vision_fresh_for_next_prefill: false,
             pending_token: 0,
             pending_logprob: None,
@@ -793,7 +818,6 @@ impl SnapshotCatalog {
         binding: &SessionPhysicalBinding,
         cow_copies: &[(u32, u32)],
     ) {
-        let lru_seq = self.next_lru_seq();
         let target_slot = binding.slot_id.unwrap_or_else(|| self.session_slot_id(session_id)).max(1);
 
         // If this session previously owned a different slot_id, detach that old slot mapping and
@@ -923,30 +947,9 @@ impl SnapshotCatalog {
             }
         }
 
-        let entry = self.active_slots.entry(session_id.to_string()).or_insert_with(|| ActiveSlot {
-            slot_id: target_slot,
-            page_table: Vec::new(),
-            resident: false,
-            resident_tokens: 0,
-            token_history: Vec::new(),
-            prompt_len: 0,
-            positions_3d: None,
-            mrope_pos_delta: 0,
-            media_tokens: 0,
-            vision_fresh_for_next_prefill: false,
-            pending_token: 0,
-            pending_logprob: None,
-            has_pending: false,
-            first_token_emitted: false,
-            in_prefill: false,
-            active_seed: 42,
-            rng: Rng::new(42),
-            stream_decoder: None,
-            last_used_seq: lru_seq,
-        });
+        let entry = self.ensure_slot_entry(session_id, 42, None);
         entry.slot_id = target_slot;
         entry.page_table = binding.page_table.clone();
-        entry.last_used_seq = lru_seq;
         if let Some((hist, kv_valid_cap, full_resident)) = inherited {
             if !entry.resident {
                 if full_resident && !hist.is_empty() {
@@ -999,12 +1002,9 @@ impl SnapshotCatalog {
                         existing.resident_tokens = old_entry.resident_tokens;
                         existing.token_history = old_entry.token_history;
                         existing.prompt_len = old_entry.prompt_len;
-                        if existing.positions_3d.is_none() {
+                        if !existing.in_prefill && existing.vision.is_none() && existing.positions_3d.is_none() {
                             existing.positions_3d = old_entry.positions_3d;
                             existing.mrope_pos_delta = old_entry.mrope_pos_delta;
-                        }
-                        if existing.media_tokens == 0 {
-                            existing.media_tokens = old_entry.media_tokens;
                         }
                     } else {
                         self.active_slots.insert(session_id.to_string(), old_entry);
@@ -2252,13 +2252,12 @@ impl SnapshotCatalog {
         }
         cur.token_history = restored_tokens;
         cur.prompt_len = prompt_len.min(restored_len);
-        // Preserve newly staged Turn-N vision metadata if `encode_vision` already ran for the
-        // upcoming turn before cold snapshot promotion, while restoring the prior turn's baseline
-        // `mrope_pos_delta`.
-        if !cur.vision_fresh_for_next_prefill {
+        // A new prompt supplies its own absolute coordinate frame, including its cached prefix.
+        // Only a resume of the captured sequence can inherit that sequence's decode offset.
+        if !cur.in_prefill && !cur.vision_fresh_for_next_prefill && cur.vision.is_none() {
             cur.positions_3d = positions_3d;
+            cur.mrope_pos_delta = mrope_pos_delta;
         }
-        cur.mrope_pos_delta = mrope_pos_delta;
         cur.resident = true;
         cur.resident_tokens = restored_len;
         cur.last_used_seq = lru_seq;
@@ -2526,17 +2525,112 @@ pub(crate) fn parse_image_dimensions(data: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
-/// Derives model-agnostic `(pixel_payload, media_grid_flat, media_tokens, positions_3d)` from
-/// content-addressed `attachments` constrained by the manifest's `media_tokens`, `Fill::MediaGrid`
-/// geometry, and declarative `patch_size` (resolved from manifest constants, never hardcoded to a
-/// model-specific value).
+/// One complete, content-addressed placeholder sequence and its encoder input/output ranges.
+struct VisionItem {
+    prompt: std::ops::Range<usize>,
+    pixels: std::ops::Range<usize>,
+    patches: std::ops::Range<usize>,
+}
+
+pub(crate) struct PreparedVision {
+    items: Vec<VisionItem>,
+    pixels: Vec<u8>,
+    grid: Vec<i32>,
+    grid_width: usize,
+}
+
+pub(crate) struct VisionChunk<'a> {
+    pub(crate) pixels: &'a [u8],
+    pub(crate) grid: &'a [i32],
+    pub(crate) mask: Vec<u8>,
+    pub(crate) num_media: usize,
+    pub(crate) encoded_rows: usize,
+    pub(crate) consumed: std::ops::Range<usize>,
+    pub(crate) prior_markers: usize,
+}
+
+impl PreparedVision {
+    pub(crate) fn media_tokens(&self) -> usize {
+        self.items.last().map_or(0, |item| item.patches.end)
+    }
+
+    /// The complete prompt determines the decode offset independently of the cache hit length.
+    pub(crate) fn vision_positions(&self, coords: Vec<[i32; 3]>) -> MropePositions {
+        let markers = self.items.iter().flat_map(|item| item.prompt.clone());
+        let max_applied_coord = markers
+            .zip(&coords)
+            .map(|(pos, &[dt, h, w])| (pos as i32).saturating_add(dt).max(h).max(w))
+            .max()
+            .unwrap_or(0);
+        MropePositions::VisionSpan { coords, max_applied_coord }
+    }
+
+    /// A marker can represent an entire image or a single patch. Only dense, one-marker-per-
+    /// patch runs have a row offset inside the embedding. Other markers consume a whole image.
+    pub(crate) fn chunk(&self, range: std::ops::Range<usize>) -> Option<VisionChunk<'_>> {
+        let start = self.items.partition_point(|it| it.prompt.end <= range.start);
+        let end = self.items.partition_point(|it| it.prompt.start < range.end);
+        if start >= end || range.is_empty() {
+            return None;
+        }
+        let first = &self.items[start];
+        let last = &self.items[end - 1];
+        let mut mask = vec![0u8; range.len()];
+        for item in &self.items[start..end] {
+            mask[item.prompt.start.saturating_sub(range.start)..item.prompt.end.min(range.end) - range.start].fill(1);
+        }
+        let skipped = range.start.saturating_sub(first.prompt.start);
+        let prior_markers = self.items[..start].iter().map(|it| it.prompt.len()).sum::<usize>() + skipped;
+        let encoded_rows = last.patches.end - first.patches.start;
+        let skip_rows = if first.prompt.len() == first.patches.len() { skipped } else { 0 };
+        let tail = if last.prompt.len() == last.patches.len() { last.prompt.end.saturating_sub(range.end) } else { 0 };
+        Some(VisionChunk {
+            pixels: &self.pixels[first.pixels.start..last.pixels.end],
+            grid: &self.grid[start * self.grid_width..end * self.grid_width],
+            num_media: end - start,
+            mask,
+            prior_markers,
+            encoded_rows,
+            consumed: skip_rows..encoded_rows - tail,
+        })
+    }
+}
+
+pub(crate) struct VisionInputs {
+    pub(crate) plan: PreparedVision,
+    pub(crate) positions: Option<Vec<[i32; 3]>>,
+}
+
+/// Derive exact spans from complete prefix keys, independent of prefill chunk boundaries.
 pub(crate) fn build_vision_media_inputs(
     attachments: &[MediaAttachment],
+    keys: &[PrefixKey],
     media_tokens_cap: usize,
     grid_width: usize,
     patch_size: usize,
     generate_3d_positions: bool,
-) -> (Vec<u8>, Vec<i32>, usize, Option<Vec<[i32; 3]>>) {
+) -> Result<VisionInputs, ServeError> {
+    if attachments.is_empty() || attachments.len() > media_tokens_cap {
+        return Err(ServeError::Http("expected at least one visual patch per attachment".into()));
+    }
+    let mut cursor = 0;
+    let mut spans = Vec::with_capacity(attachments.len());
+    for att in attachments {
+        while keys.get(cursor).is_some_and(|key| !key.is_media()) {
+            cursor += 1;
+        }
+        let start = cursor;
+        while keys.get(cursor) == Some(&PrefixKey::media_patch(att.content_hash, (cursor - start) as u32)) {
+            cursor += 1;
+        }
+        if cursor == start {
+            return Err(ServeError::Http("missing or ambiguous complete media placeholder for attachment".into()));
+        }
+        spans.push(start..cursor);
+    }
+    if keys[cursor..].iter().any(|key| key.is_media()) {
+        return Err(ServeError::Http("media placeholders do not match attachment count".into()));
+    }
     let cap = media_tokens_cap.max(1);
     let ps = patch_size.max(1);
     let mut pixel_bytes = Vec::new();
@@ -2552,7 +2646,8 @@ pub(crate) fn build_vision_media_inputs(
     }
 
     // Clamp total visual tokens to `media_tokens_cap` while keeping every item >= 1 token.
-    let mut total_toks: usize = raw_triples.iter().map(|&[t, h, w]| t.saturating_mul(h).saturating_mul(w)).sum();
+    let mut total_toks: usize =
+        raw_triples.iter().map(|&[t, h, w]| t.saturating_mul(h).saturating_mul(w)).fold(0, usize::saturating_add);
     if total_toks > cap && !raw_triples.is_empty() {
         let per_item = (cap / raw_triples.len()).max(1);
         for triple in &mut raw_triples {
@@ -2587,28 +2682,31 @@ pub(crate) fn build_vision_media_inputs(
         }
     }
 
-    let positions_3d = if generate_3d_positions {
-        let mut p3 = Vec::with_capacity(media_tokens);
-        let mut t_cursor = 0i32;
-        for &[t_dim, h_dim, w_dim] in &raw_triples {
-            for ti in 0..t_dim {
-                for hi in 0..h_dim {
-                    for wi in 0..w_dim {
-                        if p3.len() >= media_tokens {
-                            break;
-                        }
-                        p3.push([t_cursor + ti as i32, hi as i32, wi as i32]);
-                    }
-                }
-            }
-            t_cursor = t_cursor.saturating_add(t_dim as i32);
+    let mut positions = generate_3d_positions.then(Vec::new);
+    let mut items = Vec::with_capacity(attachments.len());
+    let mut byte_start = 0;
+    let mut patch_start = 0;
+    for (i, prompt) in spans.into_iter().enumerate() {
+        let [t, h, w] = raw_triples[i];
+        let n = t * h * w;
+        if let Some(coords) = positions.as_mut() {
+            // Index each image independently even when its placeholder width differs from
+            // its encoder row count. Never consume coordinates belonging to the next image.
+            coords.extend((0..prompt.len()).map(|j| {
+                let patch = j.min(n - 1);
+                [i as i32, (patch / w) as i32, (patch % w) as i32]
+            }));
         }
-        Some(p3)
-    } else {
-        None
-    };
-
-    (pixel_bytes, grid_flat, media_tokens, positions_3d)
+        let byte_end = byte_start + attachments[i].data.len();
+        items.push(VisionItem { prompt, pixels: byte_start..byte_end, patches: patch_start..patch_start + n });
+        byte_start = byte_end;
+        patch_start += n;
+    }
+    debug_assert_eq!(patch_start, media_tokens);
+    Ok(VisionInputs {
+        plan: PreparedVision { items, pixels: pixel_bytes, grid: grid_flat, grid_width: gw_dim },
+        positions,
+    })
 }
 
 /// Builds per-token 3D mRoPE coordinates for prefill chunk `[abs_start .. abs_start + slice_len)`,

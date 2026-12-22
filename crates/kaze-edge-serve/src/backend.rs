@@ -407,12 +407,31 @@ pub enum PhysicalLayoutOp<'a> {
 /// Per-session lifecycle/hint notification executed by [`ServeBackend::session_control`].
 #[derive(Debug)]
 pub enum SessionControlOp<'a> {
-    Release { session_id: &'a str },
-    AbortPrefill { session_id: &'a str },
-    TruncateGeneration { session_id: &'a str, discarded_tokens: usize },
-    SetPendingPrefixHint { session_id: &'a str, prefix_tokens: &'a [u32] },
-    ClearPendingPrefixHint { session_id: &'a str },
-    SetPositions3d { session_id: &'a str, positions_3d: Option<Vec<[i32; 3]>> },
+    Release {
+        session_id: &'a str,
+    },
+    /// Drop request-scoped media once decode (including any residency rebuilds) is over.
+    FinishTurn {
+        session_id: &'a str,
+    },
+    AbortPrefill {
+        session_id: &'a str,
+    },
+    TruncateGeneration {
+        session_id: &'a str,
+        discarded_tokens: usize,
+    },
+    SetPendingPrefixHint {
+        session_id: &'a str,
+        prefix_tokens: &'a [u32],
+    },
+    ClearPendingPrefixHint {
+        session_id: &'a str,
+    },
+    SetPositions3d {
+        session_id: &'a str,
+        positions_3d: Option<Vec<[i32; 3]>>,
+    },
 }
 
 /// Minimal 13-method execution, transfer, VMM, and trace seam driven by the central `kaze-edge-serve`
@@ -475,11 +494,13 @@ pub trait ServeBackend: Send + Sync {
         Ok(())
     }
 
-    /// Encodes multimodal `attachments` for `session_id` prior to prefill.
+    /// Prepares multimodal inputs once per turn using the same content-addressed spans as
+    /// the radix cache. Backends with shared device storage encode under the prefill lock.
     fn encode_vision(
         &self,
         _session_id: &str,
         _attachments: &[MediaAttachment],
+        _prompt_keys: &[PrefixKey],
     ) -> Result<VisionEncodeOutput, ServeError> {
         Err(ServeError::Backend("vision encoding unsupported".into()))
     }
@@ -695,6 +716,7 @@ impl ServeBackend for SimBackend {
         &self,
         session_id: &str,
         attachments: &[MediaAttachment],
+        _prompt_keys: &[PrefixKey],
     ) -> Result<VisionEncodeOutput, ServeError> {
         if !self.capabilities.supports_vision {
             return Err(ServeError::Backend("vision encoding unsupported".into()));
@@ -720,7 +742,8 @@ impl ServeBackend for SimBackend {
             SessionControlOp::SetPositions3d { session_id, positions_3d } => {
                 self.trace.lock().expect("trace mutex").positions_3d_calls.push((session_id.to_string(), positions_3d));
             }
-            SessionControlOp::TruncateGeneration { .. }
+            SessionControlOp::FinishTurn { .. }
+            | SessionControlOp::TruncateGeneration { .. }
             | SessionControlOp::SetPendingPrefixHint { .. }
             | SessionControlOp::ClearPendingPrefixHint { .. } => {}
         }

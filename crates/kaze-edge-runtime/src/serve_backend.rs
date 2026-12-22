@@ -27,7 +27,7 @@ use kaze_edge_serve::{
     BackendCapabilities, BackendDescriptor, BatchDecodeItem, BatchDecodeResult, ChatRenderer, DecodeExecutionMeta,
     DecodeStepOutput, EdgeTokenizer, MediaAttachment, ParserDelimiters, PhysicalLayoutOp, PrefillChunkRequest,
     PrefixReuseInfo, SamplingRequest, ServeBackend, ServeError, SessionControlOp, SessionTransferOp, StepTraceSample,
-    StreamDecoder, TokenLogprob, VisionEncodeOutput, VmmBackendOp,
+    TokenLogprob, VisionEncodeOutput, VmmBackendOp,
 };
 
 use crate::engine_load::{
@@ -124,7 +124,6 @@ impl SpecStepQuery {
 struct PrefillRangeCtx<'a> {
     session_id: &'a str,
     prefix_before: &'a [i64],
-    prior_media_tokens: usize,
     start_offset: usize,
     tokens: &'a [i64],
     sampling: SamplingParams,
@@ -300,8 +299,6 @@ pub struct EngineServeBackend {
     think_boundary_prefixes: Vec<Vec<u32>>,
     /// Declarative `StateInfo::anchor_tokens` sequences projected from `PerSeq` states.
     anchor_token_sequences: Vec<Vec<u32>>,
-    /// Token IDs matching `ChatConfig::media_placeholder_token` (used to populate `Fill::MediaMask`).
-    media_placeholder_token_ids: BTreeSet<i64>,
     max_prefill_chunk: usize,
     prefill_prog: String,
     prefill_emits_logits: bool,
@@ -450,19 +447,6 @@ impl EngineServeBackend {
             }
         }
 
-        let mut media_placeholder_token_ids = BTreeSet::new();
-        if let (Some(ph), Some(ref tok)) =
-            (chat_config.media_placeholder_token.as_deref().filter(|s| !s.is_empty()), &cfg.tokenizer)
-        {
-            if let Some(id) = tok.inner().token_to_id(ph) {
-                media_placeholder_token_ids.insert(i64::from(id));
-            } else if let Ok(ids) = tok.encode(ph, false) {
-                for id in ids {
-                    media_placeholder_token_ids.insert(i64::from(id));
-                }
-            }
-        }
-
         let has_device_sequence_states = sequence_state_names
             .iter()
             .any(|sname| engine.memory().state(sname).is_some_and(|st| st.base_dev_ptr != 0));
@@ -480,7 +464,9 @@ impl EngineServeBackend {
             .buffers
             .iter()
             .filter(|(bname, bspec)| {
-                bspec.kind == BufferKind::Carry && !protocol.preserved_carry_buffers.contains(*bname)
+                bspec.kind == BufferKind::Carry
+                    && bspec.fill != Some(Fill::MediaEmbeds)
+                    && !protocol.preserved_carry_buffers.contains(*bname)
             })
             .map(|(bname, _)| bname.clone())
             .collect();
@@ -550,7 +536,6 @@ impl EngineServeBackend {
             think_suffix_candidates,
             think_boundary_prefixes,
             anchor_token_sequences,
-            media_placeholder_token_ids,
             max_prefill_chunk,
             prefill_prog,
             prefill_emits_logits,
@@ -1247,7 +1232,6 @@ impl EngineServeBackend {
                 PrefillRangeCtx {
                     session_id,
                     prefix_before: &[],
-                    prior_media_tokens: 0,
                     start_offset: 0,
                     tokens: &prefix_i64,
                     sampling: sampling_params,
@@ -1297,6 +1281,76 @@ impl EngineServeBackend {
             || !self.protocol.line_tables.is_empty()
     }
 
+    fn run_vision_chunk(&self, gpu: &mut GpuExecState, chunk: &VisionChunk<'_>) -> Result<(), ServeError> {
+        let vision_prog = self
+            .protocol
+            .encode_vision_program()
+            .ok_or_else(|| ServeError::Backend("missing encode_vision program".into()))?;
+        gpu.fill_plan
+            .stage_vision_async(&mut gpu.engine, Some(chunk.pixels), Some(chunk.grid))
+            .map_err(ServeError::Backend)?;
+        let vision_vars = build_vision_vars(
+            &self.manifest,
+            Some(&self.protocol),
+            Some(vision_prog),
+            chunk.num_media as u64,
+            chunk.encoded_rows as u64,
+        );
+        let (trace_t0, graph_before) =
+            if self.trace_enabled { (Some(Instant::now()), gpu.engine.stats().graph_launches) } else { (None, 0) };
+        gpu.engine.reset_cancel();
+        gpu.engine.run_program(vision_prog, &vision_vars).map_err(|e| ServeError::Backend(e.to_string()))?;
+        if let Some(t0) = trace_t0 {
+            let dur_ns = t0.elapsed().as_nanos().min(i64::MAX as u128) as i64;
+            let graph_used = gpu.engine.stats().graph_launches > graph_before;
+            let sample = self.capture_step_trace(
+                &gpu.engine,
+                vision_prog,
+                chunk.encoded_rows as u64,
+                chunk.num_media as u64,
+                0,
+                &vision_vars,
+                graph_used,
+                dur_ns,
+                0,
+            );
+            self.push_pending_step_trace(sample);
+        }
+
+        // An image may straddle a scheduler boundary or the live prefix tip. Rebase
+        // contiguous patch rows so the next consumer always sees row zero at its mask.
+        if chunk.consumed.start != 0 {
+            if let Some(buf) = self.protocol.fills.get(&Fill::MediaEmbeds) {
+                let env = kaze_edge_manifest::EvalEnv {
+                    constants: &self.manifest.constants,
+                    vars: &vision_vars,
+                    calib: &gpu.engine.resolved_calib,
+                };
+                let dims = buf
+                    .shape
+                    .iter()
+                    .map(|d| d.eval(&env).map_err(|e| ServeError::Backend(e.to_string())))
+                    .collect::<Result<Vec<_>, _>>()?;
+                if dims.first().is_none_or(|&d| d < chunk.encoded_rows as u64)
+                    || buf.shape.iter().skip(1).any(|d| {
+                        matches!(d, kaze_edge_manifest::Dim::Ident(n)
+                        if self.protocol.media_tokens.as_ref().is_some_and(|v| &v.name == n))
+                    })
+                {
+                    return Err(ServeError::Backend("split visual spans require patch-major media_embeds".into()));
+                }
+                let row_bytes = buf.dtype.checked_bytes_for_shape(&dims[1..]).map_err(ServeError::Backend)? as usize;
+                let mut rows = vec![0u8; row_bytes * chunk.consumed.len()];
+                gpu.engine
+                    .memory()
+                    .copy_d2h_offset(&buf.name, chunk.consumed.start * row_bytes, &mut rows)
+                    .map_err(|e| ServeError::Backend(e.to_string()))?;
+                gpu.engine.stage_fill_async(&buf.name, &rows).map_err(|e| ServeError::Backend(e.to_string()))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Runs `ctx.tokens` through the manifest's prefill program starting at `ctx.start_offset`.
     /// `catalog` is read only once upfront for slot metadata and NEVER held during `engine.run_program`.
     fn run_prefill_range(
@@ -1305,22 +1359,26 @@ impl EngineServeBackend {
         ctx: PrefillRangeCtx<'_>,
     ) -> Result<PrefillRunOutcome, ServeError> {
         let prefill_prog = &self.prefill_prog;
-        let (slot_id, page_table, stored_pos3d, media_tokens, base_mrope_delta) = {
+        let (slot_id, page_table, stored_pos3d, vision, pos_delta) = {
             let cat = self.read_catalog()?;
             cat.active_slots
                 .get(ctx.session_id)
                 .map(|c| {
-                    (c.slot_id.max(1), c.page_table.clone(), c.positions_3d.clone(), c.media_tokens, c.mrope_pos_delta)
+                    (
+                        c.slot_id.max(1),
+                        c.page_table.clone(),
+                        c.positions_3d.clone(),
+                        c.vision.clone(),
+                        c.prefill_position_delta(ctx.start_offset),
+                    )
                 })
-                .unwrap_or_else(|| (1, Vec::new(), None, 0, 0))
+                .unwrap_or_else(|| (1, Vec::new(), None, None, 0))
         };
-        let pos_delta = if ctx.start_offset > 0 { base_mrope_delta } else { 0 };
 
         let mut local_off = 0usize;
         let mut last_chunk_len = 1usize;
         let ngram_w = gpu.fill_plan.ngram_width();
         let mut carry_tail: Vec<i64> = Vec::new();
-        let mut prior_media_tokens = ctx.prior_media_tokens;
 
         while local_off < ctx.tokens.len() {
             if ctx.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -1360,64 +1418,33 @@ impl EngineServeBackend {
                 HistoryTail { base_pos: abs_start.saturating_sub(carry_tail.len()), prefix: &carry_tail, extra: slice }
             };
 
-            let media_mask_opt: Option<Vec<u8>> = if !self.media_placeholder_token_ids.is_empty()
-                && (media_tokens > 0 || gpu.fill_plan.has_fill(Fill::MediaMask))
-            {
-                let mask: Vec<u8> =
-                    slice.iter().map(|t| u8::from(self.media_placeholder_token_ids.contains(t))).collect();
-                if mask.iter().any(|&v| v != 0) {
-                    Some(mask)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
+            // Reset, restore, and another lane's prefill can all overwrite the handoff
+            // buffer. Keep encoding and consumption together under the same GPU guard.
+            let media = vision.as_ref().and_then(|v| v.chunk(abs_start..abs_start + slice.len()));
+            if let Some(ref chunk) = media {
+                self.run_vision_chunk(gpu, chunk)?;
+            }
+            let media_mask_opt = media.as_ref().map(|chunk| chunk.mask.as_slice());
             let chunk_pos3d: Option<Vec<[i32; 3]>> = stored_pos3d.as_ref().map(|p3| {
                 build_chunk_positions_3d(
                     p3,
                     abs_start,
                     slice.len(),
-                    media_mask_opt.as_deref(),
-                    prior_media_tokens,
+                    media_mask_opt,
+                    media.as_ref().map_or(0, |chunk| chunk.prior_markers),
                     pos_delta,
                 )
             });
-            if let Some(ref c3) = chunk_pos3d {
-                let chunk_max = c3.iter().flat_map(|v| v.iter().copied()).max().unwrap_or(0);
-                if let Ok(mut cat) = self.write_catalog() {
-                    if let Some(cur) = cat.active_slots.get_mut(ctx.session_id) {
-                        if let Some(MropePositions::VisionSpan { ref mut max_applied_coord, .. }) = cur.positions_3d {
-                            *max_applied_coord = (*max_applied_coord).max(chunk_max);
-                        }
-                    }
-                }
-            }
-            if let Some(ref mm) = media_mask_opt {
-                prior_media_tokens += mm.iter().filter(|&&v| v != 0).count();
-            }
-
-            let vars = if self.protocol.num_media.is_some() || self.protocol.media_tokens.is_some() {
-                build_step_vars_for_program_with_media(
-                    &self.manifest,
-                    Some(&self.protocol),
-                    Some(prefill_prog),
-                    slice.len() as u64,
-                    1,
-                    seq_len as u64,
-                    Some(u64::from(media_tokens > 0)),
-                    Some(media_tokens as u64),
-                )
-            } else {
-                build_step_vars_for_program(
-                    &self.manifest,
-                    Some(&self.protocol),
-                    Some(prefill_prog),
-                    slice.len() as u64,
-                    1,
-                    seq_len as u64,
-                )
-            };
+            let vars = build_step_vars_for_program_with_media(
+                &self.manifest,
+                Some(&self.protocol),
+                Some(prefill_prog),
+                slice.len() as u64,
+                1,
+                seq_len as u64,
+                Some(media.as_ref().map_or(0, |chunk| chunk.num_media as u64)),
+                Some(media.as_ref().map_or(0, |chunk| chunk.consumed.len() as u64)),
+            );
 
             if self.requires_ragged_staging(slot_id, &page_table, chunk_pos3d.is_some(), media_mask_opt.is_some()) {
                 let slots = [slot_id as i32];
@@ -1441,7 +1468,7 @@ impl EngineServeBackend {
                     samplings: &samplings,
                     media_pixels: None,
                     media_grid: None,
-                    media_mask: media_mask_opt.as_deref(),
+                    media_mask: media_mask_opt,
                 };
                 gpu.fill_plan.stage_ragged_batch_async(&mut gpu.engine, &ragged).map_err(ServeError::Backend)?;
             } else {
@@ -1505,32 +1532,17 @@ impl EngineServeBackend {
         let ngram_w = gpu.fill_plan.ngram_width();
         let mut prefix_tail = std::mem::take(&mut gpu.ngram_tail_scratch);
         prefix_tail.clear();
-        let prior_media_tokens = {
+        {
             let cat = self.read_catalog()?;
             if let Some(cur) = cat.active_slots.get(session_id) {
                 let take = cur.token_history.len().min(ngram_w);
                 prefix_tail.extend_from_slice(&cur.token_history[cur.token_history.len() - take..]);
-                if !self.media_placeholder_token_ids.is_empty() {
-                    cur.token_history.iter().filter(|t| self.media_placeholder_token_ids.contains(t)).count()
-                } else {
-                    0
-                }
-            } else {
-                0
             }
-        };
+        }
 
         let res = self.run_prefill_range(
             gpu,
-            PrefillRangeCtx {
-                session_id,
-                prefix_before: &prefix_tail,
-                prior_media_tokens,
-                start_offset,
-                tokens,
-                sampling,
-                cancel,
-            },
+            PrefillRangeCtx { session_id, prefix_before: &prefix_tail, start_offset, tokens, sampling, cancel },
         );
         gpu.ngram_tail_scratch = prefix_tail;
         res
@@ -1604,7 +1616,6 @@ impl EngineServeBackend {
                     PrefillRangeCtx {
                         session_id,
                         prefix_before: &[],
-                        prior_media_tokens: 0,
                         start_offset: 0,
                         tokens: &history_before,
                         sampling: sampling_params,
@@ -2650,10 +2661,19 @@ impl ServeBackend for EngineServeBackend {
                 }
                 Ok(())
             }
+            SessionControlOp::FinishTurn { session_id } => {
+                if let Some(cur) = self.write_catalog()?.active_slots.get_mut(session_id) {
+                    cur.vision = None;
+                    cur.vision_fresh_for_next_prefill = false;
+                }
+                Ok(())
+            }
             SessionControlOp::AbortPrefill { session_id } => {
                 if let Ok(mut cat) = self.write_catalog() {
                     cat.clear_pending_prefix_hint(session_id);
                     if let Some(cur) = cat.active_slots.get_mut(session_id) {
+                        cur.vision = None;
+                        cur.vision_fresh_for_next_prefill = false;
                         cur.in_prefill = false;
                         cur.has_pending = false;
                         cur.pending_logprob = None;
@@ -2694,103 +2714,44 @@ impl ServeBackend for EngineServeBackend {
         &self,
         session_id: &str,
         attachments: &[MediaAttachment],
+        prompt_keys: &[PrefixKey],
     ) -> Result<VisionEncodeOutput, ServeError> {
-        let Some(vision_prog) = self.protocol.encode_vision_program() else {
+        if self.protocol.encode_vision_program().is_none() {
             return Err(ServeError::Http("vision encoding unsupported by active manifest".into()));
-        };
+        }
         if attachments.is_empty() {
             return Ok(VisionEncodeOutput { media_tokens: 0, positions_3d: None });
         }
+        let gpu = self.lock_gpu()?;
+        let num_media_cap = self.protocol.num_media.as_ref().map_or(attachments.len(), |v| v.max as usize).max(1);
+        if attachments.len() > num_media_cap {
+            return Err(ServeError::Http(format!(
+                "request attached {} media items exceeding manifest num_media max ({num_media_cap})",
+                attachments.len()
+            )));
+        }
+        let media_tokens_cap = self.protocol.media_tokens.as_ref().map_or(attachments.len(), |v| v.max as usize).max(1);
+        let grid_width = gpu.fill_plan.fill_width(Fill::MediaGrid).unwrap_or(3);
+        let generate_3d = gpu.fill_plan.position_axes() >= 3;
+        let patch_size = self
+            .manifest
+            .constants
+            .get("VISION_PATCH_SIZE")
+            .or_else(|| self.manifest.constants.get("PATCH_SIZE"))
+            .and_then(|c| c.as_u64())
+            .and_then(|v| usize::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(16);
 
-        let (media_tokens, positions_3d) = {
-            let mut gpu = self.lock_gpu()?;
-            let num_media_cap = self.protocol.num_media.as_ref().map_or(attachments.len(), |v| v.max as usize).max(1);
-            if attachments.len() > num_media_cap {
-                return Err(ServeError::Http(format!(
-                    "request attached {} media items exceeding manifest num_media max ({num_media_cap})",
-                    attachments.len()
-                )));
-            }
-            let media_tokens_cap =
-                self.protocol.media_tokens.as_ref().map_or(attachments.len(), |v| v.max as usize).max(1);
-            let grid_width = gpu.fill_plan.fill_width(Fill::MediaGrid).unwrap_or(3);
-            let generate_3d = gpu.fill_plan.position_axes() >= 3;
-            let patch_size = self
-                .manifest
-                .constants
-                .get("VISION_PATCH_SIZE")
-                .or_else(|| self.manifest.constants.get("PATCH_SIZE"))
-                .and_then(|c| c.as_u64())
-                .and_then(|v| usize::try_from(v).ok())
-                .filter(|&v| v > 0)
-                .unwrap_or(16);
-
-            let (pixel_bytes, grid_flat, media_tokens, positions_3d) =
-                build_vision_media_inputs(attachments, media_tokens_cap, grid_width, patch_size, generate_3d);
-
-            let pixel_opt = if !pixel_bytes.is_empty() && gpu.fill_plan.has_fill(Fill::MediaPixels) {
-                if let Some(cap) = gpu.fill_plan.fill_capacity_bytes(Fill::MediaPixels).filter(|&c| c > 0) {
-                    if (pixel_bytes.len() as u64) > cap {
-                        return Err(ServeError::Http(format!(
-                            "media payload ({} B) exceeds Fill::MediaPixels buffer capacity ({cap} B)",
-                            pixel_bytes.len()
-                        )));
-                    }
-                }
-                Some(pixel_bytes.as_slice())
-            } else {
-                None
-            };
-            let grid_opt =
-                (!grid_flat.is_empty() && gpu.fill_plan.has_fill(Fill::MediaGrid)).then_some(grid_flat.as_slice());
-
-            let gpu_ref: &mut GpuExecState = &mut gpu;
-            gpu_ref
-                .fill_plan
-                .stage_vision_async(&mut gpu_ref.engine, pixel_opt, grid_opt)
-                .map_err(ServeError::Backend)?;
-
-            let vision_vars = build_vision_vars(
-                &self.manifest,
-                Some(&self.protocol),
-                Some(vision_prog),
-                attachments.len() as u64,
-                media_tokens as u64,
-            );
-            let (trace_t0, graph_before) = if self.trace_enabled {
-                (Some(Instant::now()), gpu_ref.engine.stats().graph_launches)
-            } else {
-                (None, 0)
-            };
-            gpu_ref.engine.reset_cancel();
-            gpu_ref.engine.run_program(vision_prog, &vision_vars).map_err(|e| ServeError::Backend(e.to_string()))?;
-            if let Some(t0) = trace_t0 {
-                let dur_ns = t0.elapsed().as_nanos().min(i64::MAX as u128) as i64;
-                let graph_used = gpu_ref.engine.stats().graph_launches > graph_before;
-                let sample = self.capture_step_trace(
-                    &gpu_ref.engine,
-                    vision_prog,
-                    media_tokens as u64,
-                    attachments.len() as u64,
-                    0,
-                    &vision_vars,
-                    graph_used,
-                    dur_ns,
-                    0,
-                );
-                self.push_pending_step_trace(sample);
-            }
-            (media_tokens, positions_3d)
-        };
-
+        let VisionInputs { plan, positions: positions_3d } =
+            build_vision_media_inputs(attachments, prompt_keys, media_tokens_cap, grid_width, patch_size, generate_3d)?;
+        let media_tokens = plan.media_tokens();
         let mut cat = self.write_catalog()?;
         let cur = cat.ensure_slot_entry(session_id, self.seed_base, self.tokenizer.as_ref());
-        cur.media_tokens = media_tokens;
-        cur.positions_3d = positions_3d
-            .as_ref()
-            .map(|coords| MropePositions::VisionSpan { coords: coords.clone(), max_applied_coord: 0 });
+        cur.positions_3d = positions_3d.as_ref().map(|coords| plan.vision_positions(coords.clone()));
+        cur.vision = Some(Arc::new(plan));
+        cur.mrope_pos_delta = 0;
         cur.vision_fresh_for_next_prefill = true;
-
         Ok(VisionEncodeOutput { media_tokens, positions_3d })
     }
 
@@ -2816,61 +2777,15 @@ impl ServeBackend for EngineServeBackend {
 
         let (sampling_params, slot_id, prev_resident) = {
             let mut cat = self.write_catalog()?;
-            let lru_seq = cat.next_lru_seq();
-            let needs_new_turn = cat.active_slots.get(session_id).is_none_or(|c| !c.in_prefill || token_offset == 0);
-            let turn_seed = if needs_new_turn {
-                self.resolve_request_seed(sampling.seed)
-            } else {
-                cat.active_slots
-                    .get(session_id)
-                    .map(|c| c.active_seed)
-                    .unwrap_or_else(|| self.resolve_request_seed(sampling.seed))
-            };
+            let continuing = cat.active_slots.get(session_id).filter(|c| c.in_prefill && token_offset > 0);
+            let needs_new_turn = continuing.is_none();
+            let turn_seed = continuing.map_or_else(|| self.resolve_request_seed(sampling.seed), |c| c.active_seed);
             let validated_params = SamplingParams::try_from_serve_request(sampling, turn_seed)
                 .map_err(|e| ServeError::Http(e.to_string()))?;
 
-            let cur = cat.active_slots.entry(session_id.to_string()).or_insert_with(|| ActiveSlot {
-                slot_id: 1,
-                page_table: Vec::new(),
-                resident: false,
-                resident_tokens: 0,
-                token_history: Vec::new(),
-                prompt_len: 0,
-                positions_3d: None,
-                mrope_pos_delta: 0,
-                media_tokens: 0,
-                vision_fresh_for_next_prefill: false,
-                pending_token: 0,
-                pending_logprob: None,
-                has_pending: false,
-                first_token_emitted: false,
-                in_prefill: false,
-                active_seed: validated_params.seed,
-                rng: Rng::new(validated_params.seed),
-                stream_decoder: self.tokenizer.as_ref().map(|t| StreamDecoder::new(Arc::clone(t))),
-                last_used_seq: lru_seq,
-            });
-            cur.last_used_seq = lru_seq;
-            if !cur.in_prefill || token_offset == 0 {
-                cur.in_prefill = true;
-                cur.has_pending = false;
-                cur.first_token_emitted = false;
-                cur.pending_logprob = None;
-                cur.active_seed = validated_params.seed;
-                cur.rng = Rng::new(validated_params.seed);
-                cur.stream_decoder = self.tokenizer.as_ref().map(|t| StreamDecoder::new(Arc::clone(t)));
-                if token_offset == 0 {
-                    cur.mrope_pos_delta = 0;
-                }
-                if cur.vision_fresh_for_next_prefill {
-                    cur.vision_fresh_for_next_prefill = false;
-                    if let Some(MropePositions::VisionSpan { ref mut max_applied_coord, .. }) = cur.positions_3d {
-                        *max_applied_coord = 0;
-                    }
-                } else {
-                    cur.positions_3d = None;
-                    cur.media_tokens = 0;
-                }
+            let cur = cat.ensure_slot_entry(session_id, validated_params.seed, None);
+            if needs_new_turn {
+                cur.begin_prefill(validated_params.seed, self.tokenizer.as_ref());
             }
             let out = (validated_params, cur.slot_id.max(1), cur.resident_tokens);
             cat.enforce_session_cap();
@@ -3945,7 +3860,7 @@ impl EngineServeBackend {
                 if let Some(cur) = cat.active_slots.get_mut(ctx.session_id) {
                     cur.prompt_len = cur.token_history.len();
                     if let Some(ref p3) = cur.positions_3d {
-                        cur.mrope_pos_delta = cur.mrope_pos_delta.max(compute_mrope_pos_delta(p3, cur.prompt_len));
+                        cur.mrope_pos_delta = compute_mrope_pos_delta(p3, cur.prompt_len);
                     }
                 }
             }
@@ -3955,7 +3870,7 @@ impl EngineServeBackend {
                     .map_err(ServeError::Backend)?
                     .first()
                     .copied()
-                    .unwrap_or(0);
+                    .ok_or_else(|| ServeError::Backend(format!("empty output token buffer `{obuf}`")))?;
                 (tok, None)
             } else if let Some(ref lbuf) = self.logits_buf {
                 read_logits_last_row_into(&self.manifest, &gpu.engine, lbuf, last_chunk_len, &mut gpu.logits_row_buf)
@@ -3991,7 +3906,7 @@ impl EngineServeBackend {
                 let lp = sampled.to_token_logprob(|tid| self.detokenize(tid));
                 (sampled.token_id as i64, lp)
             } else {
-                (0i64, None)
+                return Err(ServeError::Backend("forward produced no sampling output".into()));
             };
 
             let mut cat = self.write_catalog()?;
@@ -4028,7 +3943,7 @@ mod tests {
             prompt_len: tokens.len(),
             positions_3d: None,
             mrope_pos_delta: 0,
-            media_tokens: 0,
+            vision: None,
             vision_fresh_for_next_prefill: false,
             pending_token: 0,
             pending_logprob: None,
@@ -4266,6 +4181,86 @@ mod tests {
     }
 
     #[test]
+    fn media_masks_counts_and_rows_use_complete_request_scoped_spans() {
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend_from_slice(&2u32.to_be_bytes());
+        png.extend_from_slice(&1u32.to_be_bytes());
+        let a = MediaAttachment { content_hash: 11, mime_type: "image/png".into(), data: png.clone() };
+        let mut b = a.clone();
+        b.content_hash = 12;
+        b.data.push(1);
+        let items = [a.clone(), b.clone()];
+        let tokens = [3, 7, 3, 4, 7, 3, 4, 4];
+        let keys = kaze_edge_serve::build_multimodal_prefix_keys(&tokens, Some(&[3, 4]), &items);
+        let VisionInputs { plan, positions } = build_vision_media_inputs(&items, &keys, 8, 3, 1, true).unwrap();
+        assert!(plan.chunk(0..2).is_none());
+        assert!(plan.chunk(7..8).is_none());
+        let all = plan.chunk(0..tokens.len()).unwrap();
+        assert_eq!(all.mask, [0, 0, 1, 1, 0, 1, 1, 0]);
+        assert_eq!((all.num_media, all.encoded_rows, all.consumed.len()), (2, 4, 4));
+        assert_eq!(all.grid, &[1, 1, 2, 1, 1, 2]);
+        let split = plan.chunk(3..6).unwrap();
+        assert_eq!(split.mask, [1, 0, 1]);
+        assert_eq!(split.consumed, 1..3);
+        assert_eq!(split.prior_markers, 1);
+        assert_eq!(split.num_media, 2);
+        let p3 = plan.vision_positions(positions.unwrap());
+        assert_eq!(compute_mrope_pos_delta(&p3, tokens.len()), 0);
+        assert_eq!(
+            build_chunk_positions_3d(&p3, 3, 3, Some(&split.mask), split.prior_markers, 0),
+            [[3, 0, 1], [4, 4, 4], [6, 0, 0]]
+        );
+        let second = plan.chunk(5..7).unwrap();
+        assert_eq!(second.pixels, b.data);
+        assert_eq!(second.num_media, 1);
+        assert_eq!(second.prior_markers, 2);
+        assert_eq!(plan.chunk(2..4).unwrap().pixels, a.data);
+        assert!(build_vision_media_inputs(&items, &keys[..5], 8, 3, 1, true).is_err());
+        assert!(build_vision_media_inputs(&items, &keys, 1, 3, 1, true).is_err());
+
+        // Adjacent occurrences of the same image have identical hashes but distinct starts.
+        let items = [a.clone(), a];
+        let keys = kaze_edge_serve::build_multimodal_prefix_keys(&[3, 4, 3, 4], Some(&[3, 4]), &items);
+        let inputs = build_vision_media_inputs(&items, &keys, 8, 3, 1, false).unwrap();
+        assert_eq!(inputs.plan.chunk(0..4).unwrap().num_media, 2);
+        assert_eq!(inputs.plan.chunk(2..4).unwrap().consumed, 0..2);
+    }
+
+    #[test]
+    fn repeating_a_cached_multi_image_prompt_never_accumulates_the_previous_decode_shift() {
+        let att = MediaAttachment { content_hash: 12, mime_type: "image/png".into(), data: vec![1] };
+        let items = [att.clone(), att];
+        let keys = kaze_edge_serve::build_multimodal_prefix_keys(&[1, 3, 4, 3, 4], Some(&[3, 4]), &items);
+        let VisionInputs { plan, positions } = build_vision_media_inputs(&items, &keys, 8, 3, 1, true).unwrap();
+        let positions = plan.vision_positions(positions.unwrap());
+        let full = plan.chunk(0..5).unwrap();
+        let expected = build_chunk_positions_3d(&positions, 0, 5, Some(&full.mask), 0, 0);
+        assert_eq!(expected[4], [5, 0, 0]);
+        assert_eq!(compute_mrope_pos_delta(&positions, 5), 1);
+        let mut slot = make_slot(1, vec![0], &[1, 3, 4, 3], 4, 1);
+        slot.vision = Some(Arc::new(plan));
+        slot.positions_3d = Some(positions);
+        slot.vision_fresh_for_next_prefill = true;
+        slot.mrope_pos_delta = 1;
+        slot.begin_prefill(42, None);
+        let tail = slot.vision.as_ref().unwrap().chunk(4..5).unwrap();
+        let shifted = build_chunk_positions_3d(
+            slot.positions_3d.as_ref().unwrap(),
+            4,
+            1,
+            Some(&tail.mask),
+            tail.prior_markers,
+            slot.prefill_position_delta(4),
+        );
+        assert_eq!(shifted, expected[4..]);
+        assert_eq!(slot.mrope_pos_delta, 0);
+        slot.mrope_pos_delta = 1;
+        slot.begin_prefill(43, None);
+        assert!(slot.positions_3d.is_none() && slot.vision.is_none());
+        assert_eq!(slot.prefill_position_delta(1), 0);
+    }
+
+    #[test]
     fn vlm_media_grid_3d_mrope_positions_and_png_header_probe_work() {
         // Minimal 28x42 PNG header (IHDR: width=28 -> gw=2, height=42 -> gh=3 => 6 visual tokens).
         let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R'];
@@ -4274,11 +4269,13 @@ mod tests {
         assert_eq!(parse_image_dimensions(&png), Some((28, 42)));
 
         let att = MediaAttachment { content_hash: 0xABCD, mime_type: "image/png".into(), data: png.clone() };
-        let (pix, grid, mtoks, pos3d_opt) = build_vision_media_inputs(&[att], 64, 3, 14, true);
-        assert_eq!(pix, png);
-        assert_eq!(grid, vec![1, 3, 2]);
-        assert_eq!(mtoks, 6);
-        let pos3d = pos3d_opt.expect("3D mRoPE coordinates generated");
+        let keys = (0..6).map(|j| PrefixKey::media_patch(att.content_hash, j)).collect::<Vec<_>>();
+        let VisionInputs { plan, positions } = build_vision_media_inputs(&[att], &keys, 64, 3, 14, true).unwrap();
+        let chunk = plan.chunk(0..6).unwrap();
+        assert_eq!(chunk.pixels, png);
+        assert_eq!(chunk.grid, &[1, 3, 2]);
+        assert_eq!(plan.media_tokens(), 6);
+        let pos3d = positions.expect("3D mRoPE coordinates generated");
         assert_eq!(pos3d, vec![[0, 0, 0], [0, 0, 1], [0, 1, 0], [0, 1, 1], [0, 2, 0], [0, 2, 1]]);
 
         // Align 2 visual coords inside a 4-token chunk (`text, media, media, text`) via explicit `VisionSpan`.
@@ -4299,11 +4296,11 @@ mod tests {
         assert_eq!(build_chunk_positions_3d(&full_p3, 1, 2, None, 0, 0), vec![[1, 2, 3], [4, 5, 6]]);
         assert_eq!(compute_mrope_pos_delta(&full_p3, 4), 4);
 
-        // `mark_restored` preserves freshly staged Turn-2 `VisionSpan` while restoring Turn-1 `mrope_pos_delta`.
+        // A cold restore must preserve the new prompt's positions and discard the old decode shift.
         let mut cat = SnapshotCatalog::new(1024, None, true, true);
         let cur = cat.ensure_slot_entry("mm_s", 42, None);
         cur.positions_3d = Some(vision_p3.clone());
-        cur.media_tokens = 2;
+        cur.vision = Some(Arc::new(plan));
         cur.vision_fresh_for_next_prefill = true;
         cat.mark_restored(
             "mm_s",
@@ -4318,8 +4315,8 @@ mod tests {
         );
         let restored = &cat.active_slots["mm_s"];
         assert!(matches!(restored.positions_3d, Some(MropePositions::VisionSpan { .. })));
-        assert_eq!(restored.media_tokens, 2);
-        assert_eq!(restored.mrope_pos_delta, 7);
+        assert_eq!(restored.vision.as_ref().unwrap().media_tokens(), 6);
+        assert_eq!(restored.mrope_pos_delta, 0);
     }
 
     #[test]
@@ -5462,7 +5459,7 @@ mod tests {
         assert!(hplan.promoted_tip.is_some());
 
         // 3. `remap_slot` MUST clear stale checkpoints on `new_slot` and preserve existing vision
-        //    metadata (`positions_3d`, `media_tokens`) on `session_id` during cross-session migration.
+        //    metadata (`positions_3d`) on `session_id` during cross-session migration.
         let mut rstore = SnapshotCatalog::new(1024 * 1024, None, true, false);
         rstore.active_slots.insert("old_s".into(), make_slot(2, vec![5], &[1, 2, 3], 3, 1));
         rstore.slot_owners.insert(2, "old_s".into());
@@ -5484,17 +5481,15 @@ mod tests {
             16,
             false,
         ));
-        // Pre-populate vision metadata on incoming `new_s` (as `encode_vision` does before bind).
+        // Pre-populate vision metadata on incoming `new_s`.
         let mut vis_slot = make_slot(1, vec![], &[], 0, 2);
         vis_slot.positions_3d = Some(MropePositions::FullPrompt(vec![[0, 1, 2]]));
-        vis_slot.media_tokens = 7;
         rstore.active_slots.insert("new_s".into(), vis_slot);
 
         rstore.remap_slot("new_s", 2, 1);
         assert_eq!(rstore.active_slots["new_s"].slot_id, 1);
         assert_eq!(rstore.active_slots["new_s"].token_history, vec![1, 2, 3]);
         assert_eq!(rstore.active_slots["new_s"].positions_3d, Some(MropePositions::FullPrompt(vec![[0, 1, 2]])));
-        assert_eq!(rstore.active_slots["new_s"].media_tokens, 7);
         assert!(
             rstore.find_checkpoint_for_rewind_u32(1, &[9, 9]).is_none(),
             "stale checkpoint previously on new_slot=1 must be cleared by remap_slot"

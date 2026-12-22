@@ -261,6 +261,7 @@ struct InFlightRequest {
     session_id: String,
     tokens: Vec<u32>,
     prefix_keys: Vec<PrefixKey>,
+    media_attachments: Vec<MediaAttachment>,
     unmatched_start: usize,
     max_tokens: usize,
     sampling: SamplingRequest,
@@ -1341,6 +1342,7 @@ impl SchedulerActor {
     /// in strict causal order: AFTER any `CompactKvPages` / `CompactRecurrentSlots` /
     /// `CowCopyKvPages` and BEFORE any `VmmResize(ShrinkState)` or `ScheduleDramWriteThrough`.
     fn finish_and_run_pool_actions(&mut self, sid: &str, acts: &[PoolAction]) {
+        let _ = self.backend.session_control(SessionControlOp::FinishTurn { session_id: sid });
         let retained_binding =
             self.pool.session_binding(sid).filter(|b| b.slot_id.is_some() || !b.page_table.is_empty());
         let mut bound = false;
@@ -1751,15 +1753,6 @@ impl SchedulerActor {
         // `prefill_chunk` so fresh logits / token 0 are produced (never emitting a dummy token).
         let max_prefix_cap = prompt_tokens.saturating_sub(1);
 
-        if !req.media_attachments.is_empty() {
-            let _vis = self.backend.encode_vision(&req.session_id, &req.media_attachments)?;
-            if let Some(ref sink) = self.trace_sink {
-                while let Some(sample) = self.backend.take_last_step_trace() {
-                    sink.record_step(&sample);
-                }
-            }
-        }
-
         // Query physical residency BEFORE pool activation in ONE call so `token_count`,
         // `pending_prefill_tokens`, and incremental commits match physical device state from Chunk 0.
         let (pre_physical, preferred_cold_donor) = if max_prefix_cap > 0 {
@@ -1921,6 +1914,7 @@ impl SchedulerActor {
             session_id: req.session_id,
             tokens: req.tokens,
             prefix_keys: req.prefix_keys,
+            media_attachments: req.media_attachments,
             unmatched_start: cached_tokens,
             max_tokens: req.max_tokens,
             sampling: req.sampling,
@@ -2080,8 +2074,14 @@ impl SchedulerActor {
         }
 
         let chunk_t0 = Instant::now();
-        let res = {
-            let req = &self.prefill_reqs[&chunk.session_id];
+        let res = (|| {
+            let req = self.prefill_reqs.get_mut(&chunk.session_id).expect("live prefill request");
+            // Wait for physical activation and any asynchronous restore. Only the first chunk
+            // prepares media. The backend stages each participating image next to its consumer.
+            if !req.media_attachments.is_empty() {
+                self.backend.encode_vision(&req.session_id, &req.media_attachments, &req.prefix_keys)?;
+                req.media_attachments.clear();
+            }
             self.backend.prefill_chunk(&PrefillChunkRequest {
                 session_id: &chunk.session_id,
                 expected_prefix: &req.tokens[..abs_start],
@@ -2091,7 +2091,7 @@ impl SchedulerActor {
                 sampling: req.sampling,
                 cancel: &req.cancel,
             })
-        };
+        })();
         if let Ok(mut guard) = self.active_prefill_cancel.lock() {
             *guard = None;
         }
