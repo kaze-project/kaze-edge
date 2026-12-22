@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use kaze_edge_exec::{Engine, StepTelemetry};
-use kaze_edge_manifest::{CalibRole, Manifest, Protocol, VarRole};
+use kaze_edge_manifest::{CalibRole, Fill, LogitsLayout, Manifest, Protocol, VarRole};
 use kaze_edge_serve::EdgeTokenizer;
 use kaze_edge_test::{compute_median, compute_percentile};
 use serde::Deserialize;
@@ -14,12 +14,12 @@ use serde::Deserialize;
 use crate::config::CliPinMode;
 use kaze_edge_runtime::{
     build_engine_from_verified, build_step_vars_for_program, calib_name_for_role, encode_prompt_tokens,
-    find_auxiliary_draft_program, find_decode_program, find_device_output_tokens_buffer, find_logits_buffer,
+    find_auxiliary_draft_program, find_decode_program, find_device_output_tokens_buffer_for_batch, find_logits_buffer,
     find_prefill_program, find_spec_decode_program, find_spec_decode_programs, format_json_output, kv_page_tokens,
     load_tokenizer_and_chat, load_verified_manifest, manifest_vocab_size, max_context_limit, max_total_tokens,
-    program_tokens_per_seq, read_int_buffer, read_logits_last_row_into, read_proc_rss_hwm_mib, round2, round3,
-    run_engine_spill_cost_check, ElasticCliVmmController, EngineLoadOpts, HistoryTail, LoadTelemetry, SpecDecodeStep,
-    StepFillPlan,
+    program_tokens_per_seq, read_device_output_tokens_batch, read_logits_rows_into, read_proc_rss_hwm_mib, round2,
+    round3, run_engine_spill_cost_check, ElasticCliVmmController, EngineLoadOpts, HistoryTail, LoadTelemetry,
+    RaggedBatchFills, SpecBatchRoundEntry, SpecDecodeStep, StepFillPlan,
 };
 use kaze_edge_runtime::{sample_logits_with_scratch, Rng, SamplerScratch, SamplingContext, SamplingParams};
 
@@ -283,9 +283,26 @@ fn parse_and_validate_workload_str(raw: &str, label: &str) -> Result<Vec<Scenari
         if sc.iters == Some(0) {
             return Err(format!("bench scenario `{}` in `{label}` has invalid `iters = 0`", sc.name));
         }
+        if let Some(ScenarioTokensField::RowCount(rows)) = sc.tokens {
+            if rows == 0 || sc.rows.is_some_and(|r| r != rows) {
+                return Err(format!(
+                    "bench scenario `{}` in `{label}` requires positive `tokens` matching `rows`",
+                    sc.name
+                ));
+            }
+        }
+        if sc.phase == ScenarioPhase::SpecDecode && sc.prompt.as_ref().is_some_and(|p| p.trim().is_empty()) {
+            return Err(format!("bench scenario `{}` in `{label}` has a blank speculative prompt", sc.name));
+        }
         if let Some(ScenarioTokensField::TokenIds(ref ids)) = sc.tokens {
             if ids.is_empty() {
                 return Err(format!("bench scenario `{}` in `{label}` has empty `tokens` array", sc.name));
+            }
+            if ids.iter().any(|&id| u32::try_from(id).is_err()) || sc.prompt.is_some() {
+                return Err(format!(
+                    "bench scenario `{}` in `{label}` expects unsigned token IDs or a prompt",
+                    sc.name
+                ));
             }
         }
     }
@@ -419,6 +436,17 @@ fn validate_compare_workloads(ref_scenarios: &[ScenarioSpec], cand_scenarios: &[
                 rsc.weight, csc.weight
             ));
         }
+        if rsc.phase == ScenarioPhase::SpecDecode && csc.phase == ScenarioPhase::SpecDecode {
+            fn ids(sc: &ScenarioSpec) -> Option<&[i64]> {
+                match sc.tokens.as_ref() {
+                    Some(ScenarioTokensField::TokenIds(ids)) => Some(ids),
+                    _ => None,
+                }
+            }
+            if rsc.prompt != csc.prompt || ids(rsc) != ids(csc) {
+                return Err(format!("scenario `{name}` speculative prompt mismatch"));
+            }
+        }
         let rctx = rsc.declared_context();
         let cctx = csc.declared_context();
         if rctx != cctx {
@@ -481,7 +509,7 @@ fn compute_spread_and_cv_pct(values: &[f64]) -> (f64, f64) {
 /// Computes `(mean_accepted_tokens, verify_tok_s, effective_tok_s)` for `spec_decode`.
 fn compute_spec_throughput(block_k: u64, seqs: u64, median_us: f64, accepted_counts: &[usize]) -> (f64, f64, f64) {
     let mean_acc = if accepted_counts.is_empty() {
-        1.0
+        0.0
     } else {
         (accepted_counts.iter().sum::<usize>() as f64) / (accepted_counts.len() as f64)
     };
@@ -620,19 +648,14 @@ fn run_compare_abba(
         let ref_first = r_list.first();
         let cand_first = c_list.first();
 
-        let ref_mean_acc: Option<f64> = if ref_first.is_some_and(|s| s.phase == "spec_decode") {
-            let accs: Vec<f64> = r_list.iter().filter_map(|s| s.mean_accepted_tokens).collect();
-            Some(if accs.is_empty() { 1.0 } else { compute_median(&accs) })
-        } else {
-            None
-        };
-        let cand_mean_acc: Option<f64> = if cand_first.is_some_and(|s| s.phase == "spec_decode") {
-            let accs: Vec<f64> = c_list.iter().filter_map(|s| s.mean_accepted_tokens).collect();
-            Some(if accs.is_empty() { 1.0 } else { compute_median(&accs) })
-        } else {
-            None
-        };
-
+        let ref_accs: Vec<f64> = r_list.iter().filter_map(|s| s.mean_accepted_tokens).collect();
+        let cand_accs: Vec<f64> = c_list.iter().filter_map(|s| s.mean_accepted_tokens).collect();
+        let ref_mean_acc = (!ref_accs.is_empty()).then(|| compute_median(&ref_accs));
+        let cand_mean_acc = (!cand_accs.is_empty()).then(|| compute_median(&cand_accs));
+        let synthetic = ref_first.is_some_and(|s| s.synthetic_verify);
+        if synthetic != cand_first.is_some_and(|s| s.synthetic_verify) {
+            return Err(format!("scenario `{name}` mixes real and synthetic verification"));
+        }
         let ref_seqs = ref_first.map_or(1, |s| s.seqs) as f64;
         let cand_seqs = cand_first.map_or(1, |s| s.seqs) as f64;
         let ref_rows = ref_first.map_or(1, |s| s.total_rows) as f64;
@@ -688,6 +711,11 @@ fn run_compare_abba(
             "ref_telemetry": ref_tel,
             "cand_telemetry": cand_tel,
         });
+        if synthetic {
+            entry["synthetic_verify"] = serde_json::json!(true);
+            entry["ref_verify_tok_s"] = serde_json::json!(round2(ref_tps));
+            entry["cand_verify_tok_s"] = serde_json::json!(round2(cand_tps));
+        }
         if let Some(rma) = ref_mean_acc {
             let ref_verify = if ref_med_us > 0.0 { ref_rows / (ref_med_us * 1e-6) } else { 0.0 };
             entry["ref_mean_accepted_tokens"] = serde_json::json!(round3(rma));
@@ -1042,6 +1070,71 @@ fn synthetic_token_at(pos: u64, seq: u64, vocab_size: u64) -> i64 {
     ((((pos.wrapping_add(seq.wrapping_mul(31))).wrapping_mul(7919).wrapping_add(42)) % (v - 1)) + 1) as i64
 }
 
+/// Synthetic inputs use stable physical rows for the entire scenario, including
+/// cached-prefix chunks. Each sequence has its own token history and recurrent slot.
+struct SyntheticBatch {
+    seqs: usize,
+    vocab: u64,
+    pages: Vec<Vec<u32>>,
+}
+
+impl SyntheticBatch {
+    fn new(plan: &StepFillPlan, seqs: u64, context: u64, vocab: u64) -> Result<Self, String> {
+        let seqs = seqs as usize;
+        let pages = plan.contiguous_page_tables(seqs, context as usize)?;
+        Ok(Self { seqs, vocab, pages })
+    }
+
+    fn stage(
+        &self,
+        engine: &mut Engine,
+        plan: &mut StepFillPlan,
+        start: u64,
+        rows: u64,
+        seq_len: u64,
+    ) -> Result<(), String> {
+        let history_start = start.saturating_sub(plan.ngram_width() as u64);
+        let mut prefixes = Vec::new();
+        let mut tokens = Vec::new();
+        let mut positions = Vec::new();
+        for s in 0..self.seqs as u64 {
+            prefixes.push((history_start..start).map(|p| synthetic_token_at(p, s, self.vocab)).collect::<Vec<_>>());
+            for p in start..start + rows {
+                tokens.push(synthetic_token_at(p, s, self.vocab));
+                positions.push(i32::try_from(p).map_err(|_| "bench position exceeds i32")?);
+            }
+        }
+        let histories: Vec<_> = prefixes
+            .iter()
+            .zip(tokens.chunks_exact(rows as usize))
+            .map(|(prefix, extra)| HistoryTail { base_pos: history_start as usize, prefix, extra })
+            .collect();
+        let slots: Vec<_> = (1..=self.seqs as i32).collect();
+        let tables: Vec<_> = self.pages.iter().map(Vec::as_slice).collect();
+        let cu: Vec<_> = (0..=self.seqs).map(|s| (s * rows as usize) as i32).collect();
+        plan.stage_ragged_batch_async(
+            engine,
+            &RaggedBatchFills {
+                tokens: &tokens,
+                positions: &positions,
+                positions_3d: None,
+                slots: &slots,
+                seq_lens: &[i32::try_from(seq_len).map_err(|_| "bench sequence length exceeds i32")?],
+                cu_seqlens: &cu,
+                valid_mask: &[],
+                page_tables: &tables,
+                line_tables: &slots,
+                token_to_seq: &[],
+                histories: &histories,
+                samplings: &[SamplingParams::default()],
+                media_pixels: None,
+                media_grid: None,
+                media_mask: None,
+            },
+        )
+    }
+}
+
 fn resolve_scenario_prompt_tokens(
     sc: &ScenarioSpec,
     opts: &BenchOpts,
@@ -1058,11 +1151,152 @@ fn resolve_scenario_prompt_tokens(
         return Ok(Some(toks));
     }
     if opts.tokens.is_some() || opts.prompt.is_some() {
+        if opts.prompt.as_ref().is_some_and(|p| p.trim().is_empty() || opts.tokens.is_some()) {
+            return Err("spec_decode expects exactly one of `--tokens` or a nonblank `--prompt`".to_string());
+        }
         let toks =
             encode_prompt_tokens(tokenizer, None, opts.tokens.as_deref(), opts.prompt.as_deref(), false, None, false)?;
+        if toks.iter().any(|&id| u32::try_from(id).is_err()) {
+            return Err("spec_decode expects unsigned 32-bit token IDs".to_string());
+        }
         return Ok(Some(toks));
     }
     Ok(None)
+}
+
+/// Every measured round ends at exactly the requested context. A zero-length
+/// prefix still needs one real seed token to enter the verifier.
+fn spec_prompt_prefix(tokens: &[i64], context: u64, k: usize) -> Result<&[i64], String> {
+    let prefix_len = usize::try_from(context)
+        .ok()
+        .and_then(|ctx| ctx.checked_sub(k))
+        .ok_or_else(|| format!("spec_decode context {context} is smaller than block width {k}"))?;
+    if tokens.len() < prefix_len.max(1) {
+        return Err(format!(
+            "spec_decode context {context} with K={k} requires at least {} real prompt tokens, got {}",
+            prefix_len.max(1),
+            tokens.len()
+        ));
+    }
+    Ok(&tokens[..prefix_len])
+}
+
+/// Prime all slots, including when the prompt program admits fewer sequences than
+/// the verifier. A fixed page row and slot follow each sequence across all chunks.
+fn prime_spec_batch(
+    engine: &mut Engine,
+    manifest: &Manifest,
+    protocol: &Protocol,
+    plan: &mut StepFillPlan,
+    prefix: &[i64],
+    seqs: usize,
+    pages: &[Vec<u32>],
+) -> Result<Vec<i64>, String> {
+    let (forward, max_rows) = protocol.prompt_forward().ok_or("spec_decode needs a prompt forward program")?;
+    let prog = &forward.name;
+    let layout = protocol.logits_layout.unwrap_or(LogitsLayout::PerToken);
+    let logits = find_logits_buffer(manifest, Some(protocol)).filter(|_| forward.emits_logits);
+    let mut group_size = seqs.min(forward.max_seqs as usize).min(max_rows).max(1);
+    if layout == LogitsLayout::SingleRow && !forward.emits_tokens {
+        group_size = 1;
+    }
+    if group_size < seqs && !protocol.per_seq_states.is_empty() {
+        let reads = |name: &str| kaze_edge_manifest::program_reads_buffer_unconditional(manifest, prog, name);
+        let has_slots =
+            [Fill::Slot, Fill::LineTable].iter().any(|fill| protocol.fills.get(fill).is_some_and(|b| reads(&b.name)))
+                || protocol.line_tables.iter().any(|t| reads(&t.name));
+        if !has_slots {
+            return Err(format!("prompt program `{prog}` cannot prime independent recurrent slots for B={seqs}"));
+        }
+    }
+    let mut seeds = Vec::with_capacity(seqs);
+    let mut sampler = SamplerScratch::new();
+    let params = SamplingParams::default();
+    for base in (0..seqs).step_by(group_size) {
+        let n = (seqs - base).min(group_size);
+        let slots: Vec<i32> = (base + 1..=base + n).map(|s| s as i32).collect();
+        let tables: Vec<_> = pages.iter().skip(base).take(n).map(Vec::as_slice).collect();
+        let samplings = vec![params; n];
+        let capacity = (max_rows / n).max(1);
+        let mut last_chunk = 0;
+        for off in (0..prefix.len()).step_by(capacity) {
+            let end = off.saturating_add(capacity).min(prefix.len());
+            let chunk = &prefix[off..end];
+            last_chunk = chunk.len();
+            let tokens = chunk.repeat(n);
+            let positions: Vec<i32> = (0..n).flat_map(|_| (off as i32)..(end as i32)).collect();
+            let cu: Vec<i32> = (0..=n).map(|s| (s * chunk.len()) as i32).collect();
+            let lens = vec![end as i32; n];
+            let histories = vec![HistoryTail::tail_with_extra(&prefix[..off], chunk, plan.ngram_width()); n];
+            let vars = build_step_vars_for_program(
+                manifest,
+                Some(protocol),
+                Some(prog),
+                tokens.len() as u64,
+                n as u64,
+                end as u64,
+            );
+            plan.stage_ragged_batch_async(
+                engine,
+                &RaggedBatchFills {
+                    tokens: &tokens,
+                    positions: &positions,
+                    positions_3d: None,
+                    slots: &slots,
+                    seq_lens: &lens,
+                    cu_seqlens: &cu,
+                    valid_mask: &[],
+                    page_tables: &tables,
+                    line_tables: &slots,
+                    token_to_seq: &[],
+                    histories: &histories,
+                    samplings: &samplings,
+                    media_pixels: None,
+                    media_grid: None,
+                    media_mask: None,
+                },
+            )?;
+            engine.run_program(prog, &vars).map_err(|e| format!("spec_decode prompt `{prog}` failed: {e}"))?;
+        }
+        let has_logits = logits.is_some() && (n == 1 || layout != LogitsLayout::SingleRow);
+        if let Some(out) = find_device_output_tokens_buffer_for_batch(
+            manifest,
+            Some(protocol),
+            engine.memory(),
+            prog,
+            &samplings,
+            has_logits,
+        )? {
+            seeds.extend(read_device_output_tokens_batch(manifest, Some(protocol), engine.memory(), &out, n)?);
+        } else {
+            let buf = logits
+                .as_ref()
+                .filter(|_| has_logits)
+                .ok_or_else(|| format!("prompt program `{prog}` lacks a sampling result for every sequence"))?;
+            let indices = (0..n)
+                .map(|i| match layout {
+                    LogitsLayout::PerToken => (i + 1) * last_chunk - 1,
+                    LogitsLayout::PerSeqLastToken => i,
+                    LogitsLayout::SingleRow => 0,
+                })
+                .collect::<Vec<_>>();
+            let mut rows = vec![Vec::new(); n];
+            read_logits_rows_into(manifest, engine, buf, layout, &indices, &mut rows)?;
+            for row in rows {
+                let sampled = sample_logits_with_scratch(
+                    manifest.buffers[buf].dtype,
+                    &row,
+                    params,
+                    SamplingContext::default(),
+                    &mut Rng::new(params.seed),
+                    &mut sampler,
+                )
+                .map_err(|e| format!("spec_decode prompt sampling failed: {e}"))?;
+                seeds.push(sampled.token_id as i64);
+            }
+        }
+    }
+    Ok(seeds)
 }
 
 fn compute_effective_kv_backing(
@@ -1091,7 +1325,7 @@ fn compute_effective_kv_backing(
     let spec_default_rows =
         find_spec_decode_program(manifest, protocol).map(|p| program_tokens_per_seq(manifest, &p) as u64).unwrap_or(1);
 
-    let max_sc_ctx: u64 = scenarios
+    let needed_pages: u64 = scenarios
         .iter()
         .map(|sc| {
             let s = sc.declared_seqs().min(max_seqs_var);
@@ -1109,11 +1343,10 @@ fn compute_effective_kv_backing(
                 let needed = base_ctx.max(eff_rows_per_seq).saturating_add(sc_warmup.saturating_add(sc_iters));
                 max_context_var.map_or(needed, |mc| needed.min(mc))
             };
-            s.saturating_mul(peak_ctx)
+            s.saturating_mul(peak_ctx.div_ceil(page_tokens))
         })
         .max()
-        .unwrap_or(16);
-    let needed_pages = max_sc_ctx.div_ceil(page_tokens);
+        .unwrap_or_else(|| 16u64.div_ceil(page_tokens));
     let default_pages = manifest.calib.get(backing_calib_name).and_then(|s| s.default.as_u64()).unwrap_or(0);
     (needed_pages > default_pages).then_some(needed_pages)
 }
@@ -1173,10 +1406,6 @@ fn execute_scenarios(
     let tokenizer = if needs_tok { load_tokenizer_and_chat(opts.tokenizer.as_deref(), side_weights)?.0 } else { None };
 
     let mut fill_plan = StepFillPlan::from_engine(engine);
-    let ngram_width = fill_plan.ngram_width();
-    let mut logits_scratch: Vec<u8> = Vec::new();
-    let mut sampler_scratch = SamplerScratch::new();
-    let mut rng = Rng::new(SamplingParams::default().seed);
 
     let mut runs = Vec::new();
     let mut weighted_log_sum = 0.0f64;
@@ -1200,13 +1429,17 @@ fn execute_scenarios(
             ScenarioPhase::Decode => find_decode_program(&manifest, protocol.as_ref())
                 .ok_or_else(|| format!("bench scenario `{name}` requires a `decode` program, but manifest has none"))?,
             ScenarioPhase::SpecDecode => {
-                let all_spec = find_spec_decode_programs(&manifest, protocol.as_ref());
-                requested_rows_opt
-                    .and_then(|req| all_spec.iter().find(|(k, _)| *k as u64 == req).map(|(_, n)| n.clone()))
-                    .or_else(|| find_spec_decode_program(&manifest, protocol.as_ref()))
-                    .ok_or_else(|| {
+                if let Some(req) = requested_rows_opt {
+                    find_spec_decode_programs(&manifest, protocol.as_ref())
+                        .into_iter()
+                        .find(|(k, _)| *k as u64 == req)
+                        .map(|(_, n)| n)
+                        .ok_or_else(|| format!("bench scenario `{name}` requires a spec_decode program with K={req}"))?
+                } else {
+                    find_spec_decode_program(&manifest, protocol.as_ref()).ok_or_else(|| {
                         format!("bench scenario `{name}` requires a `spec_decode` program, but manifest has none")
                     })?
+                }
             }
         };
 
@@ -1262,6 +1495,7 @@ fn execute_scenarios(
         let mut used_synthetic_verify = false;
 
         let (executed_rows_per_seq, actual_total_rows, effective_context) = if phase == "prefill" {
+            let batch = SyntheticBatch::new(&fill_plan, seqs, prefill_eff_ctx, vocab_size)?;
             let run_prefill_range = |engine: &mut Engine,
                                      fill_plan: &mut StepFillPlan,
                                      start_offset: u64,
@@ -1272,93 +1506,38 @@ fn execute_scenarios(
                 let mut iter_us = 0.0f64;
                 let mut agg_tel = StepTelemetry::default();
                 let mut offset = start_offset;
-                let mut prefix_tail = Vec::with_capacity(ngram_width);
                 while offset < end_offset {
                     let chunk_rows = (end_offset - offset).min(max_rows_per_seq_chunk);
                     let chunk_total_rows = chunk_rows.saturating_mul(seqs);
-                    let chunk_seq_len = (offset + chunk_rows) as i32;
+                    let chunk_seq_len = offset + chunk_rows;
                     let vars = build_step_vars_for_program(
                         &manifest,
                         protocol.as_ref(),
                         Some(&prog_name),
                         chunk_total_rows,
                         seqs,
-                        max_ctx_val.max(chunk_seq_len as u64),
+                        max_ctx_val.max(chunk_seq_len),
                     );
-                    let mut tokens_chunk = Vec::with_capacity(chunk_total_rows as usize);
-                    let mut positions_chunk = Vec::with_capacity(chunk_total_rows as usize);
-                    for s in 0..seqs {
-                        for i in 0..chunk_rows {
-                            let pos = offset + i;
-                            tokens_chunk.push(synthetic_token_at(pos, s, vocab_size));
-                            positions_chunk.push(pos as i32);
-                        }
-                    }
-                    // Rolling `>= ngram_width` history tail anchored at `offset - ngram_width`.
-                    let hist_start = offset.saturating_sub(ngram_width as u64);
-                    prefix_tail.clear();
-                    for p in hist_start..offset {
-                        prefix_tail.push(synthetic_token_at(p, 0, vocab_size));
-                    }
-                    let hist_tail = HistoryTail {
-                        base_pos: hist_start as usize,
-                        prefix: &prefix_tail,
-                        extra: &tokens_chunk[..chunk_rows as usize],
-                    };
-                    fill_plan.stage_async(
-                        engine,
-                        &tokens_chunk,
-                        &positions_chunk,
-                        chunk_seq_len,
-                        seqs as usize,
-                        chunk_rows as usize,
-                        hist_tail,
-                        SamplingParams::default(),
-                    )?;
+                    batch.stage(engine, fill_plan, offset, chunk_rows, chunk_seq_len)?;
                     engine
                         .run_program(&prog_name, &vars)
                         .map_err(|e| format!("bench scenario `{name}` {label} (offset={offset}) failed: {e}"))?;
                     iter_us += engine.stats().last_step_us;
-                    accumulate_telemetry(&mut agg_tel, engine.last_telemetry());
+                    agg_tel.accumulate(engine.last_telemetry());
                     offset += chunk_rows;
                 }
-                finalize_telemetry_bw(&mut agg_tel);
+                agg_tel.refresh_bandwidth();
                 Ok((iter_us, agg_tel))
             };
 
-            // When `context > prefill_rows`, pre-populate cached prefix `[0..prefix_len)`
-            // before timing the tail chunk at `[prefix_len..eff_ctx)` with `max_context = eff_ctx`.
-            if prefill_prefix_len > 0 {
-                engine
-                    .reset_sequence_state(true)
-                    .map_err(|e| format!("reset_sequence_state before cached-prefix prefill failed: {e}"))?;
+            // Replaying a tail mutates recurrent state. Rebuild its prefix outside timing
+            // for each sample so every iteration starts from the same committed history.
+            for step_i in 0..sc_warmup.saturating_add(sc_iters) {
+                check_watchdog(bench_start, opts.watchdog_secs, name)?;
+                engine.reset_sequence_state(true).map_err(|e| format!("prefill reset failed: {e}"))?;
                 fill_plan.invalidate_cache();
-                let _ =
+                if prefill_prefix_len > 0 {
                     run_prefill_range(engine, &mut fill_plan, 0, prefill_prefix_len, prefill_eff_ctx, "prefix_prime")?;
-            }
-
-            for w in 0..sc_warmup {
-                if prefill_prefix_len == 0 {
-                    engine
-                        .reset_sequence_state(true)
-                        .map_err(|e| format!("reset_sequence_state before prefill warmup {w} failed: {e}"))?;
-                    fill_plan.invalidate_cache();
-                }
-                let _ = run_prefill_range(
-                    engine,
-                    &mut fill_plan,
-                    prefill_prefix_len,
-                    prefill_eff_ctx,
-                    prefill_eff_ctx,
-                    &format!("warmup {w}"),
-                )?;
-            }
-            for it in 0..sc_iters {
-                if prefill_prefix_len == 0 {
-                    engine
-                        .reset_sequence_state(true)
-                        .map_err(|e| format!("reset_sequence_state before prefill iter {it} failed: {e}"))?;
-                    fill_plan.invalidate_cache();
                 }
                 let (iter_us, tel) = run_prefill_range(
                     engine,
@@ -1366,10 +1545,12 @@ fn execute_scenarios(
                     prefill_prefix_len,
                     prefill_eff_ctx,
                     prefill_eff_ctx,
-                    &format!("iter {it}"),
+                    &format!("step {step_i}"),
                 )?;
-                latencies_us.push(iter_us);
-                telemetries.push(tel);
+                if step_i >= sc_warmup {
+                    latencies_us.push(iter_us);
+                    telemetries.push(tel);
+                }
             }
             (prefill_rows, prefill_rows.saturating_mul(seqs), prefill_eff_ctx)
         } else if phase == "spec_decode" {
@@ -1384,250 +1565,113 @@ fn execute_scenarios(
             }
             used_synthetic_verify = !has_real_prompt;
 
-            let spec_step_res = SpecDecodeStep::for_program(&manifest, protocol.as_ref(), &prog_name);
             let block_k = program_tokens_per_seq(&manifest, &prog_name) as u64;
             let total_rows = block_k.saturating_mul(seqs);
             let total_steps = sc_warmup.saturating_add(sc_iters);
             let (_, _, eff_ctx) = decode_step_window(context, max_context_var, block_k, total_steps, 0);
 
-            match spec_step_res {
-                Ok(spec_step) => {
-                    if let Some(prompt_toks) = scenario_prompt {
-                        let prefill_prog = find_prefill_program(&manifest, protocol.as_ref());
-                        let logits_buf = find_logits_buffer(&manifest, protocol.as_ref());
-                        let eff_ctx_spec = if eff_ctx <= block_k && max_context_var.is_none_or(|mc| mc > block_k) {
-                            block_k.saturating_add(1)
-                        } else {
-                            eff_ctx
-                        };
-                        if eff_ctx_spec <= block_k {
-                            return Err(format!(
-                                "bench scenario `{name}` (`phase = \"spec_decode\"`): max_context ({max_context_var:?}) must exceed block_k ({block_k}) for prompt verification"
-                            ));
-                        }
-                        let prime_budget = (eff_ctx_spec as usize).saturating_sub(spec_step.block_k).max(1);
-                        let prime_slice = &prompt_toks[..prompt_toks.len().min(prime_budget)];
-
-                        let mut prime_prompt = |engine: &mut Engine,
-                                                fill_plan: &mut StepFillPlan,
-                                                history: &mut Vec<i64>|
-                         -> Result<i64, String> {
-                            engine
-                                .reset_sequence_state(true)
-                                .map_err(|e| format!("reset_sequence_state before spec_decode prompt failed: {e}"))?;
-                            fill_plan.invalidate_cache();
-                            history.clear();
-                            if let Some(ref pprog) = prefill_prog {
-                                let pprog_max_seqs = manifest
-                                    .programs
-                                    .get(pprog)
-                                    .and_then(|p| p.step)
-                                    .map(|s| s.max_seqs.max(1))
-                                    .unwrap_or(1);
-                                let prime_seqs = seqs.min(pprog_max_seqs) as usize;
-                                let max_chunk_total =
-                                    max_total_tokens(&manifest, protocol.as_ref()).unwrap_or(prime_slice.len().max(1));
-                                let max_chunk = (max_chunk_total / prime_seqs.max(1)).max(1);
-                                let mut off = 0usize;
-                                let mut last_len = 1usize;
-                                while off < prime_slice.len() {
-                                    let end = (off + max_chunk).min(prime_slice.len());
-                                    let chunk = &prime_slice[off..end];
-                                    let seq_len = end as i32;
-                                    let chunk_total = chunk.len().saturating_mul(prime_seqs);
-                                    let mut batched_toks = Vec::with_capacity(chunk_total);
-                                    let mut batched_pos = Vec::with_capacity(chunk_total);
-                                    for _ in 0..prime_seqs {
-                                        batched_toks.extend_from_slice(chunk);
-                                        batched_pos.extend((off..end).map(|i| i as i32));
-                                    }
-                                    let vars = build_step_vars_for_program(
-                                        &manifest,
-                                        protocol.as_ref(),
-                                        Some(pprog),
-                                        chunk_total as u64,
-                                        prime_seqs as u64,
-                                        seq_len as u64,
-                                    );
-                                    fill_plan.stage_async(
-                                        engine,
-                                        &batched_toks,
-                                        &batched_pos,
-                                        seq_len,
-                                        prime_seqs,
-                                        chunk.len(),
-                                        HistoryTail::tail_with_extra(history, chunk, ngram_width),
-                                        SamplingParams::default(),
-                                    )?;
-                                    history.extend_from_slice(chunk);
-                                    engine
-                                        .run_program(pprog, &vars)
-                                        .map_err(|e| format!("spec_decode prompt prefill `{pprog}` failed: {e}"))?;
-                                    last_len = chunk_total;
-                                    off = end;
-                                }
-                                if let Some(obuf) = find_device_output_tokens_buffer(
-                                    &manifest,
-                                    protocol.as_ref(),
-                                    pprog,
-                                    SamplingParams::default(),
-                                    logits_buf.is_some(),
-                                )? {
-                                    if let Some(tok) = read_int_buffer(&manifest, engine.memory(), &obuf)?.first() {
-                                        return Ok(*tok);
-                                    }
-                                }
-                                if let Some(ref lbuf) = logits_buf {
-                                    read_logits_last_row_into(&manifest, engine, lbuf, last_len, &mut logits_scratch)?;
-                                    let s = sample_logits_with_scratch(
-                                        manifest.buffers[lbuf].dtype,
-                                        &logits_scratch,
-                                        SamplingParams::default(),
-                                        SamplingContext::default(),
-                                        &mut rng,
-                                        &mut sampler_scratch,
-                                    )
-                                    .map_err(|e| format!("spec_decode prompt sampling failed: {e}"))?;
-                                    return Ok(s.token_id as i64);
-                                }
-                            } else {
-                                history.extend_from_slice(prime_slice);
-                            }
-                            Ok(*prime_slice.last().unwrap_or(&1))
-                        };
-
-                        let mut history = Vec::with_capacity(eff_ctx_spec as usize);
-                        let mut cur_tok = prime_prompt(engine, &mut fill_plan, &mut history)?;
-                        for step_i in 0..total_steps {
-                            let base_pos = history.len();
-                            if !spec_step.fits_context(base_pos) || base_pos + spec_step.block_k > eff_ctx_spec as usize
-                            {
-                                cur_tok = prime_prompt(engine, &mut fill_plan, &mut history)?;
-                            }
-                            let round_pos = history.len();
-                            let res = spec_step.execute_round_batched(
-                                engine,
-                                &manifest,
-                                protocol.as_ref(),
-                                &mut fill_plan,
-                                round_pos,
-                                seqs as usize,
-                                cur_tok,
-                                &history,
-                                SamplingParams::default(),
-                            )?;
-                            history.push(cur_tok);
-                            for &tok in res.accepted_tokens.iter().take(res.accepted_count.saturating_sub(1)) {
-                                history.push(tok);
-                            }
-                            cur_tok = *res.accepted_tokens.last().unwrap_or(&cur_tok);
-                            if step_i >= sc_warmup {
-                                latencies_us.push(res.round_us);
-                                telemetries.push(res.telemetry);
-                                accepted_counts.push(res.accepted_count);
-                            }
-                        }
+            if context < block_k || eff_ctx < block_k || total_rows > max_tokens_var {
+                return Err(format!("scenario `{name}` cannot execute K={block_k}, B={seqs}, context={context}"));
+            }
+            if let Some(prompt) = scenario_prompt {
+                let spec_step = SpecDecodeStep::for_program(&manifest, protocol.as_ref(), &prog_name)
+                    .map_err(|e| format!("bench scenario `{name}`: {e}"))?;
+                let batch = seqs as usize;
+                if !spec_step.supports_ragged_batch(&manifest, protocol.as_ref(), engine.memory(), batch) {
+                    return Err(format!("scenario `{name}` cannot verify {batch} independent sequences"));
+                }
+                let pages = fill_plan.contiguous_page_tables(batch, eff_ctx as usize)?;
+                let real_prefix = spec_prompt_prefix(&prompt, eff_ctx, spec_step.block_k)
+                    .map_err(|e| format!("scenario `{name}`: {e}"))?;
+                for step_i in 0..total_steps {
+                    check_watchdog(bench_start, opts.watchdog_secs, name)?;
+                    // Re-prime outside timing. Warmup and acceptance never change the
+                    // timed prefix, even if different sequences accept different counts.
+                    let base_pos = (eff_ctx - block_k) as usize;
+                    engine.reset_sequence_state(true).map_err(|e| format!("spec_decode reset failed: {e}"))?;
+                    fill_plan.invalidate_cache();
+                    let seeds = if real_prefix.is_empty() {
+                        vec![prompt[0]; batch]
                     } else {
-                        // `--synthetic-verify` with full `SpecDecodeStep` contract (`draft + spec + AcceptedCount`).
-                        let synth_history: Vec<i64> =
-                            (0..eff_ctx).map(|p| synthetic_token_at(p, 0, vocab_size)).collect();
-                        for step_i in 0..total_steps {
-                            let (pos_start, _, _) =
-                                decode_step_window(context, max_context_var, block_k, total_steps, step_i);
-                            let base_pos = pos_start as usize;
-                            let seed_tok = synth_history.get(base_pos).copied().unwrap_or(1);
-                            let res = spec_step.execute_round_batched(
-                                engine,
-                                &manifest,
-                                protocol.as_ref(),
-                                &mut fill_plan,
-                                base_pos,
-                                seqs as usize,
-                                seed_tok,
-                                &synth_history[..base_pos],
-                                SamplingParams::default(),
-                            )?;
-                            if step_i >= sc_warmup {
-                                latencies_us.push(res.round_us);
-                                telemetries.push(res.telemetry);
-                                accepted_counts.push(res.accepted_count);
-                            }
-                        }
+                        prime_spec_batch(
+                            engine,
+                            &manifest,
+                            protocol.as_ref().ok_or("spec_decode requires a checked protocol")?,
+                            &mut fill_plan,
+                            real_prefix,
+                            batch,
+                            &pages,
+                        )?
+                    };
+                    let entries: Vec<_> = seeds
+                        .iter()
+                        .enumerate()
+                        .map(|(s, &seed_token)| SpecBatchRoundEntry {
+                            base_pos,
+                            seed_token,
+                            history_before: real_prefix,
+                            sampling: SamplingParams::default(),
+                            slot_id: (s + 1) as u32,
+                            page_table: pages.get(s).map_or(&[], Vec::as_slice),
+                            mrope_pos_delta: 0,
+                        })
+                        .collect();
+                    let result = spec_step.execute_round_ragged_batch(
+                        engine,
+                        &manifest,
+                        protocol.as_ref(),
+                        &mut fill_plan,
+                        &entries,
+                    )?;
+                    if step_i >= sc_warmup {
+                        latencies_us.push(result.round_us);
+                        telemetries.push(result.telemetry);
+                        accepted_counts.extend(result.per_seq_accepted.iter().map(Vec::len));
                     }
                 }
-                Err(err) if !opts.synthetic_verify => {
-                    return Err(format!("bench scenario `{name}`: {err}"));
-                }
-                Err(_) => {
-                    // Explicit `--synthetic-verify` fallback when manifest lacks `OutputTokens`/`AcceptedCount`:
-                    // execute `draft_prog? + spec_prog` with unified `Fill::SeqLen = (pos_start + 1)` and
-                    // rolling `HistoryTail`, reporting conservative `mean_accepted_tokens = 1.0`.
-                    let draft_prog = find_auxiliary_draft_program(&manifest, protocol.as_ref());
-                    let mut prefix_tail = Vec::with_capacity(ngram_width);
-                    let tokens_vec: Vec<i64> = (0..total_rows).map(|i| synthetic_token_at(i, 0, vocab_size)).collect();
-                    for step_i in 0..total_steps {
-                        let (pos_start, seq_len_max, _) =
-                            decode_step_window(context, max_context_var, block_k, total_steps, step_i);
-                        let mut pos_vec = Vec::with_capacity(total_rows as usize);
-                        for _s in 0..seqs {
-                            for i in 0..block_k {
-                                pos_vec.push((pos_start + i) as i32);
-                            }
-                        }
-                        let hist_start = pos_start.saturating_sub(ngram_width as u64);
-                        prefix_tail.clear();
-                        for p in hist_start..pos_start {
-                            prefix_tail.push(synthetic_token_at(p, 0, vocab_size));
-                        }
-                        let hist_tail = HistoryTail {
-                            base_pos: hist_start as usize,
-                            prefix: &prefix_tail,
-                            extra: &tokens_vec[..1],
-                        };
-                        // Use scenario target `eff_ctx` for graph bucket selection so warmup + timed
-                        // iterations stay within one CUDA Graph bucket (no mid-timed recapture).
-                        let vars = build_step_vars_for_program(
+            } else {
+                // Raw verification throughput has no acceptance or effective-token metric.
+                let draft_prog = find_auxiliary_draft_program(&manifest, protocol.as_ref());
+                let batch = SyntheticBatch::new(&fill_plan, seqs, eff_ctx, vocab_size)?;
+                for step_i in 0..total_steps {
+                    check_watchdog(bench_start, opts.watchdog_secs, name)?;
+                    let (pos_start, _, _) = decode_step_window(context, max_context_var, block_k, total_steps, step_i);
+                    // Use scenario target `eff_ctx` for graph bucket selection so warmup + timed
+                    // iterations stay within one CUDA Graph bucket (no mid-timed recapture).
+                    let vars = build_step_vars_for_program(
+                        &manifest,
+                        protocol.as_ref(),
+                        Some(&prog_name),
+                        total_rows,
+                        seqs,
+                        eff_ctx,
+                    );
+                    batch.stage(engine, &mut fill_plan, pos_start, block_k, pos_start + 1)?;
+                    let mut telemetry = StepTelemetry::default();
+                    let t0 = std::time::Instant::now();
+                    if let Some(ref dprog) = draft_prog {
+                        let dvars = build_step_vars_for_program(
                             &manifest,
                             protocol.as_ref(),
-                            Some(&prog_name),
+                            Some(dprog),
                             total_rows,
                             seqs,
                             eff_ctx,
                         );
-                        let _ = seq_len_max;
-                        fill_plan.stage_async(
-                            engine,
-                            &tokens_vec,
-                            &pos_vec,
-                            (pos_start + 1) as i32,
-                            seqs as usize,
-                            block_k as usize,
-                            hist_tail,
-                            SamplingParams::default(),
-                        )?;
-                        let t0 = std::time::Instant::now();
-                        if let Some(ref dprog) = draft_prog {
-                            let dvars = build_step_vars_for_program(
-                                &manifest,
-                                protocol.as_ref(),
-                                Some(dprog),
-                                total_rows,
-                                seqs,
-                                eff_ctx,
-                            );
-                            engine
-                                .run_program(dprog, &dvars)
-                                .map_err(|e| format!("bench scenario `{name}` draft `{dprog}` failed: {e}"))?;
-                        }
                         engine
-                            .run_program(&prog_name, &vars)
-                            .map_err(|e| format!("bench scenario `{name}` spec_decode step {step_i} failed: {e}"))?;
-                        let round_us = t0.elapsed().as_secs_f64() * 1e6;
-                        if step_i >= sc_warmup {
-                            latencies_us.push(round_us);
-                            telemetries.push(engine.last_telemetry().clone());
-                            accepted_counts.push(1);
-                        }
+                            .run_program(dprog, &dvars)
+                            .map_err(|e| format!("bench scenario `{name}` draft `{dprog}` failed: {e}"))?;
+                        telemetry.accumulate(engine.last_telemetry());
+                    }
+                    engine
+                        .run_program(&prog_name, &vars)
+                        .map_err(|e| format!("bench scenario `{name}` spec_decode step {step_i} failed: {e}"))?;
+                    let round_us = t0.elapsed().as_secs_f64() * 1e6;
+                    if step_i >= sc_warmup {
+                        latencies_us.push(round_us);
+                        telemetry.accumulate(engine.last_telemetry());
+                        telemetry.refresh_bandwidth();
+                        telemetries.push(telemetry);
                     }
                 }
             }
@@ -1635,25 +1679,14 @@ fn execute_scenarios(
         } else {
             let eff_rows_per_seq = rows.min(max_rows_per_seq_chunk);
             let total_rows = eff_rows_per_seq.saturating_mul(seqs);
-            let tokens_vec: Vec<i64> = (0..total_rows).map(|i| synthetic_token_at(i, 0, vocab_size)).collect();
             let total_steps = sc_warmup.saturating_add(sc_iters);
             let (_, _, eff_ctx) = decode_step_window(context, max_context_var, eff_rows_per_seq, total_steps, 0);
 
-            let build_positions = |pos_start: u64| -> Vec<i32> {
-                let mut out = Vec::with_capacity(total_rows as usize);
-                for _s in 0..seqs {
-                    for i in 0..eff_rows_per_seq {
-                        out.push((pos_start + i) as i32);
-                    }
-                }
-                out
-            };
-
-            let mut prefix_tail = Vec::with_capacity(ngram_width);
+            let batch = SyntheticBatch::new(&fill_plan, seqs, eff_ctx, vocab_size)?;
             for step_i in 0..total_steps {
+                check_watchdog(bench_start, opts.watchdog_secs, name)?;
                 let (pos_start, seq_len_step, _) =
                     decode_step_window(context, max_context_var, eff_rows_per_seq, total_steps, step_i);
-                let pos_step = build_positions(pos_start);
                 // Pin `max_context` step var to `eff_ctx` (the scenario's target context) so warmup
                 // and timed iterations never cross a CUDA Graph bucket boundary mid-loop.
                 let vars = build_step_vars_for_program(
@@ -1664,26 +1697,7 @@ fn execute_scenarios(
                     seqs,
                     eff_ctx,
                 );
-                let hist_start = pos_start.saturating_sub(ngram_width as u64);
-                prefix_tail.clear();
-                for p in hist_start..pos_start {
-                    prefix_tail.push(synthetic_token_at(p, 0, vocab_size));
-                }
-                let hist_tail = HistoryTail {
-                    base_pos: hist_start as usize,
-                    prefix: &prefix_tail,
-                    extra: &tokens_vec[..eff_rows_per_seq as usize],
-                };
-                fill_plan.stage_async(
-                    engine,
-                    &tokens_vec,
-                    &pos_step,
-                    seq_len_step as i32,
-                    seqs as usize,
-                    eff_rows_per_seq as usize,
-                    hist_tail,
-                    SamplingParams::default(),
-                )?;
+                batch.stage(engine, &mut fill_plan, pos_start, eff_rows_per_seq, seq_len_step)?;
                 engine.run_program(&prog_name, &vars).map_err(|e| {
                     let kind = if step_i < sc_warmup { "warmup" } else { "iter" };
                     let idx_lbl = if step_i < sc_warmup { step_i } else { step_i - sc_warmup };
@@ -1709,7 +1723,13 @@ fn execute_scenarios(
         let median_us = compute_median(&latencies_us);
         let p95_us = compute_percentile(&latencies_us, 0.95);
         let (spread_pct, cv_pct) = compute_spread_and_cv_pct(&latencies_us);
-        let (tok_per_s, mean_accepted_tokens, verify_tok_s, effective_tok_s) = if phase == "spec_decode" {
+        let (tok_per_s, mean_accepted_tokens, verify_tok_s, effective_tok_s) = if used_synthetic_verify {
+            let rate = if median_us > 0.0 { actual_total_rows as f64 / (median_us * 1e-6) } else { 0.0 };
+            (rate, None, Some(rate), None)
+        } else if phase == "spec_decode" {
+            if accepted_counts.len() != sc_iters.saturating_mul(seqs as usize) {
+                return Err(format!("missing per-sequence speculative counts for scenario `{name}`"));
+            }
             let (ma, vt, et) = compute_spec_throughput(executed_rows_per_seq, seqs, median_us, &accepted_counts);
             (et, Some(ma), Some(vt), Some(et))
         } else {
@@ -1758,35 +1778,9 @@ fn execute_scenarios(
     Ok((runs, weighted_score))
 }
 
-fn accumulate_telemetry(acc: &mut StepTelemetry, step: &StepTelemetry) {
-    acc.step_wall_ms += step.step_wall_ms;
-    acc.gpu_stream_wall_ms += step.gpu_stream_wall_ms;
-    acc.gpu_compute_ms += step.gpu_compute_ms;
-    acc.gpu_wait_ms += step.gpu_wait_ms;
-    acc.gpu_active_ms += step.gpu_active_ms;
-    acc.pcie_transfer_ms += step.pcie_transfer_ms;
-    acc.pcie_transfer_sum_ms += step.pcie_transfer_sum_ms;
-    acc.pcie_bytes = acc.pcie_bytes.saturating_add(step.pcie_bytes);
-    acc.cpu_worker_ms += step.cpu_worker_ms;
-    acc.cpu_worker_sum_ms += step.cpu_worker_sum_ms;
-    acc.cpu_dispatches = acc.cpu_dispatches.saturating_add(step.cpu_dispatches);
-    acc.nvme_io_ms += step.nvme_io_ms;
-    acc.nvme_io_sum_ms += step.nvme_io_sum_ms;
-    acc.nvme_unique_sectors = acc.nvme_unique_sectors.saturating_add(step.nvme_unique_sectors);
-    acc.nvme_bytes = acc.nvme_bytes.saturating_add(step.nvme_bytes);
-    acc.vram_vmm_mib = acc.vram_vmm_mib.max(step.vram_vmm_mib);
-    acc.rss_hwm_mib = acc.rss_hwm_mib.max(step.rss_hwm_mib);
-}
-
-fn finalize_telemetry_bw(tel: &mut StepTelemetry) {
-    tel.pcie_gbps =
-        if tel.pcie_transfer_ms > 0.0 { (tel.pcie_bytes as f64) / (tel.pcie_transfer_ms * 1e6) } else { 0.0 };
-    tel.nvme_gbps = if tel.nvme_io_ms > 0.0 { (tel.nvme_bytes as f64) / (tel.nvme_io_ms * 1e6) } else { 0.0 };
-}
-
 fn round_telemetry_for_display(raw: &StepTelemetry) -> StepTelemetry {
     let mut unrounded = raw.clone();
-    finalize_telemetry_bw(&mut unrounded);
+    unrounded.refresh_bandwidth();
     StepTelemetry {
         step_wall_ms: round3(unrounded.step_wall_ms),
         gpu_stream_wall_ms: round3(unrounded.gpu_stream_wall_ms),
@@ -1824,7 +1818,7 @@ fn select_median_telemetry(latencies_us: &[f64], samples: &[StepTelemetry]) -> (
         order.sort_by(|&a, &b| samples[a].step_wall_ms.total_cmp(&samples[b].step_wall_ms));
     }
     let mut raw = samples[order[order.len() / 2]].clone();
-    finalize_telemetry_bw(&mut raw);
+    raw.refresh_bandwidth();
     let display = round_telemetry_for_display(&raw);
     (raw, display)
 }
@@ -2006,6 +2000,37 @@ mod tests {
     }
 
     #[test]
+    fn speculative_inputs_are_unambiguous_and_in_range() {
+        let parse = |fields: &str| {
+            parse_and_validate_workload_str(
+                &format!("[[scenarios]]\nname='s'\nphase='spec_decode'\nrows=2\n{fields}"),
+                "inline",
+            )
+        };
+        for fields in [
+            "tokens=0",
+            "tokens=3",
+            "tokens=[]",
+            "tokens=[-1]",
+            "tokens=[4294967296]",
+            "prompt='  '",
+            "tokens=[1]\nprompt='x'",
+        ] {
+            assert!(parse(fields).is_err(), "accepted {fields}");
+        }
+        let sc = parse("tokens=2").unwrap().remove(0);
+        let mut opts = test_bench_opts();
+        for ids in ["-1", "4294967296", ""] {
+            opts.tokens = Some(ids.into());
+            assert!(resolve_scenario_prompt_tokens(&sc, &opts, None).is_err());
+        }
+        opts.tokens = Some("0,4294967295".into());
+        assert_eq!(resolve_scenario_prompt_tokens(&sc, &opts, None).unwrap(), Some(vec![0, u32::MAX as i64]));
+        opts.prompt = Some("x".into());
+        assert!(resolve_scenario_prompt_tokens(&sc, &opts, None).is_err());
+    }
+
+    #[test]
     fn validate_compare_workloads_enforces_exact_set_weight_context_and_seqs() {
         let parse = |s: &str| -> Vec<ScenarioSpec> { parse_and_validate_workload_str(s, "inline").unwrap() };
         assert!(
@@ -2177,6 +2202,11 @@ mod tests {
         // K=4, AcceptedCount=1 on 1000 us round -> mean_acc=1.0, verify=4000 tok/s, effective=1000 tok/s.
         let (ma, vt, et) = compute_spec_throughput(4, 1, 1000.0, &[1, 1, 1, 1]);
         assert_eq!(ma, 1.0);
+        assert_eq!(compute_spec_throughput(4, 2, 1000.0, &[4, 1]), (2.5, 8000.0, 5000.0));
+        assert!(spec_prompt_prefix(&[1, 2], 4096, 4).is_err());
+        assert_eq!(spec_prompt_prefix(&[1, 2, 3], 6, 4).unwrap(), &[1, 2]);
+        assert_eq!(spec_prompt_prefix(&[1], 4, 4).unwrap().len(), 0);
+        assert!(spec_prompt_prefix(&[1], 3, 4).is_err());
         assert!((vt - 4000.0).abs() < 1e-6);
         assert!((et - 1000.0).abs() < 1e-6);
 

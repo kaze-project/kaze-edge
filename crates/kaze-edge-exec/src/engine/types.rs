@@ -69,6 +69,36 @@ pub struct StepTelemetry {
     pub rss_hwm_mib: f64,
 }
 
+impl StepTelemetry {
+    /// Combine consecutive, non-overlapping launches (such as draft and verifier).
+    pub fn accumulate(&mut self, step: &Self) {
+        self.step_wall_ms += step.step_wall_ms;
+        self.gpu_stream_wall_ms += step.gpu_stream_wall_ms;
+        self.gpu_compute_ms += step.gpu_compute_ms;
+        self.gpu_wait_ms += step.gpu_wait_ms;
+        self.gpu_active_ms += step.gpu_active_ms;
+        self.pcie_transfer_ms += step.pcie_transfer_ms;
+        self.pcie_transfer_sum_ms += step.pcie_transfer_sum_ms;
+        self.pcie_bytes = self.pcie_bytes.saturating_add(step.pcie_bytes);
+        self.cpu_worker_ms += step.cpu_worker_ms;
+        self.cpu_worker_sum_ms += step.cpu_worker_sum_ms;
+        self.cpu_dispatches = self.cpu_dispatches.saturating_add(step.cpu_dispatches);
+        self.nvme_io_ms += step.nvme_io_ms;
+        self.nvme_io_sum_ms += step.nvme_io_sum_ms;
+        self.nvme_unique_sectors = self.nvme_unique_sectors.saturating_add(step.nvme_unique_sectors);
+        self.nvme_bytes = self.nvme_bytes.saturating_add(step.nvme_bytes);
+        self.vram_vmm_mib = self.vram_vmm_mib.max(step.vram_vmm_mib);
+        self.rss_hwm_mib = self.rss_hwm_mib.max(step.rss_hwm_mib);
+    }
+
+    /// Recompute effective bandwidth from unrounded byte and timing totals.
+    pub fn refresh_bandwidth(&mut self) {
+        self.pcie_gbps =
+            if self.pcie_transfer_ms > 0.0 { (self.pcie_bytes as f64) / (self.pcie_transfer_ms * 1e6) } else { 0.0 };
+        self.nvme_gbps = if self.nvme_io_ms > 0.0 { (self.nvme_bytes as f64) / (self.nvme_io_ms * 1e6) } else { 0.0 };
+    }
+}
+
 /// Runtime execution instrumentation counters (used by verification & benchmarks).
 #[derive(Debug, Clone, Default)]
 pub struct ExecStats {

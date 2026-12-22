@@ -8,8 +8,8 @@ use kaze_edge_manifest::{program_reads_buffer_unconditional, Fill, Manifest, Pro
 
 use crate::engine_load::{
     dtype_elems_for_bytes, find_auxiliary_draft_program, find_fill_buffer, find_spec_decode_programs,
-    max_context_limit, max_total_tokens, program_reads_fill_unconditional, program_tokens_per_seq,
-    program_writes_buffer, read_int_buffer,
+    max_context_limit, max_total_tokens, output_tokens_row_stride, program_reads_fill_unconditional,
+    program_tokens_per_seq, program_writes_buffer, read_int_buffer,
 };
 use crate::fill_staging::{
     build_step_vars_for_program, ensure_paged_backings_pinned_if_overflow, HistoryTail, RaggedBatchFills, StepFillPlan,
@@ -35,7 +35,7 @@ pub struct SpecRoundResult {
 /// - Enforces `max_context` bounds (`base_pos + block_k <= max_ctx`),
 /// - Uses zero-copy rolling [`HistoryTail`] for `Fill::NgramIds`,
 /// - Stages asynchronously via [`StepFillPlan::stage_async`],
-/// - Reads `Fill::AcceptedCount` (clamped `1..=block_k`) and `Fill::OutputTokens`.
+/// - Reads `Fill::AcceptedCount` (validated `1..=block_k`) and `Fill::OutputTokens`.
 #[derive(Debug, Clone)]
 pub struct SpecDecodeStep {
     pub spec_prog: String,
@@ -72,6 +72,9 @@ pub struct SpecBatchRoundEntry<'a> {
 pub struct SpecBatchRoundResult {
     /// Per-sequence accepted tokens (`1..=block_k` per sequence, matching `entries` order).
     pub per_seq_accepted: Vec<Vec<i64>>,
+    /// Combined device execution time and telemetry, excluding prompt priming and readback.
+    pub round_us: f64,
+    pub telemetry: StepTelemetry,
 }
 
 impl SpecDecodeStep {
@@ -192,69 +195,33 @@ impl SpecDecodeStep {
     where
         F: FnMut(&str, &[u8]) -> Result<(), String>,
     {
-        let seqs = seqs.max(1);
-        let total_rows = self.block_k.saturating_mul(seqs);
-        let mut round_in_tokens = vec![0i64; total_rows];
-        let mut positions = Vec::with_capacity(total_rows);
-        for s in 0..seqs {
-            round_in_tokens[s * self.block_k] = seed_token;
-            for i in 0..self.block_k {
-                positions.push((base_pos + i) as i32);
-            }
+        if seqs == 0 || (seqs != 1 && ragged.is_some()) {
+            return Err("a single ragged binding requires one sequence".into());
         }
-        let seq_len = (base_pos + 1) as i32;
-        let seed_slice = [seed_token];
-        let hist_tail = HistoryTail::tail_with_extra(history_before, &seed_slice, fill_plan.ngram_width());
-
-        if let Some(r) = ragged {
-            let slot = r.slot_id.max(1) as i32;
-            // Keep logical token indices in `positions` so `Fill::NgramIds` indexes `HistoryTail`
-            // accurately, while `positions_3d` carries the mRoPE-shifted coordinates for `Fill::Position`.
-            let pos3d: Option<Vec<[i32; 3]>> = (r.mrope_pos_delta != 0).then(|| {
-                positions
-                    .iter()
-                    .map(|&p| {
-                        let eff = p.saturating_add(r.mrope_pos_delta);
-                        [eff, eff, eff]
-                    })
-                    .collect()
-            });
-            let slots = [slot];
-            let seq_lens = [seq_len];
-            let cu_seqlens = [0i32, self.block_k as i32];
-            let pt_slices: [&[u32]; 1] = [r.page_table];
-            let histories = [hist_tail];
-            let samplings = [sampling];
-            let ragged_fills = RaggedBatchFills {
-                tokens: &round_in_tokens,
-                positions: &positions,
-                positions_3d: pos3d.as_deref(),
-                slots: &slots,
-                seq_lens: &seq_lens,
-                cu_seqlens: &cu_seqlens,
-                valid_mask: &[],
-                page_tables: &pt_slices,
-                line_tables: &slots,
-                token_to_seq: &[],
-                histories: &histories,
-                samplings: &samplings,
-                media_pixels: None,
-                media_grid: None,
-                media_mask: None,
-            };
-            fill_plan.stage_ragged_batch_with_writer(write_buf, &ragged_fills)
+        let pages = if ragged.is_some() {
+            Vec::new()
         } else {
-            fill_plan.stage_with_writer(
-                write_buf,
-                &round_in_tokens,
-                &positions,
-                seq_len,
-                seqs,
-                self.block_k,
-                hist_tail,
-                sampling,
-            )
-        }
+            fill_plan.contiguous_page_tables(seqs, base_pos.saturating_add(self.block_k))?
+        };
+        let entries: Vec<_> = (0..seqs)
+            .map(|s| {
+                let r = ragged.unwrap_or(SpecRoundRagged {
+                    slot_id: (s + 1) as u32,
+                    page_table: pages.get(s).map_or(&[], Vec::as_slice),
+                    mrope_pos_delta: 0,
+                });
+                SpecBatchRoundEntry {
+                    base_pos,
+                    seed_token,
+                    history_before,
+                    sampling,
+                    slot_id: r.slot_id,
+                    page_table: r.page_table,
+                    mrope_pos_delta: r.mrope_pos_delta,
+                }
+            })
+            .collect();
+        self.stage_batch_with_writer(fill_plan, write_buf, &entries)
     }
 
     /// Executes one single-sequence speculative verification round (`seqs = 1`) using `fill_plan`,
@@ -272,17 +239,17 @@ impl SpecDecodeStep {
         history_before: &[i64],
         sampling: SamplingParams,
     ) -> Result<SpecRoundResult, String> {
-        self.execute_round_inner(
+        let pages = fill_plan.contiguous_page_tables(1, base_pos.saturating_add(self.block_k))?;
+        self.execute_round_ragged(
             engine,
             manifest,
             protocol,
             fill_plan,
             base_pos,
-            1,
             seed_token,
             history_before,
             sampling,
-            None,
+            SpecRoundRagged { slot_id: 1, page_table: pages.first().map_or(&[], Vec::as_slice), mrope_pos_delta: 0 },
         )
     }
 
@@ -302,148 +269,23 @@ impl SpecDecodeStep {
         sampling: SamplingParams,
         ragged: SpecRoundRagged<'_>,
     ) -> Result<SpecRoundResult, String> {
-        self.execute_round_inner(
-            engine,
-            manifest,
-            protocol,
-            fill_plan,
+        let entry = SpecBatchRoundEntry {
             base_pos,
-            1,
             seed_token,
             history_before,
             sampling,
-            Some(ragged),
-        )
-    }
-
-    /// Executes one batched (`seqs >= 1`) speculative verification round using `fill_plan`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn execute_round_batched(
-        &self,
-        engine: &mut Engine,
-        manifest: &Manifest,
-        protocol: Option<&Protocol>,
-        fill_plan: &mut StepFillPlan,
-        base_pos: usize,
-        seqs: usize,
-        seed_token: i64,
-        history_before: &[i64],
-        sampling: SamplingParams,
-    ) -> Result<SpecRoundResult, String> {
-        self.execute_round_inner(
-            engine,
-            manifest,
-            protocol,
-            fill_plan,
-            base_pos,
-            seqs,
-            seed_token,
-            history_before,
-            sampling,
-            None,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn execute_round_inner(
-        &self,
-        engine: &mut Engine,
-        manifest: &Manifest,
-        protocol: Option<&Protocol>,
-        fill_plan: &mut StepFillPlan,
-        base_pos: usize,
-        seqs: usize,
-        seed_token: i64,
-        history_before: &[i64],
-        sampling: SamplingParams,
-        ragged: Option<SpecRoundRagged<'_>>,
-    ) -> Result<SpecRoundResult, String> {
-        let seqs = if ragged.is_some() { 1 } else { seqs.max(1) };
-        if !self.fits_context(base_pos) {
-            return Err(format!(
-                "spec_decode `{}` at pos={base_pos} with block_k={} exceeds max_context={}",
-                self.spec_prog,
-                self.block_k,
-                self.max_context.unwrap_or(0)
-            ));
-        }
-
-        let total_rows = self.block_k.saturating_mul(seqs);
-        let max_ctx_needed = (base_pos + self.block_k) as u64;
-        let vars = build_step_vars_for_program(
-            manifest,
-            protocol,
-            Some(&self.spec_prog),
-            total_rows as u64,
-            seqs as u64,
-            max_ctx_needed,
-        );
-
-        self.stage_round_with_writer(
-            fill_plan,
-            |bname, raw| engine.stage_fill_async(bname, raw).map_err(|e| e.to_string()),
-            base_pos,
-            seqs,
-            seed_token,
-            history_before,
-            sampling,
-            ragged,
-        )?;
-        let (spec_ctx_opt, spec_pid_opt) = if ragged.is_some() {
-            match fill_plan.last_max_page_id {
-                Some(max_pid) => (None, Some(max_pid)),
-                None => (Some(max_ctx_needed.saturating_mul(seqs as u64)), None),
-            }
-        } else {
-            (Some(max_ctx_needed.saturating_mul(seqs as u64)), None)
+            slot_id: ragged.slot_id,
+            page_table: ragged.page_table,
+            mrope_pos_delta: ragged.mrope_pos_delta,
         };
-        ensure_paged_backings_pinned_if_overflow(engine, spec_ctx_opt, spec_pid_opt)?;
-
-        let t0 = Instant::now();
-        if let Some(ref dprog) = self.draft_prog {
-            let draft_vars = build_step_vars_for_program(
-                manifest,
-                protocol,
-                Some(dprog),
-                total_rows as u64,
-                seqs as u64,
-                max_ctx_needed,
-            );
-            engine.run_program(dprog, &draft_vars).map_err(|e| format!("draft `{dprog}` failed: {e}"))?;
-        }
-        engine
-            .run_program(&self.spec_prog, &vars)
-            .map_err(|e| format!("spec_decode `{}` failed: {e}", self.spec_prog))?;
-        let round_us = t0.elapsed().as_secs_f64() * 1e6;
-        let telemetry = engine.last_telemetry().clone();
-
-        let raw_cnts = read_int_buffer(manifest, engine.memory(), &self.accepted_count_buf)?;
-        let Some(&raw_cnt) = raw_cnts.first() else {
-            return Err(format!(
-                "spec_decode `{}` accepted_count buffer `{}` is empty",
-                self.spec_prog, self.accepted_count_buf
-            ));
-        };
-        if raw_cnt < 1 || raw_cnt > self.block_k as i64 {
-            return Err(format!(
-                "spec_decode `{}` reported out-of-range accepted_count={raw_cnt} in `{}` (expected 1..={})",
-                self.spec_prog, self.accepted_count_buf, self.block_k
-            ));
-        }
-        let n_acc = raw_cnt as usize;
-        let all_toks = read_int_buffer(manifest, engine.memory(), &self.output_tokens_buf)?;
-        if all_toks.len() < n_acc {
-            return Err(format!(
-                "spec_decode `{}` output_tokens buffer `{}` has {} elements < accepted_count {n_acc}",
-                self.spec_prog,
-                self.output_tokens_buf,
-                all_toks.len()
-            ));
-        }
-        let accepted_tokens: Vec<i64> = all_toks.into_iter().take(n_acc).collect();
-        let accepted_count = accepted_tokens.len();
-
-        Ok(SpecRoundResult { accepted_tokens, accepted_count, round_us, telemetry })
+        let mut result = self.execute_round_ragged_batch(engine, manifest, protocol, fill_plan, &[entry])?;
+        let accepted_tokens = result.per_seq_accepted.pop().ok_or("missing speculative output")?;
+        Ok(SpecRoundResult {
+            accepted_count: accepted_tokens.len(),
+            accepted_tokens,
+            round_us: result.round_us,
+            telemetry: result.telemetry,
+        })
     }
 
     /// Returns `true` when this `spec_decode` program and its `AcceptedCount`/`OutputTokens`
@@ -491,7 +333,10 @@ impl SpecDecodeStep {
             let Some(addr) = mem.buffer(name) else { return 0 };
             dtype_elems_for_bytes(spec.dtype, addr.bytes)
         };
-        buf_elems(&self.accepted_count_buf) >= batch_b && buf_elems(&self.output_tokens_buf) >= total_rows
+        let stride = self.output_stride(manifest, protocol);
+        stride >= self.block_k
+            && buf_elems(&self.accepted_count_buf) >= batch_b
+            && buf_elems(&self.output_tokens_buf) >= (batch_b - 1).saturating_mul(stride).saturating_add(self.block_k)
     }
 
     /// Executes one true `B >= 1` ragged batched speculative verification round (`spec_decode`)
@@ -506,7 +351,14 @@ impl SpecDecodeStep {
     ) -> Result<SpecBatchRoundResult, String> {
         let batch_b = entries.len();
         if batch_b == 0 {
-            return Ok(SpecBatchRoundResult { per_seq_accepted: Vec::new() });
+            return Ok(SpecBatchRoundResult {
+                per_seq_accepted: Vec::new(),
+                round_us: 0.0,
+                telemetry: StepTelemetry::default(),
+            });
+        }
+        if !self.supports_ragged_batch(manifest, protocol, engine.memory(), batch_b) {
+            return Err(format!("spec_decode `{}` does not support {batch_b} independent sequences", self.spec_prog));
         }
         for e in entries {
             if !self.fits_context(e.base_pos) {
@@ -531,6 +383,108 @@ impl SpecDecodeStep {
             max_ctx_needed,
         );
 
+        self.stage_batch_with_writer(
+            fill_plan,
+            |name, raw| engine.stage_fill_async(name, raw).map_err(|e| e.to_string()),
+            entries,
+        )?;
+
+        let (spec_ctx_opt, spec_pid_opt) = match fill_plan.last_max_page_id {
+            Some(max_pid) => (None, Some(max_pid)),
+            None => (Some(max_ctx_needed.saturating_mul(batch_b as u64)), None),
+        };
+        ensure_paged_backings_pinned_if_overflow(engine, spec_ctx_opt, spec_pid_opt)?;
+
+        let mut telemetry = StepTelemetry::default();
+        let t0 = Instant::now();
+        if let Some(ref dprog) = self.draft_prog {
+            let draft_vars = build_step_vars_for_program(
+                manifest,
+                protocol,
+                Some(dprog),
+                total_rows as u64,
+                batch_b as u64,
+                max_ctx_needed,
+            );
+            engine.run_program(dprog, &draft_vars).map_err(|e| format!("draft `{dprog}` failed: {e}"))?;
+            telemetry.accumulate(engine.last_telemetry());
+        }
+        engine
+            .run_program(&self.spec_prog, &vars)
+            .map_err(|e| format!("spec_decode `{}` failed: {e}", self.spec_prog))?;
+
+        let round_us = t0.elapsed().as_secs_f64() * 1e6;
+        telemetry.accumulate(engine.last_telemetry());
+        telemetry.refresh_bandwidth();
+        let raw_cnts = read_int_buffer(manifest, engine.memory(), &self.accepted_count_buf)?;
+        let all_toks = read_int_buffer(manifest, engine.memory(), &self.output_tokens_buf)?;
+        let stride = self.output_stride(manifest, protocol);
+        let per_seq_accepted = self.accepted_rows(batch_b, stride, &raw_cnts, &all_toks)?;
+        Ok(SpecBatchRoundResult { per_seq_accepted, round_us, telemetry })
+    }
+
+    fn output_stride(&self, manifest: &Manifest, protocol: Option<&Protocol>) -> usize {
+        if manifest.buffers.get(&self.output_tokens_buf).is_some_and(|spec| spec.shape.len() == 2) {
+            output_tokens_row_stride(manifest, protocol, &self.output_tokens_buf)
+        } else {
+            self.block_k
+        }
+    }
+
+    fn accepted_rows(
+        &self,
+        batch_b: usize,
+        stride: usize,
+        raw_cnts: &[i64],
+        all_toks: &[i64],
+    ) -> Result<Vec<Vec<i64>>, String> {
+        let mut per_seq_accepted = Vec::with_capacity(batch_b);
+        for s in 0..batch_b {
+            let Some(&raw_cnt) = raw_cnts.get(s) else {
+                return Err(format!(
+                    "spec_decode `{}` accepted_count buffer `{}` missing entry for seq {s} (len={})",
+                    self.spec_prog,
+                    self.accepted_count_buf,
+                    raw_cnts.len()
+                ));
+            };
+            if raw_cnt < 1 || raw_cnt > self.block_k as i64 {
+                return Err(format!(
+                    "spec_decode `{}` reported out-of-range accepted_count={raw_cnt} for seq {s} in `{}` (expected 1..={})",
+                    self.spec_prog, self.accepted_count_buf, self.block_k
+                ));
+            }
+            let n_acc = raw_cnt as usize;
+            let row_base = s.saturating_mul(stride);
+            let end = row_base.saturating_add(n_acc);
+            if end > all_toks.len() {
+                return Err(format!(
+                    "spec_decode `{}` output_tokens buffer `{}` too short for seq {s}: need [{}..{}), got {} elements",
+                    self.spec_prog,
+                    self.output_tokens_buf,
+                    row_base,
+                    end,
+                    all_toks.len()
+                ));
+            }
+            per_seq_accepted.push(all_toks[row_base..end].to_vec());
+        }
+
+        Ok(per_seq_accepted)
+    }
+
+    /// Stage each seed, history, and physical binding in the same order as the output rows.
+    fn stage_batch_with_writer<F>(
+        &self,
+        fill_plan: &mut StepFillPlan,
+        write_buf: F,
+        entries: &[SpecBatchRoundEntry<'_>],
+    ) -> Result<(), String>
+    where
+        F: FnMut(&str, &[u8]) -> Result<(), String>,
+    {
+        let batch_b = entries.len();
+        let total_rows = self.block_k.saturating_mul(batch_b);
         let mut tokens = vec![0i64; total_rows];
         let mut positions = Vec::with_capacity(total_rows);
         let any_mrope = entries.iter().any(|e| e.mrope_pos_delta != 0);
@@ -589,67 +543,30 @@ impl SpecDecodeStep {
             media_grid: None,
             media_mask: None,
         };
-        fill_plan.stage_ragged_batch_async(engine, &ragged)?;
-
-        let (spec_ctx_opt, spec_pid_opt) = match fill_plan.last_max_page_id {
-            Some(max_pid) => (None, Some(max_pid)),
-            None => (Some(max_ctx_needed.saturating_mul(batch_b as u64)), None),
-        };
-        ensure_paged_backings_pinned_if_overflow(engine, spec_ctx_opt, spec_pid_opt)?;
-
-        if let Some(ref dprog) = self.draft_prog {
-            let draft_vars = build_step_vars_for_program(
-                manifest,
-                protocol,
-                Some(dprog),
-                total_rows as u64,
-                batch_b as u64,
-                max_ctx_needed,
-            );
-            engine.run_program(dprog, &draft_vars).map_err(|e| format!("draft `{dprog}` failed: {e}"))?;
-        }
-        engine
-            .run_program(&self.spec_prog, &vars)
-            .map_err(|e| format!("spec_decode `{}` failed: {e}", self.spec_prog))?;
-
-        let raw_cnts = read_int_buffer(manifest, engine.memory(), &self.accepted_count_buf)?;
-        let all_toks = read_int_buffer(manifest, engine.memory(), &self.output_tokens_buf)?;
-        let mut per_seq_accepted = Vec::with_capacity(batch_b);
-        for (s, _entry) in entries.iter().enumerate() {
-            let Some(&raw_cnt) = raw_cnts.get(s) else {
-                return Err(format!(
-                    "spec_decode `{}` accepted_count buffer `{}` missing entry for seq {s} (len={})",
-                    self.spec_prog,
-                    self.accepted_count_buf,
-                    raw_cnts.len()
-                ));
-            };
-            if raw_cnt < 1 || raw_cnt > self.block_k as i64 {
-                return Err(format!(
-                    "spec_decode `{}` reported out-of-range accepted_count={raw_cnt} for seq {s} in `{}` (expected 1..={})",
-                    self.spec_prog, self.accepted_count_buf, self.block_k
-                ));
-            }
-            let n_acc = raw_cnt as usize;
-            let row_base = s * self.block_k;
-            let end = row_base.saturating_add(n_acc);
-            if end > all_toks.len() {
-                return Err(format!(
-                    "spec_decode `{}` output_tokens buffer `{}` too short for seq {s}: need [{}..{}), got {} elements",
-                    self.spec_prog,
-                    self.output_tokens_buf,
-                    row_base,
-                    end,
-                    all_toks.len()
-                ));
-            }
-            per_seq_accepted.push(all_toks[row_base..end].to_vec());
-        }
-
-        Ok(SpecBatchRoundResult { per_seq_accepted })
+        fill_plan.stage_ragged_batch_with_writer(write_buf, &ragged)
     }
 }
 
-// ---------------------------------------------------------------------------
-// Offset-Based Last-Row Logits Readback
-// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_every_acceptance_count_and_respects_output_stride() {
+        let step = SpecDecodeStep {
+            spec_prog: "verify".into(),
+            block_k: 4,
+            draft_prog: None,
+            output_tokens_buf: "tokens".into(),
+            accepted_count_buf: "counts".into(),
+            max_context: None,
+        };
+        let rows = [1, 2, 3, 4, 0, 0, 5, 6, 7, 8];
+        let result = step.accepted_rows(2, 6, &[4, 1], &rows).unwrap();
+        assert_eq!(result, [vec![1, 2, 3, 4], vec![5]]);
+        for counts in [&[4, 0][..], &[4, 5], &[4]] {
+            assert!(step.accepted_rows(2, 6, counts, &rows).is_err());
+        }
+        assert!(step.accepted_rows(2, 6, &[4, 2], &rows[..7]).is_err());
+    }
+}
