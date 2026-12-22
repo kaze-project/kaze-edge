@@ -4725,4 +4725,69 @@ prefill_cpu_threshold = 256
         assert!(matches!(err, PoolError::OutOfCapacity { .. }));
         assert_eq!(ledger.expert_mapped_bytes(), 80 * MIB, "failed borrow must leave ledger untouched");
     }
+
+    #[test]
+    fn transient_borrow_with_free_headroom_preserves_unaligned_free_slack() {
+        // Case 1: expert_active = 64 MiB, expert_min = 0, pool_chunk = 64 MiB, usable_free = 8 MiB,
+        // grow_needed = 68 MiB. True available VRAM = 72 MiB >= 68 MiB -> must succeed cleanly
+        // (never spuriously fail with OutOfCapacity due to align_down(72, 64) == 64!).
+        let cfg1 = VmmLedgerConfig {
+            total_vmm_bytes: 64 * MIB,
+            chunk_bytes: 64 * MIB,
+            expert_cache_min_bytes: 0,
+            expert_cache_max_bytes: Some(64 * MIB),
+            kv_state_name: None,
+            gdn_state_name: None,
+            expert_cache_state_name: Some("expert_cache".into()),
+            ..VmmLedgerConfig::default()
+        };
+        let mut ledger1 = ElasticVmmLedger::new(cfg1).unwrap();
+        ledger1.resync_active_bytes(0, 0, 64 * MIB);
+        let plan1 = ledger1
+            .plan_transient_borrow_with_free_headroom(
+                &[TransientStateRequest {
+                    state_name: "vision_ws".into(),
+                    current_bytes: 0,
+                    target_bytes: 68 * MIB,
+                    reclaim_bytes: 0,
+                }],
+                8 * MIB,
+            )
+            .expect("64 MiB donor + 8 MiB free must satisfy 68 MiB transient borrow");
+        assert_eq!(ledger1.expert_mapped_bytes(), 0);
+        assert!(plan1.borrow_actions.iter().any(|a| matches!(
+            a,
+            VmmResizeAction::ShrinkState { state_name, target_bytes, .. }
+                if state_name == "expert_cache" && *target_bytes == 0
+        )));
+
+        // Case 2: expert_active = 128 MiB, expert_min = 0, pool_chunk = 64 MiB, usable_free = 8 MiB,
+        // grow_needed = 68 MiB. Deficit = 60 MiB -> shrinks only 1 chunk (64 MiB), keeping 64 MiB warm!
+        let cfg2 = VmmLedgerConfig {
+            total_vmm_bytes: 128 * MIB,
+            chunk_bytes: 64 * MIB,
+            expert_cache_min_bytes: 0,
+            expert_cache_max_bytes: Some(128 * MIB),
+            kv_state_name: None,
+            gdn_state_name: None,
+            expert_cache_state_name: Some("expert_cache".into()),
+            ..VmmLedgerConfig::default()
+        };
+        let mut ledger2 = ElasticVmmLedger::new(cfg2).unwrap();
+        ledger2.resync_active_bytes(0, 0, 128 * MIB);
+        let plan2 = ledger2
+            .plan_transient_borrow_with_free_headroom(
+                &[TransientStateRequest {
+                    state_name: "vision_ws".into(),
+                    current_bytes: 0,
+                    target_bytes: 68 * MIB,
+                    reclaim_bytes: 0,
+                }],
+                8 * MIB,
+            )
+            .expect("128 MiB donor + 8 MiB free must shrink only 1 chunk (64 MiB)");
+        assert_eq!(ledger2.expert_mapped_bytes(), 64 * MIB, "must keep 64 MiB expert_cache warm");
+        ledger2.apply_transient_reclaim(&plan2);
+        assert_eq!(ledger2.expert_mapped_bytes(), 128 * MIB);
+    }
 }

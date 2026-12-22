@@ -795,6 +795,11 @@ struct OwnedState {
     geometry: StateGeometry,
     primary: StateBacking,
     host_backing: Option<Arc<RwLock<HostPinnedRegion>>>,
+    /// Lock-free cached metadata for `host_backing` so accounting queries (`tier_bytes_breakdown`,
+    /// `uma_unified_used_bytes`) never block behind concurrent `O_DIRECT` `host_backing.write()`.
+    host_backing_logical_bytes: u64,
+    host_backing_readonly: bool,
+    host_backing_pinned: AtomicBool,
     byte_pool_meta: Option<BytePoolMeta>,
 }
 
@@ -830,11 +835,8 @@ fn allocated_uma_used_bytes(allocated: &AllocatedBuffers, states: &BTreeMap<Stri
     }
     for os in states.values() {
         total = total.saturating_add(os.region.active_bytes);
-        if let Some(ref hb_lock) = os.host_backing {
-            let hb = hb_lock.read().unwrap_or_else(|e| e.into_inner());
-            if !hb.is_readonly() {
-                total = total.saturating_add(hb.logical_bytes() as u64);
-            }
+        if os.host_backing.is_some() && !os.host_backing_readonly {
+            total = total.saturating_add(os.host_backing_logical_bytes);
         }
     }
     total
@@ -850,11 +852,8 @@ fn allocated_unfaulted_host_pinned_bytes(allocated: &AllocatedBuffers, states: &
         }
     }
     for os in states.values() {
-        if let Some(ref hb_lock) = os.host_backing {
-            let hb = hb_lock.read().unwrap_or_else(|e| e.into_inner());
-            if !hb.is_pinned() && !hb.is_readonly() {
-                total = total.saturating_add(hb.logical_bytes() as u64);
-            }
+        if os.host_backing.is_some() && !os.host_backing_pinned.load(Ordering::Acquire) && !os.host_backing_readonly {
+            total = total.saturating_add(os.host_backing_logical_bytes);
         }
     }
     total
@@ -2394,58 +2393,71 @@ impl MemoryManager {
         };
 
         let backing_req_bytes = backing_target_bytes.unwrap_or(active_bytes);
-        let (host_backing, backing_host_ptr, backing_dev_ptr, backing_bytes) = if let Some(ba_name) = st.backing_arena()
-        {
-            match manifest.arenas.get(ba_name) {
-                Some(Arena::HostPinned { numa, pin_strategy, respect_ram_budget, .. }) => {
-                    // Fail closed via `budget.try_reserve` if `--ram-budget` cannot fit
-                    // mandatory state `backing_arena` (never silently drop to `(None, None, 0, 0)`).
-                    let b_opt = if *respect_ram_budget { Some(budget) } else { None };
-                    let req_usize = usize::try_from(backing_req_bytes).map_err(|_| {
-                        MemError::InvalidArgument(format!(
-                            "state `{sname}` host backing size {backing_req_bytes} exceeds usize"
-                        ))
-                    })?;
-                    let defer_paged_backing_pin = matches!(st, StateSpec::PagedTokens { .. })
-                        && *pin_strategy == PinStrategy::PinAfterFill
-                        && pin_mode == PinMode::PinAfterFill
-                        && active_bytes > 0;
-                    let hreg = if *pin_strategy == PinStrategy::None {
-                        // Lazy zero-on-first-touch anonymous mapping without upfront page-faulting
-                        // or `cuMemHostRegister` when the backing arena opts out of GPU pinning.
-                        let mut r =
-                            HostPinnedRegion::alloc_unpinned(Arc::clone(ctx), req_usize, *numa, gpu_numa_node, b_opt)?;
-                        r.set_allow_pin(false);
-                        r
-                    } else if defer_paged_backing_pin {
-                        // Lazy `PinAfterFill` for `PagedTokens` overflow backing: reserve virtual
-                        // address space & `--ram-budget` now (0 B physical RSS, 0 ms startup pin),
-                        // then touch + `cuMemHostRegister_v2` on first actual overflow via
-                        // `ensure_state_backing_pinned()`.
-                        HostPinnedRegion::alloc_unpinned(Arc::clone(ctx), req_usize, *numa, gpu_numa_node, b_opt)?
-                    } else {
-                        HostPinnedRegion::alloc_pinned_zeroed(Arc::clone(ctx), req_usize, *numa, gpu_numa_node, b_opt)?
-                    };
-                    let hp = hreg.host_ptr();
-                    let dp = hreg.dev_ptr().unwrap_or(0);
-                    let bb = hreg.logical_bytes() as u64;
-                    (Some(Arc::new(RwLock::new(hreg))), Some(hp), dp, bb)
+        let (host_backing, backing_host_ptr, backing_dev_ptr, backing_bytes, backing_readonly, backing_pinned) =
+            if let Some(ba_name) = st.backing_arena() {
+                match manifest.arenas.get(ba_name) {
+                    Some(Arena::HostPinned { numa, pin_strategy, respect_ram_budget, .. }) => {
+                        // Fail closed via `budget.try_reserve` if `--ram-budget` cannot fit
+                        // mandatory state `backing_arena` (never silently drop to `(None, None, 0, 0)`).
+                        let b_opt = if *respect_ram_budget { Some(budget) } else { None };
+                        let req_usize = usize::try_from(backing_req_bytes).map_err(|_| {
+                            MemError::InvalidArgument(format!(
+                                "state `{sname}` host backing size {backing_req_bytes} exceeds usize"
+                            ))
+                        })?;
+                        let defer_paged_backing_pin = matches!(st, StateSpec::PagedTokens { .. })
+                            && *pin_strategy == PinStrategy::PinAfterFill
+                            && pin_mode == PinMode::PinAfterFill
+                            && active_bytes > 0;
+                        let hreg = if *pin_strategy == PinStrategy::None {
+                            // Lazy zero-on-first-touch anonymous mapping without upfront page-faulting
+                            // or `cuMemHostRegister` when the backing arena opts out of GPU pinning.
+                            let mut r = HostPinnedRegion::alloc_unpinned(
+                                Arc::clone(ctx),
+                                req_usize,
+                                *numa,
+                                gpu_numa_node,
+                                b_opt,
+                            )?;
+                            r.set_allow_pin(false);
+                            r
+                        } else if defer_paged_backing_pin {
+                            // Lazy `PinAfterFill` for `PagedTokens` overflow backing: reserve virtual
+                            // address space & `--ram-budget` now (0 B physical RSS, 0 ms startup pin),
+                            // then touch + `cuMemHostRegister_v2` on first actual overflow via
+                            // `ensure_state_backing_pinned()`.
+                            HostPinnedRegion::alloc_unpinned(Arc::clone(ctx), req_usize, *numa, gpu_numa_node, b_opt)?
+                        } else {
+                            HostPinnedRegion::alloc_pinned_zeroed(
+                                Arc::clone(ctx),
+                                req_usize,
+                                *numa,
+                                gpu_numa_node,
+                                b_opt,
+                            )?
+                        };
+                        let hp = hreg.host_ptr();
+                        let dp = hreg.dev_ptr().unwrap_or(0);
+                        let bb = hreg.logical_bytes() as u64;
+                        let ro = hreg.is_readonly();
+                        let pinned = hreg.is_pinned();
+                        (Some(Arc::new(RwLock::new(hreg))), Some(hp), dp, bb, ro, pinned)
+                    }
+                    Some(other) => {
+                        return Err(MemError::InvalidArgument(format!(
+                            "state `{sname}` backing_arena `{ba_name}` must be `host_pinned`, got `{}`",
+                            other.tier()
+                        )));
+                    }
+                    None => {
+                        return Err(MemError::InvalidArgument(format!(
+                            "state `{sname}` references unknown backing_arena `{ba_name}`"
+                        )));
+                    }
                 }
-                Some(other) => {
-                    return Err(MemError::InvalidArgument(format!(
-                        "state `{sname}` backing_arena `{ba_name}` must be `host_pinned`, got `{}`",
-                        other.tier()
-                    )));
-                }
-                None => {
-                    return Err(MemError::InvalidArgument(format!(
-                        "state `{sname}` references unknown backing_arena `{ba_name}`"
-                    )));
-                }
-            }
-        } else {
-            (None, None, 0, 0)
-        };
+            } else {
+                (None, None, 0, 0, false, false)
+            };
 
         let region = StateRegion {
             base_dev_ptr,
@@ -2455,7 +2467,18 @@ impl MemoryManager {
             backing_dev_ptr,
             backing_bytes,
         };
-        Ok(OwnedState { region, device, min_bytes, geometry, primary, host_backing, byte_pool_meta })
+        Ok(OwnedState {
+            region,
+            device,
+            min_bytes,
+            geometry,
+            primary,
+            host_backing,
+            host_backing_logical_bytes: backing_bytes,
+            host_backing_readonly: backing_readonly,
+            host_backing_pinned: AtomicBool::new(backing_pinned),
+            byte_pool_meta,
+        })
     }
 
     pub fn cuda_ctx(&self) -> &Arc<CudaContext> {
@@ -2512,11 +2535,8 @@ impl MemoryManager {
         }
         for os in self.states.values() {
             total = total.saturating_add(os.region.active_bytes);
-            if let Some(ref hb_lock) = os.host_backing {
-                let hb = hb_lock.read().unwrap_or_else(|e| e.into_inner());
-                if !hb.is_readonly() {
-                    total = total.saturating_add(hb.logical_bytes() as u64);
-                }
+            if os.host_backing.is_some() && !os.host_backing_readonly {
+                total = total.saturating_add(os.host_backing_logical_bytes);
             }
         }
         for (bname, hreg) in &self.host_pinned_buffers {
@@ -2540,11 +2560,9 @@ impl MemoryManager {
             }
         }
         for os in self.states.values() {
-            if let Some(ref hb_lock) = os.host_backing {
-                let hb = hb_lock.read().unwrap_or_else(|e| e.into_inner());
-                if !hb.is_pinned() && !hb.is_readonly() {
-                    total = total.saturating_add(hb.logical_bytes() as u64);
-                }
+            if os.host_backing.is_some() && !os.host_backing_pinned.load(Ordering::Acquire) && !os.host_backing_readonly
+            {
+                total = total.saturating_add(os.host_backing_logical_bytes);
             }
         }
         total
@@ -2836,15 +2854,22 @@ impl MemoryManager {
         })
     }
 
-    /// Prepares a lock-free [`StateBackingOdirectHandle`] for `O_DIRECT` restore, lazily pinning
-    /// `state_name`'s `host_backing` upfront when `logical_bytes > 0` so callers can drop any outer
-    /// `MemoryManager` write lock before performing blocking disk I/O.
+    /// Prepares a lock-free [`StateBackingOdirectHandle`] for `O_DIRECT` restore, validating
+    /// `[byte_offset, byte_offset + logical_bytes) <= cap_bytes` BEFORE lazily pinning
+    /// `state_name`'s `host_backing` so out-of-bounds calls never trigger eager multi-GiB RSS faults.
     pub fn prepare_state_backing_restore_handle(
         &mut self,
         state_name: &str,
+        byte_offset: u64,
         logical_bytes: u64,
     ) -> Result<StateBackingOdirectHandle, MemError> {
         let handle = self.state_backing_odirect_handle(state_name)?;
+        if byte_offset.checked_add(logical_bytes).is_none_or(|end| end > handle.cap_bytes) {
+            return Err(MemError::InvalidArgument(format!(
+                "restore slice [{byte_offset}, +{logical_bytes}) exceeds state `{state_name}` backing ({} B)",
+                handle.cap_bytes
+            )));
+        }
         if logical_bytes > 0 {
             let _ = self.ensure_state_backing_pinned(state_name)?;
         }
@@ -2893,7 +2918,7 @@ impl MemoryManager {
         logical_bytes: u64,
         path: &Path,
     ) -> Result<u64, MemError> {
-        let handle = self.prepare_state_backing_restore_handle(state_name, logical_bytes)?;
+        let handle = self.prepare_state_backing_restore_handle(state_name, byte_offset, logical_bytes)?;
         handle.restore_slice(state_name, byte_offset, logical_bytes, path)
     }
 
@@ -2913,12 +2938,11 @@ impl MemoryManager {
                     out.vram_vmm = out.vram_vmm.saturating_add(pool.active_bytes());
                 }
             }
-            if let Some(ref hb_lock) = os.host_backing {
-                let hb = hb_lock.read().unwrap_or_else(|e| e.into_inner());
-                let bytes = hb.logical_bytes() as u64;
-                if hb.is_readonly() {
+            if os.host_backing.is_some() {
+                let bytes = os.host_backing_logical_bytes;
+                if os.host_backing_readonly {
                     out.host_file_mmap = out.host_file_mmap.saturating_add(bytes);
-                } else if hb.is_pinned() {
+                } else if os.host_backing_pinned.load(Ordering::Acquire) {
                     out.host_pinned = out.host_pinned.saturating_add(bytes);
                 } else {
                     out.host_unpinned_anon = out.host_unpinned_anon.saturating_add(bytes);
@@ -2966,8 +2990,8 @@ impl MemoryManager {
     ///
     /// Fails closed on `StateBacking::Static` whenever `target_bytes != vbuf.bytes()`.
     pub fn set_state_active_bytes(&mut self, name: &str, target_bytes: u64) -> Result<u64, MemError> {
-        let current_uma_used = self.uma_unified_used_bytes();
         let uma_budget = self.uma_unified_budget;
+        let current_uma_used = uma_budget.map(|_| self.uma_unified_used_bytes()).unwrap_or(0);
         let (res, need_backing_pin) = {
             let owned = self
                 .states
@@ -3067,7 +3091,9 @@ impl MemoryManager {
         }
         hreg.touch_pages_zero();
         let dp = hreg.pin()?;
+        let is_pinned = hreg.is_pinned();
         drop(hreg);
+        owned.host_backing_pinned.store(is_pinned, Ordering::Release);
         owned.region.backing_dev_ptr = dp;
         if let Some(sr) = self.state_regions.get_mut(name) {
             sr.backing_dev_ptr = dp;
@@ -4313,7 +4339,11 @@ impl MemoryManager {
                 addr.bytes
             )));
         }
-        if let Some(hp) = addr.host_ptr {
+        // Check `vram_buffers` BEFORE `addr.host_ptr` so `UmaFolded` `VramStatic` buffers always
+        // run `VramBuffer::copy_from_host` (enforcing legacy stream-0 sync against in-flight GPU work).
+        if let Some(vbuf) = self.vram_buffers.get(name) {
+            vbuf.copy_from_host(0, src)
+        } else if let Some(hp) = addr.host_ptr {
             if let Some(hreg) = self.host_pinned_buffers.get_mut(name) {
                 if hreg.is_readonly() {
                     return Err(MemError::InvalidArgument(format!(
@@ -4331,8 +4361,6 @@ impl MemoryManager {
                 std::ptr::copy_nonoverlapping(src.as_ptr(), hp, src.len());
             }
             Ok(())
-        } else if let Some(vbuf) = self.vram_buffers.get(name) {
-            vbuf.copy_from_host(0, src)
         } else {
             Err(MemError::InvalidArgument(format!(
                 "buffer `{name}` is on `{}` and cannot be written directly from host slice",
@@ -4414,7 +4442,11 @@ impl MemoryManager {
         if dst.is_empty() {
             return Ok(());
         }
-        if let Some(hp) = addr.host_ptr {
+        // Check `vram_buffers` BEFORE `addr.host_ptr` so `UmaFolded` `VramStatic` buffers always
+        // run `VramBuffer::copy_to_host` (enforcing legacy stream-0 sync before host reads).
+        if let Some(vbuf) = self.vram_buffers.get(name) {
+            vbuf.copy_to_host(offset, dst)
+        } else if let Some(hp) = addr.host_ptr {
             // SAFETY: Bounds check above verifies `[offset, offset + dst.len()) <= addr.bytes`,
             // and `hp` is owned by `self` and does not overlap `dst`.
             unsafe {
@@ -4423,8 +4455,6 @@ impl MemoryManager {
             Ok(())
         } else if let Some(seg_mmap) = self.segmented_file_mmaps.get(name) {
             seg_mmap.copy_range(offset, dst)
-        } else if let Some(vbuf) = self.vram_buffers.get(name) {
-            vbuf.copy_to_host(offset, dst)
         } else if let Some(backing) = self.nvme_backings.get(name) {
             let engine = self
                 .nvme_buffer_arenas

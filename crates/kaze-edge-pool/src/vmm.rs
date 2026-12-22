@@ -1077,6 +1077,17 @@ impl ElasticVmmLedger {
         &mut self,
         requests: &[TransientStateRequest],
     ) -> Result<TransientBorrowPlan, PoolError> {
+        self.plan_transient_borrow_with_free_headroom(requests, 0)
+    }
+
+    /// Like [`Self::plan_transient_borrow`], adding unaligned live device free VRAM headroom
+    /// (`external_free_bytes`) directly into available slack without truncating it to donor
+    /// `chunk_bytes`.
+    pub fn plan_transient_borrow_with_free_headroom(
+        &mut self,
+        requests: &[TransientStateRequest],
+        external_free_bytes: u64,
+    ) -> Result<TransientBorrowPlan, PoolError> {
         let mut total_grow_needed = 0u64;
         let mut current_transient_bytes = 0u64;
         for req in requests {
@@ -1091,7 +1102,7 @@ impl ElasticVmmLedger {
             .saturating_add(self.cfg.secondary_vmm_fixed_bytes)
             .saturating_add(self.expert_mapped_bytes)
             .saturating_add(current_transient_bytes);
-        let slack = self.effective_total_bytes().saturating_sub(used);
+        let slack = self.effective_total_bytes().saturating_sub(used).saturating_add(external_free_bytes);
         let deficit = total_grow_needed.saturating_sub(slack);
 
         let prev_expert = self.expert_mapped_bytes;

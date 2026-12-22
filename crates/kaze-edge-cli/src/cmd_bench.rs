@@ -1354,7 +1354,17 @@ fn execute_scenarios(
                     if let Some(prompt_toks) = scenario_prompt {
                         let prefill_prog = find_prefill_program(&manifest, protocol.as_ref());
                         let logits_buf = find_logits_buffer(&manifest, protocol.as_ref());
-                        let prime_budget = (eff_ctx as usize).saturating_sub(spec_step.block_k).max(1);
+                        let eff_ctx_spec = if eff_ctx <= block_k && max_context_var.is_none_or(|mc| mc > block_k) {
+                            block_k.saturating_add(1)
+                        } else {
+                            eff_ctx
+                        };
+                        if eff_ctx_spec <= block_k {
+                            return Err(format!(
+                                "bench scenario `{name}` (`phase = \"spec_decode\"`): max_context ({max_context_var:?}) must exceed block_k ({block_k}) for prompt verification"
+                            ));
+                        }
+                        let prime_budget = (eff_ctx_spec as usize).saturating_sub(spec_step.block_k).max(1);
                         let prime_slice = &prompt_toks[..prompt_toks.len().min(prime_budget)];
 
                         let mut prime_prompt = |engine: &mut Engine,
@@ -1431,11 +1441,12 @@ fn execute_scenarios(
                             Ok(*prime_slice.last().unwrap_or(&1))
                         };
 
-                        let mut history = Vec::with_capacity(eff_ctx as usize);
+                        let mut history = Vec::with_capacity(eff_ctx_spec as usize);
                         let mut cur_tok = prime_prompt(engine, &mut fill_plan, &mut history)?;
                         for step_i in 0..total_steps {
                             let base_pos = history.len();
-                            if !spec_step.fits_context(base_pos) || base_pos + spec_step.block_k > eff_ctx as usize {
+                            if !spec_step.fits_context(base_pos) || base_pos + spec_step.block_k > eff_ctx_spec as usize
+                            {
                                 cur_tok = prime_prompt(engine, &mut fill_plan, &mut history)?;
                             }
                             let round_pos = history.len();
@@ -1518,14 +1529,17 @@ fn execute_scenarios(
                             prefix: &prefix_tail,
                             extra: &tokens_vec[..1],
                         };
+                        // Use scenario target `eff_ctx` for graph bucket selection so warmup + timed
+                        // iterations stay within one CUDA Graph bucket (no mid-timed recapture).
                         let vars = build_step_vars_for_program(
                             &manifest,
                             protocol.as_ref(),
                             Some(&prog_name),
                             total_rows,
                             seqs,
-                            seq_len_max,
+                            eff_ctx,
                         );
+                        let _ = seq_len_max;
                         fill_plan.stage_async(
                             engine,
                             &tokens_vec,
@@ -1544,7 +1558,7 @@ fn execute_scenarios(
                                 Some(dprog),
                                 total_rows,
                                 seqs,
-                                seq_len_max,
+                                eff_ctx,
                             );
                             engine
                                 .run_program(dprog, &dvars)
@@ -1585,13 +1599,15 @@ fn execute_scenarios(
                 let (pos_start, seq_len_step, _) =
                     decode_step_window(context, max_context_var, eff_rows_per_seq, total_steps, step_i);
                 let pos_step = build_positions(pos_start);
+                // Pin `max_context` step var to `eff_ctx` (the scenario's target context) so warmup
+                // and timed iterations never cross a CUDA Graph bucket boundary mid-loop.
                 let vars = build_step_vars_for_program(
                     &manifest,
                     protocol.as_ref(),
                     Some(&prog_name),
                     total_rows,
                     seqs,
-                    seq_len_step,
+                    eff_ctx,
                 );
                 let hist_start = pos_start.saturating_sub(ngram_width as u64);
                 prefix_tail.clear();
@@ -1626,10 +1642,11 @@ fn execute_scenarios(
             (eff_rows_per_seq, total_rows, eff_ctx)
         };
 
-        let clamped_or_dropped = effective_context < declared_context || seqs < declared_seqs;
+        let rows_clamped = phase != "spec_decode" && executed_rows_per_seq < rows;
+        let clamped_or_dropped = effective_context < declared_context || seqs < declared_seqs || rows_clamped;
         if clamped_or_dropped {
             eprintln!(
-                "[kaze-edge bench] warning: scenario `{name}` clamped (declared context={declared_context}, seqs={declared_seqs}; effective context={effective_context}, seqs={seqs})"
+                "[kaze-edge bench] warning: scenario `{name}` clamped (declared context={declared_context}, seqs={declared_seqs}, rows={rows}; effective context={effective_context}, seqs={seqs}, rows={executed_rows_per_seq})"
             );
         }
 

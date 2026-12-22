@@ -275,4 +275,185 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn workload_compiler_clamps_overlimit_rows_seqs_and_kv_to_manifest_bounds() {
+        let dir = temp_dir("workload-clamp");
+        let manifest_path = dir.join("manifest.json");
+        let trace_dir = dir.join("traces");
+        std::fs::create_dir_all(&trace_dir).expect("mkdir");
+        let sha_dummy = "a".repeat(64);
+
+        let manifest_json = serde_json::json!({
+            "schema_version": "edge-1",
+            "model": "trace-clamp-test",
+            "constants": { "VOCAB": 16 },
+            "vars": {
+                "tokens": { "role": "total_tokens", "max": 512, "graph_mode": "dynamic" },
+                "seqs": { "role": "num_seqs", "max": 2, "graph_mode": "bucket", "buckets": [1, 2] },
+                "max_ctx": { "role": "max_context", "max": 2048, "graph_mode": "bucket", "buckets": [256, 1024, 2048] }
+            },
+            "arenas": { "vram": { "tier": "vram_static" } },
+            "buffers": {
+                "in_toks": { "arena": "vram", "kind": "input", "fill": "input_tokens", "dtype": "i32", "shape": ["tokens"] },
+                "in_pos": { "arena": "vram", "kind": "input", "fill": "position", "dtype": "i32", "shape": ["tokens"] },
+                "in_seq": { "arena": "vram", "kind": "input", "fill": "seq_len", "dtype": "i32", "shape": ["seqs"] },
+                "logits": { "arena": "vram", "kind": "output", "fill": "logits", "dtype": "f32", "shape": ["tokens", "VOCAB"] }
+            },
+            "modules": { "m": { "target": "cubin", "source": "m.cubin", "sha256": sha_dummy } },
+            "ops": {
+                "op": {
+                    "params": ["in buffer<i32>", "in buffer<i32>", "in buffer<i32>", "out buffer<f32>", "u32"],
+                    "impl": { "launches": [{ "module": "m", "entry": "e", "grid": [1, 1, 1], "block": [32, 1, 1] }] }
+                }
+            },
+            "programs": {
+                "prefill": {
+                    "graph": false,
+                    "step": { "max_seqs": 2, "tokens_per_seq": "var" },
+                    "calls": [{ "op": "op", "args": [{ "buf": "in_toks" }, { "buf": "in_pos" }, { "buf": "in_seq" }, { "buf": "logits" }, { "var": "max_ctx" }] }]
+                },
+                "decode": {
+                    "graph": true,
+                    "step": { "max_seqs": 2, "tokens_per_seq": 1 },
+                    "calls": [{ "op": "op", "args": [{ "buf": "in_toks" }, { "buf": "in_pos" }, { "buf": "in_seq" }, { "buf": "logits" }, { "var": "max_ctx" }] }]
+                }
+            }
+        });
+        let raw = serde_json::to_vec_pretty(&manifest_json).unwrap();
+        std::fs::write(&manifest_path, &raw).unwrap();
+        let manifest_sha = kaze_edge_manifest::sha256_hex(&raw);
+        let meta = TraceFileMetadata {
+            model: "trace-clamp-test".into(),
+            manifest_sha256: manifest_sha,
+            version: "0.1.0".into(),
+            clock_offset_ns: 1_700_000_000_000_000_000,
+            extra: Default::default(),
+        };
+        // Emit rows exceeding max_chunk (1024 > 512), seqs exceeding max_seqs (8 > 2),
+        // and kv exceeding max_context (9999 > 2048), plus an edge kv == 2048 step.
+        let records = vec![
+            StepRecord {
+                seq: 0,
+                program: "prefill".into(),
+                shape: "rows=1024,seqs=4".into(),
+                vars: String::new(),
+                kv: 9999,
+                graph: false,
+                start_ns: 1000,
+                end_ns: 2000,
+                accept_len: 0,
+                vmm_kv_mib: 0.0,
+                vmm_expert_mib: 0.0,
+                expert_cache_hit_permille: 0,
+                pcie_h2d_bytes: 0,
+                nvme_read_bytes: 0,
+            },
+            StepRecord {
+                seq: 1,
+                program: "decode".into(),
+                shape: "rows=8,seqs=8".into(),
+                vars: String::new(),
+                kv: 2048,
+                graph: true,
+                start_ns: 2000,
+                end_ns: 3000,
+                accept_len: 1,
+                vmm_kv_mib: 0.0,
+                vmm_expert_mib: 0.0,
+                expert_cache_hit_permille: 0,
+                pcie_h2d_bytes: 0,
+                nvme_read_bytes: 0,
+            },
+        ];
+        write_steps_parquet(&trace_dir.join("clamp.steps.parquet"), &records, &meta).unwrap();
+        // Mix in a 0-row valid Parquet file to confirm clean handling.
+        write_steps_parquet(&trace_dir.join("empty.steps.parquet"), &[], &meta).unwrap();
+
+        let out_toml = dir.join("serve.toml");
+        let rep = compile_trace_to_workload(&manifest_path, &trace_dir, &out_toml).expect("compile workload");
+        assert!(rep.pass);
+        assert_eq!(rep.steps, 2);
+        assert_eq!(rep.buckets, 2);
+        let wl: toml::Value = toml::from_str(&std::fs::read_to_string(&out_toml).unwrap()).unwrap();
+        for sc in wl["scenarios"].as_array().unwrap() {
+            let ctx = sc["context"].as_integer().unwrap();
+            let seqs = sc["seqs"].as_integer().unwrap();
+            let rows = sc["rows"].as_integer().unwrap();
+            assert!((1..=2048).contains(&ctx), "context must be clamped <= max_context: {sc}");
+            assert!((1..=2).contains(&seqs), "seqs must be clamped <= max_seqs: {sc}");
+            assert!(rows * seqs <= 512, "rows * seqs must be clamped <= max_total_tokens: {sc}");
+            assert!(rows <= ctx, "rows must be <= context: {sc}");
+            if sc["phase"].as_str() == Some("decode") {
+                assert_eq!(rows, 1, "decode fixed tokens_per_seq=1 must pin rows=1: {sc}");
+            }
+        }
+
+        // Single-sequence manifest (NO `VarRole::NumSeqs` declared) must clamp `seqs` to 1
+        // to match `kaze-edge bench` (which defaults `max_seqs_var` to 1).
+        let single_manifest_path = dir.join("single_seq_manifest.json");
+        let single_trace_dir = dir.join("single_traces");
+        std::fs::create_dir_all(&single_trace_dir).expect("mkdir");
+        let single_json = serde_json::json!({
+            "schema_version": "edge-1",
+            "model": "trace-single-seq",
+            "constants": { "VOCAB": 16 },
+            "vars": {
+                "tokens": { "role": "total_tokens", "max": 256, "graph_mode": "dynamic" }
+            },
+            "arenas": { "vram": { "tier": "vram_static" } },
+            "buffers": {
+                "in_toks": { "arena": "vram", "kind": "input", "fill": "input_tokens", "dtype": "i32", "shape": ["tokens"] },
+                "logits": { "arena": "vram", "kind": "output", "fill": "logits", "dtype": "f32", "shape": ["tokens", "VOCAB"] }
+            },
+            "modules": { "m": { "target": "cubin", "source": "m.cubin", "sha256": sha_dummy } },
+            "ops": {
+                "op": {
+                    "params": ["in buffer<i32>", "out buffer<f32>"],
+                    "impl": { "launches": [{ "module": "m", "entry": "e", "grid": [1, 1, 1], "block": [32, 1, 1] }] }
+                }
+            },
+            "programs": {
+                "decode": {
+                    "graph": false,
+                    "step": { "max_seqs": 1, "tokens_per_seq": 1 },
+                    "calls": [{ "op": "op", "args": [{ "buf": "in_toks" }, { "buf": "logits" }] }]
+                }
+            }
+        });
+        let single_raw = serde_json::to_vec_pretty(&single_json).unwrap();
+        std::fs::write(&single_manifest_path, &single_raw).unwrap();
+        let single_meta = TraceFileMetadata {
+            model: "trace-single-seq".into(),
+            manifest_sha256: kaze_edge_manifest::sha256_hex(&single_raw),
+            version: "0.1.0".into(),
+            clock_offset_ns: 1_700_000_000_000_000_000,
+            extra: Default::default(),
+        };
+        let single_rec = vec![StepRecord {
+            seq: 0,
+            program: "decode".into(),
+            shape: "rows=1,seqs=4".into(),
+            vars: String::new(),
+            kv: 512,
+            graph: false,
+            start_ns: 1000,
+            end_ns: 2000,
+            accept_len: 1,
+            vmm_kv_mib: 0.0,
+            vmm_expert_mib: 0.0,
+            expert_cache_hit_permille: 0,
+            pcie_h2d_bytes: 0,
+            nvme_read_bytes: 0,
+        }];
+        write_steps_parquet(&single_trace_dir.join("single.steps.parquet"), &single_rec, &single_meta).unwrap();
+        let single_out = dir.join("single_serve.toml");
+        let single_rep = compile_trace_to_workload(&single_manifest_path, &single_trace_dir, &single_out)
+            .expect("compile single-seq workload");
+        assert!(single_rep.pass);
+        let single_wl: toml::Value = toml::from_str(&std::fs::read_to_string(&single_out).unwrap()).unwrap();
+        assert_eq!(single_wl["scenarios"][0]["seqs"].as_integer(), Some(1));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

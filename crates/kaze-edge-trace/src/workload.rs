@@ -237,6 +237,14 @@ pub fn compile_trace_to_workload_with_machine(
 
     let max_context_var = manifest.vars.values().find(|v| v.role == Some(VarRole::MaxContext));
     let max_context_limit = max_context_var.map(|v| v.max);
+    let max_total_tokens_limit =
+        manifest.vars.values().find(|v| v.role == Some(VarRole::TotalTokens)).map(|v| v.max.max(1));
+    let max_seqs_limit = proto
+        .as_ref()
+        .and_then(|p| p.num_seqs.as_ref())
+        .map(|v| v.max.max(1))
+        .or_else(|| manifest.vars.values().find(|v| v.role == Some(VarRole::NumSeqs)).map(|v| v.max.max(1)))
+        .unwrap_or(1);
     let mut manifest_kv_buckets: Vec<u64> = max_context_var.map(|v| v.buckets.clone()).unwrap_or_default();
     manifest_kv_buckets.sort_unstable();
     manifest_kv_buckets.dedup();
@@ -267,7 +275,8 @@ pub fn compile_trace_to_workload_with_machine(
                 dropped += 1;
                 continue;
             };
-            let Some((rows_per_seq, seqs)) = extract_rows_and_seqs(&manifest, proto.as_ref(), &step, phase) else {
+            let Some((raw_rows_per_seq, raw_seqs)) = extract_rows_and_seqs(&manifest, proto.as_ref(), &step, phase)
+            else {
                 dropped += 1;
                 continue;
             };
@@ -275,13 +284,33 @@ pub fn compile_trace_to_workload_with_machine(
                 dropped += 1;
                 continue;
             }
+            // Clamp `seqs` and `rows_per_seq` to the manifest's declared bounds so generated
+            // `serve.toml` scenarios always pass `scripts/check.py` and `bench --fail-on-dropped`.
+            let prog_step = manifest.programs.get(&step.program).and_then(|p| p.step.as_ref());
+            let fixed_rows = prog_step.and_then(|st| match st.tokens_per_seq {
+                TokensPerSeq::Fixed(k) => Some(k.max(1)),
+                TokensPerSeq::Var(_) => None,
+            });
+            let prog_max_seqs = prog_step.map(|st| st.max_seqs.max(1)).unwrap_or(max_seqs_limit);
+            let mut seqs = raw_seqs.clamp(1, max_seqs_limit.min(prog_max_seqs));
+            if let (Some(k), Some(mt)) = (fixed_rows, max_total_tokens_limit) {
+                seqs = seqs.min((mt / k).max(1));
+            }
+            let per_seq_chunk_cap = max_total_tokens_limit.map(|mt| (mt / seqs).max(1));
+            let mut rows_per_seq = fixed_rows.unwrap_or_else(|| raw_rows_per_seq.max(1));
+            if let Some(cap) = per_seq_chunk_cap {
+                rows_per_seq = rows_per_seq.min(cap);
+            }
+            if let Some(mc) = max_context_limit {
+                rows_per_seq = rows_per_seq.min(mc.max(1));
+            }
             let raw_kv = (step.kv as u64).max(rows_per_seq);
             let kv_bucket = snap_kv_bucket_bounded(raw_kv, &manifest_kv_buckets, max_context_limit).max(rows_per_seq);
             let kv_bucket = max_context_limit.map_or(kv_bucket, |mc| kv_bucket.min(mc.max(1)));
             let rel_err = (kv_bucket.abs_diff(raw_kv) as f64) / (kv_bucket.max(1) as f64);
             let step_fidelity = (1.0 - rel_err.min(1.0)).clamp(0.0, 1.0);
 
-            let shape_norm = if step.shape.trim().is_empty() {
+            let shape_norm = if step.shape.trim().is_empty() || rows_per_seq != raw_rows_per_seq || seqs != raw_seqs {
                 format!("rows={rows_per_seq},seqs={seqs}")
             } else {
                 step.shape.clone()

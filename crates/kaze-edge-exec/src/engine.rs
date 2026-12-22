@@ -1607,7 +1607,10 @@ impl Engine {
         if data.is_empty() {
             return Ok(());
         }
-        let copy_res = if addr.host_ptr.is_some()
+        // Exclude `ArenaTier::VramStatic` (including `UmaFolded`) so UMA device buffers stay
+        // stream-ordered on `lanes[0].stream` via `copy_h2d_async` instead of racing GPU kernels
+        // with an unsynchronized host `memcpy`.
+        let copy_res = if (addr.host_ptr.is_some() && addr.tier != kaze_edge_manifest::ArenaTier::VramStatic)
             || self.memory.buffer_device(buf_name).is_some_and(|dev| dev != self.primary_device)
         {
             self.memory.copy_h2d(buf_name, data)
@@ -2520,8 +2523,9 @@ impl Engine {
             self.state_capacity_dirty = true;
             self.refresh_state_active_bytes_from_memory();
         }
-        if self.preserved_cache_dirty_flag.swap(false, Ordering::AcqRel) {
+        if self.preserved_cache_dirty_flag.load(Ordering::Acquire) {
             self.invalidate_preserved_cache_metadata()?;
+            self.preserved_cache_dirty_flag.store(false, Ordering::Release);
         }
 
         if prog.transient_vmm_states.is_empty() {
@@ -2557,7 +2561,10 @@ impl Engine {
         self.external_vram_reserved_bytes = bytes;
     }
 
-    fn build_transient_vmm_ledger(&self, requests: &[TransientStateRequest]) -> Result<ElasticVmmLedger, ExecError> {
+    fn build_transient_vmm_ledger(
+        &self,
+        requests: &[TransientStateRequest],
+    ) -> Result<(ElasticVmmLedger, u64), ExecError> {
         let manifest = self.verified.manifest();
         let transient_all: BTreeSet<&str> =
             manifest.programs.values().flat_map(|p| p.transient_vmm_states.iter().map(String::as_str)).collect();
@@ -2701,7 +2708,10 @@ impl Engine {
         } else {
             gran
         };
-        let total_vmm_bytes = live_vmm_used.saturating_add(usable_free).max(chunk_bytes);
+        // Keep unaligned `usable_free` out of `total_vmm_bytes` (where `ElasticVmmLedger::new`'s
+        // `align_down(..., chunk_bytes)` would truncate up to `chunk_bytes - 1` of live free VRAM!)
+        // and forward it directly as exact `external_free_bytes` slack into `plan_transient_borrow_with_free_headroom`.
+        let total_vmm_bytes = live_vmm_used.max(chunk_bytes);
 
         let cfg = VmmLedgerConfig {
             total_vmm_bytes,
@@ -2724,7 +2734,7 @@ impl Engine {
         let mut ledger = ElasticVmmLedger::new(cfg)
             .map_err(|e| ExecError::InvalidArg(format!("transient ElasticVmmLedger init failed: {e}")))?;
         ledger.resync_active_bytes(kv_active, gdn_active, expert_active);
-        Ok(ledger)
+        Ok((ledger, usable_free))
     }
 
     fn apply_vmm_resize_actions(&mut self, actions: &[VmmResizeAction]) -> Result<(), ExecError> {
@@ -2772,9 +2782,9 @@ impl Engine {
             });
         }
 
-        let mut ledger = self.build_transient_vmm_ledger(&requests)?;
+        let (mut ledger, usable_free) = self.build_transient_vmm_ledger(&requests)?;
         let plan = ledger
-            .plan_transient_borrow(&requests)
+            .plan_transient_borrow_with_free_headroom(&requests, usable_free)
             .map_err(|e| ExecError::InvalidArg(format!("transient VMM borrow rejected by ElasticVmmLedger: {e}")))?;
         let donor_shrunk = plan.borrow_actions.iter().any(|act| match act {
             VmmResizeAction::ShrinkState { state_name, from_bytes, target_bytes, .. } => {
@@ -2824,6 +2834,9 @@ impl Engine {
         // subsequent decode steps never read stale entries from uninitialized tail frames.
         if donor_shrunk {
             if let Err(e) = self.invalidate_preserved_cache_metadata() {
+                // Keep dirty flag armed so the next `run_program` retries invalidation even if an
+                // earlier `body_res?` masks `reclaim_res`.
+                self.preserved_cache_dirty_flag.store(true, Ordering::Release);
                 if first_err.is_none() {
                     first_err = Some(e);
                 }

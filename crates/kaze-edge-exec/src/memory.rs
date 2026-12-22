@@ -316,9 +316,10 @@ pub trait ExecMemory: Send + Sync {
     fn prepare_state_backing_restore_handle(
         &mut self,
         state_name: &str,
+        byte_offset: u64,
         logical_bytes: u64,
     ) -> Option<Result<StateBackingOdirectHandle, ExecError>> {
-        let _ = (state_name, logical_bytes);
+        let _ = (state_name, byte_offset, logical_bytes);
         None
     }
 
@@ -512,9 +513,10 @@ impl<T: ExecMemory + ?Sized> ExecMemory for Box<T> {
     fn prepare_state_backing_restore_handle(
         &mut self,
         state_name: &str,
+        byte_offset: u64,
         logical_bytes: u64,
     ) -> Option<Result<StateBackingOdirectHandle, ExecError>> {
-        (**self).prepare_state_backing_restore_handle(state_name, logical_bytes)
+        (**self).prepare_state_backing_restore_handle(state_name, byte_offset, logical_bytes)
     }
 
     fn spill_state_backing_odirect(&self, state_name: &str, path: &Path) -> Result<u64, ExecError> {
@@ -771,12 +773,14 @@ impl<T: ExecMemory + ?Sized> ExecMemory for SharedExec<T> {
     fn prepare_state_backing_restore_handle(
         &mut self,
         state_name: &str,
+        byte_offset: u64,
         logical_bytes: u64,
     ) -> Option<Result<StateBackingOdirectHandle, ExecError>> {
-        self.0
-            .write()
-            .expect("SharedExec lock poisoned")
-            .prepare_state_backing_restore_handle(state_name, logical_bytes)
+        self.0.write().expect("SharedExec lock poisoned").prepare_state_backing_restore_handle(
+            state_name,
+            byte_offset,
+            logical_bytes,
+        )
     }
 
     fn spill_state_backing_odirect(&self, state_name: &str, path: &Path) -> Result<u64, ExecError> {
@@ -799,7 +803,7 @@ impl<T: ExecMemory + ?Sized> ExecMemory for SharedExec<T> {
         let handle = {
             let mut guard = self.0.write().expect("SharedExec lock poisoned");
             let cap = guard.state(state_name).map_or(0, |s| s.backing_bytes);
-            guard.prepare_state_backing_restore_handle(state_name, cap)
+            guard.prepare_state_backing_restore_handle(state_name, 0, cap)
         };
         if let Some(res) = handle {
             let h = res?;
@@ -840,7 +844,7 @@ impl<T: ExecMemory + ?Sized> ExecMemory for SharedExec<T> {
     ) -> Result<u64, ExecError> {
         let handle = {
             let mut guard = self.0.write().expect("SharedExec lock poisoned");
-            guard.prepare_state_backing_restore_handle(state_name, logical_bytes)
+            guard.prepare_state_backing_restore_handle(state_name, byte_offset, logical_bytes)
         };
         if let Some(res) = handle {
             let h = res?;
@@ -1068,9 +1072,13 @@ impl ExecMemory for MemoryManager {
     fn prepare_state_backing_restore_handle(
         &mut self,
         state_name: &str,
+        byte_offset: u64,
         logical_bytes: u64,
     ) -> Option<Result<StateBackingOdirectHandle, ExecError>> {
-        Some(MemoryManager::prepare_state_backing_restore_handle(self, state_name, logical_bytes).map_err(Into::into))
+        Some(
+            MemoryManager::prepare_state_backing_restore_handle(self, state_name, byte_offset, logical_bytes)
+                .map_err(Into::into),
+        )
     }
 
     fn spill_state_backing_odirect(&self, state_name: &str, path: &Path) -> Result<u64, ExecError> {

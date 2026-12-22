@@ -476,20 +476,21 @@ fn probe_secondary_gpu_info(sec_ctx: &CudaContext) -> Result<GpuInfo, ExecError>
     let supports_memop_u64 = attr_memop64 && live_memop_ok;
     let supports_vmm =
         drv.device_attribute(dev, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED).unwrap_or(0) != 0;
+    let integrated = sec_ctx.is_integrated();
     Ok(GpuInfo {
         index: sec_ctx.device_ordinal(),
         name,
         sm,
         vram_mib,
         max_shared_mem_bytes,
-        pcie_gen: pcie.gen,
-        pcie_lanes: pcie.width,
+        pcie_gen: if integrated { 0 } else { pcie.gen },
+        pcie_lanes: if integrated { 0 } else { pcie.width },
         numa_node,
         supports_memop_u64,
         supports_vmm,
         supports_tma: major >= 9,
         supports_pdl: major >= 9,
-        integrated: sec_ctx.is_integrated(),
+        integrated,
     })
 }
 
