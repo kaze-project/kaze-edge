@@ -26,7 +26,7 @@
 
 - **Model Repository Template & Agent Workflows**: Standard `kaze-edge-template` layout plus bring-up and two-tier optimization workflows (macro offload-topology search + micro kernel/fusion optimization driven by 4-engine telemetry) across FP8, W4A16/W4A8, FP4, VLM, multi-GPU, and UMA targets.
 - **Windows WDDM Backend**: `crates/kaze-edge-mem/src/os/windows.rs` implementing `VirtualAlloc`, `ReadFile` with `FILE_FLAG_NO_BUFFERING`, and WDDM pinned-memory staging behind the existing `kaze_edge_mem::os` isolation seam.
-- **Non-CUDA GPU Backends**: Implement `hsaco` (AMD ROCm / Strix Halo) and `metallib` (Apple Silicon) module targets already reserved in `ModuleTarget`, reusing the pure-CPU `manifest`, `pool`, `test`, and `serve` crates unchanged.
+- **Non-CUDA GPU Backends**: Add future `hsaco` (AMD ROCm / Strix Halo) and `metallib` (Apple Silicon) module targets to `ModuleTarget` once their driver backends are implemented, reusing the pure-CPU `manifest`, `pool`, `test`, and `serve` crates unchanged.
 
 ---
 

@@ -56,6 +56,8 @@ uint32_t kaze_edge_cpu_abi_version(void);
 4. **`worker_numa_node(pool_handle, worker_idx)`**: Returns the OS NUMA node ID pinned to `worker_idx`, allowing multi-socket `numa_tp` kernels to route work onto socket-local memory without querying OS syscalls.
 5. **`parallel_for_numa(pool_handle, numa_node, total_chunks, fn, user_ctx)`**: Static contiguous work partitioning restricted strictly to worker threads pinned to `numa_node` (falling back cleanly to the pool when no dedicated workers exist on `numa_node`).
 
+> **Non-reentrancy guarantee**: `parallel_for`, `parallel_steal`, and `parallel_for_numa` are **not re-entrant**. Calling any of them recursively from inside an active task callback `fn` never deadlocks the pool barrier: the runtime detects re-entry via a thread-local guard and executes the inner chunks inline serially on the calling worker thread.
+
 ---
 
 ## 3. Rules for Model-Repo CPU Kernels

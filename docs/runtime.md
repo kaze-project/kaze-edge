@@ -26,8 +26,9 @@
 - Arenas declaring `"uma_fold": true` allocate `VramStatic` buffers as zero-copy host-accessible unified memory (`VramBuffer::alloc_uma_folded`), allowing weight loading to stream directly into the folded buffer with zero H2D copy.
 
 ### Single-Process Multi-GPU (`DeviceExecState` & `extern:peer_copy`)
-- Manifests referencing multiple `Arena::device` indices run inside **one** process (`MemoryManager::device_contexts`), sharing a single `host_pinned` weight pool and a single resident CPU worker pool (zero NCCL and zero multi-process DRAM duplication). Device indices exceeding `CudaDriver::device_count()` fail closed at allocation time.
+- Manifests referencing multiple `Arena::device` indices run inside **one** process (`MemoryManager::device_contexts`), mapping logical manifest `device` IDs through `AllocateOptions::gpu_ordinals` (`--gpu 0,1`) while sharing a single `host_pinned` weight pool and a single resident CPU worker pool (zero NCCL and zero multi-process DRAM duplication). Device indices exceeding `CudaDriver::device_count()` fail closed at allocation time.
 - All CUDA allocation, copy, VMM, and drop paths preserve caller thread context via RAII `CudaContextGuard`.
+- `MemoryManager` maintains a monotonic `layout_epoch` incremented on any VMM resize or backing-address mutation; `Engine` compares `last_layout_epoch` before graph replay and invalidates stale captured CUDA Graphs automatically, synchronizing all side lanes (`sync_all_lanes`) before shrinking any VMM pool.
 - In `kaze-edge-exec`, `Engine` maintains per-device `DeviceExecState` (device context, streams, cuBLASLt handle, and `.cubin` modules loaded for each device's `ctx.arch_sm()` via `ModuleSpec::arch_sources`) with zero overhead on single-GPU manifests.
 - `extern:peer_copy` transfers device buffers/states across distinct GPU ordinals using `cuMemcpyPeerAsync` (enabling `cuCtxEnablePeerAccess` when `cuDeviceCanAccessPeer` succeeds, or falling back cleanly through a host-staged copy) synchronized by cross-device CUDA events.
 
@@ -46,7 +47,7 @@
   - `kaze-edge pack --only-tier nvme_direct` materializes **only** `nvme_direct` (and `overflow_arena` targeting `nvme_direct`) buffers into `.kew`, avoiding duplicating an entire checkpoint on SSD.
   - `kaze-edge pack --all` packs every bound weight buffer for maximum `O_DIRECT` cold-start speed.
   - At load time, `MemoryManager` resolves each buffer from `.kew` if present (zero-copy `O_DIRECT`) and transparently falls back to `.safetensors` for unpacked buffers.
-- **Post-`derive` Caching & Integrity**: With `--run-derive` (mutually exclusive with `--only-tier`), `pack` executes `derive: true` programs once offline (respecting `--ram-budget`) and persists finalized `weight` buffers into `.kew` via atomic temp-file + `fsync` + `rename` writes (omitting transient `source` buffers and eliminating `SIGBUS` truncation hazards). `index.manifest_sha256` binds a deterministic weight/layout fingerprint together with resolved calibration constants, source `.safetensors` digests, and (when `derive_completed: true`) `derive` programs and module `.cubin`/`.so` hashes (including `arch_sources`) so compute-kernel optimizations can share `.kew` caches across `test span` and `bench --compare` without repacking. At load time, `KewReader` verifies `index.manifest_sha256`, `index.model`, `entry.logical_bytes`, `entry.dtype`, 4096B alignment, `fstat` shard length, and entry bounds fail-closed.
+- **Post-`derive` Caching & Integrity**: With `--run-derive` (mutually exclusive with `--only-tier`), `pack` executes `derive: true` programs once offline (respecting `--ram-budget`) and persists finalized `weight` buffers into `.kew` via atomic temp-file + `fsync` + `rename` writes (omitting transient `source` buffers and eliminating `SIGBUS` truncation hazards). `index.manifest_sha256` binds a deterministic weight/layout fingerprint together with resolved calibration constants and (when `derive_completed: true`) `derive` programs and module `.cubin`/`.so` hashes (including `arch_sources`), while `index.source_digest` independently fingerprints the source `.safetensors` files — enabling standalone `.kew` caches to verify cleanly while allowing compute-kernel optimizations to share `.kew` caches across `test span` and `bench --compare` without repacking. At load time, `KewReader` verifies `index.manifest_sha256`, `index.source_digest` (when source weights are present), `index.model`, `entry.logical_bytes`, `entry.dtype`, 4096B alignment, `fstat` shard length, and entry bounds fail-closed.
 
 ---
 
@@ -60,9 +61,10 @@ Every invocation of a `graph: true` program with `active_workers` follows a stri
 4. **Launch**: A single `cuGraphLaunch` executes the full model; GPU hardware front-end waits (`cuStreamWaitValue64_v2` on mapped `CUdeviceptr`) synchronize with resident workers at 0 SM occupancy.
 5. **Quiesce**: Explicit `quiesce_req` + `idle_cv` barriers disarm `cpu`/`dma`/`nvme` workers cleanly before step teardown; workers park via condvar after `spin_budget` idle iterations so an idle local server consumes ~0% CPU.
 
-### Automatic RAII `transient_vmm_states` Borrow & Reclaim
+### Automatic RAII `transient_vmm_states` Borrow & Reclaim & Multimodal `MropePositions`
 - When a program declares `transient_vmm_states` (for example, an `encode_vision` auxiliary program borrowing elastic `vram_vmm` scratch), `Engine::run_program_with_hook` automatically maps physical VMM chunks for each listed state before execution and wraps the run in a RAII `TransientVmmGuard`.
 - On normal completion, runtime error, or panic unwind (in both eager and CUDA Graph modes), `TransientVmmGuard` unmaps every transient state back down to its `min_bytes` (`0`) and re-synchronizes `Fill::StateCapacity` buffers so zero transient VRAM leaks into subsequent decode steps.
+- In `kaze-edge-runtime`, `EngineServeBackend` tracks explicit `MropePositions` (`FullPrompt` vs `VisionSpan`) across multi-turn vision/text requests (clearing stale vision coordinates at turn boundaries and reading `VISION_PATCH_SIZE` / `PATCH_SIZE` declaratively from `manifest.constants`).
 
 ---
 
