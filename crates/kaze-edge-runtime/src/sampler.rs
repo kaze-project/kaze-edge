@@ -297,7 +297,7 @@ pub struct SamplerScratch {
     weights: Vec<(usize, f32)>,
     /// Reusable `(token_id, exp_weight)` buffer for histogram bins strictly above `cutoff_bin`.
     above: Vec<(usize, f32)>,
-    /// Reusable `(token_id, scaled_logit, exp_weight)` buffer for the single `cutoff_bin` sorted in top-p.
+    /// Reusable `(token_id, raw_logit, exp_weight)` buffer for the single `cutoff_bin` sorted in top-p.
     cutoff: Vec<(usize, f32, f32)>,
     /// Reusable `(token_id, raw_logit)` buffer for single-pass `top_k > 0` selection.
     candidates: Vec<(usize, f32)>,
@@ -380,13 +380,10 @@ fn norm_zero_f32(v: f32) -> f32 {
 }
 
 #[inline]
-fn normalize_scaled_f32(v: f32, max_raw: f32, inv_t: f32) -> f32 {
-    let scaled = (v - max_raw) * inv_t;
-    if scaled == 0.0 {
-        0.0
-    } else {
-        scaled
-    }
+fn normalize_scaled_f32(v: f32, max_raw: f32, inv_t: f64) -> f32 {
+    // Subtract and scale before narrowing. Both the difference and reciprocal
+    // can overflow f32 even when all inputs are finite.
+    ((f64::from(v) - f64::from(max_raw)) * inv_t) as f32
 }
 
 /// Fast, branchless, vectorizable `exp(x)` for `x <= 0.0` accurate to ~1 ULP of `f32`
@@ -776,7 +773,7 @@ fn sample_token_core(
         return if found { Ok(best_idx) } else { Err(SamplerError::AllNonFinite) };
     }
 
-    let inv_t = 1.0_f32 / params.temperature;
+    let inv_t = 1.0_f64 / f64::from(params.temperature);
     let min_p = params.min_p;
     let top_p = params.top_p;
     let has_min_p = min_p > 0.0;
@@ -784,7 +781,7 @@ fn sample_token_core(
 
     // Path 1: `top_k > 0` — single linear pass directly in raw `f32` logit space!
     // Eliminates Pass 1 completely because `(v - max) * inv_t` is strictly monotonic in `v`.
-    if params.top_k > 0 {
+    if params.top_k > 0 && min_p < 1.0 {
         let k = params.top_k.min(n);
         let cap = k.saturating_add(k.clamp(64, 8192)).min(n);
         scratch.candidates.clear();
@@ -866,7 +863,7 @@ fn sample_token_core(
         return Ok(scratch.probs.last().map_or(best_idx, |&(idx, _)| idx));
     }
 
-    // Pass 1 for `top_k == 0`: find `(max_raw, min_raw, best_idx, finite_count)` in `f32`.
+    // Find the extrema and count finite, unmasked logits.
     let mut best_idx = 0usize;
     let mut max_raw = f32::NEG_INFINITY;
     let mut min_raw = f32::INFINITY;
@@ -887,6 +884,21 @@ fn sample_token_core(
     }
     if finite_count == 0 {
         return Err(SamplerError::AllNonFinite);
+    }
+
+    // At min_p == 1 only raw maxima survive, even when temperature scaling
+    // or exponentiation rounds a lower logit to the same weight. Ties are
+    // ordered by token ID, truncated by top_k, then by the nucleus cutoff.
+    if min_p == 1.0 || (has_top_p && max_raw == min_raw) {
+        let is_max = |&i: &usize| !eos_mask.is_masked(i) && get(i) == max_raw;
+        let tied = if max_raw == min_raw { finite_count } else { (0..n).filter(is_max).count() };
+        if tied <= 1 {
+            return Ok(best_idx);
+        }
+        let k = if params.top_k == 0 { tied } else { tied.min(params.top_k) };
+        let keep = ((f64::from(top_p) * k as f64).ceil() as usize).clamp(1, k);
+        let rank = ((rng.next_f64() * keep as f64) as usize).min(keep - 1);
+        return Ok((0..n).filter(is_max).nth(rank).unwrap_or(best_idx));
     }
 
     let logit_floor = if has_min_p { min_p.ln().max(SOFTMAX_EXP_CUTOFF_F32) } else { SOFTMAX_EXP_CUTOFF_F32 };
@@ -930,61 +942,9 @@ fn sample_token_core(
     // Path 3: `top_k == 0 && top_p < 1.0` — `O(V)` 256-bin log-prob histogram sorting ONLY
     // the single cutoff bin (`< 256` items on realistic LLM logits), achieving `< 1.5 ms` on
     // 262K `N(0, 3)` logits with zero steady-state heap allocations!
-    let raw_span = (max_raw - min_raw) * inv_t;
-    if !raw_span.is_finite() || raw_span <= 0.0 {
-        // All finite logits are tied (`scaled == 0.0`); exact nucleus is the first `ceil(top_p * finite_count)`
-        // finite tokens in lowest-token-ID order.
-        let keep = ((f64::from(top_p) * (finite_count as f64)).ceil() as usize).clamp(1, finite_count);
-        let pick_rank = ((rng.next_f64() * (keep as f64)).floor() as usize).min(keep - 1);
-        let mut seen = 0usize;
-        for i in 0..n {
-            let v = get(i);
-            if !v.is_finite() || eos_mask.is_masked(i) {
-                continue;
-            }
-            if seen == pick_rank {
-                return Ok(i);
-            }
-            seen += 1;
-        }
-        return Ok(best_idx);
-    }
-    if has_min_p && logit_floor >= 0.0 {
-        // `min_p == 1.0`: only tokens tied with `max_raw` (`scaled >= 0.0`) survive `min_p`;
-        // sample uniformly across the first `ceil(top_p * tied_max_count)` tied maxima.
-        let mut tied_max_count = 0usize;
-        for i in 0..n {
-            let v = get(i);
-            if !v.is_finite() || eos_mask.is_masked(i) {
-                continue;
-            }
-            if normalize_scaled_f32(v, max_raw, inv_t) >= 0.0 {
-                tied_max_count += 1;
-            }
-        }
-        if tied_max_count <= 1 {
-            return Ok(best_idx);
-        }
-        let keep = ((f64::from(top_p) * (tied_max_count as f64)).ceil() as usize).clamp(1, tied_max_count);
-        let pick_rank = ((rng.next_f64() * (keep as f64)).floor() as usize).min(keep - 1);
-        let mut seen = 0usize;
-        for i in 0..n {
-            let v = get(i);
-            if !v.is_finite() || eos_mask.is_masked(i) {
-                continue;
-            }
-            if normalize_scaled_f32(v, max_raw, inv_t) >= 0.0 {
-                if seen == pick_rank {
-                    return Ok(i);
-                }
-                seen += 1;
-            }
-        }
-        return Ok(best_idx);
-    }
-    let span = raw_span.min(-logit_floor);
-
-    let inv_step = ((HIST_BINS - 1) as f32) / span;
+    let raw_span = (f64::from(max_raw) - f64::from(min_raw)) * inv_t;
+    let span = raw_span.min(f64::from(-logit_floor));
+    let inv_step = (((HIST_BINS - 1) as f64) / span).min(f64::from(f32::MAX)) as f32;
     let mut bin_sum = [0.0_f64; HIST_BINS];
     let mut bin_count = [0u32; HIST_BINS];
     let mut total_sum = 0.0_f64;
@@ -1027,7 +987,7 @@ fn sample_token_core(
 
     // Conservative raw-logit lower bound (computed in f64 to avoid f32 precision loss
     // at large |max_raw| or small temperature) for fast rejection of bins `> cutoff_bin` in Pass 3.
-    let step = f64::from(span) / ((HIST_BINS - 1) as f64);
+    let step = span / ((HIST_BINS - 1) as f64);
     let cutoff_scaled_lo =
         if cutoff_bin + 1 >= HIST_BINS { f64::from(logit_floor) } else { -(((cutoff_bin + 1) as f64) * step) };
     let raw_lower_bound_f64 = f64::from(max_raw) + (cutoff_scaled_lo - 1e-3_f64) * f64::from(params.temperature);
@@ -1066,7 +1026,7 @@ fn sample_token_core(
             verified_above_mass += f64::from(w);
             scratch.above.push((i, w));
         } else {
-            scratch.cutoff.push((i, scaled, w));
+            scratch.cutoff.push((i, norm_zero_f32(v), w));
         }
     }
 
@@ -1604,6 +1564,23 @@ mod tests {
     }
 
     #[test]
+    fn nucleus_keeps_the_true_maximum_when_scaling_overflows_or_underflows_f32() {
+        for (logits, temperature) in [
+            ([f32::MIN, 1.0], 0.5),
+            ([f32::MIN, f32::MAX], f32::MAX),
+            ([0.0, 1.0], f32::from_bits(1)),
+            ([0.0, f32::MIN_POSITIVE], f32::MAX),
+        ] {
+            let row: Vec<u8> = logits.into_iter().flat_map(f32::to_le_bytes).collect();
+            let params = SamplingParams { temperature, top_k: 0, top_p: 0.5, ..Default::default() };
+            for seed in 0..16 {
+                let id = sample_logits(DType::F32, &row, params, &mut Rng::new(seed)).unwrap();
+                assert_eq!(id, 1, "logits={logits:?}, temperature={temperature}, seed={seed}");
+            }
+        }
+    }
+
+    #[test]
     fn large_top_k_above_8192_and_extreme_temperatures_are_linear_and_finite() {
         let vocab = 20_000usize;
         let mut logits = vec![0u8; vocab * 4];
@@ -1649,6 +1626,31 @@ mod tests {
 
         // Empty sub-byte slice fails closed with EmptyLogits.
         assert_eq!(sample_logits(DType::Fp4E2m1, &[], greedy, &mut rng), Err(SamplerError::EmptyLogits));
+    }
+
+    #[test]
+    fn min_p_one_distinguishes_raw_logits_even_when_exponentials_round_to_one() {
+        for (small, temperature) in [(1.0_f32, 1.0e10_f32), (f32::MIN_POSITIVE, f32::MAX)] {
+            let row: Vec<u8> = [0.0, small].into_iter().flat_map(f32::to_le_bytes).collect();
+            for top_k in [0, 2] {
+                for top_p in [0.95, 1.0] {
+                    let params = SamplingParams { temperature, top_k, top_p, min_p: 1.0, ..Default::default() };
+                    for seed in 0..16 {
+                        let id = sample_logits(DType::F32, &row, params, &mut Rng::new(seed)).unwrap();
+                        assert_eq!(id, 1, "temperature={temperature}, top_k={top_k}, top_p={top_p}, seed={seed}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn min_p_one_respects_top_k_then_nucleus_on_tied_maxima() {
+        let row: Vec<u8> = [0.0_f32, 1.0, 0.0, 1.0, 1.0, 1.0].into_iter().flat_map(f32::to_le_bytes).collect();
+        let params = SamplingParams { temperature: 1.0, top_k: 2, top_p: 0.5, min_p: 1.0, ..Default::default() };
+        for seed in 0..32 {
+            assert_eq!(sample_logits(DType::F32, &row, params, &mut Rng::new(seed)).unwrap(), 1);
+        }
     }
 
     #[test]
