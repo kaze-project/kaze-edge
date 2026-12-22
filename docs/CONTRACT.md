@@ -11,8 +11,8 @@ Single-page machine-verified contract for `kaze-edge` (`schema_version: "edge-1"
 | `test invariants` | `kaze-edge test invariants --manifest <m> --kernels <k> --gpu <g> [--machine <m>] --weights <w> [--draft-weights <d>] --json` | `0` pass, `1` fail, `2` skip |
 | `test span` | `kaze-edge test span --ref <mA> --cand <mB> --kernels <kA> --cand-kernels <kB> --gpu <g> [--machine <m>] --weights <w> [--draft-weights <d>] --json` | `0` pass, `1` fail, `2` inconclusive |
 | `test logits` | `kaze-edge test logits {record\|check} ... --json` | `0` pass, `1` fail |
-| `bench` | `kaze-edge bench --manifest <mA> --kernels <kA> --compare <mB> --compare-kernels <kB> --workload <wl> --gpu <g> --abba-rounds <N> [--screen-first --screen-min-delta-pct <f64>] [--fail-on-dropped] [--watchdog-secs <u64>] --json` | `0` ok, `1` error |
-| `serve` / `workload` | `kaze-edge serve --trace --trace-dir <dir> [--trace-port <p>] [--trace-spans] [--trace-gpu-kernels]` / `kaze-edge workload --manifest <m> --trace <dir> --out <workloads/serve.toml> --json` | `0` ok, `1` error |
+| `bench` | `kaze-edge bench --manifest <mA> --kernels <kA> --compare <mB> --compare-kernels <kB> --workload <wl> --gpu <g> --abba-rounds <N> [--machine <m>] --weights <w> [--draft-weights <d>] [--screen-first --screen-min-delta-pct <f64>] [--fail-on-dropped] [--watchdog-secs <u64>] --json` | `0` ok, `1` error |
+| `serve` / `workload` | `kaze-edge serve --trace --trace-dir <dir> [--trace-port <p>] [--trace-spans] [--trace-gpu-kernels]` / `kaze-edge workload --manifest <m> [--machine <m>] --trace <dir> --out <workloads/serve.toml> --json` | `0` ok, `1` error |
 
 ## JSON Schemas
 

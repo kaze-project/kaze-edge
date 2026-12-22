@@ -23,7 +23,10 @@ pub use parquet::{
 pub use ring::{
     copy_str_truncated, StepTraceRing, StepTraceRow, MAX_PROGRAM_LEN, MAX_SHAPE_LEN, MAX_VARS_LEN, STEP_ROW_BYTES,
 };
-pub use workload::{compile_trace_to_workload, snap_kv_bucket, WorkloadCompileReport};
+pub use workload::{
+    compile_trace_to_workload, compile_trace_to_workload_with_machine, snap_kv_bucket, snap_kv_bucket_bounded,
+    WorkloadCompileReport,
+};
 pub use writer::{
     format_rotated_parquet_path, utc_components_from_unix_secs, OnlineTraceSession, TraceWriterConfig,
     DEFAULT_ROTATION_INTERVAL_SECS, DEFAULT_TRACE_RING_CAPACITY,

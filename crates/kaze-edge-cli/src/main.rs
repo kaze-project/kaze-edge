@@ -1,6 +1,7 @@
 //! `kaze-edge` CLI binary:
-//! 8 model-agnostic subcommands (`verify`, `calibrate`, `pack`, `dump`, `test`, `bench`, `run`, `serve`)
-//! with optional `kaze-edge.toml` workspace/target resolution and clean `ExitCode` teardown.
+//! 10 model-agnostic subcommands (`contract`, `verify`, `calibrate`, `pack`, `dump`, `test`,
+//! `bench`, `run`, `serve`, `workload`) with optional `kaze-edge.toml` workspace/target
+//! resolution and clean `ExitCode` teardown.
 
 #![forbid(unsafe_code)]
 
@@ -66,12 +67,30 @@ struct ArtifactPathsArgs {
     kew_cache: Option<PathBuf>,
 }
 
+/// Parses a single GPU ordinal (`"0"`) or comma-separated multi-GPU list (`"0,1"`), validating
+/// every ordinal and returning the primary (first) GPU ordinal.
+fn parse_gpu_ordinal_arg(raw: &str) -> Result<u32, String> {
+    let mut first: Option<u32> = None;
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            return Err(format!("invalid empty GPU ordinal in `{raw}`"));
+        }
+        let ord = trimmed.parse::<u32>().map_err(|_| format!("invalid GPU ordinal `{trimmed}` in `{raw}`"))?;
+        if first.is_none() {
+            first = Some(ord);
+        }
+    }
+    first.ok_or_else(|| format!("empty GPU specification `{raw}`"))
+}
+
 /// Shared artifact paths plus runtime hardware/budget flags (`--gpu`, `--ram-budget`, `--nvme-dir`).
 #[derive(Debug, Clone, Default, Args)]
 struct RuntimeBaseArgs {
     #[command(flatten)]
     artifacts: ArtifactPathsArgs,
-    #[arg(long)]
+    /// Primary GPU ordinal (accepts single `"0"` or comma-separated multi-GPU spec `"0,1"`).
+    #[arg(long, value_parser = parse_gpu_ordinal_arg)]
     gpu: Option<u32>,
     #[arg(long)]
     ram_budget: Option<String>,
@@ -245,7 +264,7 @@ enum Command {
     },
     /// Probe local GPU, NUMA, DRAM, PCIe, P2P, UMA, and NVMe characteristics to generate machine.toml.
     Calibrate {
-        #[arg(long)]
+        #[arg(long, value_parser = parse_gpu_ordinal_arg)]
         gpu: Option<u32>,
         #[arg(long)]
         nvme_dir: Option<PathBuf>,
@@ -282,7 +301,7 @@ enum Command {
         /// Compiled kernel artifacts directory (required when `--run-derive` is set).
         #[arg(long)]
         kernels: Option<PathBuf>,
-        #[arg(long)]
+        #[arg(long, value_parser = parse_gpu_ordinal_arg)]
         gpu: Option<u32>,
         /// Optional host RAM budget enforced during `--run-derive` (e.g. `48G`).
         #[arg(long)]
@@ -515,6 +534,9 @@ enum Command {
         /// Path to `manifest.json` (used to verify `manifest_sha256` and program phases).
         #[arg(long)]
         manifest: Option<PathBuf>,
+        /// Optional path to `machine.toml` to resolve calib-dependent manifests.
+        #[arg(long)]
+        machine: Option<PathBuf>,
         /// Directory containing rotated `*.steps.parquet` trace files.
         #[arg(long)]
         trace: PathBuf,
@@ -607,7 +629,7 @@ enum TestLogitsCommand {
         #[arg(long)]
         prompt: Option<String>,
         /// Optional path to prompt/question suite (JSON array, JSONL, or line-delimited prompts).
-        #[arg(long)]
+        #[arg(long = "questions", alias = "prompts")]
         questions: Option<PathBuf>,
         /// Optional KV resident capacity override (pages) for recording.
         #[arg(long)]
@@ -615,8 +637,11 @@ enum TestLogitsCommand {
         /// Optional explicit logits buffer name overriding `fill: "logits"`.
         #[arg(long)]
         logits_buffer: Option<String>,
-        #[arg(long, default_value_t = 8)]
+        #[arg(long, alias = "max-tokens", default_value_t = 8)]
         steps: usize,
+        /// Optional deterministic sampling seed for teacher-forced recording.
+        #[arg(long)]
+        seed: Option<u64>,
         #[arg(long)]
         out: PathBuf,
         /// Emit compact single-line JSON (default output is pretty-printed JSON).
@@ -637,8 +662,11 @@ enum TestLogitsCommand {
         tokens: Option<String>,
         #[arg(long)]
         decode_tokens: Option<String>,
-        #[arg(long)]
+        #[arg(long, alias = "max-tokens")]
         steps: Option<usize>,
+        /// Optional deterministic sampling seed for live logits checks.
+        #[arg(long)]
+        seed: Option<u64>,
         /// Optional cap on number of prompts checked in a multi-prompt recording.
         #[arg(long)]
         max_prompts: Option<usize>,
@@ -677,11 +705,44 @@ fn require_path(explicit: Option<PathBuf>, fallback: Option<PathBuf>, flag: &str
         .ok_or_else(|| format!("missing required `{flag}` (pass it on the command line or set it in `kaze-edge.toml`)"))
 }
 
+impl Command {
+    fn wants_json(&self) -> bool {
+        match self {
+            Command::Contract { json }
+            | Command::Verify { json, .. }
+            | Command::Calibrate { json, .. }
+            | Command::Bench { json, .. }
+            | Command::Workload { json, .. } => *json,
+            Command::Test { sub } => match sub {
+                TestCommand::Span { json, .. } | TestCommand::Invariants { json, .. } => *json,
+                TestCommand::Logits { sub } => match sub {
+                    TestLogitsCommand::Record { json, .. } | TestLogitsCommand::Check { json, .. } => *json,
+                },
+            },
+            Command::Pack { .. } | Command::Dump { .. } | Command::Run { .. } | Command::Serve { .. } => false,
+        }
+    }
+}
+
+fn format_cli_error_json(msg: &str) -> String {
+    serde_json::json!({
+        "pass": false,
+        "status": "error",
+        "error": msg,
+        "errors": [msg],
+    })
+    .to_string()
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    let wants_json = cli.command.wants_json();
     match dispatch(cli) {
         Ok(code) => ExitCode::from(code as u8),
         Err(msg) => {
+            if wants_json {
+                println!("{}", format_cli_error_json(&msg));
+            }
             eprintln!("error: {msg}");
             ExitCode::FAILURE
         }
@@ -943,8 +1004,7 @@ fn dispatch(cli: Cli) -> Result<i32, String> {
                 fail_on_dropped,
                 watchdog_secs,
                 json,
-            })?;
-            Ok(0)
+            })
         }
         Command::Run {
             engine,
@@ -1095,9 +1155,16 @@ fn dispatch(cli: Cli) -> Result<i32, String> {
             })?;
             Ok(0)
         }
-        Command::Workload { manifest, trace, out, json } => {
+        Command::Workload { manifest, machine, trace, out, json } => {
             let manifest_path = require_path(manifest, target_cfg.manifest, "--manifest")?;
-            cmd_workload::run(WorkloadOpts { manifest: &manifest_path, trace: &trace, out: &out, json })
+            let machine_path = machine.or(target_cfg.machine);
+            cmd_workload::run(WorkloadOpts {
+                manifest: &manifest_path,
+                machine: machine_path.as_deref(),
+                trace: &trace,
+                out: &out,
+                json,
+            })
         }
     }
 }
@@ -1152,6 +1219,7 @@ fn dispatch_test(sub: TestCommand, target_cfg: &TargetConfig) -> Result<i32, Str
                 capacity,
                 logits_buffer,
                 steps,
+                seed,
                 out,
                 json,
             } => {
@@ -1174,6 +1242,7 @@ fn dispatch_test(sub: TestCommand, target_cfg: &TargetConfig) -> Result<i32, Str
                     capacity,
                     logits_buffer,
                     steps,
+                    seed,
                     out,
                     json,
                 })
@@ -1185,6 +1254,7 @@ fn dispatch_test(sub: TestCommand, target_cfg: &TargetConfig) -> Result<i32, Str
                 tokens,
                 decode_tokens,
                 steps,
+                seed,
                 max_prompts,
                 rows,
                 capacity,
@@ -1212,6 +1282,7 @@ fn dispatch_test(sub: TestCommand, target_cfg: &TargetConfig) -> Result<i32, Str
                     tokens,
                     decode_tokens,
                     steps,
+                    seed,
                     max_prompts,
                     rows,
                     capacity,
@@ -1705,6 +1776,8 @@ ram_budget = "48G"
             "workload",
             "--manifest",
             "m.json",
+            "--machine",
+            "machine.toml",
             "--trace",
             "/tmp/traces",
             "--out",
@@ -1713,13 +1786,64 @@ ram_budget = "48G"
         ])
         .expect("parse workload --trace");
         match wl.command {
-            Command::Workload { manifest, trace, out, json } => {
+            Command::Workload { manifest, machine, trace, out, json } => {
                 assert_eq!(manifest.as_deref(), Some(Path::new("m.json")));
+                assert_eq!(machine.as_deref(), Some(Path::new("machine.toml")));
                 assert_eq!(trace, Path::new("/tmp/traces"));
                 assert_eq!(out, Path::new("workloads/serve.toml"));
                 assert!(json);
             }
             _ => panic!("expected Workload"),
         }
+
+        // Verify comma-separated multi-GPU `--gpu 0,1`, `--prompts`, `--max-tokens`, `--seed`,
+        // and `--json` error envelope formatting.
+        let multi_gpu_bench = Cli::try_parse_from([
+            "kaze-edge",
+            "bench",
+            "--manifest",
+            "a.json",
+            "--kernels",
+            "ka",
+            "--compare",
+            "b.json",
+            "--compare-kernels",
+            "kb",
+            "--workload",
+            "wl.toml",
+            "--gpu",
+            "1,2",
+            "--json",
+        ])
+        .expect("parse multi-gpu bench");
+        assert!(multi_gpu_bench.command.wants_json());
+        match multi_gpu_bench.command {
+            Command::Bench { engine, .. } => assert_eq!(engine.paths.base.gpu, Some(1)),
+            _ => panic!("expected Bench"),
+        }
+        assert!(Cli::try_parse_from(["kaze-edge", "calibrate", "--out", "m.toml", "--gpu", "0,1", "--json"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "kaze-edge",
+            "test",
+            "logits",
+            "record",
+            "--manifest",
+            "m.json",
+            "--kernels",
+            "k",
+            "--prompts",
+            "q.jsonl",
+            "--max-tokens",
+            "12",
+            "--seed",
+            "42",
+            "--out",
+            "anc",
+            "--json",
+        ])
+        .is_ok());
+        let err_json: serde_json::Value = serde_json::from_str(&format_cli_error_json("boom")).unwrap();
+        assert_eq!(err_json["pass"], serde_json::json!(false));
+        assert_eq!(err_json["errors"][0], serde_json::json!("boom"));
     }
 }

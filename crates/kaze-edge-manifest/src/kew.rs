@@ -40,7 +40,7 @@ pub struct KewShardMeta {
 pub struct KewBufferEntry {
     /// Index into [`KewIndex::shards`].
     pub shard: usize,
-    /// Byte offset inside the shard (MUST be a multiple of `align_bytes`, >= 4096).
+    /// Byte offset inside the shard (MUST be a multiple of `align_bytes`, starting at `0`).
     pub offset: u64,
     /// Exact logical tensor byte length matching the manifest buffer size.
     pub logical_bytes: u64,

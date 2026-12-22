@@ -30,7 +30,6 @@ const PT_BOOLEAN: i32 = 0;
 const PT_INT32: i32 = 1;
 const PT_INT64: i32 = 2;
 const PT_FLOAT: i32 = 4;
-const PT_DOUBLE: i32 = 5;
 const PT_BYTE_ARRAY: i32 = 6;
 
 const REP_REQUIRED: i32 = 0;
@@ -279,22 +278,26 @@ impl CompactWriter {
     }
 }
 
-fn encode_data_page_header(num_values: usize, payload_len: usize) -> Vec<u8> {
+fn encode_data_page_header(num_values: usize, payload_len: usize) -> Result<Vec<u8>, String> {
+    let payload_i32 =
+        i32::try_from(payload_len).map_err(|_| format!("Parquet page payload length {payload_len} exceeds i32"))?;
+    let values_i32 =
+        i32::try_from(num_values).map_err(|_| format!("Parquet page num_values {num_values} exceeds i32"))?;
     let mut w = CompactWriter::new();
     let mut last = 0i16;
     w.write_i32_field(&mut last, 1, PAGE_DATA_V1);
-    w.write_i32_field(&mut last, 2, payload_len as i32);
-    w.write_i32_field(&mut last, 3, payload_len as i32);
+    w.write_i32_field(&mut last, 2, payload_i32);
+    w.write_i32_field(&mut last, 3, payload_i32);
     // field 5: DataPageHeader struct
     w.write_field_header(&mut last, 5, CT_STRUCT);
     let mut dlast = 0i16;
-    w.write_i32_field(&mut dlast, 1, num_values as i32);
+    w.write_i32_field(&mut dlast, 1, values_i32);
     w.write_i32_field(&mut dlast, 2, ENC_PLAIN);
     w.write_i32_field(&mut dlast, 3, ENC_RLE);
     w.write_i32_field(&mut dlast, 4, ENC_RLE);
     w.write_stop();
     w.write_stop();
-    w.buf
+    Ok(w.buf)
 }
 
 struct WrittenColumnMeta {
@@ -336,51 +339,55 @@ fn encode_file_metadata(num_rows: i64, cols: &[WrittenColumnMeta], meta: &TraceF
     // 3: num_rows
     w.write_i64_field(&mut last, 3, num_rows);
 
-    // 4: row_groups (single row group when num_rows >= 0)
+    // 4: row_groups (0 row groups for empty files per Apache Parquet spec; 1 row group when num_rows > 0)
     let total_byte_size: i64 = cols.iter().map(|c| c.total_size).sum();
     w.write_field_header(&mut last, 4, CT_LIST);
-    w.write_list_header(CT_STRUCT, 1);
-    {
-        let mut rglast = 0i16;
-        // 1: columns
-        w.write_field_header(&mut rglast, 1, CT_LIST);
-        w.write_list_header(CT_STRUCT, cols.len());
-        for c in cols {
-            let mut cclast = 0i16;
-            // 2: file_offset
-            w.write_i64_field(&mut cclast, 2, c.data_page_offset);
-            // 3: meta_data (ColumnMetaData)
-            w.write_field_header(&mut cclast, 3, CT_STRUCT);
-            {
-                let mut mlast = 0i16;
-                w.write_i32_field(&mut mlast, 1, c.physical_type);
-                // 2: encodings = [PLAIN]
-                w.write_field_header(&mut mlast, 2, CT_LIST);
-                w.write_list_header(CT_I32, 1);
-                w.write_zigzag_i32(ENC_PLAIN);
-                // 3: path_in_schema = [c.name]
-                w.write_field_header(&mut mlast, 3, CT_LIST);
-                w.write_list_header(CT_BINARY, 1);
-                w.write_str(c.name);
-                // 4: codec = UNCOMPRESSED
-                w.write_i32_field(&mut mlast, 4, CODEC_UNCOMPRESSED);
-                // 5: num_values
-                w.write_i64_field(&mut mlast, 5, c.num_values);
-                // 6: total_uncompressed_size
-                w.write_i64_field(&mut mlast, 6, c.total_size);
-                // 7: total_compressed_size
-                w.write_i64_field(&mut mlast, 7, c.total_size);
-                // 9: data_page_offset
-                w.write_i64_field(&mut mlast, 9, c.data_page_offset);
+    if num_rows == 0 {
+        w.write_list_header(CT_STRUCT, 0);
+    } else {
+        w.write_list_header(CT_STRUCT, 1);
+        {
+            let mut rglast = 0i16;
+            // 1: columns
+            w.write_field_header(&mut rglast, 1, CT_LIST);
+            w.write_list_header(CT_STRUCT, cols.len());
+            for c in cols {
+                let mut cclast = 0i16;
+                // 2: file_offset
+                w.write_i64_field(&mut cclast, 2, c.data_page_offset);
+                // 3: meta_data (ColumnMetaData)
+                w.write_field_header(&mut cclast, 3, CT_STRUCT);
+                {
+                    let mut mlast = 0i16;
+                    w.write_i32_field(&mut mlast, 1, c.physical_type);
+                    // 2: encodings = [PLAIN]
+                    w.write_field_header(&mut mlast, 2, CT_LIST);
+                    w.write_list_header(CT_I32, 1);
+                    w.write_zigzag_i32(ENC_PLAIN);
+                    // 3: path_in_schema = [c.name]
+                    w.write_field_header(&mut mlast, 3, CT_LIST);
+                    w.write_list_header(CT_BINARY, 1);
+                    w.write_str(c.name);
+                    // 4: codec = UNCOMPRESSED
+                    w.write_i32_field(&mut mlast, 4, CODEC_UNCOMPRESSED);
+                    // 5: num_values
+                    w.write_i64_field(&mut mlast, 5, c.num_values);
+                    // 6: total_uncompressed_size
+                    w.write_i64_field(&mut mlast, 6, c.total_size);
+                    // 7: total_compressed_size
+                    w.write_i64_field(&mut mlast, 7, c.total_size);
+                    // 9: data_page_offset
+                    w.write_i64_field(&mut mlast, 9, c.data_page_offset);
+                    w.write_stop();
+                }
                 w.write_stop();
             }
+            // 2: total_byte_size
+            w.write_i64_field(&mut rglast, 2, total_byte_size);
+            // 3: num_rows
+            w.write_i64_field(&mut rglast, 3, num_rows);
             w.write_stop();
         }
-        // 2: total_byte_size
-        w.write_i64_field(&mut rglast, 2, total_byte_size);
-        // 3: num_rows
-        w.write_i64_field(&mut rglast, 3, num_rows);
-        w.write_stop();
     }
 
     // 5: key_value_metadata
@@ -422,8 +429,19 @@ fn write_columns_atomic(
 
         let mut written_meta = Vec::with_capacity(cols.len());
         for col in cols {
+            if num_rows == 0 {
+                written_meta.push(WrittenColumnMeta {
+                    name: col.name,
+                    physical_type: col.data.physical_type(),
+                    is_utf8: col.data.is_utf8(),
+                    num_values: 0,
+                    data_page_offset: offset as i64,
+                    total_size: 0,
+                });
+                continue;
+            }
             let payload = col.data.encode_plain();
-            let page_hdr = encode_data_page_header(col.data.len(), payload.len());
+            let page_hdr = encode_data_page_header(col.data.len(), payload.len())?;
             let data_page_offset = offset as i64;
             w.write_all(&page_hdr).map_err(|e| format!("write page header `{}`: {e}", col.name))?;
             w.write_all(&payload).map_err(|e| format!("write page payload `{}`: {e}", col.name))?;
@@ -564,7 +582,11 @@ impl<'a> CompactReader<'a> {
         }
         let ftype = b & 0x0f;
         let delta = (b >> 4) & 0x0f;
-        let fid = if delta != 0 { *last_id + i16::from(delta) } else { self.read_zigzag_i16()? };
+        let fid = if delta != 0 {
+            last_id.checked_add(i16::from(delta)).ok_or_else(|| "Thrift compact field id overflow".to_string())?
+        } else {
+            self.read_zigzag_i16()?
+        };
         *last_id = fid;
         Ok(Some((fid, ftype)))
     }
@@ -640,7 +662,14 @@ struct ParsedColumnChunk {
 }
 
 #[derive(Debug, Default)]
+struct ParsedSchemaColumn {
+    name: String,
+    physical_type: Option<i32>,
+}
+
+#[derive(Debug, Default)]
 struct ParsedFooter {
+    schema: Vec<ParsedSchemaColumn>,
     num_rows: i64,
     row_groups: Vec<Vec<ParsedColumnChunk>>,
     kv_meta: BTreeMap<String, String>,
@@ -712,6 +741,26 @@ fn parse_footer(buf: &[u8]) -> Result<ParsedFooter, String> {
     let mut last = 0i16;
     while let Some((fid, ft)) = r.read_field_header(&mut last)? {
         match (fid, ft) {
+            (2, CT_LIST) => {
+                let (et, len) = r.read_list_header()?;
+                if et != CT_STRUCT {
+                    return Err("Parquet FileMetaData.schema list must contain structs".to_string());
+                }
+                for _ in 0..len {
+                    let mut col = ParsedSchemaColumn::default();
+                    let mut slast = 0i16;
+                    while let Some((sfid, sft)) = r.read_field_header(&mut slast)? {
+                        match (sfid, sft) {
+                            (1, CT_I32) => col.physical_type = Some(r.read_zigzag_i32()?),
+                            (4, CT_BINARY) => col.name = r.read_string()?,
+                            _ => r.skip_value(sft)?,
+                        }
+                    }
+                    if col.physical_type.is_some() && !col.name.is_empty() {
+                        out.schema.push(col);
+                    }
+                }
+            }
             (3, CT_I64) => out.num_rows = r.read_zigzag_i64()?,
             (4, CT_LIST) => {
                 let (et, len) = r.read_list_header()?;
@@ -851,20 +900,32 @@ fn read_parquet_columns(path: &Path) -> Result<(TraceFileMetadata, usize, BTreeM
             }
             // Handle 0-row column cleanly so callers still see empty column entries.
             if expected == 0 && !columns.contains_key(&chunk.name) {
-                let empty = match chunk.physical_type {
-                    PT_BOOLEAN => ColumnData::Bool(Vec::new()),
-                    PT_INT32 => ColumnData::I32(Vec::new()),
-                    PT_INT64 => ColumnData::I64(Vec::new()),
-                    PT_FLOAT => ColumnData::F32(Vec::new()),
-                    PT_BYTE_ARRAY => ColumnData::Utf8(Vec::new()),
-                    PT_DOUBLE => ColumnData::F32(Vec::new()),
-                    other => return Err(format!("unsupported Parquet physical type {other}")),
-                };
+                let empty = empty_column_for_physical_type(chunk.physical_type)?;
                 columns.insert(chunk.name.clone(), empty);
             }
         }
     }
+    if footer.row_groups.is_empty() && total_rows == 0 {
+        for scol in &footer.schema {
+            if let Some(pt) = scol.physical_type {
+                if !columns.contains_key(&scol.name) {
+                    columns.insert(scol.name.clone(), empty_column_for_physical_type(pt)?);
+                }
+            }
+        }
+    }
     Ok((meta, total_rows, columns))
+}
+
+fn empty_column_for_physical_type(physical_type: i32) -> Result<ColumnData, String> {
+    match physical_type {
+        PT_BOOLEAN => Ok(ColumnData::Bool(Vec::new())),
+        PT_INT32 => Ok(ColumnData::I32(Vec::new())),
+        PT_INT64 => Ok(ColumnData::I64(Vec::new())),
+        PT_FLOAT => Ok(ColumnData::F32(Vec::new())),
+        PT_BYTE_ARRAY => Ok(ColumnData::Utf8(Vec::new())),
+        other => Err(format!("unsupported Parquet physical type {other}")),
+    }
 }
 
 fn decode_plain_into(

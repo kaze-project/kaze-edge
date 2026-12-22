@@ -206,23 +206,27 @@ fn load_and_validate_workload(path: &Path) -> Result<Vec<toml::Value>, String> {
     Ok(scenarios.clone())
 }
 
-pub fn run(opts: BenchOpts) -> Result<(), String> {
+pub fn run(opts: BenchOpts) -> Result<i32, String> {
     let bench_start = std::time::Instant::now();
     let scenarios = load_and_validate_workload(&opts.workload)?;
 
     if let Some(ref cand_manifest) = opts.compare {
+        if opts.abba_rounds == 0 {
+            return Err("`--abba-rounds` must be >= 1".to_string());
+        }
         let cand_scenarios = match opts.compare_workload.as_deref() {
             Some(cw) => Some(load_and_validate_workload(cw)?),
             None => None,
         };
-        let report = run_compare_abba(
+        let (report, has_dropped) = run_compare_abba(
             &opts,
             bench_start,
             &scenarios,
             cand_manifest,
             cand_scenarios.as_deref().unwrap_or(&scenarios),
         )?;
-        return emit_report(opts.out.as_deref(), &report, opts.json);
+        emit_report(opts.out.as_deref(), &report, opts.json)?;
+        return Ok(if opts.fail_on_dropped && has_dropped { 1 } else { 0 });
     }
 
     let side = BenchSide {
@@ -234,8 +238,9 @@ pub fn run(opts: BenchOpts) -> Result<(), String> {
         ram_budget: opts.ram_budget.as_deref(),
         scenarios: &scenarios,
     };
-    let report = run_single_manifest(&opts, bench_start, side)?;
-    emit_report(opts.out.as_deref(), &report, opts.json)
+    let (report, has_dropped) = run_single_manifest(&opts, bench_start, side)?;
+    emit_report(opts.out.as_deref(), &report, opts.json)?;
+    Ok(if opts.fail_on_dropped && has_dropped { 1 } else { 0 })
 }
 
 fn emit_report(out_path: Option<&Path>, report: &serde_json::Value, compact_json: bool) -> Result<(), String> {
@@ -435,7 +440,7 @@ fn run_compare_abba(
     ref_scenarios: &[toml::Value],
     cand_manifest: &Path,
     cand_scenarios: &[toml::Value],
-) -> Result<serde_json::Value, String> {
+) -> Result<(serde_json::Value, bool), String> {
     // Fail closed on scenario set, weight, context, or seqs mismatches before loading any GPU engine.
     validate_compare_workloads(ref_scenarios, cand_scenarios)?;
     let ref_side = BenchSide {
@@ -676,31 +681,41 @@ fn run_compare_abba(
         })
     };
 
-    Ok(serde_json::json!({
-        "status": "ok",
-        "mode": "abba_compare",
-        "screen_rejected": screen_rejected,
-        "consistent_pairs": consistent_pairs,
-        "delta_pct": delta_pct,
-        "ref": summarize_side(&ref_runs, ref_score, ref_vram_static_mib, ref_rss_mib, ref_load_ms),
-        "cand": summarize_side(&cand_runs, cand_score, cand_vram_static_mib, cand_rss_mib, cand_load_ms),
-        "abba_rounds": rounds,
-        "abba_passes": pass_summaries.len(),
-        "ref_manifest": opts.manifest.display().to_string(),
-        "cand_manifest": cand_manifest.display().to_string(),
-        "ref_model": ref_model,
-        "cand_model": cand_model,
-        "ref_load_ms": round2(ref_load_ms),
-        "cand_load_ms": round2(cand_load_ms),
-        "ref_load_stats": aggregate_load_stats(&ref_load_tels),
-        "cand_load_stats": aggregate_load_stats(&cand_load_tels),
-        "ref_weighted_score": round3(ref_score),
-        "cand_weighted_score": round3(cand_score),
-        "overall_speedup": round3(overall_speedup),
-        "overall_delta_pct": delta_pct,
-        "passes": pass_summaries,
-        "scenarios": comparisons,
-    }))
+    let ref_summary = summarize_side(&ref_runs, ref_score, ref_vram_static_mib, ref_rss_mib, ref_load_ms);
+    let cand_summary = summarize_side(&cand_runs, cand_score, cand_vram_static_mib, cand_rss_mib, cand_load_ms);
+    let has_dropped =
+        ref_summary["dropped"].as_u64().unwrap_or(0) > 0 || cand_summary["dropped"].as_u64().unwrap_or(0) > 0;
+    let status = if opts.fail_on_dropped && has_dropped { "dropped_scenarios" } else { "ok" };
+
+    Ok((
+        serde_json::json!({
+            "pass": !(opts.fail_on_dropped && has_dropped),
+            "status": status,
+            "mode": "abba_compare",
+            "screen_rejected": screen_rejected,
+            "consistent_pairs": consistent_pairs,
+            "delta_pct": delta_pct,
+            "ref": ref_summary,
+            "cand": cand_summary,
+            "abba_rounds": rounds,
+            "abba_passes": pass_summaries.len(),
+            "ref_manifest": opts.manifest.display().to_string(),
+            "cand_manifest": cand_manifest.display().to_string(),
+            "ref_model": ref_model,
+            "cand_model": cand_model,
+            "ref_load_ms": round2(ref_load_ms),
+            "cand_load_ms": round2(cand_load_ms),
+            "ref_load_stats": aggregate_load_stats(&ref_load_tels),
+            "cand_load_stats": aggregate_load_stats(&cand_load_tels),
+            "ref_weighted_score": round3(ref_score),
+            "cand_weighted_score": round3(cand_score),
+            "overall_speedup": round3(overall_speedup),
+            "overall_delta_pct": delta_pct,
+            "passes": pass_summaries,
+            "scenarios": comparisons,
+        }),
+        has_dropped,
+    ))
 }
 
 fn aggregate_load_stats(samples: &[LoadTelemetry]) -> serde_json::Value {
@@ -736,7 +751,7 @@ fn run_single_manifest(
     opts: &BenchOpts,
     bench_start: std::time::Instant,
     side: BenchSide<'_>,
-) -> Result<serde_json::Value, String> {
+) -> Result<(serde_json::Value, bool), String> {
     let (mut engine, load_tel) = init_bench_engine(opts, side)?;
     let manifest = engine.manifest().clone();
     let mut vmm_ctrl =
@@ -806,8 +821,12 @@ fn run_single_manifest(
         })
         .collect();
 
+    let dropped_count = sc_runs.iter().filter(|s| s.clamped_or_dropped).count() as u64;
+    let has_dropped = dropped_count > 0;
     let mut report = serde_json::json!({
-        "status": "ok",
+        "pass": !(opts.fail_on_dropped && has_dropped),
+        "status": if opts.fail_on_dropped && has_dropped { "dropped_scenarios" } else { "ok" },
+        "dropped": dropped_count,
         "model": manifest.model,
         "numa_node": engine.gpu_numa_node,
         "ram_budget": opts.ram_budget,
@@ -850,7 +869,7 @@ fn run_single_manifest(
     if let Some(sp) = spill_json {
         report["spill_cost"] = sp;
     }
-    Ok(report)
+    Ok((report, has_dropped))
 }
 
 fn measure_manifest_scenarios(
@@ -1608,10 +1627,10 @@ fn execute_scenarios(
         };
 
         let clamped_or_dropped = effective_context < declared_context || seqs < declared_seqs;
-        if opts.fail_on_dropped && clamped_or_dropped {
-            return Err(format!(
-                "`--fail-on-dropped` rejected clamped scenario `{name}`: declared context={declared_context}, seqs={declared_seqs}; effective context={effective_context}, seqs={seqs}"
-            ));
+        if clamped_or_dropped {
+            eprintln!(
+                "[kaze-edge bench] warning: scenario `{name}` clamped (declared context={declared_context}, seqs={declared_seqs}; effective context={effective_context}, seqs={seqs})"
+            );
         }
 
         let st_after = engine.stats().clone();

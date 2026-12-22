@@ -267,7 +267,10 @@ pub fn check_eager_vs_graph_invariance<T: ReplayTarget + ?Sized>(
         .ok_or_else(|| TestError::Invalid(format!("unknown program `{program}`")))?
         .graph;
     if !prog_graph {
-        return Ok(InvariantResult::skipped("I3_graph_equivalence", format!("program `{program}` has graph=false")));
+        return Ok(InvariantResult::not_applicable(
+            "I3_graph_equivalence",
+            format!("program `{program}` has graph=false"),
+        ));
     }
 
     let (live_bytes, row_bytes) = live_and_last_row_bytes(target, output_buf, dtype, vars)?;
@@ -369,7 +372,10 @@ pub fn check_eager_vs_graph_sequence_invariance<T: ReplayTarget + ?Sized>(
         .ok_or_else(|| TestError::Invalid(format!("unknown program `{program}`")))?
         .graph;
     if !prog_graph {
-        return Ok(InvariantResult::skipped("I3_graph_equivalence", format!("program `{program}` has graph=false")));
+        return Ok(InvariantResult::not_applicable(
+            "I3_graph_equivalence",
+            format!("program `{program}` has graph=false"),
+        ));
     }
 
     let prev_force_eager = target.force_eager();

@@ -5,10 +5,10 @@
 //! pre-GPU `fidelity_pct` and `worst_bucket`, and sorts emitted `[[scenarios]]` strictly in
 //! monotonically non-decreasing `context * seqs` order to eliminate mid-pass VMM/expert-cache churn.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use kaze_edge_manifest::{sha256_hex, verify, Manifest, Protocol, TokensPerSeq, VarRole};
+use kaze_edge_manifest::{sha256_hex, verify, MachineConfig, Manifest, Protocol, TokensPerSeq, VarRole};
 use serde::{Deserialize, Serialize};
 
 use crate::parquet::{read_steps_parquet, StepRecord};
@@ -154,28 +154,41 @@ fn extract_rows_and_seqs(
     if rows == 0 {
         return None;
     }
-    if phase == "decode" && rows > 1 {
-        return Some((rows, seqs));
-    }
+    let _ = phase;
     Some((rows, seqs))
+}
+
+/// Snaps a raw KV token count to the smallest manifest `max_context` bucket `>= kv` (or a clean
+/// power-of-two bucket `>= 16` when the manifest declares no `max_context` buckets), clamping
+/// against an optional upper bound (`max_context`) without arithmetic overflow.
+pub fn snap_kv_bucket_bounded(kv: u64, manifest_buckets: &[u64], max_context: Option<u64>) -> u64 {
+    let mut kv = kv.max(1);
+    if let Some(mc) = max_context {
+        kv = kv.min(mc.max(1));
+    }
+    if !manifest_buckets.is_empty() {
+        for &b in manifest_buckets {
+            if b >= kv {
+                return max_context.map_or(b, |mc| b.min(mc.max(1)));
+            }
+        }
+        let last = *manifest_buckets.last().unwrap_or(&kv);
+        return max_context.map_or(last, |mc| last.min(mc.max(1)));
+    }
+    let snapped = if kv <= 16 {
+        16
+    } else if kv > (1u64 << 63) {
+        u64::MAX
+    } else {
+        kv.next_power_of_two()
+    };
+    max_context.map_or(snapped, |mc| snapped.min(mc.max(1)))
 }
 
 /// Snaps a raw KV token count to the smallest manifest `max_context` bucket `>= kv` (or a clean
 /// power-of-two bucket `>= 16` when the manifest declares no `max_context` buckets).
 pub fn snap_kv_bucket(kv: u64, manifest_buckets: &[u64]) -> u64 {
-    let kv = kv.max(1);
-    if !manifest_buckets.is_empty() {
-        for &b in manifest_buckets {
-            if b >= kv {
-                return b;
-            }
-        }
-        return *manifest_buckets.last().unwrap_or(&kv);
-    }
-    if kv <= 16 {
-        return 16;
-    }
-    kv.next_power_of_two()
+    snap_kv_bucket_bounded(kv, manifest_buckets, None)
 }
 
 fn sanitize_scenario_name(program: &str, shape: &str, kv_bucket: u64) -> String {
@@ -195,21 +208,36 @@ pub fn compile_trace_to_workload(
     trace_dir: &Path,
     out_path: &Path,
 ) -> Result<WorkloadCompileReport, String> {
+    compile_trace_to_workload_with_machine(manifest_path, None, trace_dir, out_path)
+}
+
+/// Compiles rotated `*.steps.parquet` serving traces into a monotonic `workload.toml` verified
+/// against `manifest_path`'s SHA-256 and optional `machine_path` calibration overrides.
+pub fn compile_trace_to_workload_with_machine(
+    manifest_path: &Path,
+    machine_path: Option<&Path>,
+    trace_dir: &Path,
+    out_path: &Path,
+) -> Result<WorkloadCompileReport, String> {
     let manifest_bytes =
         std::fs::read(manifest_path).map_err(|e| format!("read manifest `{}`: {e}", manifest_path.display()))?;
     let expected_sha = sha256_hex(&manifest_bytes);
     let manifest_str = std::str::from_utf8(&manifest_bytes)
         .map_err(|e| format!("manifest `{}` is not valid UTF-8: {e}", manifest_path.display()))?;
     let manifest = Manifest::from_json_str(manifest_str).map_err(|e| e.to_string())?;
-    let verified = verify(&manifest, None).map_err(|r| r.to_string())?;
-    let proto = Protocol::check(&verified).ok();
+    let machine_cfg = match machine_path {
+        Some(mp) => {
+            let text = std::fs::read_to_string(mp).map_err(|e| format!("read machine `{}`: {e}", mp.display()))?;
+            Some(MachineConfig::from_toml_str(&text).map_err(|e| format!("parse machine `{}`: {e}", mp.display()))?)
+        }
+        None => None,
+    };
+    let verified = verify(&manifest, machine_cfg.as_ref()).map_err(|r| r.to_string())?;
+    let proto = Protocol::check_with_machine(&verified, machine_cfg.as_ref()).ok();
 
-    let mut manifest_kv_buckets: Vec<u64> = manifest
-        .vars
-        .values()
-        .find(|v| v.role == Some(VarRole::MaxContext))
-        .map(|v| v.buckets.clone())
-        .unwrap_or_default();
+    let max_context_var = manifest.vars.values().find(|v| v.role == Some(VarRole::MaxContext));
+    let max_context_limit = max_context_var.map(|v| v.max);
+    let mut manifest_kv_buckets: Vec<u64> = max_context_var.map(|v| v.buckets.clone()).unwrap_or_default();
     manifest_kv_buckets.sort_unstable();
     manifest_kv_buckets.dedup();
 
@@ -248,7 +276,8 @@ pub fn compile_trace_to_workload(
                 continue;
             }
             let raw_kv = (step.kv as u64).max(rows_per_seq);
-            let kv_bucket = snap_kv_bucket(raw_kv, &manifest_kv_buckets).max(rows_per_seq);
+            let kv_bucket = snap_kv_bucket_bounded(raw_kv, &manifest_kv_buckets, max_context_limit).max(rows_per_seq);
+            let kv_bucket = max_context_limit.map_or(kv_bucket, |mc| kv_bucket.min(mc.max(1)));
             let rel_err = (kv_bucket.abs_diff(raw_kv) as f64) / (kv_bucket.max(1) as f64);
             let step_fidelity = (1.0 - rel_err.min(1.0)).clamp(0.0, 1.0);
 
@@ -284,7 +313,7 @@ pub fn compile_trace_to_workload(
     let mut worst_fidelity = f64::INFINITY;
     let mut worst_weight = 0u64;
 
-    let mut used_names: BTreeMap<String, usize> = BTreeMap::new();
+    let mut emitted_names: BTreeSet<String> = BTreeSet::new();
     for (key, acc) in &buckets {
         let mean_fid = if acc.count > 0 { acc.fidelity_sum / (acc.count as f64) } else { 0.0 };
         kept_fidelity_sum += acc.fidelity_sum;
@@ -296,9 +325,12 @@ pub fn compile_trace_to_workload(
             worst_bucket = bucket_label;
         }
         let base_name = sanitize_scenario_name(&key.program, &key.shape, key.kv_bucket);
-        let dup = used_names.entry(base_name.clone()).or_insert(0);
-        let unique_name = if *dup == 0 { base_name } else { format!("{base_name}_{}", *dup) };
-        *dup += 1;
+        let mut unique_name = base_name.clone();
+        let mut suffix = 1usize;
+        while !emitted_names.insert(unique_name.clone()) {
+            unique_name = format!("{base_name}_{suffix}");
+            suffix += 1;
+        }
 
         scenarios.push(CompiledScenario {
             name: unique_name,
@@ -336,6 +368,11 @@ pub fn compile_trace_to_workload(
     ));
 
     for sc in &scenarios {
+        if sc.phase == "spec_decode" {
+            toml_out.push_str(
+                "# Note: `spec_decode` requires `--prompt`/`--tokens` or `--synthetic-verify` in `kaze-edge bench`.\n",
+            );
+        }
         toml_out.push_str("[[scenarios]]\n");
         toml_out.push_str(&format!("name = \"{}\"\n", sc.name));
         toml_out.push_str(&format!("phase = \"{}\"\n", sc.phase));

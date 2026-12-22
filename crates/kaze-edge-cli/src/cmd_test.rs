@@ -239,6 +239,7 @@ pub struct TestLogitsRecordOpts {
     pub capacity: Option<u64>,
     pub logits_buffer: Option<String>,
     pub steps: usize,
+    pub seed: Option<u64>,
     pub out: PathBuf,
     pub json: bool,
 }
@@ -258,6 +259,7 @@ pub struct TestLogitsCheckOpts {
     pub tokens: Option<String>,
     pub decode_tokens: Option<String>,
     pub steps: Option<usize>,
+    pub seed: Option<u64>,
     pub max_prompts: Option<usize>,
     pub rows: Option<usize>,
     pub capacity: Option<u64>,
@@ -782,6 +784,7 @@ pub fn run_logits_record(opts: TestLogitsRecordOpts) -> Result<i32, String> {
             &forced_decode,
             opts.steps,
             opts.logits_buffer.as_deref(),
+            opts.seed,
         )?;
         (rec, summary, None)
     } else {
@@ -798,6 +801,7 @@ pub fn run_logits_record(opts: TestLogitsRecordOpts) -> Result<i32, String> {
                 &forced_decode,
                 opts.steps,
                 opts.logits_buffer.as_deref(),
+                opts.seed,
             )?;
             vocab_size = rec_i.meta.vocab_size;
             dtype = rec_i.meta.dtype;
@@ -848,6 +852,9 @@ pub fn run_logits_record(opts: TestLogitsRecordOpts) -> Result<i32, String> {
 }
 
 pub fn run_logits_check(opts: TestLogitsCheckOpts) -> Result<i32, String> {
+    if opts.max_prompts == Some(0) {
+        return Err("`--max-prompts` must be >= 1".to_string());
+    }
     let thresholds = LogitsGateThresholds {
         cos_threshold: opts.cos_threshold,
         kl_threshold: opts.kl_threshold,
@@ -867,8 +874,75 @@ pub fn run_logits_check(opts: TestLogitsCheckOpts) -> Result<i32, String> {
     }
 
     if let Some(ref cand_dir) = opts.cand_dir {
-        let rep =
-            evaluate_e2e_logits_gate_with_thresholds(&opts.ref_dir, cand_dir, thresholds).map_err(|e| e.to_string())?;
+        let rep = if (opts.max_prompts.is_some() || opts.rows.is_some())
+            && opts.ref_dir.join(LOGITS_RECORDING_META_FILE).is_file()
+            && cand_dir.join(LOGITS_RECORDING_META_FILE).is_file()
+        {
+            let full_ref = read_logits_recording(&opts.ref_dir).map_err(|e| e.to_string())?;
+            let full_cand = read_logits_recording(cand_dir).map_err(|e| e.to_string())?;
+            let q_meta_path = opts.ref_dir.join(LOGITS_QUESTIONS_META_FILE);
+            let allowed_prefixes: Option<Vec<String>> = if q_meta_path.is_file() {
+                let qtext = std::fs::read_to_string(&q_meta_path)
+                    .map_err(|e| format!("read `{}`: {e}", q_meta_path.display()))?;
+                let mut q_entries: Vec<QuestionRecordEntry> =
+                    serde_json::from_str(&qtext).map_err(|e| format!("parse `{}`: {e}", q_meta_path.display()))?;
+                if let Some(max_p) = opts.max_prompts {
+                    q_entries.truncate(max_p);
+                }
+                Some(q_entries.into_iter().map(|q| q.prefix).collect())
+            } else {
+                None
+            };
+            let keep_step = |key: &str| -> bool {
+                let suffix = match &allowed_prefixes {
+                    Some(prefixes) => {
+                        let Some(matched) = prefixes.iter().find(|p| key.starts_with(p.as_str())) else {
+                            return false;
+                        };
+                        &key[matched.len()..]
+                    }
+                    None => key,
+                };
+                match opts.rows {
+                    Some(max_rows) => {
+                        if let Some(rest) = suffix.strip_prefix("step_").and_then(|s| s.strip_suffix("_logits")) {
+                            rest.parse::<usize>().is_ok_and(|idx| idx < max_rows)
+                        } else {
+                            true
+                        }
+                    }
+                    None => true,
+                }
+            };
+            let sub_ref_bytes: BTreeMap<String, Vec<u8>> =
+                full_ref.step_bytes.into_iter().filter(|(k, _)| keep_step(k)).collect();
+            let sub_cand_bytes: BTreeMap<String, Vec<u8>> =
+                full_cand.step_bytes.into_iter().filter(|(k, _)| keep_step(k)).collect();
+            let sub_ref = LogitsRecording::new(
+                full_ref.meta.model,
+                full_ref.meta.manifest_sha256,
+                full_ref.meta.prompt_tokens,
+                full_ref.meta.teacher_tokens,
+                full_ref.meta.vocab_size,
+                full_ref.meta.dtype,
+                sub_ref_bytes,
+            )
+            .map_err(|e| e.to_string())?;
+            let sub_cand = LogitsRecording::new(
+                full_cand.meta.model,
+                full_cand.meta.manifest_sha256,
+                full_cand.meta.prompt_tokens,
+                full_cand.meta.teacher_tokens,
+                full_cand.meta.vocab_size,
+                full_cand.meta.dtype,
+                sub_cand_bytes,
+            )
+            .map_err(|e| e.to_string())?;
+            kaze_edge_test::evaluate_e2e_logits_recordings_with_thresholds(&sub_ref, &sub_cand, thresholds)
+                .map_err(|e| e.to_string())?
+        } else {
+            evaluate_e2e_logits_gate_with_thresholds(&opts.ref_dir, cand_dir, thresholds).map_err(|e| e.to_string())?
+        };
         let pass = rep.pass;
         println!("{}", format_json_output(&rep, opts.json)?);
         return Ok(if pass { 0 } else { 1 });
@@ -911,7 +985,7 @@ pub fn run_logits_check(opts: TestLogitsCheckOpts) -> Result<i32, String> {
         let mut q_entries: Vec<QuestionRecordEntry> =
             serde_json::from_str(&qtext).map_err(|e| format!("parse `{}`: {e}", q_meta_path.display()))?;
         if let Some(max_p) = opts.max_prompts {
-            q_entries.truncate(max_p.max(1));
+            q_entries.truncate(max_p);
         }
         let full_ref = read_logits_recording(&opts.ref_dir).map_err(|e| e.to_string())?;
         let mut sub_ref_bytes = BTreeMap::new();
@@ -929,6 +1003,7 @@ pub fn run_logits_check(opts: TestLogitsCheckOpts) -> Result<i32, String> {
                 &qe.teacher_tokens,
                 eff_steps,
                 opts.logits_buffer.as_deref(),
+                opts.seed,
             )?;
             vocab_size = rec_i.meta.vocab_size;
             dtype = rec_i.meta.dtype;
@@ -977,6 +1052,7 @@ pub fn run_logits_check(opts: TestLogitsCheckOpts) -> Result<i32, String> {
             &teacher_tokens,
             steps,
             opts.logits_buffer.as_deref(),
+            opts.seed,
         )?;
         if opts.rows.is_some() && opts.ref_dir.join(LOGITS_RECORDING_META_FILE).is_file() {
             let full_ref = read_logits_recording(&opts.ref_dir).map_err(|e| e.to_string())?;
@@ -1250,7 +1326,7 @@ pub fn run_invariants(opts: TestInvariantsOpts) -> Result<i32, String> {
         .map_err(|e| e.to_string())?;
         report.push(res);
     } else {
-        report.push(InvariantResult::skipped(
+        report.push(InvariantResult::not_applicable(
             "I3_graph_equivalence",
             "manifest lacks a decode program or `fill: \"logits\"` buffer",
         ));
@@ -1376,7 +1452,7 @@ pub fn run_invariants(opts: TestInvariantsOpts) -> Result<i32, String> {
             cached_baseline_logits = Some(cold.clone());
             report.push(check_forced_lru_eviction_invariance(dtype, &warm, &cold, opts.cos_tol, opts.kl_tol));
         } else {
-            report.push(InvariantResult::skipped(
+            report.push(InvariantResult::not_applicable(
                 "forced_lru_eviction_invariance",
                 "manifest lacks a decode program or `fill: \"logits\"` buffer",
             ));
@@ -1836,6 +1912,7 @@ fn resolve_logits_check_inputs(
     Ok((prompt, teacher, steps))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn capture_logits_recording(
     engine: &mut Engine,
     manifest_sha256: Option<String>,
@@ -1843,6 +1920,7 @@ fn capture_logits_recording(
     forced_decode: &[i64],
     steps: usize,
     logits_buffer_override: Option<&str>,
+    seed_override: Option<u64>,
 ) -> Result<(LogitsRecording, serde_json::Value), String> {
     let manifest = engine.manifest().clone();
     let protocol = engine.protocol().cloned();
@@ -1866,7 +1944,11 @@ fn capture_logits_recording(
     let mut step_bytes: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut history: Vec<i64> = Vec::new();
     let mut teacher_used: Vec<i64> = Vec::new();
-    let mut rng = Rng::new(SamplingParams::default().seed);
+    let mut sampling = SamplingParams::default();
+    if let Some(s) = seed_override {
+        sampling.seed = s;
+    }
+    let mut rng = Rng::new(sampling.seed);
     let mut next_tok = forced_decode.first().copied().unwrap_or(prompt_tokens[0]);
     let mut vocab_size: usize;
 
@@ -1895,7 +1977,7 @@ fn capture_logits_recording(
                 1,
                 chunk.len(),
                 HistoryTail::tail_with_extra(&history, chunk, ngram_width),
-                SamplingParams::default(),
+                sampling,
             )?;
             history.extend_from_slice(chunk);
             engine.run_program(pprog, &vars).map_err(|e| format!("prefill `{pprog}` failed: {e}"))?;
@@ -1906,7 +1988,7 @@ fn capture_logits_recording(
         read_logits_last_row_into(&manifest, engine, &logits_buf, last_chunk_len, &mut logits_scratch)?;
         vocab_size = dtype_elems_for_bytes(dtype, logits_scratch.len() as u64);
         if forced_decode.is_empty() {
-            next_tok = sample_logits(dtype, &logits_scratch, SamplingParams::default(), &mut rng)
+            next_tok = sample_logits(dtype, &logits_scratch, sampling, &mut rng)
                 .map_err(|e| format!("prefill logits sampling failed: {e}"))? as i64;
         }
         step_bytes.insert("prefill_last_logits".to_string(), logits_scratch.clone());
@@ -1925,7 +2007,7 @@ fn capture_logits_recording(
                 1,
                 1,
                 HistoryTail::tail_with_extra(&history, &[ptok], ngram_width),
-                SamplingParams::default(),
+                sampling,
             )?;
             history.push(ptok);
             engine
@@ -1935,7 +2017,7 @@ fn capture_logits_recording(
         read_logits_last_row_into(&manifest, engine, &logits_buf, 1, &mut logits_scratch)?;
         vocab_size = dtype_elems_for_bytes(dtype, logits_scratch.len() as u64);
         if forced_decode.is_empty() {
-            next_tok = sample_logits(dtype, &logits_scratch, SamplingParams::default(), &mut rng)
+            next_tok = sample_logits(dtype, &logits_scratch, sampling, &mut rng)
                 .map_err(|e| format!("decode-only prompt logits sampling failed: {e}"))? as i64;
         }
         step_bytes.insert("prefill_last_logits".to_string(), logits_scratch.clone());
@@ -1958,7 +2040,7 @@ fn capture_logits_recording(
                 1,
                 1,
                 HistoryTail::tail_with_extra(&history, &[tok], ngram_width),
-                SamplingParams::default(),
+                sampling,
             )?;
             history.push(tok);
             engine.run_program(dprog, &vars).map_err(|e| format!("decode `{dprog}` step {step} failed: {e}"))?;
@@ -1966,7 +2048,7 @@ fn capture_logits_recording(
             read_logits_last_row_into(&manifest, engine, &logits_buf, 1, &mut logits_scratch)?;
             vocab_size = dtype_elems_for_bytes(dtype, logits_scratch.len() as u64);
             if step + 1 >= forced_decode.len() {
-                next_tok = sample_logits(dtype, &logits_scratch, SamplingParams::default(), &mut rng)
+                next_tok = sample_logits(dtype, &logits_scratch, sampling, &mut rng)
                     .map_err(|e| format!("decode step {step} logits sampling failed: {e}"))?
                     as i64;
             }

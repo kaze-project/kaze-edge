@@ -11,6 +11,7 @@ use kaze_edge_runtime::format_json_output;
 /// Builds the JSON summary emitted by `kaze-edge calibrate`.
 pub(crate) fn build_calibrate_summary(cfg: &MachineConfig, out_path: &Path) -> serde_json::Value {
     serde_json::json!({
+        "pass": true,
         "status": "ok",
         "out": out_path.display().to_string(),
         "gpu_index": cfg.gpu.index,
@@ -99,11 +100,13 @@ pub(crate) fn format_calibrate_human(cfg: &MachineConfig, out_path: &Path) -> St
             );
         }
     }
+    let (solo_lbl, ov_lbl) = if cfg.gpu.integrated { ("uma_h2d_copy", "uma_h2d_ov") } else { ("pcie_solo", "pcie_ov") };
     let _ = write!(
         out,
-        "  bw (GB/s): vram={:.1} dram_local={:.1} pcie_solo={:.1} pcie_ov={:.1} cpu_ov={:.1} nvme_r={:.1} nvme_w={:.1}",
+        "  bw (GB/s): vram={:.1} dram_local={:.1} dram_all={:.1} {solo_lbl}={:.1} {ov_lbl}={:.1} cpu_ov={:.1} nvme_r={:.1} nvme_w={:.1}",
         cfg.bandwidth.vram_gbps,
         cfg.bandwidth.dram_gpu_local_gbps,
+        cfg.bandwidth.dram_all_numa_gbps,
         cfg.bandwidth.pcie_h2d_solo_gbps,
         cfg.bandwidth.pcie_h2d_overlap_gbps,
         cfg.bandwidth.cpu_moe_overlap_gbps,
