@@ -319,17 +319,11 @@ impl ModuleRegistry {
         }
 
         let mut reg = Self { cubins, cpu_libs };
-        reg.verify_all_op_abis(&ctx, manifest, load_cpu_libs)?;
+        reg.verify_all_op_abis(manifest, load_cpu_libs)?;
         Ok(reg)
     }
 
-    fn verify_all_op_abis(
-        &mut self,
-        ctx: &Arc<CudaContext>,
-        manifest: &Manifest,
-        verify_cpu_libs: bool,
-    ) -> Result<(), ExecError> {
-        let drv = ctx.driver();
+    fn verify_all_op_abis(&mut self, manifest: &Manifest, verify_cpu_libs: bool) -> Result<(), ExecError> {
         for (op_name, op) in &manifest.ops {
             for (launch_idx, launch) in op.implementation.launches.iter().enumerate() {
                 let Launch::Module(ml) = launch else {
@@ -341,7 +335,6 @@ impl ModuleRegistry {
 
                 match mod_spec.target {
                     ModuleTarget::Cubin => {
-                        let _ctx_guard = ctx.make_current_guard()?;
                         let cubin = self
                             .cubins
                             .get_mut(&ml.module)
@@ -349,8 +342,9 @@ impl ModuleRegistry {
                         let func = cubin.get_function(&ml.entry)?;
                         let expected_sizes: Vec<usize> =
                             abi_param_sizes(launch, op).into_iter().map(|sz| sz as usize).collect();
-                        // SAFETY: `func` was just resolved from the loaded `cubin` under `ctx` above.
-                        let actual_info = unsafe { drv.func_param_info(func)? };
+                        let _ctx_guard = cubin.ctx.make_current_guard()?;
+                        // SAFETY: `func` belongs to the live cubin whose context is current.
+                        let actual_info = unsafe { cubin.ctx.driver().func_param_info(func)? };
                         let actual_sizes: Vec<usize> = actual_info.iter().map(|&(_off, sz)| sz).collect();
                         if actual_sizes != expected_sizes {
                             return Err(ExecError::AbiMismatch {
@@ -580,16 +574,15 @@ int32_t my_op(const uint8_t* args, uint32_t sz, const void* ctx) {
             kaze_edge_manifest::verify(&m, None).expect("verify manifest")
         };
 
-        let gpu: u32 = std::env::var("KAZE_EDGE_TEST_GPU").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
-        let ctx = Arc::new(CudaContext::retain(gpu).expect("retain CUDA context"));
-        let ok_verified = mk_manifest(24);
-        ModuleRegistry::load_and_verify(Arc::clone(&ctx), &ok_verified, &dir)
-            .expect("matching __abi_args_size must pass");
-
-        let bad_verified = mk_manifest(16);
-        let err = ModuleRegistry::load_and_verify(ctx, &bad_verified, &dir)
-            .err()
-            .expect("mismatched __abi_args_size must fail closed");
+        let verify_cpu_abi = |verified: &Verified| {
+            let manifest = verified.manifest();
+            let lib = LoadedCpuSo::load("c", &manifest.modules["c"], &dir)?;
+            let mut registry =
+                ModuleRegistry { cubins: BTreeMap::new(), cpu_libs: BTreeMap::from([("c".to_owned(), lib)]) };
+            registry.verify_all_op_abis(manifest, true)
+        };
+        verify_cpu_abi(&mk_manifest(24)).expect("matching __abi_args_size must pass");
+        let err = verify_cpu_abi(&mk_manifest(16)).expect_err("mismatched __abi_args_size must fail closed");
         assert!(matches!(err, ExecError::AbiMismatch { .. }), "expected AbiMismatch, got {err:?}");
         assert!(err.to_string().contains("[24]"), "unexpected error: {err}");
 
