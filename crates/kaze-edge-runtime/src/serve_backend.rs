@@ -31,9 +31,8 @@ use kaze_edge_serve::{
 };
 
 use crate::engine_load::{
-    calib_name_for_role, find_decode_program, find_device_output_tokens_buffer,
-    find_device_output_tokens_buffer_for_batch, find_logits_buffer, find_prefill_program, max_total_tokens,
-    program_supports_device_sampling, program_writes_buffer, read_device_output_tokens_batch, read_int_buffer,
+    calib_name_for_role, find_device_output_tokens_buffer, find_device_output_tokens_buffer_for_batch,
+    find_logits_buffer, program_supports_device_sampling, read_device_output_tokens_batch, read_int_buffer,
     read_logits_last_row_into, read_logits_rows_into,
 };
 use crate::fill_staging::{
@@ -102,6 +101,15 @@ struct SpecStepQuery {
 }
 
 impl SpecStepQuery {
+    fn supports(&self, step: &SpecDecodeStep, caps: &ProgramSamplingCaps) -> bool {
+        self.remaining_max_tokens >= 2
+            && step.block_k <= self.requested_draft_tokens
+            && step.fits_context(self.pos)
+            && (self.slot_id <= 1 || caps.supports_multislot)
+            && self.available_kv_tokens.is_none_or(|cap| self.pos.saturating_add(step.block_k) <= cap)
+            && caps.fast_supports_device_sampling(self.sampling)
+    }
+
     #[cfg(test)]
     fn single(
         pos: usize,
@@ -295,12 +303,12 @@ pub struct EngineServeBackend {
     /// Token IDs matching `ChatConfig::media_placeholder_token` (used to populate `Fill::MediaMask`).
     media_placeholder_token_ids: BTreeSet<i64>,
     max_prefill_chunk: usize,
-    prefill_prog: Option<String>,
+    prefill_prog: String,
     prefill_emits_logits: bool,
-    prefill_sampling_caps: Option<ProgramSamplingCaps>,
-    decode_prog: Option<String>,
+    prefill_sampling_caps: ProgramSamplingCaps,
+    decode_prog: String,
     decode_emits_logits: bool,
-    decode_sampling_caps: Option<ProgramSamplingCaps>,
+    decode_sampling_caps: ProgramSamplingCaps,
     /// All compatible speculative decode steps sorted ascending by `block_k > 1`.
     spec_decode_steps: Vec<SpecDecodeStep>,
     spec_sampling_caps: Vec<ProgramSamplingCaps>,
@@ -477,24 +485,22 @@ impl EngineServeBackend {
             .map(|(bname, _)| bname.clone())
             .collect();
 
-        let max_prefill_chunk = max_total_tokens(&manifest, Some(&protocol)).unwrap_or(2048);
-
-        let prefill_prog = find_prefill_program(&manifest, Some(&protocol));
-        let decode_prog = find_decode_program(&manifest, Some(&protocol));
+        let (prompt, max_prefill_chunk) =
+            protocol.prompt_forward().ok_or("serve requires a variable prefill or one-token decode program")?;
+        let prefill_prog = prompt.name.clone();
+        let decode = protocol.decode.as_ref().unwrap_or(prompt);
+        let decode_prog = decode.name.clone();
         let spec_decode_steps = SpecDecodeStep::discover_all(&manifest, Some(&protocol));
         let logits_buf = find_logits_buffer(&manifest, Some(&protocol));
-        let prefill_emits_logits = prefill_prog
-            .as_deref()
-            .zip(logits_buf.as_deref())
-            .is_some_and(|(p, l)| program_writes_buffer(&manifest, p, l));
-        let decode_emits_logits = decode_prog
-            .as_deref()
-            .zip(logits_buf.as_deref())
-            .is_some_and(|(p, l)| program_writes_buffer(&manifest, p, l));
-        let prefill_sampling_caps =
-            prefill_prog.as_deref().map(|p| ProgramSamplingCaps::probe(&manifest, Some(&protocol), p, true));
-        let decode_sampling_caps =
-            decode_prog.as_deref().map(|p| ProgramSamplingCaps::probe(&manifest, Some(&protocol), p, true));
+        let prefill_emits_logits = prompt.emits_logits;
+        let decode_emits_logits = decode.emits_logits;
+        let prefill_sampling_caps = ProgramSamplingCaps::probe(&manifest, Some(&protocol), &prefill_prog, true);
+        let decode_sampling_caps = ProgramSamplingCaps::probe(&manifest, Some(&protocol), &decode.name, true);
+        for (program, caps) in [(prompt, &prefill_sampling_caps), (decode, &decode_sampling_caps)] {
+            if !(program.emits_logits && logits_buf.is_some()) && caps.output_tokens_buf.is_none() {
+                return Err(format!("serve forward `{}` emits neither logits nor output_tokens", program.name));
+            }
+        }
         let spec_sampling_caps: Vec<ProgramSamplingCaps> = spec_decode_steps
             .iter()
             .map(|step| {
@@ -1235,54 +1241,44 @@ impl EngineServeBackend {
         }
         let restored = self.try_restore_snapshot_u32(gpu, session_id, Some(expected_prefix), None, false)?;
         if !restored {
-            if self.prefill_prog.is_some() {
-                let prefix_i64: Vec<i64> = expected_prefix.iter().map(|&t| i64::from(t)).collect();
-                match self.run_prefill_range(
-                    gpu,
-                    PrefillRangeCtx {
-                        session_id,
-                        prefix_before: &[],
-                        prior_media_tokens: 0,
-                        start_offset: 0,
-                        tokens: &prefix_i64,
-                        sampling: sampling_params,
-                        cancel: Some(cancel),
-                    },
-                )? {
-                    PrefillRunOutcome::Cancelled { completed_tokens } => {
-                        let mut cat = self.write_catalog()?;
-                        if completed_tokens > 0 {
-                            cat.slot_owners.insert(slot_id, session_id.to_string());
-                        }
-                        cat.set_slot_valid_tokens(slot_id, completed_tokens);
-                        if let Some(cur) = cat.active_slots.get_mut(session_id) {
-                            cur.token_history.clear();
-                            cur.token_history.extend_from_slice(&prefix_i64[..completed_tokens]);
-                            cur.resident = completed_tokens > 0;
-                            cur.resident_tokens = completed_tokens;
-                            cur.in_prefill = false;
-                        }
-                        return Ok(true);
-                    }
-                    PrefillRunOutcome::Completed { .. } => {
-                        let mut cat = self.write_catalog()?;
+            let prefix_i64: Vec<i64> = expected_prefix.iter().map(|&t| i64::from(t)).collect();
+            match self.run_prefill_range(
+                gpu,
+                PrefillRangeCtx {
+                    session_id,
+                    prefix_before: &[],
+                    prior_media_tokens: 0,
+                    start_offset: 0,
+                    tokens: &prefix_i64,
+                    sampling: sampling_params,
+                    cancel: Some(cancel),
+                },
+            )? {
+                PrefillRunOutcome::Cancelled { completed_tokens } => {
+                    let mut cat = self.write_catalog()?;
+                    if completed_tokens > 0 {
                         cat.slot_owners.insert(slot_id, session_id.to_string());
-                        cat.set_slot_valid_tokens(slot_id, token_offset);
-                        if let Some(cur) = cat.active_slots.get_mut(session_id) {
-                            cur.token_history = prefix_i64;
-                            cur.resident = true;
-                            cur.resident_tokens = token_offset;
-                        }
+                    }
+                    cat.set_slot_valid_tokens(slot_id, completed_tokens);
+                    if let Some(cur) = cat.active_slots.get_mut(session_id) {
+                        cur.token_history.clear();
+                        cur.token_history.extend_from_slice(&prefix_i64[..completed_tokens]);
+                        cur.resident = completed_tokens > 0;
+                        cur.resident_tokens = completed_tokens;
+                        cur.in_prefill = false;
+                    }
+                    return Ok(true);
+                }
+                PrefillRunOutcome::Completed { .. } => {
+                    let mut cat = self.write_catalog()?;
+                    cat.slot_owners.insert(slot_id, session_id.to_string());
+                    cat.set_slot_valid_tokens(slot_id, token_offset);
+                    if let Some(cur) = cat.active_slots.get_mut(session_id) {
+                        cur.token_history = prefix_i64;
+                        cur.resident = true;
+                        cur.resident_tokens = token_offset;
                     }
                 }
-            } else {
-                let mut cat = self.write_catalog()?;
-                if let Some(cur) = cat.active_slots.get_mut(session_id) {
-                    cur.in_prefill = false;
-                }
-                return Err(ServeError::Backend(format!(
-                    "session `{session_id}` requested prefill at token_offset={token_offset} without resident or restorable sequence state"
-                )));
             }
         }
         Ok(false)
@@ -1308,9 +1304,7 @@ impl EngineServeBackend {
         gpu: &mut GpuExecState,
         ctx: PrefillRangeCtx<'_>,
     ) -> Result<PrefillRunOutcome, ServeError> {
-        let Some(ref prefill_prog) = self.prefill_prog else {
-            return Ok(PrefillRunOutcome::Completed { last_chunk_len: ctx.tokens.len().max(1) });
-        };
+        let prefill_prog = &self.prefill_prog;
         let (slot_id, page_table, stored_pos3d, media_tokens, base_mrope_delta) = {
             let cat = self.read_catalog()?;
             cat.active_slots
@@ -1604,7 +1598,7 @@ impl EngineServeBackend {
         let expected_u32: Vec<u32> = history_before.iter().map(|&t| t.max(0) as u32).collect();
         let restored = self.try_restore_snapshot_u32(gpu, session_id, Some(&expected_u32), None, false)?;
         if !restored {
-            if !history_before.is_empty() && self.prefill_prog.is_some() {
+            if !history_before.is_empty() {
                 let _ = self.run_prefill_range(
                     gpu,
                     PrefillRangeCtx {
@@ -1624,10 +1618,6 @@ impl EngineServeBackend {
                     cur.resident = true;
                     cur.resident_tokens = pos;
                 }
-            } else if pos > 0 {
-                return Err(ServeError::Backend(format!(
-                    "session `{session_id}` is not resident in GPU slot {slot_id} and has no restorable snapshot"
-                )));
             } else {
                 let mut cat = self.write_catalog()?;
                 cat.slot_owners.insert(slot_id, session_id.to_string());
@@ -1641,113 +1631,37 @@ impl EngineServeBackend {
         Ok(())
     }
 
-    fn select_spec_decode_step(&self, q: &SpecStepQuery) -> Result<Option<&SpecDecodeStep>, ServeError> {
-        if q.requested_draft_tokens <= 1 || q.remaining_max_tokens < 2 || self.spec_decode_steps.is_empty() {
-            return Ok(None);
+    fn select_spec_decode_step(&self, q: &SpecStepQuery) -> Option<&SpecDecodeStep> {
+        if q.requested_draft_tokens <= 1 || q.remaining_max_tokens < 2 {
+            return None;
         }
-        let has_decode_fallback = self.decode_prog.is_some();
-        let mut last_err: Option<String> = None;
-        for (step, caps) in self.spec_decode_steps.iter().zip(self.spec_sampling_caps.iter()).rev() {
-            if step.block_k > q.requested_draft_tokens || !step.fits_context(q.pos) {
-                continue;
-            }
-            if q.slot_id > 1 && !caps.supports_multislot {
-                continue;
-            }
-            if let Some(avail_toks) = q.available_kv_tokens {
-                if q.pos.saturating_add(step.block_k) > avail_toks {
-                    continue;
-                }
-            }
-            match caps.check_device_sampling(
-                &self.manifest,
-                Some(&self.protocol),
-                &step.spec_prog,
-                q.sampling,
-                has_decode_fallback,
-            ) {
-                Ok(true) => return Ok(Some(step)),
-                Ok(false) => continue,
-                Err(e) => last_err = Some(e),
-            }
-        }
-        if let Some(err) = last_err {
-            if !has_decode_fallback {
-                return Err(ServeError::Http(err));
-            }
-        }
-        Ok(None)
+        self.spec_decode_steps
+            .iter()
+            .zip(&self.spec_sampling_caps)
+            .rev()
+            .find(|(step, caps)| q.supports(step, caps))
+            .map(|(step, _)| step)
     }
 
     fn select_spec_decode_step_for_batch(
         &self,
         mem: &dyn kaze_edge_exec::ExecMemory,
         entries: &[SpecStepQuery],
-    ) -> Result<Option<&SpecDecodeStep>, ServeError> {
-        let batch_b = entries.len();
-        if batch_b == 0 || self.spec_decode_steps.is_empty() {
-            return Ok(None);
+    ) -> Option<&SpecDecodeStep> {
+        if entries.is_empty()
+            || (entries.len() > 1 && !self.protocol.per_seq_sampling && entries.iter().any(|q| !q.sampling.is_greedy()))
+        {
+            return None;
         }
-        let min_burst = entries.iter().map(|e| e.requested_draft_tokens).min().unwrap_or(1);
-        let min_remaining = entries.iter().map(|e| e.remaining_max_tokens).min().unwrap_or(0);
-        if min_burst <= 1 || min_remaining < 2 {
-            return Ok(None);
-        }
-        let has_decode_fallback = self.decode_prog.is_some();
-        let all_greedy = entries.iter().all(|e| e.sampling.is_greedy());
-        let mut last_err: Option<String> = None;
-
-        for (step, caps) in self.spec_decode_steps.iter().zip(self.spec_sampling_caps.iter()).rev() {
-            if step.block_k > min_burst {
-                continue;
-            }
-            if batch_b > 1 && (!self.protocol.per_seq_sampling && !all_greedy) {
-                continue;
-            }
-            if !step.supports_ragged_batch(&self.manifest, Some(&self.protocol), mem, batch_b) {
-                continue;
-            }
-            let mut all_fit = true;
-            for q in entries {
-                if !step.fits_context(q.pos) || (q.slot_id > 1 && !caps.supports_multislot) {
-                    all_fit = false;
-                    break;
-                }
-                if let Some(avail_toks) = q.available_kv_tokens {
-                    if q.pos.saturating_add(step.block_k) > avail_toks {
-                        all_fit = false;
-                        break;
-                    }
-                }
-                match caps.check_device_sampling(
-                    &self.manifest,
-                    Some(&self.protocol),
-                    &step.spec_prog,
-                    q.sampling,
-                    has_decode_fallback,
-                ) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        all_fit = false;
-                        break;
-                    }
-                    Err(e) => {
-                        last_err = Some(e);
-                        all_fit = false;
-                        break;
-                    }
-                }
-            }
-            if all_fit {
-                return Ok(Some(step));
-            }
-        }
-        if let Some(err) = last_err {
-            if !has_decode_fallback {
-                return Err(ServeError::Http(err));
-            }
-        }
-        Ok(None)
+        self.spec_decode_steps
+            .iter()
+            .zip(&self.spec_sampling_caps)
+            .rev()
+            .find(|(step, caps)| {
+                entries.iter().all(|q| q.supports(step, caps))
+                    && step.supports_ragged_batch(&self.manifest, Some(&self.protocol), mem, entries.len())
+            })
+            .map(|(step, _)| step)
     }
 
     fn decode_single_session_with_meta(
@@ -1783,7 +1697,7 @@ impl EngineServeBackend {
             .map_err(|e| ServeError::Http(e.to_string()))?;
 
         // Immediately stream `tok0` sampled at prefill end with ZERO GPU launch (no `gpu` lock!).
-        if !first_emitted && self.prefill_prog.is_some() {
+        if !first_emitted {
             let tok0_u32 = emit_tok.max(0) as u32;
             let finish0 = self.check_token_finish(tok0_u32, step_idx, max_tokens, sampling_params);
             let text0 = {
@@ -1832,7 +1746,7 @@ impl EngineServeBackend {
             sampling: sampling_params,
             slot_id,
             available_kv_tokens,
-        })?;
+        });
         let Some(spec_step) = selected_spec else {
             {
                 let mut cat = self.write_catalog()?;
@@ -1852,37 +1766,6 @@ impl EngineServeBackend {
                 },
             });
         };
-
-        let emit_new = first_emitted && self.prefill_prog.is_some();
-        if !emit_new {
-            let tok0_u32 = emit_tok.max(0) as u32;
-            let finish0 = self.check_token_finish(tok0_u32, step_idx, max_tokens, sampling_params);
-            if finish0.is_some() {
-                let text0 = {
-                    let mut cat = self.write_catalog()?;
-                    if let Some(cur) = cat.active_slots.get_mut(session_id) {
-                        cur.token_history.push(emit_tok);
-                        cur.has_pending = false;
-                    }
-                    self.decode_token_text(&mut cat, session_id, tok0_u32, finish0)?
-                };
-                return Ok(BatchDecodeResult {
-                    session_id: session_id.to_string(),
-                    outputs: vec![DecodeStepOutput {
-                        token_id: tok0_u32,
-                        text: text0,
-                        finish_reason: finish0,
-                        logprob: emit_logprob,
-                    }],
-                    exec_meta: DecodeExecutionMeta {
-                        gpu_launched: false,
-                        is_speculative: false,
-                        spec_accepted_tokens: 0,
-                        step_trace: None,
-                    },
-                });
-            }
-        }
 
         let mut gpu = self.lock_gpu()?;
         self.ensure_slot_resident(&mut gpu, session_id, sampling_params)?;
@@ -1905,10 +1788,7 @@ impl EngineServeBackend {
             }
         };
 
-        let step_fill_sampling = SamplingParams {
-            seed: active_seed.wrapping_add((if emit_new { step_idx } else { step_idx + 1 }) as u64),
-            ..sampling_params
-        };
+        let step_fill_sampling = SamplingParams { seed: active_seed.wrapping_add(step_idx as u64), ..sampling_params };
         let (spec_res, spec_trace) = {
             let gpu_ref: &mut GpuExecState = &mut gpu;
             gpu_ref.engine.reset_cancel();
@@ -1997,56 +1877,9 @@ impl EngineServeBackend {
         let mut outputs = Vec::with_capacity(n_acc);
         let mut hit_terminal = false;
         let mut emitted_accepted = 0usize;
-        if emit_new {
-            for (k, &tok) in accepted.iter().take(n_acc).enumerate() {
-                let tok_u32 = tok.max(0) as u32;
-                let fr = self.check_token_finish(tok_u32, step_idx + k, max_tokens, sampling_params);
-                let text = self.decode_token_text(&mut cat, session_id, tok_u32, fr)?;
-                outputs.push(DecodeStepOutput { token_id: tok_u32, text, finish_reason: fr, logprob: None });
-                emitted_accepted += 1;
-                if fr.is_some() {
-                    hit_terminal = true;
-                    break;
-                }
-            }
-            let device_overshot = hit_terminal && emitted_accepted < n_acc;
-            let committed_end = if device_overshot { pos + 1 + emitted_accepted } else { pos + n_acc };
-            let is_pure_kv = cat.is_pure_kv;
-            if let Some(cur) = cat.active_slots.get_mut(session_id) {
-                cur.token_history.push(emit_tok);
-                let hist_take = if hit_terminal { emitted_accepted } else { n_acc.saturating_sub(1) };
-                for &tok in accepted.iter().take(hist_take) {
-                    cur.token_history.push(tok);
-                }
-                if !hit_terminal {
-                    cur.resident_tokens = pos + n_acc;
-                    cur.pending_token = *accepted.last().unwrap_or(&emit_tok);
-                    cur.has_pending = true;
-                    cur.first_token_emitted = true;
-                } else {
-                    cur.resident_tokens = if device_overshot && !is_pure_kv { 0 } else { committed_end };
-                    cur.has_pending = false;
-                    cur.first_token_emitted = false;
-                }
-            }
-            if !hit_terminal {
-                cat.set_slot_valid_tokens(live_slot_id, pos + n_acc);
-            } else if device_overshot && !is_pure_kv {
-                cat.set_slot_valid_tokens(live_slot_id, committed_end);
-                cat.prune_checkpoints_after(live_slot_id, committed_end);
-            } else {
-                cat.set_slot_valid_tokens(live_slot_id, committed_end);
-            }
-            return Ok(BatchDecodeResult { session_id: session_id.to_string(), outputs, exec_meta });
-        }
-
-        let tok0_u32 = emit_tok.max(0) as u32;
-        let text0 = self.decode_token_text(&mut cat, session_id, tok0_u32, None)?;
-        outputs.push(DecodeStepOutput { token_id: tok0_u32, text: text0, finish_reason: None, logprob: emit_logprob });
-
-        for (k, &tok) in accepted.iter().take(n_acc.saturating_sub(1)).enumerate() {
+        for (k, &tok) in accepted.iter().take(n_acc).enumerate() {
             let tok_u32 = tok.max(0) as u32;
-            let fr = self.check_token_finish(tok_u32, step_idx + 1 + k, max_tokens, sampling_params);
+            let fr = self.check_token_finish(tok_u32, step_idx + k, max_tokens, sampling_params);
             let text = self.decode_token_text(&mut cat, session_id, tok_u32, fr)?;
             outputs.push(DecodeStepOutput { token_id: tok_u32, text, finish_reason: fr, logprob: None });
             emitted_accepted += 1;
@@ -2055,33 +1888,34 @@ impl EngineServeBackend {
                 break;
             }
         }
-
-        let device_overshot = hit_terminal && emitted_accepted < n_acc.saturating_sub(1);
-        let final_hist_len = pos + 1 + emitted_accepted;
+        let device_overshot = hit_terminal && emitted_accepted < n_acc;
+        let committed_end = if device_overshot { pos + 1 + emitted_accepted } else { pos + n_acc };
         let is_pure_kv = cat.is_pure_kv;
         if let Some(cur) = cat.active_slots.get_mut(session_id) {
             cur.token_history.push(emit_tok);
-            for &tok in accepted.iter().take(emitted_accepted) {
+            let hist_take = if hit_terminal { emitted_accepted } else { n_acc.saturating_sub(1) };
+            for &tok in accepted.iter().take(hist_take) {
                 cur.token_history.push(tok);
             }
             if !hit_terminal {
                 cur.resident_tokens = pos + n_acc;
                 cur.pending_token = *accepted.last().unwrap_or(&emit_tok);
                 cur.has_pending = true;
+                cur.first_token_emitted = true;
             } else {
-                cur.resident_tokens = if device_overshot && !is_pure_kv { 0 } else { final_hist_len };
+                cur.resident_tokens = if device_overshot && !is_pure_kv { 0 } else { committed_end };
                 cur.has_pending = false;
+                cur.first_token_emitted = false;
             }
         }
         if !hit_terminal {
             cat.set_slot_valid_tokens(live_slot_id, pos + n_acc);
         } else if device_overshot && !is_pure_kv {
-            cat.set_slot_valid_tokens(live_slot_id, final_hist_len);
-            cat.prune_checkpoints_after(live_slot_id, final_hist_len);
+            cat.set_slot_valid_tokens(live_slot_id, committed_end);
+            cat.prune_checkpoints_after(live_slot_id, committed_end);
         } else {
-            cat.set_slot_valid_tokens(live_slot_id, final_hist_len);
+            cat.set_slot_valid_tokens(live_slot_id, committed_end);
         }
-
         Ok(BatchDecodeResult { session_id: session_id.to_string(), outputs, exec_meta })
     }
 
@@ -2119,7 +1953,7 @@ impl EngineServeBackend {
         let sampling_params = SamplingParams::try_from_serve_request(sampling, active_seed)
             .map_err(|e| ServeError::Http(e.to_string()))?;
 
-        if !first_emitted && self.prefill_prog.is_some() {
+        if !first_emitted {
             let tok_u32 = emit_tok.max(0) as u32;
             let finish_reason = self.check_token_finish(tok_u32, step_idx, max_tokens, sampling_params);
             let mut cat = self.write_catalog()?;
@@ -2134,243 +1968,189 @@ impl EngineServeBackend {
             return Ok((DecodeStepOutput { token_id: tok_u32, text, finish_reason, logprob: emit_logprob }, None));
         }
 
-        let emit_new = first_emitted && self.prefill_prog.is_some();
-        let step_fill_sampling = SamplingParams {
-            seed: active_seed.wrapping_add((if emit_new { step_idx } else { step_idx + 1 }) as u64),
-            ..sampling_params
-        };
+        let step_fill_sampling = SamplingParams { seed: active_seed.wrapping_add(step_idx as u64), ..sampling_params };
 
-        let tok_u32 = emit_tok.max(0) as u32;
-        let finish_reason =
-            if emit_new { None } else { self.check_token_finish(tok_u32, step_idx, max_tokens, sampling_params) };
-
-        if emit_new || finish_reason.is_none() || self.prefill_prog.is_none() {
-            let dev_out = match (self.decode_prog.as_deref(), self.decode_sampling_caps.as_ref()) {
-                (Some(p), Some(caps)) => caps
-                    .resolve_output_tokens_buf(
-                        &self.manifest,
-                        Some(&self.protocol),
-                        p,
-                        step_fill_sampling,
-                        self.decode_emits_logits,
-                    )
-                    .map_err(ServeError::Http)?,
-                _ => None,
-            };
-
-            self.ensure_slot_resident(&mut gpu, session_id, sampling_params)?;
-
-            let ngram_w = gpu.fill_plan.ngram_width();
-            let mut tail_scratch = std::mem::take(&mut gpu.ngram_tail_scratch);
-            tail_scratch.clear();
-            let (live_slot_id, live_mrope_delta, live_page_table) = {
-                let cat = self.read_catalog()?;
-                if let Some(cur) = cat.active_slots.get(session_id) {
-                    let take = cur.token_history.len().min(ngram_w);
-                    tail_scratch.extend_from_slice(&cur.token_history[cur.token_history.len() - take..]);
-                    (cur.slot_id.max(1), cur.mrope_pos_delta, cur.page_table.clone())
-                } else {
-                    (slot_id, mrope_pos_delta, Vec::new())
-                }
-            };
-
-            let seq_len = (pos + 1) as i32;
-            let logical_pos = pos as i32;
-            let eff_pos = logical_pos.saturating_add(live_mrope_delta);
-            let vars = build_step_vars_for_program(
+        let dev_out = self
+            .decode_sampling_caps
+            .resolve_output_tokens_buf(
                 &self.manifest,
                 Some(&self.protocol),
-                self.decode_prog.as_deref(),
-                1,
-                1,
-                seq_len as u64,
-            );
-            let tok_arr = [emit_tok];
-            let logical_pos_arr = [logical_pos];
-            let eff_pos_arr = [eff_pos];
-            let hist_tail = HistoryTail {
-                base_pos: pos.saturating_sub(tail_scratch.len()),
-                prefix: &tail_scratch,
-                extra: &tok_arr,
-            };
-            if self.requires_ragged_staging(live_slot_id, &live_page_table, live_mrope_delta != 0, false) {
-                let pos3d = (live_mrope_delta != 0).then_some([[eff_pos, eff_pos, eff_pos]]);
-                let slots = [live_slot_id as i32];
-                let seq_lens = [seq_len];
-                let cu_seqlens = [0i32, 1];
-                let pt_slices: [&[u32]; 1] = [&live_page_table];
-                let histories = [hist_tail];
-                let samplings = [step_fill_sampling];
-                let ragged = RaggedBatchFills {
-                    tokens: &tok_arr,
-                    positions: &logical_pos_arr,
-                    positions_3d: pos3d.as_ref().map(|a| a.as_slice()),
-                    slots: &slots,
-                    seq_lens: &seq_lens,
-                    cu_seqlens: &cu_seqlens,
-                    valid_mask: &[],
-                    page_tables: &pt_slices,
-                    line_tables: &slots,
-                    token_to_seq: &[],
-                    histories: &histories,
-                    samplings: &samplings,
-                    media_pixels: None,
-                    media_grid: None,
-                    media_mask: None,
-                };
-                let gpu_ref: &mut GpuExecState = &mut gpu;
-                gpu_ref
-                    .fill_plan
-                    .stage_ragged_batch_async(&mut gpu_ref.engine, &ragged)
-                    .map_err(ServeError::Backend)?;
+                &self.decode_prog,
+                step_fill_sampling,
+                self.decode_emits_logits,
+            )
+            .map_err(ServeError::Http)?;
+
+        self.ensure_slot_resident(&mut gpu, session_id, sampling_params)?;
+
+        let ngram_w = gpu.fill_plan.ngram_width();
+        let mut tail_scratch = std::mem::take(&mut gpu.ngram_tail_scratch);
+        tail_scratch.clear();
+        let (live_slot_id, live_mrope_delta, live_page_table) = {
+            let cat = self.read_catalog()?;
+            if let Some(cur) = cat.active_slots.get(session_id) {
+                let take = cur.token_history.len().min(ngram_w);
+                tail_scratch.extend_from_slice(&cur.token_history[cur.token_history.len() - take..]);
+                (cur.slot_id.max(1), cur.mrope_pos_delta, cur.page_table.clone())
             } else {
-                let gpu_ref: &mut GpuExecState = &mut gpu;
-                gpu_ref
-                    .fill_plan
-                    .stage_async(
-                        &mut gpu_ref.engine,
-                        &tok_arr,
-                        &eff_pos_arr,
-                        seq_len,
-                        1,
-                        1,
-                        hist_tail,
-                        step_fill_sampling,
-                    )
-                    .map_err(ServeError::Backend)?;
+                (slot_id, mrope_pos_delta, Vec::new())
             }
-            gpu.ngram_tail_scratch = tail_scratch;
+        };
 
-            let mut step_trace = None;
-            if let Some(ref decode_prog) = self.decode_prog {
-                gpu.engine.reset_cancel();
-                let (trace_t0, graph_before) = if self.trace_enabled {
-                    (Some(Instant::now()), gpu.engine.stats().graph_launches)
-                } else {
-                    (None, 0)
-                };
-                if let Err(e) = gpu.engine.run_program(decode_prog, &vars) {
-                    if let Ok(mut cat) = self.write_catalog() {
-                        cat.invalidate_slot(live_slot_id);
-                    }
-                    return Err(ServeError::Backend(e.to_string()));
-                }
-                if let Some(t0) = trace_t0 {
-                    let dur_ns = t0.elapsed().as_nanos().min(i64::MAX as u128) as i64;
-                    let graph_used = gpu.engine.stats().graph_launches > graph_before;
-                    step_trace = Some(self.capture_step_trace(
-                        &gpu.engine,
-                        decode_prog,
-                        1,
-                        1,
-                        seq_len.max(0) as u64,
-                        &vars,
-                        graph_used,
-                        dur_ns,
-                        1,
-                    ));
-                }
-            }
-
-            {
-                let mut cat = self.write_catalog()?;
-                if let Some(cur) = cat.active_slots.get_mut(session_id) {
-                    cur.token_history.push(emit_tok);
-                    cur.resident = true;
-                    cur.resident_tokens = pos + 1;
-                }
-                cat.set_slot_valid_tokens(live_slot_id, pos + 1);
-            }
-
-            let (next_tok, next_lp) = if let Some(ref obuf) = dev_out {
-                let tok = read_int_buffer(&self.manifest, gpu.engine.memory(), obuf)
-                    .map_err(ServeError::Backend)?
-                    .first()
-                    .copied()
-                    .unwrap_or(0);
-                (tok, None)
-            } else if let Some(ref lbuf) = self.logits_buf {
-                let gpu_ref: &mut GpuExecState = &mut gpu;
-                read_logits_last_row_into(&self.manifest, &gpu_ref.engine, lbuf, 1, &mut gpu_ref.logits_row_buf)
-                    .map_err(ServeError::Backend)?;
-                let dtype = self.manifest.buffers[lbuf].dtype;
-                let mut cat = self.write_catalog()?;
-                let (mut rng, prompt_len, hist_len) = cat
-                    .active_slots
-                    .get(session_id)
-                    .map(|c| (c.rng, c.prompt_len, c.token_history.len()))
-                    .unwrap_or_else(|| (Rng::new(active_seed), 0, 0));
-                let p_split = prompt_len.min(hist_len);
-                let sampled = {
-                    let hist: &[i64] =
-                        cat.active_slots.get(session_id).map(|c| c.token_history.as_slice()).unwrap_or(&[]);
-                    let ctx = SamplingContext {
-                        prompt_tokens: &hist[..p_split],
-                        generated_tokens: &hist[p_split..],
-                        eos_token_ids: &self.eos_token_ids,
-                    };
-                    sample_logits_with_scratch(
-                        dtype,
-                        &gpu_ref.logits_row_buf,
-                        sampling_params,
-                        ctx,
-                        &mut rng,
-                        &mut gpu_ref.sampler_scratch,
-                    )
-                    .map_err(|e| ServeError::Backend(e.to_string()))?
-                };
-                if let Some(cur) = cat.active_slots.get_mut(session_id) {
-                    cur.rng = rng;
-                }
-                let lp = sampled.to_token_logprob(|tid| self.detokenize(tid));
-                (sampled.token_id as i64, lp)
-            } else {
-                (0i64, None)
+        let seq_len = (pos + 1) as i32;
+        let logical_pos = pos as i32;
+        let eff_pos = logical_pos.saturating_add(live_mrope_delta);
+        let vars = build_step_vars_for_program(
+            &self.manifest,
+            Some(&self.protocol),
+            Some(&self.decode_prog),
+            1,
+            1,
+            seq_len as u64,
+        );
+        let tok_arr = [emit_tok];
+        let logical_pos_arr = [logical_pos];
+        let eff_pos_arr = [eff_pos];
+        let hist_tail =
+            HistoryTail { base_pos: pos.saturating_sub(tail_scratch.len()), prefix: &tail_scratch, extra: &tok_arr };
+        if self.requires_ragged_staging(live_slot_id, &live_page_table, live_mrope_delta != 0, false) {
+            let pos3d = (live_mrope_delta != 0).then_some([[eff_pos, eff_pos, eff_pos]]);
+            let slots = [live_slot_id as i32];
+            let seq_lens = [seq_len];
+            let cu_seqlens = [0i32, 1];
+            let pt_slices: [&[u32]; 1] = [&live_page_table];
+            let histories = [hist_tail];
+            let samplings = [step_fill_sampling];
+            let ragged = RaggedBatchFills {
+                tokens: &tok_arr,
+                positions: &logical_pos_arr,
+                positions_3d: pos3d.as_ref().map(|a| a.as_slice()),
+                slots: &slots,
+                seq_lens: &seq_lens,
+                cu_seqlens: &cu_seqlens,
+                valid_mask: &[],
+                page_tables: &pt_slices,
+                line_tables: &slots,
+                token_to_seq: &[],
+                histories: &histories,
+                samplings: &samplings,
+                media_pixels: None,
+                media_grid: None,
+                media_mask: None,
             };
+            let gpu_ref: &mut GpuExecState = &mut gpu;
+            gpu_ref.fill_plan.stage_ragged_batch_async(&mut gpu_ref.engine, &ragged).map_err(ServeError::Backend)?;
+        } else {
+            let gpu_ref: &mut GpuExecState = &mut gpu;
+            gpu_ref
+                .fill_plan
+                .stage_async(&mut gpu_ref.engine, &tok_arr, &eff_pos_arr, seq_len, 1, 1, hist_tail, step_fill_sampling)
+                .map_err(ServeError::Backend)?;
+        }
+        gpu.ngram_tail_scratch = tail_scratch;
 
-            let mut cat = self.write_catalog()?;
-            if emit_new {
-                let next_u32 = next_tok.max(0) as u32;
-                let next_fr = self.check_token_finish(next_u32, step_idx, max_tokens, sampling_params);
-                if let Some(cur) = cat.active_slots.get_mut(session_id) {
-                    if next_fr.is_some() {
-                        cur.token_history.push(next_tok);
-                        cur.has_pending = false;
-                        cur.first_token_emitted = false;
-                        cur.pending_logprob = None;
-                    } else {
-                        cur.pending_token = next_tok;
-                        cur.pending_logprob = None;
-                        cur.has_pending = true;
-                        cur.first_token_emitted = true;
-                    }
+        let mut step_trace = None;
+        {
+            let decode_prog = &self.decode_prog;
+            gpu.engine.reset_cancel();
+            let (trace_t0, graph_before) =
+                if self.trace_enabled { (Some(Instant::now()), gpu.engine.stats().graph_launches) } else { (None, 0) };
+            if let Err(e) = gpu.engine.run_program(decode_prog, &vars) {
+                if let Ok(mut cat) = self.write_catalog() {
+                    cat.invalidate_slot(live_slot_id);
                 }
-                let text = self.decode_token_text(&mut cat, session_id, next_u32, next_fr)?;
-                return Ok((
-                    DecodeStepOutput { token_id: next_u32, text, finish_reason: next_fr, logprob: next_lp },
-                    step_trace,
+                return Err(ServeError::Backend(e.to_string()));
+            }
+            if let Some(t0) = trace_t0 {
+                let dur_ns = t0.elapsed().as_nanos().min(i64::MAX as u128) as i64;
+                let graph_used = gpu.engine.stats().graph_launches > graph_before;
+                step_trace = Some(self.capture_step_trace(
+                    &gpu.engine,
+                    decode_prog,
+                    1,
+                    1,
+                    seq_len.max(0) as u64,
+                    &vars,
+                    graph_used,
+                    dur_ns,
+                    1,
                 ));
             }
-
-            if let Some(cur) = cat.active_slots.get_mut(session_id) {
-                cur.pending_token = next_tok;
-                cur.pending_logprob = next_lp;
-                cur.has_pending = true;
-            }
-            let text = self.decode_token_text(&mut cat, session_id, tok_u32, finish_reason)?;
-            return Ok((
-                DecodeStepOutput { token_id: tok_u32, text, finish_reason, logprob: emit_logprob },
-                step_trace,
-            ));
         }
+
+        {
+            let mut cat = self.write_catalog()?;
+            if let Some(cur) = cat.active_slots.get_mut(session_id) {
+                cur.token_history.push(emit_tok);
+                cur.resident = true;
+                cur.resident_tokens = pos + 1;
+            }
+            cat.set_slot_valid_tokens(live_slot_id, pos + 1);
+        }
+
+        let (next_tok, next_lp) = if let Some(ref obuf) = dev_out {
+            let tok = read_int_buffer(&self.manifest, gpu.engine.memory(), obuf)
+                .map_err(ServeError::Backend)?
+                .first()
+                .copied()
+                .ok_or_else(|| ServeError::Backend(format!("empty output token buffer `{obuf}`")))?;
+            (tok, None)
+        } else if let Some(ref lbuf) = self.logits_buf {
+            let gpu_ref: &mut GpuExecState = &mut gpu;
+            read_logits_last_row_into(&self.manifest, &gpu_ref.engine, lbuf, 1, &mut gpu_ref.logits_row_buf)
+                .map_err(ServeError::Backend)?;
+            let dtype = self.manifest.buffers[lbuf].dtype;
+            let mut cat = self.write_catalog()?;
+            let (mut rng, prompt_len, hist_len) = cat
+                .active_slots
+                .get(session_id)
+                .map(|c| (c.rng, c.prompt_len, c.token_history.len()))
+                .unwrap_or_else(|| (Rng::new(active_seed), 0, 0));
+            let p_split = prompt_len.min(hist_len);
+            let sampled = {
+                let hist: &[i64] = cat.active_slots.get(session_id).map(|c| c.token_history.as_slice()).unwrap_or(&[]);
+                let ctx = SamplingContext {
+                    prompt_tokens: &hist[..p_split],
+                    generated_tokens: &hist[p_split..],
+                    eos_token_ids: &self.eos_token_ids,
+                };
+                sample_logits_with_scratch(
+                    dtype,
+                    &gpu_ref.logits_row_buf,
+                    sampling_params,
+                    ctx,
+                    &mut rng,
+                    &mut gpu_ref.sampler_scratch,
+                )
+                .map_err(|e| ServeError::Backend(e.to_string()))?
+            };
+            if let Some(cur) = cat.active_slots.get_mut(session_id) {
+                cur.rng = rng;
+            }
+            let lp = sampled.to_token_logprob(|tid| self.detokenize(tid));
+            (sampled.token_id as i64, lp)
+        } else {
+            return Err(ServeError::Backend("forward produced no sampling output".into()));
+        };
 
         let mut cat = self.write_catalog()?;
+        let next_u32 = next_tok.max(0) as u32;
+        let next_fr = self.check_token_finish(next_u32, step_idx, max_tokens, sampling_params);
         if let Some(cur) = cat.active_slots.get_mut(session_id) {
-            cur.token_history.push(emit_tok);
-            cur.has_pending = false;
+            if next_fr.is_some() {
+                cur.token_history.push(next_tok);
+                cur.has_pending = false;
+                cur.first_token_emitted = false;
+                cur.pending_logprob = None;
+            } else {
+                cur.pending_token = next_tok;
+                cur.pending_logprob = None;
+                cur.has_pending = true;
+                cur.first_token_emitted = true;
+            }
         }
-        let text = self.decode_token_text(&mut cat, session_id, tok_u32, finish_reason)?;
-        Ok((DecodeStepOutput { token_id: tok_u32, text, finish_reason, logprob: emit_logprob }, None))
+        let text = self.decode_token_text(&mut cat, session_id, next_u32, next_fr)?;
+        Ok((DecodeStepOutput { token_id: next_u32, text, finish_reason: next_fr, logprob: next_lp }, step_trace))
     }
 }
 
@@ -3098,18 +2878,15 @@ impl ServeBackend for EngineServeBackend {
         };
 
         let prefill_dev_out = if is_final_chunk {
-            match (self.prefill_prog.as_deref(), self.prefill_sampling_caps.as_ref()) {
-                (Some(p), Some(caps)) => caps
-                    .resolve_output_tokens_buf(
-                        &self.manifest,
-                        Some(&self.protocol),
-                        p,
-                        sampling_params,
-                        self.prefill_emits_logits,
-                    )
-                    .map_err(ServeError::Http)?,
-                _ => None,
-            }
+            self.prefill_sampling_caps
+                .resolve_output_tokens_buf(
+                    &self.manifest,
+                    Some(&self.protocol),
+                    &self.prefill_prog,
+                    sampling_params,
+                    self.prefill_emits_logits,
+                )
+                .map_err(ServeError::Http)?
         } else {
             None
         };
@@ -3422,7 +3199,6 @@ impl ServeBackend for EngineServeBackend {
             slot_id: u32,
             page_table: Vec<u32>,
             emit_tok: i64,
-            emit_logprob: Option<TokenLogprob>,
             pos: usize,
             emitted_idx: usize,
             max_tokens: usize,
@@ -3482,7 +3258,7 @@ impl ServeBackend for EngineServeBackend {
                 let sampling_params = SamplingParams::try_from_serve_request(item.sampling, active_seed)
                     .map_err(|e| ServeError::Http(e.to_string()))?;
 
-                if !first_emitted && self.prefill_prog.is_some() {
+                if !first_emitted {
                     let tok_u32 = emit_tok.max(0) as u32;
                     let finish_reason = self.check_token_finish(tok_u32, emitted_idx, item.max_tokens, sampling_params);
                     if let Some(cur) = cat.active_slots.get_mut(&item.session_id) {
@@ -3511,17 +3287,14 @@ impl ServeBackend for EngineServeBackend {
                     continue;
                 }
 
-                let step_fill_sampling = SamplingParams {
-                    seed: active_seed.wrapping_add((if first_emitted { emitted_idx } else { emitted_idx + 1 }) as u64),
-                    ..sampling_params
-                };
+                let step_fill_sampling =
+                    SamplingParams { seed: active_seed.wrapping_add(emitted_idx as u64), ..sampling_params };
                 active.push(ActiveBatchEntry {
                     orig_idx,
                     session_id: item.session_id.clone(),
                     slot_id,
                     page_table,
                     emit_tok,
-                    emit_logprob,
                     pos,
                     emitted_idx,
                     max_tokens: item.max_tokens,
@@ -3580,7 +3353,7 @@ impl ServeBackend for EngineServeBackend {
                     })
                     .collect()
             };
-            let batch_spec_step = self.select_spec_decode_step_for_batch(gpu.engine.memory(), &spec_probe)?;
+            let batch_spec_step = self.select_spec_decode_step_for_batch(gpu.engine.memory(), &spec_probe);
 
             if let Some(spec_step) = batch_spec_step {
                 let ngram_w = gpu.fill_plan.ngram_width().max(16);
@@ -3677,7 +3450,6 @@ impl ServeBackend for EngineServeBackend {
                 drop(gpu);
 
                 let mut cat = self.write_catalog()?;
-                let emit_new = self.prefill_prog.is_some();
                 let is_pure_kv = cat.is_pure_kv;
                 for (entry, accepted) in active.into_iter().zip(spec_res.per_seq_accepted) {
                     let n_acc = accepted.len().max(1);
@@ -3690,123 +3462,51 @@ impl ServeBackend for EngineServeBackend {
                     let mut outputs = Vec::with_capacity(n_acc);
                     let mut hit_terminal = false;
                     let mut emitted_accepted = 0usize;
-                    if emit_new {
-                        for (k, &tok) in accepted.iter().take(n_acc).enumerate() {
-                            let tok_u32 = tok.max(0) as u32;
-                            let fr = self.check_token_finish(
-                                tok_u32,
-                                entry.emitted_idx + k,
-                                entry.max_tokens,
-                                entry.sampling_params,
-                            );
-                            let text = self.decode_token_text(&mut cat, &entry.session_id, tok_u32, fr)?;
-                            outputs.push(DecodeStepOutput {
-                                token_id: tok_u32,
-                                text,
-                                finish_reason: fr,
-                                logprob: None,
-                            });
-                            emitted_accepted += 1;
-                            if fr.is_some() {
-                                hit_terminal = true;
-                                break;
-                            }
-                        }
-                        let device_overshot = hit_terminal && emitted_accepted < n_acc;
-                        let committed_end =
-                            if device_overshot { entry.pos + 1 + emitted_accepted } else { entry.pos + n_acc };
-                        if let Some(cur) = cat.active_slots.get_mut(&entry.session_id) {
-                            cur.token_history.push(entry.emit_tok);
-                            let hist_take = if hit_terminal { emitted_accepted } else { n_acc.saturating_sub(1) };
-                            for &tok in accepted.iter().take(hist_take) {
-                                cur.token_history.push(tok);
-                            }
-                            if !hit_terminal {
-                                cur.resident = true;
-                                cur.resident_tokens = entry.pos + n_acc;
-                                cur.pending_token = *accepted.last().unwrap_or(&entry.emit_tok);
-                                cur.has_pending = true;
-                                cur.first_token_emitted = true;
-                            } else {
-                                cur.resident = true;
-                                cur.resident_tokens = if device_overshot && !is_pure_kv { 0 } else { committed_end };
-                                cur.has_pending = false;
-                                cur.first_token_emitted = false;
-                            }
-                        }
-                        if !hit_terminal {
-                            cat.set_slot_valid_tokens(entry.slot_id, entry.pos + n_acc);
-                        } else if device_overshot && !is_pure_kv {
-                            cat.set_slot_valid_tokens(entry.slot_id, committed_end);
-                            cat.prune_checkpoints_after(entry.slot_id, committed_end);
-                        } else {
-                            cat.set_slot_valid_tokens(entry.slot_id, committed_end);
-                        }
-                    } else {
-                        let tok0_u32 = entry.emit_tok.max(0) as u32;
-                        let fr0 = self.check_token_finish(
-                            tok0_u32,
-                            entry.emitted_idx,
+                    for (k, &tok) in accepted.iter().take(n_acc).enumerate() {
+                        let tok_u32 = tok.max(0) as u32;
+                        let fr = self.check_token_finish(
+                            tok_u32,
+                            entry.emitted_idx + k,
                             entry.max_tokens,
                             entry.sampling_params,
                         );
-                        let text0 = self.decode_token_text(&mut cat, &entry.session_id, tok0_u32, fr0)?;
-                        outputs.push(DecodeStepOutput {
-                            token_id: tok0_u32,
-                            text: text0,
-                            finish_reason: fr0,
-                            logprob: entry.emit_logprob,
-                        });
-                        if fr0.is_some() {
+                        let text = self.decode_token_text(&mut cat, &entry.session_id, tok_u32, fr)?;
+                        outputs.push(DecodeStepOutput { token_id: tok_u32, text, finish_reason: fr, logprob: None });
+                        emitted_accepted += 1;
+                        if fr.is_some() {
                             hit_terminal = true;
-                        } else {
-                            for (k, &tok) in accepted.iter().take(n_acc.saturating_sub(1)).enumerate() {
-                                let tok_u32 = tok.max(0) as u32;
-                                let fr = self.check_token_finish(
-                                    tok_u32,
-                                    entry.emitted_idx + 1 + k,
-                                    entry.max_tokens,
-                                    entry.sampling_params,
-                                );
-                                let text = self.decode_token_text(&mut cat, &entry.session_id, tok_u32, fr)?;
-                                outputs.push(DecodeStepOutput {
-                                    token_id: tok_u32,
-                                    text,
-                                    finish_reason: fr,
-                                    logprob: None,
-                                });
-                                emitted_accepted += 1;
-                                if fr.is_some() {
-                                    hit_terminal = true;
-                                    break;
-                                }
-                            }
+                            break;
                         }
-                        let device_overshot = hit_terminal && emitted_accepted < n_acc.saturating_sub(1);
-                        let final_hist_len = entry.pos + 1 + emitted_accepted;
-                        if let Some(cur) = cat.active_slots.get_mut(&entry.session_id) {
-                            cur.token_history.push(entry.emit_tok);
-                            for &tok in accepted.iter().take(emitted_accepted) {
-                                cur.token_history.push(tok);
-                            }
-                            cur.resident = true;
-                            if !hit_terminal {
-                                cur.resident_tokens = entry.pos + n_acc;
-                                cur.pending_token = *accepted.last().unwrap_or(&entry.emit_tok);
-                                cur.has_pending = true;
-                            } else {
-                                cur.resident_tokens = if device_overshot && !is_pure_kv { 0 } else { final_hist_len };
-                                cur.has_pending = false;
-                            }
+                    }
+                    let device_overshot = hit_terminal && emitted_accepted < n_acc;
+                    let committed_end =
+                        if device_overshot { entry.pos + 1 + emitted_accepted } else { entry.pos + n_acc };
+                    if let Some(cur) = cat.active_slots.get_mut(&entry.session_id) {
+                        cur.token_history.push(entry.emit_tok);
+                        let hist_take = if hit_terminal { emitted_accepted } else { n_acc.saturating_sub(1) };
+                        for &tok in accepted.iter().take(hist_take) {
+                            cur.token_history.push(tok);
                         }
                         if !hit_terminal {
-                            cat.set_slot_valid_tokens(entry.slot_id, entry.pos + n_acc);
-                        } else if device_overshot && !is_pure_kv {
-                            cat.set_slot_valid_tokens(entry.slot_id, final_hist_len);
-                            cat.prune_checkpoints_after(entry.slot_id, final_hist_len);
+                            cur.resident = true;
+                            cur.resident_tokens = entry.pos + n_acc;
+                            cur.pending_token = *accepted.last().unwrap_or(&entry.emit_tok);
+                            cur.has_pending = true;
+                            cur.first_token_emitted = true;
                         } else {
-                            cat.set_slot_valid_tokens(entry.slot_id, final_hist_len);
+                            cur.resident = true;
+                            cur.resident_tokens = if device_overshot && !is_pure_kv { 0 } else { committed_end };
+                            cur.has_pending = false;
+                            cur.first_token_emitted = false;
                         }
+                    }
+                    if !hit_terminal {
+                        cat.set_slot_valid_tokens(entry.slot_id, entry.pos + n_acc);
+                    } else if device_overshot && !is_pure_kv {
+                        cat.set_slot_valid_tokens(entry.slot_id, committed_end);
+                        cat.prune_checkpoints_after(entry.slot_id, committed_end);
+                    } else {
+                        cat.set_slot_valid_tokens(entry.slot_id, committed_end);
                     }
                     results[entry.orig_idx] =
                         Some(BatchDecodeResult { session_id: entry.session_id, outputs, exec_meta });
@@ -3820,40 +3520,36 @@ impl ServeBackend for EngineServeBackend {
                 && (batch_b == 1 || logits_layout != LogitsLayout::SingleRow);
 
             let step_samplings: Vec<SamplingParams> = active.iter().map(|e| e.step_fill_sampling).collect();
-            let dev_out = match (self.decode_prog.as_deref(), self.decode_sampling_caps.as_ref()) {
-                (Some(p), Some(caps)) if batch_b == 1 => caps
+            let dev_out = match &self.decode_sampling_caps {
+                caps if batch_b == 1 => caps
                     .resolve_output_tokens_buf(
                         &self.manifest,
                         Some(&self.protocol),
-                        p,
+                        &self.decode_prog,
                         step_samplings[0],
                         has_batch_logits_fallback,
                     )
                     .map_err(ServeError::Http)?,
-                (Some(_p), Some(caps))
-                    if caps.output_tokens_buf.as_ref().is_some_and(|obuf| {
-                        let required_elems =
-                            (batch_b - 1).saturating_mul(caps.output_tokens_stride.max(1)).saturating_add(1);
-                        self.manifest.buffers.get(obuf).zip(gpu.engine.memory().buffer(obuf)).is_some_and(
-                            |(spec, addr)| {
-                                crate::engine_load::dtype_elems_for_bytes(spec.dtype, addr.bytes) >= required_elems
-                            },
-                        )
-                    }) && (self.protocol.per_seq_sampling || step_samplings.iter().all(|s| s.is_greedy()))
-                        && step_samplings.iter().all(|&sp| caps.fast_supports_device_sampling(sp)) =>
+                caps if caps.output_tokens_buf.as_ref().is_some_and(|obuf| {
+                    let required_elems =
+                        (batch_b - 1).saturating_mul(caps.output_tokens_stride.max(1)).saturating_add(1);
+                    self.manifest.buffers.get(obuf).zip(gpu.engine.memory().buffer(obuf)).is_some_and(|(spec, addr)| {
+                        crate::engine_load::dtype_elems_for_bytes(spec.dtype, addr.bytes) >= required_elems
+                    })
+                }) && (self.protocol.per_seq_sampling || step_samplings.iter().all(|s| s.is_greedy()))
+                    && step_samplings.iter().all(|&sp| caps.fast_supports_device_sampling(sp)) =>
                 {
                     caps.output_tokens_buf.clone()
                 }
-                (Some(p), _) => find_device_output_tokens_buffer_for_batch(
+                _ => find_device_output_tokens_buffer_for_batch(
                     &self.manifest,
                     Some(&self.protocol),
                     gpu.engine.memory(),
-                    p,
+                    &self.decode_prog,
                     &step_samplings,
                     has_batch_logits_fallback,
                 )
                 .map_err(ServeError::Http)?,
-                (None, _) => None,
             };
 
             let tokens: Vec<i64> = active.iter().map(|e| e.emit_tok).collect();
@@ -3878,7 +3574,7 @@ impl ServeBackend for EngineServeBackend {
             let vars = build_step_vars_for_program(
                 &self.manifest,
                 Some(&self.protocol),
-                self.decode_prog.as_deref(),
+                Some(&self.decode_prog),
                 batch_b as u64,
                 batch_b as u64,
                 max_ctx_needed,
@@ -3933,7 +3629,8 @@ impl ServeBackend for EngineServeBackend {
             gpu.batch_ngram_tails = batch_tails;
 
             let mut batch_decode_trace = None;
-            if let Some(ref decode_prog) = self.decode_prog {
+            {
+                let decode_prog = &self.decode_prog;
                 gpu.engine.reset_cancel();
                 let (trace_t0, graph_before) = if self.trace_enabled {
                     (Some(Instant::now()), gpu.engine.stats().graph_launches)
@@ -4041,37 +3738,32 @@ impl ServeBackend for EngineServeBackend {
                     next_tokens_out.push((sampled.token_id as i64, lp));
                 }
             } else {
-                for _ in 0..batch_b {
-                    next_tokens_out.push((0i64, None));
-                }
+                return Err(ServeError::Backend("decode produced no sampling output".into()));
             }
             drop(gpu);
 
             let mut cat = self.write_catalog()?;
-            let emit_new = self.prefill_prog.is_some();
             for (entry, (next_tok, next_lp)) in active.into_iter().zip(next_tokens_out) {
-                let (out_tok, out_lp, carry_lp) =
-                    if emit_new { (next_tok, next_lp, None) } else { (entry.emit_tok, entry.emit_logprob, next_lp) };
-                let tok_u32 = out_tok.max(0) as u32;
+                let tok_u32 = next_tok.max(0) as u32;
                 let finish_reason =
                     self.check_token_finish(tok_u32, entry.emitted_idx, entry.max_tokens, entry.sampling_params);
                 if let Some(cur) = cat.active_slots.get_mut(&entry.session_id) {
-                    if emit_new && finish_reason.is_some() {
+                    if finish_reason.is_some() {
                         cur.token_history.push(next_tok);
                         cur.has_pending = false;
                         cur.first_token_emitted = false;
                         cur.pending_logprob = None;
                     } else {
                         cur.pending_token = next_tok;
-                        cur.pending_logprob = carry_lp;
+                        cur.pending_logprob = None;
                         cur.has_pending = true;
-                        cur.first_token_emitted = emit_new;
+                        cur.first_token_emitted = true;
                     }
                 }
                 let text = self.decode_token_text(&mut cat, &entry.session_id, tok_u32, finish_reason)?;
                 results[entry.orig_idx] = Some(BatchDecodeResult {
                     session_id: entry.session_id,
-                    outputs: vec![DecodeStepOutput { token_id: tok_u32, text, finish_reason, logprob: out_lp }],
+                    outputs: vec![DecodeStepOutput { token_id: tok_u32, text, finish_reason, logprob: next_lp }],
                     exec_meta: DecodeExecutionMeta {
                         gpu_launched: true,
                         is_speculative: false,
@@ -4894,6 +4586,11 @@ mod tests {
         assert!(caps.supports_batched_decode);
         assert!(caps.supports_device_state_demote);
         assert!(caps.supports_vision);
+        let (prompt, chunk_size) = proto.prompt_forward().expect("decode-only forward");
+        assert_eq!(prompt.name, "decode");
+        assert_eq!(chunk_size, 1);
+        assert!(crate::engine_load::find_prefill_program(&m, Some(&proto)).is_none());
+        assert_eq!([1, 2, 3].chunks(chunk_size).count(), 3);
     }
 
     #[test]
