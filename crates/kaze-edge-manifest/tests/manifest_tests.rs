@@ -4821,6 +4821,25 @@ fn multi_gpu_device_isolation_peer_copy_arch_sources_uma_and_machine_config() {
     );
     let m = Manifest::from_json_str(&mgpu_json).expect("parse multi-GPU manifest");
     let verified = verify(&m, None).expect("valid multi-GPU manifest must pass");
+    let mut heterogeneous = MachineConfig::from_toml_str(SAMPLE_MACHINE_TOML).unwrap();
+    heterogeneous.gpu.index = 0;
+    heterogeneous.gpu.max_shared_mem_bytes = Some(64 * 1024);
+    let mut large = heterogeneous.gpu.clone();
+    large.index = 1;
+    large.max_shared_mem_bytes = Some(96 * 1024);
+    heterogeneous.gpus = vec![large, heterogeneous.gpu.clone()];
+    let mut smem = m.clone();
+    if let Launch::Module(ml) = &mut smem.ops.get_mut("run_dev1").unwrap().implementation.launches[0] {
+        ml.shared_mem = Some(Expr::Int(80 * 1024));
+    }
+    verify(&smem, Some(&heterogeneous)).expect("device 1 fits the large launch");
+    assert!(verify_with_gpu_ordinals(&smem, Some(&heterogeneous), &[1, 0]).unwrap_err().has_code("E01_SMEM_LIMIT"));
+    assert!(verify_with_gpu_ordinals(&smem, Some(&heterogeneous), &[1]).unwrap_err().has_code("E01_GPU_MAPPING"));
+    assert!(verify_with_gpu_ordinals(&smem, Some(&heterogeneous), &[0, 7]).unwrap_err().has_code("E01_GPU_MAPPING"));
+    if let Launch::Module(ml) = &mut smem.ops.get_mut("run_dev0").unwrap().implementation.launches[0] {
+        ml.shared_mem = Some(Expr::Int(80 * 1024));
+    }
+    assert!(verify(&smem, Some(&heterogeneous)).unwrap_err().has_code("E01_SMEM_LIMIT"));
     let proto = Protocol::check(&verified).expect("multi-GPU protocol check");
     assert_eq!(proto.devices, BTreeSet::from([0u32, 1u32]));
     assert_eq!(m.arenas["vram0"].device(), Some(0));

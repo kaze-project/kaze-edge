@@ -357,7 +357,7 @@ fn emit_report(out_path: Option<&Path>, report: &serde_json::Value, compact_json
 
 /// Shared benchmark engine initializer used by single-manifest and ABBA comparison passes.
 fn init_bench_engine(opts: &BenchOpts, side: BenchSide<'_>) -> Result<(Engine, LoadTelemetry), String> {
-    let (verified, machine) = load_verified_manifest(side.manifest, opts.machine.as_deref())?;
+    let (verified, machine) = load_verified_manifest(side.manifest, opts.machine.as_deref(), &opts.gpu_ordinals)?;
     let proto = Protocol::check_with_machine(&verified, machine.as_ref()).ok();
     let effective_kv_backing =
         compute_effective_kv_backing(opts, side.ram_budget, verified.manifest(), proto.as_ref(), side.scenarios);

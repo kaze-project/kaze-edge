@@ -88,11 +88,11 @@ fn max_shared_mem_for_sm(sm: Option<&str>) -> (u64, Option<&str>) {
     }
 }
 
-fn effective_max_shared_mem(machine: Option<&MachineConfig>) -> (u64, Option<&str>) {
-    if let Some(bytes) = machine.and_then(|m| m.gpu.max_shared_mem_bytes) {
+fn effective_max_shared_mem(gpu: Option<&machine::GpuInfo>) -> (u64, Option<&str>) {
+    if let Some(bytes) = gpu.and_then(|g| g.max_shared_mem_bytes) {
         return (bytes, None);
     }
-    max_shared_mem_for_sm(machine.map(|m| m.gpu.sm.as_str()))
+    max_shared_mem_for_sm(gpu.map(|g| g.sm.as_str()))
 }
 
 /// Parsed `memop:*` built-in operator metadata.
@@ -436,6 +436,7 @@ fn check_u64_fits_scalar(val: u64, expected: ScalarType, what: &str, loc: &str, 
 struct VerifyCtx<'a> {
     manifest: &'a Manifest,
     machine: Option<&'a MachineConfig>,
+    devices: BTreeMap<u32, &'a machine::GpuInfo>,
     report: VerifyReport,
     used: UsageTracker,
     vars_max: BTreeMap<String, u64>,
@@ -457,6 +458,7 @@ impl<'a> VerifyCtx<'a> {
         Self {
             manifest,
             machine,
+            devices: BTreeMap::new(),
             report: VerifyReport::new(),
             used: UsageTracker::default(),
             vars_max: BTreeMap::new(),
@@ -477,7 +479,46 @@ impl<'a> VerifyCtx<'a> {
 
 /// Runs all 7 pure-manifest Fail-Closed static verification rules (`verify_artifacts` covers Rule 8).
 pub fn verify_manifest(manifest: &Manifest, machine: Option<&MachineConfig>) -> Result<(), VerifyReport> {
+    verify_manifest_with_gpu_ordinals(manifest, machine, &[])
+}
+
+pub(crate) fn verify_manifest_with_gpu_ordinals(
+    manifest: &Manifest,
+    machine: Option<&MachineConfig>,
+    gpu_ordinals: &[u32],
+) -> Result<(), VerifyReport> {
     let mut ctx = VerifyCtx::new(manifest, machine);
+    let mut logical: BTreeSet<u32> = manifest.arenas.values().filter_map(Arena::device).collect();
+    logical.insert(0);
+    let single = logical.len() == 1;
+    if gpu_ordinals.iter().collect::<BTreeSet<_>>().len() != gpu_ordinals.len() {
+        ctx.report.push("E01_GPU_MAPPING", "arenas", "duplicate physical GPU ordinals");
+    }
+    for device in logical {
+        let physical = if gpu_ordinals.is_empty() {
+            if single {
+                machine.map_or(0, |m| m.gpu.index)
+            } else {
+                device
+            }
+        } else if let Some(&ordinal) = gpu_ordinals.get(device as usize) {
+            ordinal
+        } else {
+            ctx.report.push("E01_GPU_MAPPING", "arenas", format!("missing --gpu ordinal for logical device {device}"));
+            continue;
+        };
+        if let Some(config) = machine {
+            if let Some(gpu) = config.gpu_by_index(physical) {
+                ctx.devices.insert(device, gpu);
+            } else {
+                ctx.report.push(
+                    "E01_GPU_MAPPING",
+                    "arenas",
+                    format!("machine.toml lacks physical GPU {physical} for logical device {device}"),
+                );
+            }
+        }
+    }
 
     verify_rule1_top_level(&mut ctx);
     verify_rule1_states(&mut ctx);

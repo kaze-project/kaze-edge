@@ -8,8 +8,8 @@ use std::time::Instant;
 
 use kaze_edge_exec::{Engine, EngineOptions, SharedMemoryManager};
 use kaze_edge_manifest::{
-    safetensors_sources_digest_with_overlays, verify, ArenaTier, ConstValue, KewFingerprintContext, MachineConfig,
-    Manifest,
+    safetensors_sources_digest_with_overlays, verify_with_gpu_ordinals, ArenaTier, ConstValue, KewFingerprintContext,
+    MachineConfig, Manifest,
 };
 use kaze_edge_mem::{
     pack_kew_from_memory_with_context, pack_kew_selective_with_context, parse_byte_size, AllocateOptions, LoadOptions,
@@ -65,7 +65,7 @@ pub fn run(opts: PackOpts<'_>) -> Result<(), String> {
         Some(path) => Some(MachineConfig::from_file(path).map_err(|e| e.to_string())?),
         None => None,
     };
-    let verified = verify(&m, machine.as_ref()).map_err(|r| r.to_string())?;
+    let verified = verify_with_gpu_ordinals(&m, machine.as_ref(), opts.gpu_ordinals).map_err(|r| r.to_string())?;
 
     let mode = match opts.only_tier {
         Some(tier) => PackMode::OnlyTier(tier),

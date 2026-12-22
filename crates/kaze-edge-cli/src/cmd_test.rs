@@ -486,8 +486,8 @@ fn build_eager_vs_graph_steps(
 }
 
 pub fn run_span(opts: TestSpanOpts) -> Result<i32, String> {
-    let (ver_a, _mach_a) = load_verified_manifest(&opts.reference, opts.machine.as_deref())?;
-    let (ver_b, _mach_b) = load_verified_manifest(&opts.cand, opts.machine.as_deref())?;
+    let (ver_a, _mach_a) = load_verified_manifest(&opts.reference, opts.machine.as_deref(), &opts.gpu_ordinals)?;
+    let (ver_b, _mach_b) = load_verified_manifest(&opts.cand, opts.machine.as_deref(), &opts.gpu_ordinals)?;
     let diff = diff_manifests(ver_a.manifest(), ver_b.manifest());
 
     if opts.static_only || opts.kernels.is_none() {

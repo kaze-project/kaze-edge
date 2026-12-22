@@ -162,6 +162,22 @@ impl fmt::Display for VerifyReport {
 }
 
 impl Manifest {
+    /// Logical VRAM device declared by a buffer or state argument, before allocation.
+    pub fn arg_device(&self, arg: &CallArg) -> Option<u32> {
+        let arena = match arg {
+            CallArg::Buf { buf, .. } => self.buffers.get(buf)?.arena.as_str(),
+            CallArg::State { state, .. } => self.states.get(state)?.arena(),
+            _ => return None,
+        };
+        self.arenas.get(arena).and_then(Arena::device)
+    }
+
+    /// Select the same device for static hardware checks and kernel dispatch. A live
+    /// allocation can refine a declared arena. Host-only calls use the primary device.
+    pub fn call_target_device(&self, call: &Call, primary: u32, actual: impl Fn(&CallArg) -> Option<u32>) -> u32 {
+        call.args.iter().find_map(|arg| actual(arg).or_else(|| self.arg_device(arg))).unwrap_or(primary)
+    }
+
     /// Parses a `manifest.json` string strictly (`#[serde(deny_unknown_fields)]`).
     pub fn from_json_str(input: &str) -> Result<Self, ManifestError> {
         Ok(serde_json::from_str(input)?)
@@ -179,7 +195,17 @@ impl Manifest {
 /// [`Verified`] typestate handle on success.
 /// Call [`verify_artifacts`] in addition for Rule 8 (binary SHA-256 & `.kew` 4096B alignment).
 pub fn verify(manifest: &Manifest, machine: Option<&MachineConfig>) -> Result<Verified, VerifyReport> {
-    verify::verify_manifest(manifest, machine)?;
+    verify_with_gpu_ordinals(manifest, machine, &[])
+}
+
+/// Verify using the logical-to-physical CUDA ordinal list supplied to allocation.
+/// Without explicit ordinals, a single logical GPU uses the calibrated primary.
+pub fn verify_with_gpu_ordinals(
+    manifest: &Manifest,
+    machine: Option<&MachineConfig>,
+    gpu_ordinals: &[u32],
+) -> Result<Verified, VerifyReport> {
+    verify::verify_manifest_with_gpu_ordinals(manifest, machine, gpu_ordinals)?;
     Ok(Verified::new_unchecked(manifest.clone()))
 }
 

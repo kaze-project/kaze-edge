@@ -282,6 +282,9 @@ enum Command {
     },
     /// Run pure-CPU Fail-Closed static verification (Rules 1–8) and `Protocol` projection.
     Verify {
+        /// Ordered physical GPU ordinals for logical arena devices. Verification remains CPU-only.
+        #[arg(long, value_parser = parse_gpu_ordinals_arg)]
+        gpu: Option<GpuOrdinals>,
         /// Path to manifest.json (`schema_version: "edge-1"`); optional if set in `kaze-edge.toml`.
         manifest: Option<PathBuf>,
         #[command(flatten)]
@@ -842,10 +845,12 @@ fn dispatch(cli: Cli) -> Result<i32, String> {
             println!("{}", kaze_edge_runtime::format_json_output(&contract, json)?);
             Ok(0)
         }
-        Command::Verify { manifest, artifacts, check_abi, no_protocol, json } => {
+        Command::Verify { manifest, artifacts, gpu, check_abi, no_protocol, json } => {
+            let gpu_ordinals = gpu.map(|g| g.0).unwrap_or_else(|| target_cfg.gpu.into_iter().collect());
             let manifest_path = require_path(manifest, target_cfg.manifest.clone(), "<manifest>")?;
             let resolved = artifacts.resolve(&target_cfg);
             cmd_verify::run(VerifyOpts {
+                gpu_ordinals: &gpu_ordinals,
                 manifest: &manifest_path,
                 machine: resolved.machine.as_deref(),
                 kernels: resolved.kernels.as_deref(),

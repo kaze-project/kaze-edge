@@ -90,7 +90,7 @@ Single-page machine-verified contract for `kaze-edge` (`schema_version: "{sv}"`,
 |---|---|---|
 | `contract` | `kaze-edge contract --json` | `0` |
 | `calibrate` | `kaze-edge calibrate --gpu <g> --out <machine.toml> [--json]` | `0` ok, `1` error |
-| `verify` | `kaze-edge verify <manifest> [--kernels <dir>] [--machine <m>] [--check-abi] --json` | `0` pass, `1` fail |
+| `verify` | `kaze-edge verify <manifest> [--kernels <dir>] [--machine <m>] [--gpu <g>] [--check-abi] --json` | `0` pass, `1` fail |
 | `test invariants` | `kaze-edge test invariants --manifest <m> --kernels <k> --gpu <g> [--machine <m>] --weights <w> [--draft-weights <d>] [--check-all] --json` | `0` pass, `1` fail, `2` skip |
 | `test span` | `kaze-edge test span --ref <mA> --cand <mB> --kernels <kA> --cand-kernels <kB> --gpu <g> [--machine <m>] --weights <w> [--draft-weights <d>] --json` | `0` pass, `1` fail, `2` inconclusive |
 | `test logits` | `kaze-edge test logits {{record\|check}} ... --json` | `0` pass, `1` fail |

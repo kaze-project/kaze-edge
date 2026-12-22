@@ -6,14 +6,16 @@ use std::path::{Path, PathBuf};
 
 use kaze_edge_exec::module::LoadedCpuSo;
 use kaze_edge_manifest::{
-    safetensors_sources_digest_with_overlays, sha256_hex, verify, verify_artifacts_detailed, AbiMismatch, Arena,
-    ArtifactCheckOptions, ConstValue, Fill, KewFingerprintContext, Launch, LaunchArg, LogitsLayout, MachineConfig,
-    Manifest, ModuleAbiHook, ModuleLaunch, ModuleSpec, ModuleTarget, OpSpec, PackPlan, Protocol, ProtocolError,
+    safetensors_sources_digest_with_overlays, sha256_hex, verify_artifacts_detailed, verify_with_gpu_ordinals,
+    AbiMismatch, Arena, ArtifactCheckOptions, ConstValue, Fill, KewFingerprintContext, Launch, LaunchArg, LogitsLayout,
+    MachineConfig, Manifest, ModuleAbiHook, ModuleLaunch, ModuleSpec, ModuleTarget, OpSpec, PackPlan, Protocol,
+    ProtocolError,
 };
 
 use kaze_edge_runtime::format_json_output;
 
 pub struct VerifyOpts<'a> {
+    pub gpu_ordinals: &'a [u32],
     pub manifest: &'a Path,
     pub machine: Option<&'a Path>,
     pub kernels: Option<&'a Path>,
@@ -287,7 +289,7 @@ pub fn evaluate_verify(opts: &VerifyOpts<'_>) -> (i32, serde_json::Value) {
         None => None,
     };
 
-    let verified = match verify(&m, cfg.as_ref()) {
+    let verified = match verify_with_gpu_ordinals(&m, cfg.as_ref(), opts.gpu_ordinals) {
         Ok(v) => v,
         Err(report) => {
             let errs = report.errors.iter().map(ToString::to_string).collect();
@@ -472,6 +474,7 @@ mod tests {
         };
         let good_manifest = write_cpu_only_manifest(&dir, "good.so", &good_sha);
         let (code_ok, rep_ok) = evaluate_verify(&VerifyOpts {
+            gpu_ordinals: &[],
             manifest: &good_manifest,
             machine: None,
             kernels: Some(&dir),
@@ -500,6 +503,7 @@ mod tests {
         .expect("compile missing_ver");
         let mv_manifest = write_cpu_only_manifest(&dir, "missing_ver.so", &missing_ver_sha);
         let (code_mv, rep_mv) = evaluate_verify(&VerifyOpts {
+            gpu_ordinals: &[],
             manifest: &mv_manifest,
             machine: None,
             kernels: Some(&dir),
@@ -528,6 +532,7 @@ mod tests {
         .expect("compile bad_ver");
         let bv_manifest = write_cpu_only_manifest(&dir, "bad_ver.so", &bad_ver_sha);
         let (code_bv, rep_bv) = evaluate_verify(&VerifyOpts {
+            gpu_ordinals: &[],
             manifest: &bv_manifest,
             machine: None,
             kernels: Some(&dir),
@@ -554,6 +559,7 @@ mod tests {
         .expect("compile missing_entry");
         let me_manifest = write_cpu_only_manifest(&dir, "missing_entry.so", &missing_entry_sha);
         let (code_me, rep_me) = evaluate_verify(&VerifyOpts {
+            gpu_ordinals: &[],
             manifest: &me_manifest,
             machine: None,
             kernels: Some(&dir),
@@ -582,6 +588,7 @@ mod tests {
         .expect("compile bad_size");
         let bs_manifest = write_cpu_only_manifest(&dir, "bad_size.so", &bad_size_sha);
         let (code_bs, rep_bs) = evaluate_verify(&VerifyOpts {
+            gpu_ordinals: &[],
             manifest: &bs_manifest,
             machine: None,
             kernels: Some(&dir),
@@ -722,6 +729,7 @@ mod tests {
         let good_m =
             write_arch_manifest("good", "primary_good.so", &primary_good_sha, "native_good.so", &native_good_sha);
         let (c1, r1) = evaluate_verify(&VerifyOpts {
+            gpu_ordinals: &[],
             manifest: &good_m,
             machine: None,
             kernels: Some(&dir),
@@ -740,6 +748,7 @@ mod tests {
         let bad_arch_m =
             write_arch_manifest("bad_arch", "primary_good.so", &primary_good_sha, "native_bad.so", &native_bad_sha);
         let (c2, r2) = evaluate_verify(&VerifyOpts {
+            gpu_ordinals: &[],
             manifest: &bad_arch_m,
             machine: None,
             kernels: Some(&dir),
@@ -760,6 +769,7 @@ mod tests {
         let bad_prim_m =
             write_arch_manifest("bad_prim", "primary_bad.so", &primary_bad_sha, "native_good.so", &native_good_sha);
         let (c3, r3) = evaluate_verify(&VerifyOpts {
+            gpu_ordinals: &[],
             manifest: &bad_prim_m,
             machine: None,
             kernels: Some(&dir),
@@ -882,9 +892,10 @@ mod tests {
             }
         });
         let m = Manifest::from_json_str(&raw.to_string()).expect("parse manifest");
-        let verified = verify(&m, None).expect("verify manifest");
+        let verified = kaze_edge_manifest::verify(&m, None).expect("verify manifest");
         let proto_res = Protocol::check(&verified);
         let opts = VerifyOpts {
+            gpu_ordinals: &[],
             manifest: Path::new("manifest.json"),
             machine: None,
             kernels: None,

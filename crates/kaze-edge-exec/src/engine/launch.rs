@@ -631,15 +631,10 @@ impl Engine {
         }
     }
 
-    fn call_arg_vram_device(&self, arg: &CallArg) -> Option<u32> {
-        let manifest = self.verified.manifest();
+    fn allocated_arg_device(&self, arg: &CallArg) -> Option<u32> {
         match arg {
-            CallArg::Buf { buf, .. } => self.memory.buffer_device(buf).or_else(|| {
-                manifest.buffers.get(buf).and_then(|b| manifest.arenas.get(&b.arena)).and_then(Arena::device)
-            }),
-            CallArg::State { state, .. } => self.memory.state_device(state).or_else(|| {
-                manifest.states.get(state).and_then(|s| manifest.arenas.get(s.arena())).and_then(Arena::device)
-            }),
+            CallArg::Buf { buf, .. } => self.memory.buffer_device(buf),
+            CallArg::State { state, .. } => self.memory.state_device(state),
             _ => None,
         }
     }
@@ -648,12 +643,7 @@ impl Engine {
         if self.secondary_devices.is_empty() {
             return self.primary_device;
         }
-        for arg in &call.args {
-            if let Some(dev) = self.call_arg_vram_device(arg) {
-                return dev;
-            }
-        }
-        self.primary_device
+        self.verified.manifest().call_target_device(call, self.primary_device, |arg| self.allocated_arg_device(arg))
     }
 
     fn resolve_peer_copy_endpoint_device(
@@ -690,7 +680,7 @@ impl Engine {
                 }
             },
         };
-        self.call_arg_vram_device(call_arg).ok_or_else(|| {
+        self.allocated_arg_device(call_arg).or_else(|| self.verified.manifest().arg_device(call_arg)).ok_or_else(|| {
             ExecError::InvalidArg(format!(
                 "extern:peer_copy in `{}` arg[{slot}] must reside in a `vram_static` or `vram_vmm` arena",
                 call.op

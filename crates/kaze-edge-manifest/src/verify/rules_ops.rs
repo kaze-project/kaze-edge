@@ -6,12 +6,25 @@ use super::*;
 
 pub(super) fn verify_rule1_and_2_ops(ctx: &mut VerifyCtx<'_>) {
     let manifest = ctx.manifest;
-    let (max_shared_mem, unrecognized_sm) = effective_max_shared_mem(ctx.machine);
+    // An op can run on several devices. Its launch interval must fit every actual
+    // target, independent of unrelated GPUs in the inventory.
+    let mut targets: BTreeMap<&str, BTreeSet<u32>> = BTreeMap::new();
+    for call in manifest.programs.values().flat_map(|prog| &prog.calls) {
+        let device = manifest.call_target_device(call, 0, |_| None);
+        targets.entry(&call.op).or_default().insert(device);
+    }
     let env_max = EvalEnv { constants: &manifest.constants, vars: &ctx.vars_max, calib: &ctx.calib_max };
     let env_min = EvalEnv { constants: &manifest.constants, vars: &ctx.vars_min, calib: &ctx.calib_min };
 
     for (op_name, op) in &manifest.ops {
         let loc = format!("ops.{op_name}");
+        let (max_shared_mem, unrecognized_sm) = targets
+            .get(op_name.as_str())
+            .into_iter()
+            .flatten()
+            .map(|d| effective_max_shared_mem(ctx.devices.get(d).copied()))
+            .min_by_key(|(limit, _)| *limit)
+            .unwrap_or_else(|| effective_max_shared_mem(ctx.devices.get(&0).copied()));
         if op.implementation.launches.is_empty() {
             ctx.report.push("E01_OP_NO_LAUNCHES", &loc, "op must have at least one launch");
         }

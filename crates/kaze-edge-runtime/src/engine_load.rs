@@ -10,9 +10,9 @@ use std::time::Instant;
 
 use kaze_edge_exec::{Engine, EngineOptions, ExecMemory};
 use kaze_edge_manifest::{
-    program_reads_buffer_unconditional, safetensors_sources_digest_with_overlays, verify, BufferKind, CalibRole,
-    ConstValue, DType, EvalEnv, Fill, IoEngine, KewFingerprintContext, LogitsLayout, MachineConfig, Manifest,
-    ProgramRole, Protocol, StateSpec, TokensPerSeq, VarRole, Verified, KEW_ALIGN_BYTES,
+    program_reads_buffer_unconditional, safetensors_sources_digest_with_overlays, verify_with_gpu_ordinals, BufferKind,
+    CalibRole, ConstValue, DType, EvalEnv, Fill, IoEngine, KewFingerprintContext, LogitsLayout, MachineConfig,
+    Manifest, ProgramRole, Protocol, StateSpec, TokensPerSeq, VarRole, Verified, KEW_ALIGN_BYTES,
 };
 use kaze_edge_mem::{
     parse_byte_size, peek_kew_derive_completed, plan_staged_derive_deferred_weights, read_proc_mem_status,
@@ -296,20 +296,21 @@ pub fn resolve_calib_with_cli_overrides(
 pub fn load_verified_manifest(
     manifest_path: &Path,
     machine_path: Option<&Path>,
+    gpu_ordinals: &[u32],
 ) -> Result<(Verified, Option<MachineConfig>), String> {
     let manifest = Manifest::from_file(manifest_path).map_err(|e| e.to_string())?;
     let machine = match machine_path {
         Some(path) => Some(MachineConfig::from_file(path).map_err(|e| e.to_string())?),
         None => None,
     };
-    let verified = verify(&manifest, machine.as_ref()).map_err(|r| r.to_string())?;
+    let verified = verify_with_gpu_ordinals(&manifest, machine.as_ref(), gpu_ordinals).map_err(|r| r.to_string())?;
     Ok((verified, machine))
 }
 
 /// Allocates five-tier arenas, loads weights (`.safetensors` + optional draft/extra overlays +
 /// optional selective/post-`derive` `--kew-cache`), pins host memory, and initializes [`Engine`].
 pub fn build_engine(opts: &EngineLoadOpts<'_>) -> Result<(Engine, LoadTelemetry), String> {
-    let (verified, machine) = load_verified_manifest(opts.manifest_path, opts.machine_path)?;
+    let (verified, machine) = load_verified_manifest(opts.manifest_path, opts.machine_path, &opts.gpu_ordinals)?;
     build_engine_from_verified(verified, machine, opts)
 }
 
@@ -1930,7 +1931,7 @@ mod tests {
     use crate::fill_staging::*;
     use crate::spec_decode::*;
     use crate::vmm_controller::*;
-    use kaze_edge_manifest::Dim;
+    use kaze_edge_manifest::{verify, Dim};
     use kaze_edge_pool::{VmmLedgerConfig, VmmResizeAction};
     use std::sync::atomic::{AtomicU64, Ordering};
 
