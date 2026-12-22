@@ -30,10 +30,25 @@
   - `cpu_worker_ms`, `cpu_worker_sum_ms`, and `cpu_dispatches`
   - `nvme_io_ms`, `nvme_io_sum_ms`, `nvme_unique_sectors`, `nvme_bytes`, and `nvme_gbps`
   - `vram_vmm_mib` and `rss_hwm_mib`
-- **Multi-GPU & Weight Overlays**: `--gpu` accepts either a single ordinal (`--gpu 0`) or a comma-separated list (`--gpu 0,1`) mapping logical manifest `Arena::device` indices to physical CUDA ordinals across all execution subcommands (`pack`, `dump`, `test`, `bench`, `run`, `serve`). Repeatable `--weight-overlay <prefix>=<dir>` binds additional named checkpoint directories alongside `--weights` and `--draft-weights`.
+- **Multi-GPU & Weight Overlays**: `--gpu` accepts either a single ordinal (`--gpu 0`) or a comma-separated list (`--gpu 0,1`) mapping logical manifest `Arena::device` indices to physical CUDA ordinals for `verify`, `workload`, `pack`, `dump`, `test`, `bench`, `run` and `serve`. Repeatable `--weight-overlay <prefix>=<dir>` binds additional named checkpoint directories alongside `--weights` and `--draft-weights`.
 - **Unified `--json` output semantics**: Across all 10 commands (`contract`, `calibrate`, `pack`, `verify`, `dump`, `test`, `bench`, `run`, `workload`), passing `--json` emits compact single-line JSON for machine parsing (including structured `{"pass": false, ...}` error JSON on failure), while default output is pretty-printed for terminal readability. See [`docs/CONTRACT.md`](CONTRACT.md) for the exact v1 schemas.
 
 ---
+
+### Replaying speculative traces
+
+Online traces store step geometry and counters. Supply a representative JSON array of unsigned token IDs separately when a trace contains speculative rounds.
+
+```bash
+kaze-edge workload --manifest manifest.json --machine machine.toml --gpu 0 \
+  --trace traces --spec-tokens prompt_ids.json --out workloads/serve.toml --json
+```
+
+Each speculative scenario needs a program of the declared width `K` and at least `max(context - K, 1)` real token IDs. The compiler writes the required slice to the resulting TOML, so use shareable fixtures. A missing or short fixture fails before replacing the output. For direct benchmarks, supply scenario `tokens` or `prompt`, or use `--tokens` or `--prompt`.
+
+The benchmark replays the prefix before each measured round. Every sequence has stable pages and a separate sampling result. `seq_len` includes the seed at `base_pos`, while `max_context` covers the complete verification window. For counts `[4, 1]` with `B = 2` and `K = 4`, `mean_accepted_tokens` is 2.5 and `effective_tok_s` is five eighths of `verify_tok_s`. Synthetic runs without a prompt report raw verification throughput only. Use real prompts for optimization gates.
+
+For heterogeneous GPUs, pass the same ordered `--gpu` list and calibrated machine inventory to each command. An op used on multiple devices must fit the shared memory limit of every selected dispatch target.
 
 ## 2. `kaze-edge.toml` (Local Workspace Binding)
 

@@ -8,7 +8,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use kaze_edge_manifest::{sha256_hex, verify, MachineConfig, Manifest, Protocol, TokensPerSeq, VarRole};
+use kaze_edge_manifest::{
+    sha256_hex, verify_with_gpu_ordinals, MachineConfig, Manifest, Protocol, TokensPerSeq, VarRole,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::parquet::{read_steps_parquet, StepRecord};
@@ -226,6 +228,31 @@ pub fn compile_trace_to_workload_with_machine(
     trace_dir: &Path,
     out_path: &Path,
 ) -> Result<WorkloadCompileReport, String> {
+    compile_trace_to_workload_with_options(
+        manifest_path,
+        trace_dir,
+        out_path,
+        WorkloadCompileOptions { machine_path, ..Default::default() },
+    )
+}
+
+/// Workload compilation never records live user prompts. Speculative scenarios
+/// require an explicit representative token stream chosen by the benchmark owner.
+#[derive(Default)]
+pub struct WorkloadCompileOptions<'a> {
+    pub machine_path: Option<&'a Path>,
+    pub gpu_ordinals: &'a [u32],
+    pub spec_tokens: Option<&'a [u32]>,
+}
+
+/// Bind each speculative bucket to an exact, replayable prefix before writing any output.
+pub fn compile_trace_to_workload_with_options(
+    manifest_path: &Path,
+    trace_dir: &Path,
+    out_path: &Path,
+    opts: WorkloadCompileOptions<'_>,
+) -> Result<WorkloadCompileReport, String> {
+    let WorkloadCompileOptions { machine_path, gpu_ordinals, spec_tokens } = opts;
     let manifest_bytes =
         std::fs::read(manifest_path).map_err(|e| format!("read manifest `{}`: {e}", manifest_path.display()))?;
     let expected_sha = sha256_hex(&manifest_bytes);
@@ -239,7 +266,8 @@ pub fn compile_trace_to_workload_with_machine(
         }
         None => None,
     };
-    let verified = verify(&manifest, machine_cfg.as_ref()).map_err(|r| r.to_string())?;
+    let verified =
+        verify_with_gpu_ordinals(&manifest, machine_cfg.as_ref(), gpu_ordinals).map_err(|r| r.to_string())?;
     let proto = Protocol::check_with_machine(&verified, machine_cfg.as_ref()).ok();
 
     let max_context_var = manifest.vars.values().find(|v| v.role == Some(VarRole::MaxContext));
@@ -411,17 +439,26 @@ pub fn compile_trace_to_workload_with_machine(
     ));
 
     for sc in &scenarios {
-        if sc.phase == "spec_decode" {
-            toml_out.push_str(
-                "# Note: `spec_decode` requires `--prompt`/`--tokens` or `--synthetic-verify` in `kaze-edge bench`.\n",
-            );
-        }
         toml_out.push_str("[[scenarios]]\n");
         toml_out.push_str(&format!("name = {}\n", toml::Value::String(sc.name.clone())));
         toml_out.push_str(&format!("phase = {}\n", toml::Value::String(sc.phase.clone())));
         toml_out.push_str(&format!("rows = {}\n", sc.rows));
         toml_out.push_str(&format!("seqs = {}\n", sc.seqs));
         toml_out.push_str(&format!("context = {}\n", sc.context));
+        if sc.phase == "spec_decode" {
+            let needed = sc.context.saturating_sub(sc.rows).max(1);
+            let ids = spec_tokens.unwrap_or_default();
+            if (ids.len() as u64) < needed {
+                return Err(format!(
+                    "spec_decode scenario `{}` requires --spec-tokens <JSON array file> with at least {needed} token IDs (got {}), traces contain no prompts",
+                    sc.name, ids.len()
+                ));
+            }
+            let tokens = toml::Value::Array(
+                ids[..needed as usize].iter().map(|&id| toml::Value::Integer(i64::from(id))).collect(),
+            );
+            toml_out.push_str(&format!("tokens = {tokens}\n"));
+        }
         toml_out.push_str(&format!("weight = {}\n", sc.weight));
         toml_out.push_str(&format!("# bucket_fidelity_pct = {:.2}\n\n", sc.fidelity * 100.0));
     }

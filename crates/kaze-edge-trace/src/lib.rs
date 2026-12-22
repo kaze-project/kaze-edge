@@ -26,8 +26,8 @@ pub use ring::{
     MAX_SHAPE_LEN, MAX_VARS_LEN, STEP_ROW_BYTES,
 };
 pub use workload::{
-    compile_trace_to_workload, compile_trace_to_workload_with_machine, snap_kv_bucket, snap_kv_bucket_bounded,
-    WorkloadCompileReport,
+    compile_trace_to_workload, compile_trace_to_workload_with_machine, compile_trace_to_workload_with_options,
+    snap_kv_bucket, snap_kv_bucket_bounded, WorkloadCompileOptions, WorkloadCompileReport,
 };
 pub use writer::{
     format_rotated_parquet_path, utc_components_from_unix_secs, OnlineTraceSession, TraceWriterConfig,

@@ -169,6 +169,11 @@ fn online_trace_session_rotates_and_workload_compiler_verifies_sha_and_sorts_mon
                 "graph": true,
                 "step": { "max_seqs": 4, "tokens_per_seq": 1 },
                 "calls": [{ "op": "op_step", "args": [{ "buf": "in_toks" }, { "buf": "in_pos" }, { "buf": "in_seq" }, { "buf": "out_logits" }, { "var": "max_ctx" }] }]
+            },
+            "spec": {
+                "graph": true,
+                "step": { "max_seqs": 4, "tokens_per_seq": 4 },
+                "calls": [{ "op": "op_step", "args": [{ "buf": "in_toks" }, { "buf": "in_pos" }, { "buf": "in_seq" }, { "buf": "out_logits" }, { "var": "max_ctx" }] }]
             }
         }
     });
@@ -237,6 +242,35 @@ fn online_trace_session_rotates_and_workload_compiler_verifies_sha_and_sorts_mon
     let footprints: Vec<i64> =
         scs.iter().map(|sc| sc["context"].as_integer().unwrap() * sc["seqs"].as_integer().unwrap()).collect();
     assert_eq!(footprints, vec![512, 2048, 4096, 16384], "must be monotonically sorted: {footprints:?}");
+
+    // Speculative traces have shape and timing only. A missing or short fixture must
+    // leave the last usable workload untouched.
+    let cfg = TraceWriterConfig::new(trace_dir.clone(), "trace-workload-test".into(), manifest_sha.clone());
+    let session = OnlineTraceSession::start(cfg).unwrap();
+    let mut row = StepTraceRow { kv: 500, accept_len: 2, ..Default::default() };
+    (row.program, row.program_len) = copy_str_truncated("spec");
+    (row.shape, row.shape_len) = copy_str_truncated("rows=4,seqs=2");
+    assert!(session.push_step(row, true));
+    session.rotate_now().unwrap();
+    session.shutdown();
+    assert!(compile_trace_to_workload(&manifest_path, &trace_dir, &out_toml).unwrap_err().contains("--spec-tokens"));
+    let ids = vec![7u32; 512];
+    let compile = |tokens: &[u32]| {
+        compile_trace_to_workload_with_options(
+            &manifest_path,
+            &trace_dir,
+            &out_toml,
+            WorkloadCompileOptions { spec_tokens: Some(tokens), ..Default::default() },
+        )
+    };
+    assert!(compile(&ids[..507]).unwrap_err().contains("508"));
+    assert_eq!(std::fs::read_to_string(&out_toml).unwrap(), wl_text);
+    compile(&ids).unwrap();
+    let bound: toml::Value = toml::from_str(&std::fs::read_to_string(&out_toml).unwrap()).unwrap();
+    let scs = bound["scenarios"].as_array().unwrap();
+    let spec = scs.iter().find(|s| s["phase"].as_str() == Some("spec_decode")).unwrap();
+    assert_eq!(spec["tokens"].as_array().unwrap().len(), 508);
+    assert_eq!(scs.iter().filter(|s| s.get("tokens").is_some()).count(), 1);
 
     // Fail closed when target manifest SHA-256 differs from trace metadata!
     let other_manifest = dir.join("other_manifest.json");

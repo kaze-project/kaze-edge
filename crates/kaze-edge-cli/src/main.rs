@@ -583,6 +583,12 @@ enum Command {
     },
     /// Compile rotated `steps.parquet` serving traces into a monotonically sorted `workload.toml`.
     Workload {
+        /// JSON file containing a representative token ID array for spec_decode buckets.
+        #[arg(long)]
+        spec_tokens: Option<PathBuf>,
+        /// Ordered physical GPU ordinals used to verify the manifest against machine.toml.
+        #[arg(long, value_parser = parse_gpu_ordinals_arg)]
+        gpu: Option<GpuOrdinals>,
         /// Path to `manifest.json` (used to verify `manifest_sha256` and program phases).
         #[arg(long)]
         manifest: Option<PathBuf>,
@@ -1258,10 +1264,13 @@ fn dispatch(cli: Cli) -> Result<i32, String> {
             })?;
             Ok(0)
         }
-        Command::Workload { manifest, machine, trace, out, json } => {
+        Command::Workload { manifest, machine, trace, out, gpu, spec_tokens, json } => {
             let manifest_path = require_path(manifest, target_cfg.manifest, "--manifest")?;
             let machine_path = machine.or(target_cfg.machine);
+            let gpu_ordinals = gpu.map(|g| g.0).unwrap_or_else(|| target_cfg.gpu.into_iter().collect());
             cmd_workload::run(WorkloadOpts {
+                gpu_ordinals: &gpu_ordinals,
+                spec_tokens: spec_tokens.as_deref(),
                 manifest: &manifest_path,
                 machine: machine_path.as_deref(),
                 trace: &trace,
@@ -1891,6 +1900,10 @@ ram_budget = "48G"
         let wl = Cli::try_parse_from([
             "kaze-edge",
             "workload",
+            "--spec-tokens",
+            "ids.json",
+            "--gpu",
+            "1,0",
             "--manifest",
             "m.json",
             "--machine",
@@ -1903,9 +1916,11 @@ ram_budget = "48G"
         ])
         .expect("parse workload --trace");
         match wl.command {
-            Command::Workload { manifest, machine, trace, out, json } => {
+            Command::Workload { manifest, machine, trace, out, gpu, spec_tokens, json } => {
                 assert_eq!(manifest.as_deref(), Some(Path::new("m.json")));
                 assert_eq!(machine.as_deref(), Some(Path::new("machine.toml")));
+                assert_eq!(spec_tokens.as_deref(), Some(Path::new("ids.json")));
+                assert_eq!(gpu.unwrap().0, [1, 0]);
                 assert_eq!(trace, Path::new("/tmp/traces"));
                 assert_eq!(out, Path::new("workloads/serve.toml"));
                 assert!(json);
