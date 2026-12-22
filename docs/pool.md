@@ -16,7 +16,7 @@
 - When sessions demote to DRAM or external reservations release, chunks immediately return to `expert_cache`.
 - **Dynamic `offload_policy` (`frac_q16`, `promote_min_k`) Recommendation**: Whenever VMM resizes `expert_cache`, `recommended_offload_policy` inspects `expert_residency_ratio() -> Option<f64>` (returning `None` when `BytePool::max_bytes` is omitted / unbounded, so unbounded pools keep calibrated `base_frac_q16` instead of falsely assuming `r = 1.0`) and updates the `offload_policy` scalar passed into the CUDA Graph without recapturing:
   - `None` or `r < 0.55`: keeps calibrated `base_frac_q16` with `promote_min_k = 0`, balancing PCIe vs CPU bandwidth according to calibrated $p_{\text{ov}} / (p_{\text{ov}} + c_{\text{ov}})$.
-  - `0.55 <= r < 0.95`: inspects calibrated overlap share `ov_share` (from `calibrated_overlap_frac_q16`, falling back to `base_frac_q16 / 65536`). If `ov_share <= 0.25` (CPU-dominant host), preserves calibrated `base_frac_q16` with `promote_min_k = 0`; otherwise blends `frac_q16` upward toward $\max(\text{base\_frac\_q16}, \lfloor r \cdot 65536 \rfloor)$ by $\text{clamp}((\text{ov\_share} - 0.25) / 0.50, 0, 1)$ with `promote_min_k = 1` (`0.55 <= r < 0.75`) or `promote_min_k = 2` (`r >= 0.75`) to avoid high-residency hybrid crossover and small-miss CPU starvation.
+  - `0.55 <= r < 0.95`: inspects calibrated overlap share `ov_share` (from `calibrated_overlap_frac_q16`, falling back to `base_frac_q16 / 65536`). If `ov_share <= 0.25` (CPU-dominant host), preserves calibrated `base_frac_q16` with `promote_min_k = 0`; otherwise blends `frac_q16` upward toward $\max(\text{base-frac}, \lfloor r \cdot 65536 \rfloor)$ by $\text{clamp}((\text{ov-share} - 0.25) / 0.50, 0, 1)$ with `promote_min_k = 1` (`0.55 <= r < 0.75`) or `promote_min_k = 2` (`r >= 0.75`) to avoid high-residency hybrid crossover and small-miss CPU starvation.
   - `r >= 0.95`: shifts fully to GPU promotion (`frac_q16 = 65536`, `promote_min_k = 2`).
 
 ---
@@ -69,4 +69,7 @@ To support true multi-session `B > 1` residency, Copy-on-Write (CoW) prefix shar
 - `stop` completion or `/v1/kv/blur` → immediate demotion to Host DRAM (preserving pre-release `SessionPhysicalBinding` via `last_released_binding` / `take_released_binding` so backends with `supports_device_state_demote == true` serialize only that session's KV pages and recurrent slot while other resident slots continue decoding) and VMM reclaim to `expert_cache`. Backends reporting `supports_device_state_demote == false` transition cleanly to reclaimable `VramIdle`.
 - `/v1/kv/warm` → pre-stage a cold session back into VRAM with a fresh slot and page binding before the user submits the next message, protected by a configurable warming TTL and preemptible by active requests.
 - `SpillCost` admission to NVMe (`O_DIRECT` 16 MiB chunks, zero double-buffering on restore, respecting `SpillPolicy` thresholds and bounded NVMe/session LRU budgets):
-  $$T_{\text{recompute}}(\text{tokens}) > 1.25 \times (T_{\text{disk\_write}} + T_{\text{disk\_read}})$$
+
+  $$
+  T_{\text{recompute}}(\text{tokens}) > 1.25 \times (T_{\text{disk-write}} + T_{\text{disk-read}})
+  $$
