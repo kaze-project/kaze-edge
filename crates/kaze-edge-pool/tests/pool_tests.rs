@@ -3409,6 +3409,113 @@ fn declarative_vmm_bounds_paged_tokens_and_per_seq_protocol_projection() {
     assert_eq!(ledger.gdn_mapped_bytes(), 144 * MIB);
 }
 
+fn small_paged_pool() -> SessionPoolManager {
+    let cfg = LifecycleConfig {
+        bytes_per_kv_token: 4096,
+        page_tokens: 4,
+        max_resident_slots: 3,
+        dram_budget_bytes: 4 * 4096,
+        ..LifecycleConfig::default()
+    };
+    SessionPoolManager::new(test_vmm_cfg(64 * MIB, 2 * MIB, 0), cfg).unwrap()
+}
+
+#[test]
+fn immediate_demotion_releases_only_committed_pages_for_warm() {
+    let mut pool = small_paged_pool();
+    let act = pool.activate_session_for_prefill("A", &[1, 2], 7, 10).unwrap();
+    assert_eq!(act.binding.page_table.len(), 3);
+    pool.commit_session_tokens("A", &[1, 2, 3], 20).unwrap();
+    pool.on_finish("A", FinishReason::Stop, 30).unwrap();
+    let released = pool.take_released_binding("A").unwrap();
+    assert_eq!(released.page_table, act.binding.page_table[..1]);
+    assert_eq!(pool.live_dram_usage(), 4 * 4096);
+    assert_eq!(pool.page_allocator().allocated_pages(), 0);
+    pool.on_kv_warm("A", 40).unwrap();
+    assert_eq!(pool.session_page_table("A").unwrap().len(), released.page_table.len());
+}
+
+#[test]
+fn mid_page_cow_uses_longest_donor_even_over_previous_session() {
+    for target in ["C", "A"] {
+        let mut pool = small_paged_pool();
+        pool.activate_session("A", &[1, 4, 5, 6], 10).unwrap();
+        pool.activate_session("B", &[1, 2, 3, 7], 20).unwrap();
+        let src = pool.session_page_table("B").unwrap()[0];
+        let act = pool.activate_session_for_prefill_with_reusable(target, &[1, 2, 3, 8], 0, Some(3), 30).unwrap();
+        assert_eq!(act.prefix_match.matched_tokens, 3);
+        assert_eq!(act.cow_copies, vec![(src, act.binding.page_table[0])]);
+    }
+}
+
+#[test]
+fn paged_prefill_checks_the_actual_donor_and_recomputes_if_none_remains() {
+    let mut pool = small_paged_pool();
+    pool.activate_session("A", &[1, 2, 3, 6], 10).unwrap();
+    pool.activate_session("B", &[1, 2, 3, 7], 20).unwrap();
+    let keys = [1, 2, 3, 8].map(PrefixKey::text);
+    let src = pool.session_page_table("B").unwrap()[0];
+    let reuse = PrefillReuse {
+        max_reusable_prefix: Some(3),
+        live_kv_covers: Some(&|sid, len| sid == "B" && len == 3),
+        ..PrefillReuse::default()
+    };
+    let act = pool.activate_session_keys_for_prefill_checked("C", &keys, 0, reuse, 30).unwrap();
+    assert_eq!(act.cow_copies, vec![(src, act.binding.page_table[0])]);
+
+    let none_live = PrefillReuse { live_kv_covers: Some(&|_, _| false), ..reuse };
+    let retry = pool.activate_session_keys_for_prefill_checked("C", &keys, 0, none_live, 40).unwrap();
+    assert_eq!(retry.prefix_match.matched_tokens, 0);
+    assert_eq!(retry.pending_prefill_tokens, keys.len());
+    assert!(retry.cow_copies.is_empty());
+    assert_eq!(pool.page_allocator().allocated_pages(), 3);
+}
+
+#[test]
+fn idle_handoff_skips_a_more_recent_donor_with_an_uncomputed_tail() {
+    let cfg = LifecycleConfig {
+        bytes_per_kv_token: 4096,
+        page_tokens: 4,
+        gdn_bytes_per_seq: MIB,
+        max_resident_slots: 2,
+        stop_idle_grace_ms: 1000,
+        ..LifecycleConfig::default()
+    };
+    let mut pool = SessionPoolManager::new(test_vmm_cfg(64 * MIB, 2 * MIB, 0), cfg).unwrap();
+    pool.activate_session("A", &[1, 2, 3, 6], 10).unwrap();
+    let donor = pool.activate_session("B", &[1, 2, 3, 7], 20).unwrap();
+    pool.on_finish("B", FinishReason::Stop, 30).unwrap();
+    pool.on_finish("A", FinishReason::Stop, 40).unwrap();
+    let reuse = PrefillReuse {
+        max_reusable_prefix: Some(3),
+        live_kv_covers: Some(&|sid, len| sid == "B" && len == 3),
+        ..PrefillReuse::default()
+    };
+    let keys = [1, 2, 3, 8].map(PrefixKey::text);
+    let act = pool.activate_session_keys_for_prefill_checked("C", &keys, 0, reuse, 50).unwrap();
+    assert_eq!(act.prefix_match.matched_tokens, 3);
+    assert_eq!(act.binding, donor.binding);
+    assert!(act.cow_copies.is_empty());
+    assert!(pool.session("A").is_some());
+    assert!(pool.session("B").is_none());
+}
+
+#[test]
+fn paged_prefill_intersects_media_keys_with_donor_validity() {
+    let mut pool = small_paged_pool();
+    let prompt = |hash, last| [PrefixKey::text(1), PrefixKey::media_patch(hash, 0), PrefixKey::text(last)];
+    pool.activate_session_keys("A", &prompt(100, 2), 10).unwrap();
+    pool.activate_session_keys("B", &prompt(200, 3), 20).unwrap();
+    let reuse = PrefillReuse {
+        max_reusable_prefix: Some(2),
+        live_kv_covers: Some(&|sid, _| sid == "A"),
+        ..PrefillReuse::default()
+    };
+    let act = pool.activate_session_keys_for_prefill_checked("C", &prompt(200, 4), 0, reuse, 30).unwrap();
+    assert_eq!(act.prefix_match.matched_tokens, 0);
+    assert!(act.cow_copies.is_empty());
+}
+
 #[test]
 fn mid_page_cow_fork_and_fragmented_vmm_shrink_compaction() {
     // 1. Mid-page divergence (24 shared tokens @ page_tokens=16):

@@ -1763,7 +1763,11 @@ impl SchedulerActor {
         // Query physical residency BEFORE pool activation in ONE call so `token_count`,
         // `pending_prefill_tokens`, and incremental commits match physical device state from Chunk 0.
         let (pre_physical, preferred_cold_donor) = if max_prefix_cap > 0 {
-            let info = self.backend.query_prefix_reuse(&req.session_id, &req.tokens[..max_prefix_cap]);
+            let info = self.backend.query_prompt_reuse(
+                &req.session_id,
+                &req.tokens[..max_prefix_cap],
+                &req.prefix_keys[..max_prefix_cap],
+            );
             let total = info.reusable_len.min(max_prefix_cap);
             let live = info.live_reusable_len.min(max_prefix_cap);
             let donor = if total > live { info.cold_donor } else { None };
@@ -1774,12 +1778,17 @@ impl SchedulerActor {
 
         let decode_headroom =
             self.compute_initial_decode_headroom(prompt_tokens, req.max_tokens, req.speculative_draft_tokens);
-        let act = self.pool.activate_session_keys_for_prefill_with_reusable_and_donor(
+        let covers = |sid: &str, len: usize| self.backend.live_kv_covers(sid, &req.tokens[..len]);
+        let reuse = kaze_edge_pool::PrefillReuse {
+            max_reusable_prefix: Some(pre_physical),
+            preferred_cold_donor: preferred_cold_donor.as_deref(),
+            live_kv_covers: if self.pool.config().bytes_per_kv_token > 0 { Some(&covers) } else { None },
+        };
+        let act = self.pool.activate_session_keys_for_prefill_checked(
             &req.session_id,
             &req.prefix_keys,
             decode_headroom,
-            Some(pre_physical),
-            preferred_cold_donor.as_deref(),
+            reuse,
             now,
         )?;
 

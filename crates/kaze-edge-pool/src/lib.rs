@@ -28,7 +28,7 @@ pub mod scheduler;
 pub mod vmm;
 
 pub use lifecycle::{
-    ActivationResult, DropReason, FinishReason, LifecycleConfig, PoolAction, SessionId, SessionInfo,
+    ActivationResult, DropReason, FinishReason, LifecycleConfig, PoolAction, PrefillReuse, SessionId, SessionInfo,
     SessionPoolManager, SessionState, SpillCostParams, DEFAULT_MAX_TRACKED_SESSIONS, DEFAULT_SPILL_COST_MIN_RATIO,
     DEFAULT_STOP_IDLE_GRACE_MS, DEFAULT_TOOL_CALLS_TTL_MS, DEFAULT_WARMING_TTL_MS,
 };

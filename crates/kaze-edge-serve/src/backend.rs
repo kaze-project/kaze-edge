@@ -10,7 +10,7 @@ use crate::parsers::ParserDelimiters;
 use crate::tokenizer::EdgeTokenizer;
 use crate::ServeError;
 use kaze_edge_manifest::ChatConfig;
-use kaze_edge_pool::{FinishReason, SessionPhysicalBinding};
+use kaze_edge_pool::{FinishReason, PrefixKey, SessionPhysicalBinding};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -457,6 +457,17 @@ pub trait ServeBackend: Send + Sync {
     /// Queries reusable prefix lengths (overall + live VRAM only) and optional cold donor in one call.
     fn query_prefix_reuse(&self, _session_id: &str, prefix_tokens: &[u32]) -> PrefixReuseInfo {
         PrefixReuseInfo::full(prefix_tokens.len())
+    }
+
+    /// Limits the initial physical reuse candidate using the prompt's content identity.
+    fn query_prompt_reuse(&self, session_id: &str, prefix_tokens: &[u32], _keys: &[PrefixKey]) -> PrefixReuseInfo {
+        self.query_prefix_reuse(session_id, prefix_tokens)
+    }
+
+    /// Checks a specific radix-matched KV donor before sharing its pages. Backends that track
+    /// physical validity independently of the pool must check the slot owner and computed tip.
+    fn live_kv_covers(&self, _session_id: &str, _prefix_tokens: &[u32]) -> bool {
+        true
     }
 
     /// Applies per-session lifecycle, truncation, prefix hint, or 3D mRoPE metadata updates.

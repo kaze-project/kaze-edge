@@ -582,6 +582,16 @@ pub(crate) struct CheckpointRestoreData {
     pub(crate) carry_buffers: Vec<(String, Arc<PageAlignedBytes>)>,
 }
 
+/// Capture and restore must apply the same token boundary independently to each paged state.
+/// A zero page size means the snapshot has no page geometry for this state.
+pub(crate) fn snapshot_kv_page_count(tokens: usize, page_tokens: usize, available: usize) -> usize {
+    if page_tokens == 0 {
+        available
+    } else {
+        tokens.div_ceil(page_tokens).min(available)
+    }
+}
+
 pub(crate) struct SnapshotCapturePlan {
     pub(crate) token_history: Vec<i64>,
     pub(crate) prompt_len: usize,
@@ -1671,6 +1681,31 @@ impl SnapshotCatalog {
         (r > 0).then_some((sid.as_str(), &cur.token_history[..r]))
     }
 
+    /// The pool may have committed a sampled token whose KV has not been computed yet.
+    /// Verify the actual donor, including checkpoint-only slots after speculative rollback.
+    pub(crate) fn live_kv_covers(&self, session_id: &str, prefix: &[u32]) -> bool {
+        let Some(slot) = self.active_slots.get(session_id) else {
+            return false;
+        };
+        if self.slot_owners.get(&slot.slot_id).map(String::as_str) != Some(session_id)
+            || self.slot_valid_tokens(slot.slot_id) < prefix.len()
+        {
+            return false;
+        }
+        if slot.resident
+            && (self.is_pure_kv || slot.resident_tokens == prefix.len())
+            && slot.resident_tokens >= prefix.len()
+            && starts_with_i64_u32(&slot.token_history, prefix)
+        {
+            return true;
+        }
+        self.checkpoints.iter().any(|cp| {
+            cp.slot_id == slot.slot_id
+                && cp.kv_generation == self.slot_generation(slot.slot_id)
+                && eq_i64_u32(&cp.token_history, prefix)
+        })
+    }
+
     /// Finds any live resident sibling slot whose resident history matches `expected_prefix`
     /// (for pure-KV CoW prefix sharing or recurrent slot-to-slot prefix cloning).
     pub(crate) fn find_resident_donor_for_prefix(
@@ -2071,13 +2106,7 @@ impl SnapshotCatalog {
         chosen_cp_idx: Option<usize>,
         kv_state_geometry: &BTreeMap<String, (usize, usize)>,
     ) -> SnapshotRestoreData {
-        let fallback_kv_pages = if snap.kv_page_count == 0 {
-            0
-        } else if restore_len >= snap.token_history.len() || snap.kv_page_tokens == 0 {
-            snap.kv_page_count
-        } else {
-            restore_len.div_ceil(snap.kv_page_tokens).min(snap.kv_page_count)
-        };
+        let fallback_kv_pages = snapshot_kv_page_count(restore_len, snap.kv_page_tokens, snap.kv_page_count);
 
         let mut kv_state_page_counts = BTreeMap::new();
         let kv_pages: Vec<(String, Arc<PageAlignedBytes>, usize)> = snap
@@ -2087,11 +2116,8 @@ impl SnapshotCatalog {
                 if let Some(&(pt, pb)) = kv_state_geometry.get(sname) {
                     if pt > 0 && pb > 0 && data.len() % pb == 0 {
                         let captured_pages = data.len() / pb;
-                        let state_pages = if restore_len >= snap.token_history.len() {
-                            captured_pages
-                        } else {
-                            restore_len.div_ceil(pt).min(captured_pages)
-                        };
+                        // Older snapshots can include reserved decode pages even at full restore.
+                        let state_pages = snapshot_kv_page_count(restore_len, pt, captured_pages);
                         let keep_bytes = state_pages.saturating_mul(pb).min(data.len());
                         kv_state_page_counts.insert(sname.clone(), state_pages);
                         return (sname.clone(), Arc::clone(data), keep_bytes);

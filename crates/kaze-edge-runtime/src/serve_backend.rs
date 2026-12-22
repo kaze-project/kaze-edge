@@ -22,7 +22,7 @@ use kaze_edge_manifest::{
     BufferKind, CalibRole, ChatConfig, Fill, LogitsLayout, Manifest, Protocol, ReasoningParser, StateInfo, ToolParser,
 };
 use kaze_edge_mem::{PageAlignedBytes, RamBudgetLedger};
-use kaze_edge_pool::{FinishReason, SessionPhysicalBinding};
+use kaze_edge_pool::{FinishReason, PrefixKey, SessionPhysicalBinding};
 use kaze_edge_serve::{
     BackendCapabilities, BackendDescriptor, BatchDecodeItem, BatchDecodeResult, ChatRenderer, DecodeExecutionMeta,
     DecodeStepOutput, EdgeTokenizer, MediaAttachment, ParserDelimiters, PhysicalLayoutOp, PrefillChunkRequest,
@@ -880,11 +880,10 @@ impl EngineServeBackend {
                         continue;
                     }
                     let mut pages = self.resolve_session_kv_pages(&gpu.engine, &cat, session_id, sname, binding);
-                    if plan.promoted_tip.is_some() {
-                        let page_tokens = info.and_then(|s| s.page_tokens).unwrap_or(1).max(1) as usize;
-                        let keep_pages = tip_len.div_ceil(page_tokens).min(pages.len());
-                        pages.truncate(keep_pages);
-                    }
+                    // Even a normal tip may end before the last sampled token or before
+                    // reserved decode headroom. Only persist pages covering this state's tip.
+                    let page_tokens = info.and_then(|s| s.page_tokens).unwrap_or(0) as usize;
+                    pages.truncate(snapshot_kv_page_count(tip_len, page_tokens, pages.len()));
                     if pages.is_empty() {
                         continue;
                     }
@@ -892,7 +891,6 @@ impl EngineServeBackend {
                         .checked_mul(page_bytes)
                         .and_then(|b| usize::try_from(b).ok())
                         .ok_or_else(|| ServeError::Backend(format!("state `{sname}` snapshot size overflow")))?;
-                    let page_tokens = info.and_then(|s| s.page_tokens).unwrap_or(0) as usize;
                     let buf = cat.take_or_alloc_buf(total_bytes);
                     kv_jobs.push((sname.clone(), pages, page_tokens, buf));
                 }
@@ -957,8 +955,9 @@ impl EngineServeBackend {
             gpu.engine
                 .copy_state_pages_d2h(&sname, &pages, &mut buf)
                 .map_err(|e| ServeError::Backend(e.to_string()))?;
-            kv_page_count = pages.len();
-            if kv_page_tokens == 0 {
+            if kv_page_count == 0 {
+                // Keep the fallback count and token geometry from the same state.
+                kv_page_count = pages.len();
                 kv_page_tokens = page_tokens;
             }
             kv_pages.insert(sname, Arc::new(buf));
@@ -2818,6 +2817,29 @@ impl ServeBackend for EngineServeBackend {
             return PrefixReuseInfo::full(0);
         };
         cat.query_prefix_reuse(session_id, prefix_tokens)
+    }
+
+    fn query_prompt_reuse(&self, session_id: &str, prefix_tokens: &[u32], keys: &[PrefixKey]) -> PrefixReuseInfo {
+        let Some(first_media) = keys.iter().position(|key| key.is_media()) else {
+            return self.query_prefix_reuse(session_id, prefix_tokens);
+        };
+        let Ok(cat) = self.catalog.read() else {
+            return PrefixReuseInfo::full(0);
+        };
+        // Recurrent checkpoints and cold snapshots only carry token IDs. The pool alone can
+        // prove media identity, and only for a live KV page donor checked by live_kv_covers.
+        let text = cat.query_prefix_reuse(session_id, &prefix_tokens[..first_media.min(prefix_tokens.len())]);
+        if cat.is_pure_kv {
+            let live = cat.live_reusable_prefix_len(session_id, prefix_tokens);
+            if live > text.reusable_len {
+                return PrefixReuseInfo::full(live);
+            }
+        }
+        text
+    }
+
+    fn live_kv_covers(&self, session_id: &str, prefix_tokens: &[u32]) -> bool {
+        self.catalog.read().is_ok_and(|cat| cat.live_kv_covers(session_id, prefix_tokens))
     }
 
     fn session_control(&self, op: SessionControlOp<'_>) -> Result<(), ServeError> {
@@ -5127,6 +5149,55 @@ mod tests {
     }
 
     #[test]
+    fn full_snapshot_restore_discards_legacy_decode_headroom() {
+        for geometry in [BTreeMap::new(), BTreeMap::from([("kv".into(), (4, 32))])] {
+            let mut store = SnapshotCatalog::new(4096, None, true, true);
+            store.kv_state_geometry = geometry;
+            let snap = DramSessionSnapshot {
+                kv_pages: BTreeMap::from([("kv".into(), pab(vec![0x12; 96]))]),
+                kv_page_count: 3,
+                kv_page_tokens: 4,
+                per_seq_slots: BTreeMap::new(),
+                carry_buffers: BTreeMap::new(),
+                checkpoints: Vec::new(),
+                token_history: vec![1, 2],
+                prompt_len: 2,
+                positions_3d: None,
+                mrope_pos_delta: 0,
+                covers_full_sequence_state: true,
+                bytes: 96,
+                last_used_seq: 0,
+                _budget_guard: None,
+            };
+            assert!(store.insert_dram_snapshot("A", snap));
+            let restored = store.prepare_restore_snapshot_u32("A", None, true).unwrap();
+            assert_eq!(restored.token_history, [1, 2]);
+            assert_eq!(restored.kv_page_count, 1);
+            assert_eq!(restored.kv_state_page_counts["kv"], 1);
+            assert_eq!(restored.kv_pages[0].2, 32);
+        }
+    }
+
+    #[test]
+    fn live_kv_covers_requires_ownership_and_a_computed_prefix() {
+        let mut store = SnapshotCatalog::new(4096, None, true, true);
+        let slot = store.ensure_slot_entry("A", 42, None);
+        slot.slot_id = 1;
+        slot.resident = true;
+        slot.resident_tokens = 2;
+        slot.token_history = vec![1, 2, 3];
+        store.slot_owners.insert(1, "A".into());
+        store.set_slot_valid_tokens(1, 2);
+        assert!(store.live_kv_covers("A", &[1, 2]));
+        assert!(!store.live_kv_covers("A", &[1, 2, 3]));
+        assert!(!store.live_kv_covers("A", &[1, 4]));
+        store.set_slot_valid_tokens(1, 1);
+        assert!(!store.live_kv_covers("A", &[1, 2]));
+        store.slot_owners.insert(1, "B".into());
+        assert!(!store.live_kv_covers("A", &[1]));
+    }
+
+    #[test]
     fn live_reusable_prefix_len_excludes_cold_snapshots_and_multi_paged_kv_slices_per_state() {
         // 1. Live VRAM session A has `[1..=12]` with NO checkpoint at 6, while NVMe-spilled
         //    session B carries a `<think>` checkpoint at `[1..=6]`:
@@ -5360,6 +5431,8 @@ mod tests {
         assert!(store.slot_resident_tokens(1).is_none(), "must never adopt overshot GPU GDN as exact tip");
         let p45: Vec<u32> = (1..=45).collect();
         assert_eq!(store.live_reusable_prefix_len("spec_t2", &p45), 40);
+        assert!(store.live_kv_covers("spec_t2", &p45[..40]));
+        assert!(!store.live_kv_covers("spec_t2", &p45));
         let rewound = store.find_checkpoint_for_rewind_u32(1, &p45[..40]).expect("40-tok checkpoint must survive");
         assert_eq!(rewound.per_seq_states[0].1.as_slice(), &vec![0xBBu8; 64]);
 
@@ -5456,6 +5529,8 @@ mod tests {
         ));
         let plan = store.plan_snapshot_capture("ov_demote", 2).expect("must promote valid checkpoint tip");
         assert_eq!(plan.token_history, (1..=24).collect::<Vec<i64>>());
+        assert_eq!(snapshot_kv_page_count(plan.token_history.len(), 16, 4), 2);
+        assert_eq!(snapshot_kv_page_count(plan.token_history.len(), 8, 4), 3);
         let (tip_ps, _) = plan.promoted_tip.expect("overshot hybrid session must promote checkpoint tip");
         assert_eq!(tip_ps["gdn_rec"].as_ptr(), cp24_ptr, "promoted tip must share Arc zero-copy");
         assert_eq!(plan.checkpoints.len(), 1);
@@ -5685,6 +5760,8 @@ mod tests {
         // `plan_snapshot_capture` on checkpoint-only handoff promotes the valid checkpoint cleanly.
         let hplan = hstore.plan_snapshot_capture("handoff", 2).expect("handoff checkpoint promotes cleanly");
         assert_eq!(hplan.token_history, vec![10, 20, 30]);
+        assert_eq!(snapshot_kv_page_count(hplan.token_history.len(), 2, 3), 2);
+        assert_eq!(snapshot_kv_page_count(hplan.token_history.len(), 4, 3), 1);
         assert!(hplan.promoted_tip.is_some());
 
         // 3. `remap_slot` MUST clear stale checkpoints on `new_slot` and preserve existing vision

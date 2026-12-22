@@ -391,10 +391,37 @@ pub struct ActivationResult {
     pub cow_copies: Vec<(u32, u32)>,
 }
 
-#[derive(Debug, Clone, Copy)]
+/// Physical reuse constraints for one prefill. A global prefix hit is only an upper bound:
+/// each candidate KV donor must also cover that exact prefix in its own live slot.
+#[derive(Clone, Copy, Default)]
+pub struct PrefillReuse<'a> {
+    pub max_reusable_prefix: Option<usize>,
+    pub preferred_cold_donor: Option<&'a str>,
+    /// Called only for radix-matched candidates, before the actor applies any physical actions.
+    pub live_kv_covers: Option<&'a dyn Fn(&str, usize) -> bool>,
+}
+
+impl PrefillReuse<'_> {
+    fn covers(&self, session_id: &str, matched: usize) -> bool {
+        self.live_kv_covers.is_none_or(|covers| covers(session_id, matched))
+    }
+}
+
+type BoundPages = (SessionPhysicalBinding, Vec<(u32, u32)>);
+
+#[derive(Clone, Copy)]
 enum ActivationMode<'a> {
     Full,
-    Prefill { max_reusable_prefix: Option<usize>, preferred_cold_donor: Option<&'a str> },
+    Prefill(PrefillReuse<'a>),
+}
+
+impl<'a> ActivationMode<'a> {
+    fn reuse(self) -> PrefillReuse<'a> {
+        match self {
+            Self::Prefill(reuse) => reuse,
+            Self::Full => PrefillReuse::default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -872,7 +899,13 @@ impl SessionPoolManager {
 
     /// Finds the most-recent `VramIdle` session covering `matched` prefix tokens on `leaf` that
     /// can hand off its physical `(slot_id, page_table)` in-place without allocating a new slot.
-    fn find_adoptable_vram_idle_donor(&self, exclude_sid: &str, leaf: NodeId, matched: usize) -> Option<SessionId> {
+    fn find_adoptable_vram_idle_donor(
+        &self,
+        exclude_sid: &str,
+        leaf: NodeId,
+        matched: usize,
+        reuse: PrefillReuse<'_>,
+    ) -> Option<SessionId> {
         if matched == 0 || leaf == self.radix.root() {
             return None;
         }
@@ -884,11 +917,11 @@ impl SessionPoolManager {
             if self.cfg.max_resident_slots > 0 && s.slot_id.is_none() {
                 continue;
             }
-            if self.radix.bytes_per_page() > 0 && s.page_table.is_empty() {
+            if self.radix.bytes_per_page() > 0 && s.page_table.len() < matched.div_ceil(self.radix.page_tokens()) {
                 continue;
             }
             let shared = self.radix.shared_prefix_tokens(s.leaf_node, leaf).min(s.token_count);
-            if shared < matched {
+            if shared < matched || !reuse.covers(&s.session_id, matched) {
                 continue;
             }
             let rank = (s.last_active_ms, s.session_id.as_str());
@@ -910,13 +943,14 @@ impl SessionPoolManager {
         session_id: &str,
         leaf_node: NodeId,
         matched: usize,
+        reuse: PrefillReuse<'_>,
     ) -> Option<(Option<u32>, Vec<u32>, usize)> {
         let prefer_in_place =
             self.cfg.gdn_bytes_per_seq > 0 || (self.cfg.max_resident_slots > 0 && !self.slot_table.has_free_slot());
         if !prefer_in_place {
             return None;
         }
-        let donor_sid = self.find_adoptable_vram_idle_donor(session_id, leaf_node, matched)?;
+        let donor_sid = self.find_adoptable_vram_idle_donor(session_id, leaf_node, matched, reuse)?;
         let donor = self.sessions.remove(&donor_sid)?;
         let shared = self.radix.shared_prefix_tokens(donor.leaf_node, leaf_node).min(donor.token_count).min(matched);
         let adopted_slot = match donor.slot_id {
@@ -1365,11 +1399,29 @@ impl SessionPoolManager {
         preferred_cold_donor: Option<&str>,
         now_ms: u64,
     ) -> Result<ActivationResult, PoolError> {
+        self.activate_session_keys_for_prefill_checked(
+            session_id,
+            prompt_keys,
+            headroom_tokens,
+            PrefillReuse { max_reusable_prefix, preferred_cold_donor, live_kv_covers: None },
+            now_ms,
+        )
+    }
+
+    /// Applies backend residency checks to the actual page donor for this prefill.
+    pub fn activate_session_keys_for_prefill_checked(
+        &mut self,
+        session_id: &str,
+        prompt_keys: &[PrefixKey],
+        headroom_tokens: usize,
+        reuse: PrefillReuse<'_>,
+        now_ms: u64,
+    ) -> Result<ActivationResult, PoolError> {
         self.activate_session_keys_inner(
             session_id,
             prompt_keys,
             headroom_tokens,
-            ActivationMode::Prefill { max_reusable_prefix, preferred_cold_donor },
+            ActivationMode::Prefill(reuse),
             now_ms,
         )
     }
@@ -1417,6 +1469,7 @@ impl SessionPoolManager {
         // slot allocation, page sharing/CoW/allocation) restores state atomically without leaks.
         let rollback = self.clone();
         let prev = self.sessions.get(session_id).cloned();
+        let reuse = mode.reuse();
 
         let mut actions = Vec::new();
         let mut promote_actions = Vec::new();
@@ -1439,7 +1492,7 @@ impl SessionPoolManager {
             donor_match_tokens,
             idle_reclaim_tokens,
         ) = match mode {
-            ActivationMode::Prefill { max_reusable_prefix, preferred_cold_donor } => {
+            ActivationMode::Prefill(PrefillReuse { max_reusable_prefix, preferred_cold_donor, .. }) => {
                 // Read-only prefix lookup BEFORE mutating RadixPrefixTree so uncomputed tokens are never inserted.
                 let lookup = self.radix.longest_prefix_keys(keys);
                 let effective_matched = match max_reusable_prefix {
@@ -1615,7 +1668,13 @@ impl SessionPoolManager {
         let mut prev_pages = prev.as_ref().map(|p| p.page_table.clone()).unwrap_or_default();
         let mut prev_matched_tokens = match prev.as_ref() {
             Some(p) if !p.page_table.is_empty() && donor_match_tokens > 0 => {
-                self.radix.shared_prefix_tokens(p.leaf_node, leaf_node).min(p.token_count).min(donor_match_tokens)
+                let shared =
+                    self.radix.shared_prefix_tokens(p.leaf_node, leaf_node).min(p.token_count).min(donor_match_tokens);
+                if shared == donor_match_tokens && !reuse.covers(session_id, shared) {
+                    0
+                } else {
+                    shared
+                }
             }
             _ => 0,
         };
@@ -1623,7 +1682,7 @@ impl SessionPoolManager {
         let mut adopted_vram_idle = false;
         if prev_slot.is_none() && donor_match_tokens > 0 && promote_actions.is_empty() {
             if let Some((adopted_slot, donor_pages, donor_shared)) =
-                self.try_adopt_vram_idle_donor(session_id, donor_match_node, donor_match_tokens)
+                self.try_adopt_vram_idle_donor(session_id, donor_match_node, donor_match_tokens, reuse)
             {
                 prev_slot = adopted_slot;
                 prev_pages = donor_pages;
@@ -1678,12 +1737,25 @@ impl SessionPoolManager {
             session_id,
             bind_matched,
             bind_prev_matched,
+            mode,
             now_ms,
             &mut actions,
             None,
             promoted_cold_donor_sid.as_deref(),
         ) {
-            Ok(res) => res,
+            Ok(Some(res)) => res,
+            Ok(None) => {
+                // The matching donor was reclaimed or did not actually own the entire prefix.
+                // Roll back every provisional action and retry once with no prefix reuse.
+                *self = rollback;
+                return self.activate_session_keys_for_prefill_with_reusable(
+                    session_id,
+                    keys,
+                    decode_headroom_tokens,
+                    Some(0),
+                    now_ms,
+                );
+            }
             Err(err) => {
                 *self = rollback;
                 return Err(err);
@@ -2398,9 +2470,16 @@ impl SessionPoolManager {
                 // Allocate exclusive writable pages (`matched_tokens = 0`) because cold DRAM KV
                 // is not yet resident in VRAM; `PromoteFromDram` H2D must never overwrite a live
                 // sibling's CoW-shared KV pages or discard CoW copies.
-                if let Err(err) =
-                    self.bind_session_physical_resources(session_id, 0, 0, now_ms, &mut actions, Some(session_id), None)
-                {
+                if let Err(err) = self.bind_session_physical_resources(
+                    session_id,
+                    0,
+                    0,
+                    ActivationMode::Full,
+                    now_ms,
+                    &mut actions,
+                    Some(session_id),
+                    None,
+                ) {
                     *self = rollback;
                     return Err(err);
                 }
@@ -2432,9 +2511,16 @@ impl SessionPoolManager {
                 }
                 // Allocate exclusive writable pages (`matched_tokens = 0`) because NVMe-spilled KV
                 // is not yet resident in VRAM; H2D promotion must never touch live sibling pages.
-                if let Err(err) =
-                    self.bind_session_physical_resources(session_id, 0, 0, now_ms, &mut actions, Some(session_id), None)
-                {
+                if let Err(err) = self.bind_session_physical_resources(
+                    session_id,
+                    0,
+                    0,
+                    ActivationMode::Full,
+                    now_ms,
+                    &mut actions,
+                    Some(session_id),
+                    None,
+                ) {
                     *self = rollback;
                     return Err(err);
                 }
@@ -2686,6 +2772,9 @@ impl SessionPoolManager {
         now_ms: u64,
         actions: &mut Vec<PoolAction>,
     ) -> Result<(), PoolError> {
+        // A direct Stop -> DRAM transition bypasses idle parking. Do not hand the backend
+        // uncomputed prompt or decode reservation pages that a later warm will never allocate.
+        self.trim_session_headroom_pages_inner(session_id);
         let (leaf, gdn_bytes, already_written_through, token_count, released_slot, released_pages) = {
             let e =
                 self.sessions.get_mut(session_id).ok_or_else(|| PoolError::UnknownSession(session_id.to_string()))?;
@@ -3001,11 +3090,12 @@ impl SessionPoolManager {
         session_id: &str,
         matched_tokens: usize,
         prev_matched_tokens: usize,
+        mode: ActivationMode<'_>,
         now_ms: u64,
         actions: &mut Vec<PoolAction>,
         exclude_warming_sid: Option<&str>,
         protected_dram_sid: Option<&str>,
-    ) -> Result<(SessionPhysicalBinding, Vec<(u32, u32)>), PoolError> {
+    ) -> Result<Option<BoundPages>, PoolError> {
         if self.cfg.max_resident_slots > 0 && self.slot_table.slot_of(session_id).is_none() {
             self.ensure_free_slot_inner(now_ms, actions, exclude_warming_sid.or(Some(session_id)), protected_dram_sid)?;
         }
@@ -3018,7 +3108,7 @@ impl SessionPoolManager {
                 e.slot_id = slot_id;
                 e.page_table.clear();
             }
-            return Ok((SessionPhysicalBinding { slot_id, page_table: Vec::new() }, Vec::new()));
+            return Ok(Some((SessionPhysicalBinding { slot_id, page_table: Vec::new() }, Vec::new())));
         }
 
         self.sync_page_allocator_capacity(actions);
@@ -3038,17 +3128,12 @@ impl SessionPoolManager {
         let mut selected_plan = None;
         for pass in 0..2 {
             let prev_pages: Vec<u32> = self.sessions.get(session_id).map(|e| e.page_table.clone()).unwrap_or_default();
-            let own_full = (prev_matched_tokens / page_tokens).min(prev_pages.len()).min(needed_pages);
-            let own_partial =
-                if prev_matched_tokens % page_tokens != 0 && own_full < prev_pages.len() && own_full < needed_pages {
-                    Some(prev_pages[own_full])
-                } else {
-                    None
-                };
-
-            let mut best_other_pages: Vec<u32> = Vec::new();
-            let mut best_other_partial: Option<u32> = None;
-            if matched_tokens > 0 && leaf_node != self.radix.root() {
+            // Rank by exact token coverage first. Two partial pages can differ in every token
+            // after their first one, so ranking by (full pages, has partial) loses information.
+            let mut best_tokens =
+                prev_matched_tokens.min(matched_tokens).min(prev_pages.len().saturating_mul(page_tokens));
+            let mut best_pages = prev_pages.as_slice();
+            if best_tokens < matched_tokens && leaf_node != self.radix.root() {
                 for other in self.sessions.values() {
                     if other.session_id == session_id || other.page_table.is_empty() {
                         continue;
@@ -3066,33 +3151,30 @@ impl SessionPoolManager {
                         .radix
                         .shared_prefix_tokens(leaf_node, other.leaf_node)
                         .min(matched_tokens)
-                        .min(other.token_count);
-                    let other_full = (shared_toks / page_tokens).min(other.page_table.len()).min(needed_pages);
-                    let other_partial = if shared_toks % page_tokens != 0
-                        && other_full < other.page_table.len()
-                        && other_full < needed_pages
-                    {
-                        Some(other.page_table[other_full])
-                    } else {
-                        None
-                    };
-                    if other_full > best_other_pages.len()
-                        || (other_full == best_other_pages.len()
-                            && other_partial.is_some()
-                            && best_other_partial.is_none())
-                    {
-                        best_other_pages = other.page_table[..other_full].to_vec();
-                        best_other_partial = other_partial;
+                        .min(other.token_count)
+                        .min(other.page_table.len().saturating_mul(page_tokens));
+                    if shared_toks <= best_tokens {
+                        continue;
+                    }
+                    if shared_toks == matched_tokens && !mode.reuse().covers(&other.session_id, matched_tokens) {
+                        continue;
+                    }
+                    best_tokens = shared_toks;
+                    best_pages = &other.page_table;
+                    if best_tokens == matched_tokens {
+                        break;
                     }
                 }
             }
-
-            let use_other = best_other_pages.len() > own_full
-                || (best_other_pages.len() == own_full && best_other_partial.is_some() && own_partial.is_none());
-            let (shared_prefix, partial_reuse) = if use_other {
-                (best_other_pages, best_other_partial)
+            if matches!(mode, ActivationMode::Prefill(_)) && best_tokens < matched_tokens {
+                return Ok(None);
+            }
+            let full = (best_tokens / page_tokens).min(needed_pages);
+            let shared_prefix = best_pages[..full].to_vec();
+            let partial_reuse = if best_tokens % page_tokens != 0 && full < needed_pages {
+                best_pages.get(full).copied()
             } else {
-                (prev_pages[..own_full].to_vec(), own_partial)
+                None
             };
 
             let reused_count = shared_prefix.len() + usize::from(partial_reuse.is_some());
@@ -3233,7 +3315,7 @@ impl SessionPoolManager {
             .map(|e| SessionPhysicalBinding { slot_id: e.slot_id, page_table: e.page_table.clone() })
             .unwrap_or(SessionPhysicalBinding { slot_id, page_table: new_page_table });
 
-        Ok((final_binding, cow_copies))
+        Ok(Some((final_binding, cow_copies)))
     }
 
     fn reconcile_vmm(&mut self, actions: &mut Vec<PoolAction>) -> Result<(), PoolError> {
