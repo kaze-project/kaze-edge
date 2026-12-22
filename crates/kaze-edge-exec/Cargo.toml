@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = ["cuda-tests"]
+cuda-tests = []
+
 [dependencies]
 kaze-edge-manifest.workspace = true
 kaze-edge-mem.workspace = true

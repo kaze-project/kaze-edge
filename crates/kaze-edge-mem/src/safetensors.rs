@@ -1898,11 +1898,10 @@ mod safetensors_unit_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
     fn gpu_load_many_into_vram_honors_nonzero_vram_base_off() {
         let gpu = std::env::var("KAZE_EDGE_TEST_GPU").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
-        let Ok(ctx) = CudaContext::new(gpu) else {
-            return;
-        };
+        let ctx = CudaContext::new(gpu).expect("open CUDA test device");
         let seq = ST_UNIT_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("kaze_edge_st_vram_off_{}_{seq}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

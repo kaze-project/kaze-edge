@@ -1028,6 +1028,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
     fn cublaslt_bf16_tn_and_fp8_tn_gpu_smoke() {
         let gpu: u32 = std::env::var("KAZE_EDGE_TEST_GPU").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
         let ctx = Arc::new(CudaContext::retain(gpu).expect("retain test GPU"));

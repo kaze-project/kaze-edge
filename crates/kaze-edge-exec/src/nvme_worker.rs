@@ -451,6 +451,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
     fn nvme_gather_fixed_odirect_overflow_roundtrip() {
         // Table of 2048 rows x 128 B = 262,144 B (256 KiB) with ram_budget = 64 KiB
         // forces `ram.table` to overflow to real 4096B `O_DIRECT` NVMe under spill_dir!

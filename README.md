@@ -72,6 +72,16 @@ cargo build --release
 python3 examples/minimal_offload/build.py && python3 examples/minimal_offload/verify_minimal.py
 ```
 
+### Workspace Tests
+
+```bash
+# Hosted Linux CI without a CUDA driver. CUDA tests still compile and report as ignored.
+cargo test --workspace --no-default-features -- --test-threads=1
+
+# Full suite on a CUDA host with nvcc. cuda-tests is enabled by default in mem and exec.
+cargo test --workspace -- --test-threads=1
+```
+
 ### Run Against a Model Repository
 
 ```bash

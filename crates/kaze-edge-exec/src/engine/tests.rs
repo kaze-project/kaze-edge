@@ -994,6 +994,7 @@ mod reset_tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
     fn peer_copy_multi_device_exec_path_and_cross_stream_events() {
         use kaze_edge_mem::VramBuffer;
         use std::process::Command;
@@ -1200,11 +1201,10 @@ extern "C" __global__ void dev1_mul(const uint32_t* h, uint32_t* y) {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
     fn pinned_staging_slab_auto_grows_on_cumulative_wrap() {
         let gpu: u32 = std::env::var("KAZE_EDGE_TEST_GPU").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
-        let Ok(ctx) = CudaContext::retain(gpu) else {
-            return;
-        };
+        let ctx = CudaContext::retain(gpu).expect("retain CUDA test device");
         let _guard = ctx.make_current_guard().expect("bind ctx");
         let drv = ctx.driver();
 

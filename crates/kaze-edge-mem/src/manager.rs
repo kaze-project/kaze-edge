@@ -5540,6 +5540,7 @@ mod tests {
     use kaze_edge_manifest::NumaPolicy;
 
     #[test]
+    #[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
     fn gpu_pin_thread_guard_joins_and_marks_pinned_on_panic_unwind() {
         let gpu = std::env::var("KAZE_EDGE_TEST_GPU").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
         let ctx = CudaContext::new(gpu).expect("open CUDA test device");

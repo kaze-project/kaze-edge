@@ -321,6 +321,7 @@ fn nvme_odirect_all_engines_on_real_nvme() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn gpu_vmm_reserve_grow_shrink_preserves_base_ptr_and_low_data() {
     let ctx = CudaContext::new(test_gpu_index()).expect("open CUDA test device");
     let gran = VramVmmPool::query_granularity(&ctx).unwrap();
@@ -372,6 +373,7 @@ fn gpu_vmm_reserve_grow_shrink_preserves_base_ptr_and_low_data() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn gpu_numa_mbind_pin_after_fill_exceeds_ulimit_and_exposes_uva_dev_ptr() {
     let ctx = CudaContext::new(test_gpu_index()).expect("open CUDA test device");
     let gpu_node = ctx.numa_node();
@@ -416,6 +418,7 @@ fn gpu_numa_mbind_pin_after_fill_exceeds_ulimit_and_exposes_uva_dev_ptr() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn gpu_mailbox_64b_isolation_reset_and_memop_v2_capture() {
     let ctx = CudaContext::new(test_gpu_index()).expect("open CUDA test device");
     let mut mb = HostMappedArena::new(Arc::clone(&ctx), 4096, NumaPolicy::GpuLocal, ctx.numa_node()).unwrap();
@@ -475,6 +478,7 @@ fn gpu_mailbox_64b_isolation_reset_and_memop_v2_capture() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn gpu_host_mapped_register_reset_rejects_out_of_slab_and_unaligned() {
     let ctx = CudaContext::new(test_gpu_index()).expect("open CUDA test device");
     let mut mb = HostMappedArena::new(Arc::clone(&ctx), 4096, NumaPolicy::GpuLocal, ctx.numa_node()).unwrap();
@@ -520,6 +524,7 @@ fn gpu_host_mapped_register_reset_rejects_out_of_slab_and_unaligned() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn gpu_host_mapped_capacity_sizing_respects_allocation_order() {
     // Alphabetical order: `mb.a_big` (8192B, align 64) then `mb.z_small` (64B, align 4096).
     // `ordered_bufs` size-sorted order: `mb.z_small` (64B, align 4096) then `mb.a_big` (8192B, align 64)
@@ -564,6 +569,7 @@ fn gpu_host_mapped_capacity_sizing_respects_allocation_order() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn gpu_memory_manager_ram_budget_safetensors_and_kew_roundtrip() {
     let dir = spill_test_dir("mgr_e2e");
     let st_dir = dir.join("hf_st");
@@ -716,6 +722,7 @@ fn gpu_memory_manager_ram_budget_safetensors_and_kew_roundtrip() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn gpu_kew_rejects_model_manifest_sha256_and_logical_bytes_mismatch() {
     let dir = spill_test_dir("kew_integrity");
     let st_dir = dir.join("st");
@@ -839,6 +846,7 @@ fn gpu_kew_rejects_model_manifest_sha256_and_logical_bytes_mismatch() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn gpu_state_backing_bytes_and_vmm_granularity_invariants() {
     let manifest_json = r#"{
       "schema_version": "edge-1",
@@ -1020,6 +1028,7 @@ fn safetensors_segment_rows_cols_interleave_and_u8_raw_concat() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn gpu_memory_manager_dynamic_state_resize_preserves_base_ptr() {
     let manifest_json = r#"{
       "schema_version": "edge-1",
@@ -1072,6 +1081,7 @@ fn gpu_memory_manager_dynamic_state_resize_preserves_base_ptr() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn gpu_numa_override_binds_both_host_pinned_and_mailbox_and_naive_pin_mode_works() {
     let dir = spill_test_dir("numa_pin_mode");
     let w_data: Vec<u8> = (0..65536).map(|i| ((i * 29 + 7) & 0xff) as u8).collect();
@@ -1229,6 +1239,7 @@ fn bench_real_large_checkpoint_load() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn nvme_gather_fixed_dedup_cancel_and_ram_budget_overflow() {
     let dir = spill_test_dir("nvme_overflow");
     let st_dir = dir.join("st");
@@ -1421,6 +1432,7 @@ fn nvme_gather_fixed_dedup_cancel_and_ram_budget_overflow() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn zero_double_buffer_odirect_spill_and_restore_no_rss_spike() {
     // 1. Zero-double-buffer 64 MiB spill & restore on NVMe proving peak RSS delta ~0
     let dir = spill_test_dir("spill_zero_rss");
@@ -1548,6 +1560,7 @@ fn zero_double_buffer_odirect_spill_and_restore_no_rss_spike() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn draft_prefix_overlays_selective_kew_and_post_derive_roundtrip() {
     let gpu = test_gpu_index();
     // 1. Hybrid selective `.kew` base + `.safetensors` `draft::` overlay loading test (always runs).
@@ -1816,6 +1829,7 @@ fn cpu_os_probes_dynlib_and_file_io_isolation() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn gpu_host_mapped_atomic_reset_all_sizes_and_concurrent_sync() {
     let ctx = CudaContext::new(test_gpu_index()).expect("open CUDA test device");
     let mut mb = HostMappedArena::new(Arc::clone(&ctx), 4096, NumaPolicy::GpuLocal, ctx.numa_node()).unwrap();
@@ -1861,6 +1875,7 @@ fn gpu_host_mapped_atomic_reset_all_sizes_and_concurrent_sync() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn gpu_state_backing_full_spill_restore_when_backing_exceeds_active() {
     let dir = spill_test_dir("backing_gt_active");
     let spill_path = dir.join("kv_full_backing.spill");
@@ -1935,6 +1950,7 @@ fn gpu_state_backing_full_spill_restore_when_backing_exceeds_active() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn gpu_pin_strategy_none_never_pins_across_safetensors_kew_and_pin_all() {
     let dir = spill_test_dir("pin_strategy_none");
     let st_dir = dir.join("st");
@@ -2000,6 +2016,7 @@ fn gpu_pin_strategy_none_never_pins_across_safetensors_kew_and_pin_all() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn gpu_release_source_buffers_frees_all_tiers_and_refunds_ram_budget() {
     let dir = spill_test_dir("release_source");
     let st_dir = dir.join("st");
@@ -2137,6 +2154,7 @@ fn gpu_release_source_buffers_frees_all_tiers_and_refunds_ram_budget() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn gpu_file_mmap_readonly_lazy_state_backing_and_state_d2h_h2d_roundtrip() {
     let dir = spill_test_dir("file_mmap_and_state_copy");
     let st_dir = dir.join("st");
@@ -2224,6 +2242,7 @@ fn gpu_file_mmap_readonly_lazy_state_backing_and_state_d2h_h2d_roundtrip() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn gpu_file_mmap_skips_derive_written_and_misaligned_weights() {
     let dir = spill_test_dir("file_mmap_guards");
     let st_dir = dir.join("st");
@@ -2311,6 +2330,7 @@ fn cpu_mmap_file_readonly_subpage_offset_and_bounds_check() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn vmm_stream_sync_nonblocking_and_event_elapsed_time() {
     let ctx = CudaContext::new(test_gpu_index()).expect("open CUDA device");
     let drv = ctx.driver();
@@ -2466,6 +2486,7 @@ fn nvme_async_batch_over_qd_and_error_recovery() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn elastic_vmm_va_reservation_bidirectional_and_static_forbid_resize() {
     let manifest_json = r#"{
       "schema_version": "edge-1",
@@ -2585,6 +2606,7 @@ fn elastic_vmm_va_reservation_bidirectional_and_static_forbid_resize() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn byte_pool_auto_size_no_cliff_and_chunk_granularity() {
     // Live GPU test: chunk_mib = 4, min_bytes = 0, explicit 8 MiB -> exactly 2 VMM handles (4 MiB each)!
     // (Pure-CPU `plan_byte_pool_vmm` unit tests live in `manager::tests`.)
@@ -2620,6 +2642,7 @@ fn byte_pool_auto_size_no_cliff_and_chunk_granularity() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn kew_and_safetensors_vram_pipeline_2d_strided_and_temp_cleanup() {
     let dir = spill_test_dir("kew_safetensors_vram_pipe");
     let st_dir = dir.join("st");
@@ -2716,6 +2739,7 @@ fn kew_and_safetensors_vram_pipeline_2d_strided_and_temp_cleanup() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn skip_source_buffers_and_reclaim_vram_for_byte_pools() {
     let dir = spill_test_dir("skip_source_reclaim");
     let st_dir = dir.join("st");
@@ -2818,6 +2842,7 @@ fn skip_source_buffers_and_reclaim_vram_for_byte_pools() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn kew_integrity_atomic_repack_and_reload() {
     let dir = spill_test_dir("kew_integrity_repack");
     let st_v1 = dir.join("st_v1");
@@ -3078,6 +3103,7 @@ fn kew_integrity_atomic_repack_and_reload() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn budget_priority_zero_buffer_and_alignment() {
     let dir = spill_test_dir("budget_priority_align");
     let st_dir = dir.join("st");
@@ -3258,6 +3284,7 @@ fn budget_priority_zero_buffer_and_alignment() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn nvme_scratch_reuse_validation_and_slice_spill() {
     let dir = spill_test_dir("nvme_scratch_slice_spill");
     let path = dir.join("tbl.bin");
@@ -3396,6 +3423,7 @@ fn numa_sparse_topology_and_pcie_current_link() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn offset_d2h_and_state_slice_copy() {
     let manifest_json = r#"{
       "schema_version": "edge-1",
@@ -3612,6 +3640,7 @@ fn cpu_sub_byte_safetensors_fp4_i4_u4_validation_and_slicing() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn gpu_declarative_elastic_paged_and_per_seq_va_reservation() {
     // Page size = 131072 * 16 = 2 MiB (exact VMM granularity):
     //   min_pages = 1 (2 MiB), initial_pages = 2 (4 MiB), max_pages = 8 (16 MiB).
@@ -3703,6 +3732,7 @@ fn gpu_declarative_elastic_paged_and_per_seq_va_reservation() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn gpu_reset_state_slot_and_discontiguous_page_transfers() {
     let manifest_json = r#"{
       "schema_version": "edge-1",
@@ -3843,6 +3873,7 @@ fn gpu_reset_state_slot_and_discontiguous_page_transfers() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn gpu_uma_unified_budget_prevents_double_count_and_folds_vram_static() {
     let dir = spill_test_dir("uma_unified_and_fold");
     let st_dir = dir.join("st");
@@ -3996,6 +4027,7 @@ fn gpu_uma_unified_budget_prevents_double_count_and_folds_vram_static() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn gpu_multi_gpu_device_validation_context_info_and_mem_available() {
     // 1. `parse_mem_available_bytes` + live `probe_mem_available_bytes`
     assert_eq!(parse_mem_available_bytes("MemTotal:       32768 kB\nMemAvailable:   12345 kB\n"), Some(12345 * 1024));
@@ -4114,6 +4146,7 @@ fn gpu_multi_gpu_device_validation_context_info_and_mem_available() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn gpu_sub_byte_fp4_i4_u4_load_and_kew_roundtrip() {
     let dir = spill_test_dir("gpu_sub_byte_e2e");
     let st_dir = dir.join("st");
@@ -4267,6 +4300,7 @@ fn nvme_odirect_atomic_write_and_read_roundtrip_fallback_and_cleanup() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn gpu_copy_state_d2d_pages_slices_host_backing_and_fail_closed() {
     let manifest_json = r#"{
       "schema_version": "edge-1",
@@ -4492,6 +4526,7 @@ fn gpu_copy_state_d2d_pages_slices_host_backing_and_fail_closed() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn gpu_parallel_touch_pages_zero_and_multiworker_pin_pool_preserve_integrity() {
     let ctx = Arc::new(CudaContext::new(test_gpu_index()).expect("cuda ctx"));
     // 1. Parallel `touch_pages_zero` (>= 16 MiB threshold) zeroes and pins cleanly.
@@ -4598,6 +4633,7 @@ fn gpu_parallel_touch_pages_zero_and_multiworker_pin_pool_preserve_integrity() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn pipelined_pinned_bounce_state_slice_and_pages_roundtrip_and_batched_vmm_grow() {
     // Exercises BOTH:
     // 1. Batched `VramVmmPool::grow_to` across multiple 2 MiB chunks (`2 MiB -> 10 MiB`), and
@@ -4688,6 +4724,7 @@ fn pipelined_pinned_bounce_state_slice_and_pages_roundtrip_and_batched_vmm_grow(
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn gpu_segmented_file_mmap_and_direct_odirect_multishard_and_unaligned_eof() {
     let dir = spill_test_dir("seg_mmap_odirect");
     let st_dir = dir.join("st");
@@ -4896,6 +4933,7 @@ fn gpu_segmented_file_mmap_and_direct_odirect_multishard_and_unaligned_eof() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn plan_staged_derive_deferred_weights_and_filtered_loading() {
     let dir = spill_test_dir("staged_derive_filter");
     let st_dir = dir.join("st");
@@ -5128,6 +5166,7 @@ fn cpu_safetensors_coalesced_batch_scatter_reordered_duplicate_and_strided() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn gpu_uma_folded_pin_after_fill_zeroes_once_and_uses_host_memcpy_fast_path() {
     let ctx = CudaContext::new(test_gpu_index()).expect("open test GPU");
     let mut buf = VramBuffer::alloc_uma_folded_zeroed(Arc::clone(&ctx), 256 * 1024, 4096).expect("alloc uma folded");
@@ -5149,6 +5188,7 @@ fn gpu_uma_folded_pin_after_fill_zeroes_once_and_uses_host_memcpy_fast_path() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn gpu_pass_a_uses_arena_chunk_mib_and_skips_zero_on_grow_for_byte_pools() {
     let manifest_json = r#"{
       "schema_version": "edge-1",

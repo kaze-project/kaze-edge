@@ -1623,6 +1623,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
     fn calibrate_benchmarks_overlap_stability_nvme_qd64_and_active_pcie_link() {
         let gpu: u32 = std::env::var("KAZE_EDGE_TEST_GPU").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
         let ctx = CudaContext::retain(gpu).expect("retain CUDA context");
@@ -1678,6 +1679,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
     fn calibrate_machine_populates_uma_available_ram_gpus_and_p2p_links() {
         let gpu: u32 = std::env::var("KAZE_EDGE_TEST_GPU").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
         let ctx = CudaContext::retain(gpu).expect("retain CUDA context");

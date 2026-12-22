@@ -121,6 +121,7 @@ fn bf16_to_f32(b: u16) -> f32 {
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn cubin_params_scratch_bucket_and_partial_update_node() {
     let gpu = test_gpu_index();
     let work_dir = std::env::temp_dir().join(format!("kaze_edge_cubin_params_update_{}", std::process::id()));
@@ -347,6 +348,7 @@ extern "C" __global__ void record_update_val(
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn derive_reclaim_async_fills_offset_read_and_dontneed_reset() {
     let gpu = test_gpu_index();
     let work_dir = std::env::temp_dir().join(format!("kaze_edge_derive_async_reset_{}", std::process::id()));
@@ -535,6 +537,7 @@ int32_t noop_touch(const uint8_t* args, uint32_t sz, const void* ctx) { (void)ar
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn workers_telemetry_and_prewarm_isolation() {
     let gpu = test_gpu_index();
     let work_dir = std::env::temp_dir().join(format!("kaze_edge_workers_prewarm_{}", std::process::id()));

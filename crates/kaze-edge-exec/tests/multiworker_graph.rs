@@ -221,6 +221,7 @@ fn find_nvcc_bin() -> PathBuf {
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn three_workers_single_graph_and_update_node_replay() {
     let gpu = test_gpu_index();
     let pid = std::process::id();
@@ -638,6 +639,7 @@ fn three_workers_single_graph_and_update_node_replay() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn derive_releases_source_buffers_and_reset_zeros_full_host_backing() {
     let gpu = test_gpu_index();
     let manifest_str = r#"{
@@ -753,6 +755,7 @@ fn derive_releases_source_buffers_and_reset_zeros_full_host_backing() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn lazy_paged_backing_cuda_graph_transition_and_staged_derive_post_loader() {
     let gpu = test_gpu_index();
     let pid = std::process::id();

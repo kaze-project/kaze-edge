@@ -1121,6 +1121,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
     fn dma_gather_batch_and_2d_stream_write_gpu_roundtrip() {
         let gpu = test_gpu_index();
         let ctx = Arc::new(CudaContext::retain(gpu).expect("retain test GPU"));

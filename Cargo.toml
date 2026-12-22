@@ -20,8 +20,9 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 kaze-edge-manifest = { path = "crates/kaze-edge-manifest" }
-kaze-edge-mem = { path = "crates/kaze-edge-mem" }
-kaze-edge-exec = { path = "crates/kaze-edge-exec" }
+# Let the workspace test command select cuda-tests without re-enabling it via dependency edges.
+kaze-edge-mem = { path = "crates/kaze-edge-mem", default-features = false }
+kaze-edge-exec = { path = "crates/kaze-edge-exec", default-features = false }
 kaze-edge-pool = { path = "crates/kaze-edge-pool" }
 kaze-edge-test = { path = "crates/kaze-edge-test" }
 kaze-edge-serve = { path = "crates/kaze-edge-serve" }

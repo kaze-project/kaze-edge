@@ -116,6 +116,7 @@ fn compile_cpu_so(dir: &Path, name: &str, src: &str) -> (PathBuf, String) {
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn cpu_cabi_112b_numa_callbacks_and_worker_scratch_bytes() {
     let gpu = test_gpu_index();
     let dir = std::env::temp_dir().join(format!("kaze_edge_cpu_112b_numa_test_{}", std::process::id()));
@@ -303,6 +304,7 @@ int32_t cpu_probe_numa_scratch(const uint8_t* args_pack, uint32_t args_size, con
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn transient_vmm_borrow_and_reclaim_on_success_and_error() {
     let gpu = test_gpu_index();
     let dir = std::env::temp_dir().join(format!("kaze_edge_transient_vmm_test_{}", std::process::id()));
@@ -483,6 +485,7 @@ int32_t always_fail_op(const uint8_t* args_pack, uint32_t args_size, const KazeC
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn transient_byte_pool_skips_pass_b_and_borrows_from_expert_cache_via_ledger() {
     let gpu = test_gpu_index();
     let dir = std::env::temp_dir().join(format!("kaze_edge_transient_expert_test_{}", std::process::id()));
@@ -603,6 +606,7 @@ extern "C" __global__ void observe_transient_borrow(
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn module_arch_sources_selects_native_sm_and_falls_back() {
     let gpu = test_gpu_index();
     let dir = std::env::temp_dir().join(format!("kaze_edge_arch_sources_test_{}", std::process::id()));
@@ -687,6 +691,7 @@ extern "C" __global__ void arch_tag(uint32_t* out) {
 }
 
 #[test]
+#[cfg_attr(not(feature = "cuda-tests"), ignore = "requires CUDA")]
 fn engine_reset_state_slot_copy_state_pages_and_sub_byte_scratch() {
     let gpu = test_gpu_index();
     let dir = std::env::temp_dir().join(format!("kaze_edge_slot_pages_subbyte_test_{}", std::process::id()));
