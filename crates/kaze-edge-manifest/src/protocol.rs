@@ -136,6 +136,28 @@ pub enum LogitsLayout {
     PerToken,
 }
 
+impl LogitsLayout {
+    /// Resolve a matrix row axis for both projected fills and explicit buffer overrides.
+    /// A declared role takes precedence when batch and token capacities coincide.
+    pub fn from_row_dimension(manifest: &Manifest, rows: &Dim, capacity: u64) -> Self {
+        if capacity == 1 {
+            return Self::SingleRow;
+        }
+        if let Dim::Ident(id) = rows {
+            match manifest.vars.get(id).and_then(|var| var.role) {
+                Some(VarRole::TotalTokens) => return Self::PerToken,
+                Some(VarRole::NumSeqs) => return Self::PerSeqLastToken,
+                _ => {}
+            }
+        }
+        if manifest.vars.values().any(|v| v.role == Some(VarRole::NumSeqs) && v.max == capacity) {
+            Self::PerSeqLastToken
+        } else {
+            Self::PerToken
+        }
+    }
+}
+
 /// Full static + calibration-resolved geometry of a persistent state projected into [`Protocol`].
 ///
 /// Allows `kaze-edge-pool`, `kaze-edge-serve`, and `kaze-edge-cli` to read arena tiers, VMM chunk
@@ -345,13 +367,7 @@ impl Protocol {
         let eval_env = EvalEnv { constants: &m.constants, vars: &vars_max, calib: &effective_calib };
         let eval_dim = |d: &Dim| -> Option<u64> { d.eval(&eval_env).ok() };
 
-        let projected_fills = project_fills_and_tables(
-            m,
-            &eval_dim,
-            var_roles.total_tokens.as_ref(),
-            var_roles.num_seqs.as_ref(),
-            &mut errors,
-        );
+        let projected_fills = project_fills_and_tables(m, &eval_dim, &mut errors);
         let projected_progs = project_programs(
             m,
             &projected_fills.fills,
@@ -509,6 +525,17 @@ impl Protocol {
     ) -> BTreeMap<String, u64> {
         let for_graph = self.forward_program(prog_name).is_some_and(|p| p.graph);
         self.build_vars_with_mode(total_tokens, num_seqs, max_context, for_graph)
+    }
+
+    /// The forward program and per-call row limit for processing a single prompt.
+    /// A fixed-width decode graph consumes exactly one input token on every invocation.
+    pub fn prompt_forward(&self) -> Option<(&ForwardProgram, usize)> {
+        if let Some(prefill) = self.prefill.as_ref() {
+            let limit = self.total_tokens.as_ref().map_or(1, |bound| bound.max.max(1) as usize);
+            Some((prefill, limit))
+        } else {
+            self.decode.as_ref().map(|decode| (decode, 1))
+        }
     }
 
     /// Returns the name of the auxiliary program declared with `role: "encode_vision"`, if any.
@@ -1016,40 +1043,9 @@ struct ProjectedFills {
     per_seq_sampling: bool,
 }
 
-fn infer_logits_layout(
-    fb: &FilledBuffer,
-    eval_dim: &impl Fn(&Dim) -> Option<u64>,
-    total_tokens: Option<&VarBound>,
-    num_seqs: Option<&VarBound>,
-) -> LogitsLayout {
-    if fb.shape.len() <= 1 {
-        return LogitsLayout::SingleRow;
-    }
-    let row_dim = &fb.shape[0];
-    let row_val = eval_dim(row_dim).unwrap_or(1);
-    if row_val == 1 {
-        return LogitsLayout::SingleRow;
-    }
-    if let Dim::Ident(id) = row_dim {
-        if num_seqs.is_some_and(|ns| ns.name == *id) {
-            return LogitsLayout::PerSeqLastToken;
-        }
-        if total_tokens.is_some_and(|tt| tt.name == *id) {
-            return LogitsLayout::PerToken;
-        }
-    }
-    if num_seqs.is_some_and(|ns| ns.max > 1 && row_val == ns.max) {
-        LogitsLayout::PerSeqLastToken
-    } else {
-        LogitsLayout::PerToken
-    }
-}
-
 fn project_fills_and_tables(
     m: &Manifest,
     eval_dim: &impl Fn(&Dim) -> Option<u64>,
-    total_tokens: Option<&VarBound>,
-    num_seqs: Option<&VarBound>,
     errors: &mut Vec<String>,
 ) -> ProjectedFills {
     let mut fills: BTreeMap<Fill, FilledBuffer> = BTreeMap::new();
@@ -1131,7 +1127,14 @@ fn project_fills_and_tables(
     }
 
     let ngram_width = fills.get(&Fill::NgramIds).and_then(|fb| usize::try_from(fb.width).ok());
-    let logits_layout = fills.get(&Fill::Logits).map(|fb| infer_logits_layout(fb, eval_dim, total_tokens, num_seqs));
+    let logits_layout = fills.get(&Fill::Logits).map(|fb| match fb.shape.as_slice() {
+        [rows, _] => LogitsLayout::from_row_dimension(m, rows, eval_dim(rows).unwrap_or(1)),
+        [_] => LogitsLayout::SingleRow,
+        _ => {
+            errors.push(format!("logits buffer `{}` must be a vector or matrix", fb.name));
+            LogitsLayout::SingleRow
+        }
+    });
 
     // Sampling 5-tuple must be all-or-none
     let sampling_fills = [Fill::Temperature, Fill::TopK, Fill::TopP, Fill::MinP, Fill::Seed];

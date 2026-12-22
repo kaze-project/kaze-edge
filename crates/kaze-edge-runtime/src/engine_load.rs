@@ -10,9 +10,9 @@ use std::time::Instant;
 
 use kaze_edge_exec::{Engine, EngineOptions, ExecMemory};
 use kaze_edge_manifest::{
-    normalize_vars, program_reads_buffer_unconditional, safetensors_sources_digest_with_overlays, verify, BufferKind,
-    CalibRole, ConstValue, DType, EvalEnv, Fill, IoEngine, KewFingerprintContext, LogitsLayout, MachineConfig,
-    Manifest, ProgramRole, Protocol, StateSpec, TokensPerSeq, VarRole, Verified, KEW_ALIGN_BYTES,
+    program_reads_buffer_unconditional, safetensors_sources_digest_with_overlays, verify, BufferKind, CalibRole,
+    ConstValue, DType, EvalEnv, Fill, IoEngine, KewFingerprintContext, LogitsLayout, MachineConfig, Manifest,
+    ProgramRole, Protocol, StateSpec, TokensPerSeq, VarRole, Verified, KEW_ALIGN_BYTES,
 };
 use kaze_edge_mem::{
     parse_byte_size, peek_kew_derive_completed, plan_staged_derive_deferred_weights, read_proc_mem_status,
@@ -778,29 +778,27 @@ pub fn max_context_limit(manifest: &Manifest, protocol: Option<&Protocol>) -> Op
 
 /// Resolves the prefill program from [`Protocol`] (falling back to manifest `step` metadata).
 pub fn find_prefill_program(manifest: &Manifest, protocol: Option<&Protocol>) -> Option<String> {
-    if let Some(p) = protocol.and_then(|pr| pr.prefill.as_ref()) {
-        return Some(p.name.clone());
+    if let Some(pr) = protocol {
+        return pr.prefill.as_ref().map(|p| p.name.clone());
     }
     manifest
         .programs
         .iter()
-        .find(|(_, p)| p.step.is_some_and(|s| s.tokens_per_seq.is_var()) && !p.graph)
-        .or_else(|| manifest.programs.iter().find(|(_, p)| p.step.is_some() && !p.graph))
-        .map(|(k, _)| k.clone())
+        .find(|(_, p)| p.step.is_some_and(|s| s.tokens_per_seq.is_var()))
+        .map(|(name, _)| name.clone())
 }
 
-/// Resolves the 1-token-per-seq decode program from [`Protocol`].
+/// A variable-length forward can consume one row when no fixed decode program exists.
 pub fn find_decode_program(manifest: &Manifest, protocol: Option<&Protocol>) -> Option<String> {
-    if let Some(p) = protocol.and_then(|pr| pr.decode.as_ref()) {
-        return Some(p.name.clone());
+    if let Some(pr) = protocol {
+        return pr.decode.as_ref().or(pr.prefill.as_ref()).map(|p| p.name.clone());
     }
     manifest
         .programs
         .iter()
-        .find(|(_, p)| p.graph && p.step.is_some_and(|s| matches!(s.tokens_per_seq, TokensPerSeq::Fixed(1))))
-        .or_else(|| manifest.programs.iter().find(|(_, p)| p.step.is_some() && p.graph))
-        .or_else(|| manifest.programs.iter().find(|(_, p)| p.step.is_some()))
-        .map(|(k, _)| k.clone())
+        .find(|(_, p)| p.step.is_some_and(|s| matches!(s.tokens_per_seq, TokensPerSeq::Fixed(1))))
+        .map(|(name, _)| name.clone())
+        .or_else(|| find_prefill_program(manifest, None))
 }
 
 /// Resolves all speculative (`tokens_per_seq > 1`) decode programs sorted ascending by block width `K`.
@@ -1248,59 +1246,58 @@ pub fn make_after_dump_hook<'a>(
     }
 }
 
-fn resolve_logits_row_bytes(
+struct LogitsRows {
+    layout: LogitsLayout,
+    row_bytes: usize,
+    capacity: usize,
+}
+
+impl LogitsRows {
+    fn offset(&self, name: &str, row: usize) -> Result<usize, String> {
+        if row >= self.capacity {
+            return Err(format!("logits buffer `{name}` row index {row} out of bounds (max_rows={})", self.capacity));
+        }
+        // capacity is bounded by total_bytes / row_bytes.
+        Ok(row * self.row_bytes)
+    }
+}
+
+fn resolve_logits_rows(
     manifest: &Manifest,
     protocol: Option<&Protocol>,
     resolved_calib: &BTreeMap<String, ConstValue>,
     logits_buf: &str,
     total_bytes: usize,
-    live_rows: usize,
-) -> Result<(usize, usize, usize), String> {
+) -> Result<LogitsRows, String> {
     let spec = manifest.buffers.get(logits_buf).ok_or_else(|| format!("unknown logits buffer `{logits_buf}`"))?;
-    let live_rows = live_rows.max(1);
-    let (rows, vocab) = if let Some(fb) =
-        protocol.and_then(|p| p.fills.get(&Fill::Logits)).filter(|fb| fb.name == logits_buf && fb.width > 0)
-    {
-        let vocab = fb.width as usize;
-        let rows = if spec.shape.len() >= 2 {
-            let vars = protocol
-                .map(|p| p.build_vars_with_mode(live_rows as u64, 1, live_rows as u64, false))
-                .unwrap_or_default();
-            let env = EvalEnv { constants: &manifest.constants, vars: &vars, calib: resolved_calib };
-            spec.shape[0].eval(&env).ok().and_then(|v| usize::try_from(v).ok()).unwrap_or(live_rows).max(1)
-        } else {
-            1
-        };
-        (rows, vocab)
+    let projected = protocol.and_then(|p| {
+        let fb = p.fills.get(&Fill::Logits)?;
+        (fb.name == logits_buf).then_some((p.logits_layout?, fb.width))
+    });
+    let (layout, vocab) = if let Some(projected) = projected {
+        projected
     } else {
-        let mut raw_vars = BTreeMap::new();
-        for (vname, vspec) in &manifest.vars {
-            match vspec.role {
-                Some(VarRole::TotalTokens | VarRole::MaxContext) => {
-                    raw_vars.insert(vname.clone(), live_rows as u64);
-                }
-                Some(VarRole::NumSeqs) => {
-                    raw_vars.insert(vname.clone(), 1);
-                }
-                Some(VarRole::NumMedia | VarRole::MediaTokens) | None => {}
-            }
-        }
-        let vars = normalize_vars(manifest, &raw_vars, false);
+        // Explicit --logits-buffer overrides may lack a projected Fill::Logits.
+        let vars = manifest.vars.iter().map(|(name, spec)| (name.clone(), spec.max)).collect();
         let env = EvalEnv { constants: &manifest.constants, vars: &vars, calib: resolved_calib };
-        let dims: Vec<usize> = spec.shape.iter().map(|d| d.eval(&env).unwrap_or(1) as usize).collect();
-        let fallback_vocab = dtype_elems_for_bytes(spec.dtype, total_bytes as u64).max(1);
-        let vocab = dims.last().copied().unwrap_or(fallback_vocab).max(1);
-        let rows = if dims.len() >= 2 { dims[0].max(1) } else { 1 };
-        (rows, vocab)
+        let eval = |d: &kaze_edge_manifest::Dim| {
+            d.eval(&env).map_err(|e| format!("logits buffer `{logits_buf}` dimension: {e}"))
+        };
+        match spec.shape.as_slice() {
+            [vocab] => (LogitsLayout::SingleRow, eval(vocab)?),
+            [rows, vocab] => (LogitsLayout::from_row_dimension(manifest, rows, eval(rows)?), eval(vocab)?),
+            _ => return Err(format!("logits buffer `{logits_buf}` must be a vector or matrix")),
+        }
     };
-
-    let row_bytes_u64 = spec.dtype.checked_bytes_for_elems(vocab as u64).filter(|&b| b > 0).ok_or_else(|| {
-        format!("logits buffer `{logits_buf}` row byte size invalid for dtype `{}` and vocab {vocab}", spec.dtype)
-    })?;
-    let row_bytes = usize::try_from(row_bytes_u64)
-        .map_err(|_| format!("logits buffer `{logits_buf}` row byte size {row_bytes_u64} exceeds usize"))?;
-    let max_rows = (total_bytes / row_bytes).max(1);
-    Ok((rows, row_bytes, max_rows))
+    let row_bytes = spec
+        .dtype
+        .checked_bytes_for_elems(vocab)
+        .and_then(|b| usize::try_from(b).ok())
+        .filter(|&b| b > 0)
+        .ok_or_else(|| {
+            format!("logits buffer `{logits_buf}` row byte size invalid for dtype `{}` and vocab {vocab}", spec.dtype)
+        })?;
+    Ok(LogitsRows { layout, row_bytes, capacity: total_bytes / row_bytes })
 }
 
 /// Generic offset-based last-row logits reader over an arbitrary safe offset reader closure
@@ -1319,15 +1316,16 @@ pub fn read_logits_last_row_with_reader<F>(
 where
     F: FnOnce(usize, &mut [u8]) -> Result<(), String>,
 {
-    let (rows, row_bytes, max_rows) =
-        resolve_logits_row_bytes(manifest, protocol, resolved_calib, logits_buf, total_bytes, live_rows)?;
-    let eff_rows = rows.clamp(1, max_rows);
-    let byte_offset = (eff_rows - 1)
-        .checked_mul(row_bytes)
-        .ok_or_else(|| format!("logits buffer `{logits_buf}` row offset overflow"))?;
-    let copy_len = row_bytes.min(total_bytes.saturating_sub(byte_offset));
-
-    out.resize(copy_len, 0);
+    let rows = resolve_logits_rows(manifest, protocol, resolved_calib, logits_buf, total_bytes)?;
+    // This path reads a single sequence. Fixed capacity and graph padding do
+    // not identify its live output. Batched callers supply explicit indices.
+    let last_token = live_rows.checked_sub(1).ok_or_else(|| format!("no live logits rows for `{logits_buf}`"))?;
+    let row = match rows.layout {
+        LogitsLayout::PerToken => last_token,
+        LogitsLayout::SingleRow | LogitsLayout::PerSeqLastToken => 0,
+    };
+    let byte_offset = rows.offset(logits_buf, row)?;
+    out.resize(rows.row_bytes, 0);
     read_offset(byte_offset, out)
 }
 
@@ -1358,36 +1356,18 @@ where
     if row_indices.is_empty() {
         return Ok(());
     }
-    if layout == LogitsLayout::SingleRow && (row_indices.len() > 1 || row_indices[0] > 0) {
+    let rows = resolve_logits_rows(manifest, protocol, resolved_calib, logits_buf, total_bytes)?;
+    if (layout == LogitsLayout::SingleRow || rows.layout == LogitsLayout::SingleRow)
+        && (row_indices.len() > 1 || row_indices[0] > 0)
+    {
         return Err(format!(
             "logits buffer `{logits_buf}` has `SingleRow` layout and cannot read batch rows {row_indices:?}"
         ));
     }
 
-    let max_idx = row_indices.iter().copied().max().unwrap_or(0);
-    let (_, row_bytes, max_rows) =
-        resolve_logits_row_bytes(manifest, protocol, resolved_calib, logits_buf, total_bytes, max_idx + 1)?;
-
-    for (dst, &raw_row) in out_rows.iter_mut().zip(row_indices.iter()) {
-        let row = match layout {
-            LogitsLayout::SingleRow => 0,
-            LogitsLayout::PerSeqLastToken | LogitsLayout::PerToken => raw_row,
-        };
-        if row >= max_rows {
-            return Err(format!(
-                "logits buffer `{logits_buf}` row index {row} out of bounds (max_rows={max_rows}, total_bytes={total_bytes}, row_bytes={row_bytes})"
-            ));
-        }
-        let byte_offset = row
-            .checked_mul(row_bytes)
-            .ok_or_else(|| format!("logits buffer `{logits_buf}` row {row} offset overflow"))?;
-        if byte_offset.saturating_add(row_bytes) > total_bytes {
-            return Err(format!(
-                "logits buffer `{logits_buf}` row {row} [{byte_offset}..{}) exceeds total_bytes ({total_bytes})",
-                byte_offset.saturating_add(row_bytes)
-            ));
-        }
-        dst.resize(row_bytes, 0);
+    for (dst, &row) in out_rows.iter_mut().zip(row_indices.iter()) {
+        let byte_offset = rows.offset(logits_buf, row)?;
+        dst.resize(rows.row_bytes, 0);
         read_offset(byte_offset, dst)?;
     }
     Ok(())
@@ -1442,9 +1422,8 @@ pub fn read_logits_rows_into(
     )
 }
 
-/// Reads ONLY the live last row (`row_bytes`) of a logits buffer (`[tokens, vocab]` or `[vocab]`)
-/// directly at `(eff_rows - 1) * row_bytes` via [`ExecMemory::copy_d2h_offset`] into reusable `out`
-/// (eliminating multi-GiB full-prefill D2H copies and per-step allocations).
+/// Reads one sequence's final logits via [`ExecMemory::copy_d2h_offset`] into reusable `out`.
+/// `live_rows` is the query token count, excluding graph padding.
 pub fn read_logits_last_row_from_mem_into(
     manifest: &Manifest,
     protocol: Option<&Protocol>,
@@ -2315,6 +2294,91 @@ mod tests {
         .expect("reuse read");
         assert_eq!(out.capacity(), cap_before);
         assert!(out.iter().all(|&b| b == 0x33));
+    }
+
+    #[test]
+    fn fixed_capacity_logits_read_only_the_active_row() {
+        use kaze_edge_manifest::{verify, Dim};
+
+        let row_bytes = 512 * 4;
+        let mut out = Vec::new();
+        for (capacity, layout, tokens, expected) in [
+            (1, LogitsLayout::SingleRow, 3, 0),
+            (4, LogitsLayout::PerSeqLastToken, 1, 0),
+            (4, LogitsLayout::PerSeqLastToken, 3, 0),
+            (8, LogitsLayout::PerToken, 3, 2),
+        ] {
+            let mut m = build_protocol_test_manifest();
+            m.buffers.get_mut("out_logits").unwrap().shape[0] = Dim::Const(capacity);
+            let proto = Protocol::check(&verify(&m, None).unwrap()).unwrap();
+            assert_eq!(proto.logits_layout, Some(layout));
+            for projected in [Some(&proto), None] {
+                read_logits_last_row_with_reader(
+                    &m,
+                    projected,
+                    &BTreeMap::new(),
+                    "out_logits",
+                    capacity as usize * row_bytes,
+                    tokens,
+                    &mut out,
+                    |offset, dst| {
+                        assert_eq!(offset, expected * row_bytes);
+                        assert_eq!(dst.len(), row_bytes);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            }
+        }
+        let m = build_protocol_test_manifest();
+        let proto = Protocol::check(&verify(&m, None).unwrap()).unwrap();
+        for (bytes, tokens) in [(row_bytes, 0), (row_bytes - 1, 1), (row_bytes, 2)] {
+            assert!(read_logits_last_row_with_reader(
+                &m,
+                Some(&proto),
+                &BTreeMap::new(),
+                "out_logits",
+                bytes,
+                tokens,
+                &mut out,
+                |_, _| panic!("invalid live extent must be rejected before copying"),
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn logits_role_wins_when_batch_and_token_capacity_coincide() {
+        use kaze_edge_manifest::Dim;
+        let mut m = build_protocol_test_manifest();
+        m.vars.get_mut("t").unwrap().max = 4;
+        for (axis, layout) in [
+            (Dim::Ident("t".into()), LogitsLayout::PerToken),
+            (Dim::Ident("b".into()), LogitsLayout::PerSeqLastToken),
+            (Dim::Const(1), LogitsLayout::SingleRow),
+        ] {
+            m.buffers.get_mut("out_logits").unwrap().shape[0] = axis;
+            let proto = Protocol::check(&verify(&m, None).unwrap()).unwrap();
+            assert_eq!(proto.logits_layout, Some(layout));
+            for projected in [Some(&proto), None] {
+                let resolved = resolve_logits_rows(&m, projected, &BTreeMap::new(), "out_logits", 4 * 512 * 4).unwrap();
+                assert_eq!(resolved.layout, layout);
+                if layout == LogitsLayout::SingleRow {
+                    assert!(read_logits_rows_with_reader(
+                        &m,
+                        projected,
+                        &BTreeMap::new(),
+                        "out_logits",
+                        4 * 512 * 4,
+                        LogitsLayout::PerToken,
+                        &[0, 1],
+                        &mut [vec![], vec![]],
+                        |_, _| panic!("padding cannot extend the logical single-row buffer"),
+                    )
+                    .is_err());
+                }
+            }
+        }
     }
 
     #[test]
