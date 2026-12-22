@@ -197,6 +197,42 @@ fn dump_comparison_requires_exact_discrete_outputs() {
 }
 
 #[test]
+fn logits_row_selection_is_reference_driven_for_npy_and_recording() {
+    use kaze_edge_test::dump::{evaluate_e2e_logits_gate_filtered, evaluate_e2e_logits_gate_in_memory_filtered};
+
+    let root = temp_dir("oracle-rows");
+    let oracle = root.join("oracle");
+    let recording = root.join("recording");
+    let candidate = root.join("candidate");
+    std::fs::create_dir_all(&oracle).unwrap();
+    let mut bytes = BTreeMap::new();
+    let row = [1.0, 2.0, 3.0];
+    for name in ["prefill_last_logits", "step_0_logits", "step_1_logits"] {
+        std::fs::write(oracle.join(format!("{name}.npy")), make_npy_f32(&row)).unwrap();
+        bytes.insert(name.to_owned(), f32_bytes(&row));
+    }
+    let make_recording =
+        |bytes| LogitsRecording::new("test", None, vec![0], vec![1, 2], row.len(), DType::F32, bytes).unwrap();
+    write_logits_recording(&recording, &make_recording(bytes.clone())).unwrap();
+    bytes.remove("step_1_logits");
+    let cand = make_recording(bytes);
+    write_logits_recording(&candidate, &cand).unwrap();
+    let keep_first = |key: &str| key != "step_1_logits";
+    let thresholds = LogitsGateThresholds::new(0.999, 1e-4);
+    for reference in [&oracle, &recording] {
+        let live = evaluate_e2e_logits_gate_in_memory_filtered(reference, &cand, thresholds, &keep_first).unwrap();
+        let disk = evaluate_e2e_logits_gate_filtered(reference, &candidate, thresholds, &keep_first).unwrap();
+        assert!(live.pass && disk.pass);
+        assert_eq!(live.steps_compared, 2);
+        assert_eq!(live.per_step, disk.per_step);
+        let all = evaluate_e2e_logits_gate_in_memory_with_thresholds(reference, &cand, thresholds).unwrap();
+        assert!(!all.pass);
+        assert_eq!(all.missing_in_cand, ["step_1_logits"]);
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn e2e_logits_gate_reads_npy_and_bin_and_tracks_flips_and_regret() {
     let root = temp_dir("e2e-gate");
     let rdir = root.join("ref");

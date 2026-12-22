@@ -11,12 +11,12 @@ use kaze_edge_manifest::{
     program_written_buffers, resolve_buffer_bytes, Arena, Call, ConstValue, EvalEnv, Fill, GraphMode, LogitsLayout,
     Manifest, Protocol, StateSpec, VarRole,
 };
+use kaze_edge_test::dump::{evaluate_e2e_logits_gate_filtered, evaluate_e2e_logits_gate_in_memory_filtered};
 use kaze_edge_test::{
     capture_span_reference_with_setup, check_batch_isolation_invariance, check_eager_vs_graph_sequence_invariance,
     check_forced_lru_eviction_invariance, check_prefill_chunk_invariance, check_program_equivalence_invariance,
     check_ram_budget_overflow_invariance, check_spill_cost_admissibility_invariant, check_vmm_resize_invariance,
-    compare_dump_dirs, diff_manifests, evaluate_e2e_logits_gate_in_memory_with_thresholds,
-    evaluate_e2e_logits_gate_with_thresholds, read_logits_recording, replay_span_candidate, write_logits_recording,
+    compare_dump_dirs, diff_manifests, read_logits_recording, replay_span_candidate, write_logits_recording,
     BufferAccess, InvariantResult, InvariantStatus, InvariantsReport, LogitsGateThresholds, LogitsRecording,
     ReplayTarget, SpanReplayConfig, TestError, LOGITS_RECORDING_META_FILE,
 };
@@ -870,6 +870,22 @@ pub fn run_logits_record(opts: TestLogitsRecordOpts) -> Result<i32, String> {
     Ok(0)
 }
 
+fn selected_logit_step(name: &str, questions: Option<&[QuestionRecordEntry]>, rows: Option<usize>) -> bool {
+    let suffix = match questions {
+        Some(entries) => {
+            let Some(suffix) = entries.iter().find_map(|entry| name.strip_prefix(&entry.prefix)) else {
+                return false;
+            };
+            suffix
+        }
+        None => name,
+    };
+    match (rows, suffix.strip_prefix("step_").and_then(|s| s.strip_suffix("_logits"))) {
+        (Some(limit), Some(index)) => index.parse::<usize>().is_ok_and(|i| i < limit),
+        _ => true,
+    }
+}
+
 pub fn run_logits_check(opts: TestLogitsCheckOpts) -> Result<i32, String> {
     if opts.max_prompts == Some(0) {
         return Err("`--max-prompts` must be >= 1".to_string());
@@ -893,79 +909,31 @@ pub fn run_logits_check(opts: TestLogitsCheckOpts) -> Result<i32, String> {
         return Ok(if pass { 0 } else { 1 });
     }
 
+    // Apply the same reference-driven selection to recordings and external oracles.
+    let q_meta_path = opts.ref_dir.join(LOGITS_QUESTIONS_META_FILE);
+    let questions = if q_meta_path.is_file() && opts.ref_dir.join(LOGITS_RECORDING_META_FILE).is_file() {
+        let text =
+            std::fs::read_to_string(&q_meta_path).map_err(|e| format!("read `{}`: {e}", q_meta_path.display()))?;
+        let mut entries: Vec<QuestionRecordEntry> =
+            serde_json::from_str(&text).map_err(|e| format!("parse `{}`: {e}", q_meta_path.display()))?;
+        if let Some(max_p) = opts.max_prompts {
+            entries.truncate(max_p);
+        }
+        Some(entries)
+    } else {
+        None
+    };
+    let rows = if opts.cand_dir.is_none() && (questions.is_some() || opts.rows.is_some()) {
+        opts.steps.into_iter().chain(opts.rows).min()
+    } else {
+        opts.rows
+    };
+    let include = |key: &str| selected_logit_step(key, questions.as_deref(), rows);
     if let Some(ref cand_dir) = opts.cand_dir {
-        let rep = if (opts.max_prompts.is_some() || opts.rows.is_some())
-            && opts.ref_dir.join(LOGITS_RECORDING_META_FILE).is_file()
-            && cand_dir.join(LOGITS_RECORDING_META_FILE).is_file()
-        {
-            let full_ref = read_logits_recording(&opts.ref_dir).map_err(|e| e.to_string())?;
-            let full_cand = read_logits_recording(cand_dir).map_err(|e| e.to_string())?;
-            let q_meta_path = opts.ref_dir.join(LOGITS_QUESTIONS_META_FILE);
-            let allowed_prefixes: Option<Vec<String>> = if q_meta_path.is_file() {
-                let qtext = std::fs::read_to_string(&q_meta_path)
-                    .map_err(|e| format!("read `{}`: {e}", q_meta_path.display()))?;
-                let mut q_entries: Vec<QuestionRecordEntry> =
-                    serde_json::from_str(&qtext).map_err(|e| format!("parse `{}`: {e}", q_meta_path.display()))?;
-                if let Some(max_p) = opts.max_prompts {
-                    q_entries.truncate(max_p);
-                }
-                Some(q_entries.into_iter().map(|q| q.prefix).collect())
-            } else {
-                None
-            };
-            let keep_step = |key: &str| -> bool {
-                let suffix = match &allowed_prefixes {
-                    Some(prefixes) => {
-                        let Some(matched) = prefixes.iter().find(|p| key.starts_with(p.as_str())) else {
-                            return false;
-                        };
-                        &key[matched.len()..]
-                    }
-                    None => key,
-                };
-                match opts.rows {
-                    Some(max_rows) => {
-                        if let Some(rest) = suffix.strip_prefix("step_").and_then(|s| s.strip_suffix("_logits")) {
-                            rest.parse::<usize>().is_ok_and(|idx| idx < max_rows)
-                        } else {
-                            true
-                        }
-                    }
-                    None => true,
-                }
-            };
-            let sub_ref_bytes: BTreeMap<String, Vec<u8>> =
-                full_ref.step_bytes.into_iter().filter(|(k, _)| keep_step(k)).collect();
-            let sub_cand_bytes: BTreeMap<String, Vec<u8>> =
-                full_cand.step_bytes.into_iter().filter(|(k, _)| keep_step(k)).collect();
-            let sub_ref = LogitsRecording::new(
-                full_ref.meta.model,
-                full_ref.meta.manifest_sha256,
-                full_ref.meta.prompt_tokens,
-                full_ref.meta.teacher_tokens,
-                full_ref.meta.vocab_size,
-                full_ref.meta.dtype,
-                sub_ref_bytes,
-            )
+        let rep = evaluate_e2e_logits_gate_filtered(&opts.ref_dir, cand_dir, thresholds, &include)
             .map_err(|e| e.to_string())?;
-            let sub_cand = LogitsRecording::new(
-                full_cand.meta.model,
-                full_cand.meta.manifest_sha256,
-                full_cand.meta.prompt_tokens,
-                full_cand.meta.teacher_tokens,
-                full_cand.meta.vocab_size,
-                full_cand.meta.dtype,
-                sub_cand_bytes,
-            )
-            .map_err(|e| e.to_string())?;
-            kaze_edge_test::evaluate_e2e_logits_recordings_with_thresholds(&sub_ref, &sub_cand, thresholds)
-                .map_err(|e| e.to_string())?
-        } else {
-            evaluate_e2e_logits_gate_with_thresholds(&opts.ref_dir, cand_dir, thresholds).map_err(|e| e.to_string())?
-        };
-        let pass = rep.pass;
         println!("{}", format_json_output(&rep, opts.json)?);
-        return Ok(if pass { 0 } else { 1 });
+        return Ok(if rep.pass { 0 } else { 1 });
     }
 
     // Live execution check against `--ref` (oracle `.npy`/`.bin` or `LogitsRecording`).
@@ -1000,65 +968,37 @@ pub fn run_logits_check(opts: TestLogitsCheckOpts) -> Result<i32, String> {
     engine.run_derive_programs(load_tel.derive_already_completed).map_err(|e| format!("derive failed: {e}"))?;
     engine.run_init_programs().map_err(|e| format!("init failed: {e}"))?;
 
-    let q_meta_path = opts.ref_dir.join(LOGITS_QUESTIONS_META_FILE);
-    let rep = if q_meta_path.is_file() {
-        let qtext =
-            std::fs::read_to_string(&q_meta_path).map_err(|e| format!("read `{}`: {e}", q_meta_path.display()))?;
-        let mut q_entries: Vec<QuestionRecordEntry> =
-            serde_json::from_str(&qtext).map_err(|e| format!("parse `{}`: {e}", q_meta_path.display()))?;
-        if let Some(max_p) = opts.max_prompts {
-            q_entries.truncate(max_p);
-        }
-        let full_ref = read_logits_recording(&opts.ref_dir).map_err(|e| e.to_string())?;
-        let mut sub_ref_bytes = BTreeMap::new();
+    let recording = if let Some(entries) = questions.as_deref() {
+        let mut candidate = None;
         let mut cand_bytes = BTreeMap::new();
-        let mut vocab_size = full_ref.meta.vocab_size;
-        let mut dtype = full_ref.meta.dtype;
-        for (qi, qe) in q_entries.iter().enumerate() {
+        for (qi, qe) in entries.iter().enumerate() {
             engine.reset_sequence_state(false).map_err(|e| format!("reset before question {qi} failed: {e}"))?;
-            let eff_steps = opts.steps.unwrap_or(qe.steps);
-            let eff_steps = opts.rows.map_or(eff_steps, |r| eff_steps.min(r));
+            let steps = rows.map_or(qe.steps, |limit| limit.min(qe.steps));
             let (rec_i, _) = capture_logits_recording(
                 &mut engine,
                 None,
                 &qe.prompt_tokens,
                 &qe.teacher_tokens,
-                eff_steps,
+                steps,
                 opts.logits_buffer.as_deref(),
                 opts.seed,
             )?;
-            vocab_size = rec_i.meta.vocab_size;
-            dtype = rec_i.meta.dtype;
-            for (k, v) in rec_i.step_bytes {
-                let full_key = format!("{}{k}", qe.prefix);
-                if let Some(ref_raw) = full_ref.step_bytes.get(&full_key) {
-                    sub_ref_bytes.insert(full_key.clone(), ref_raw.clone());
-                    cand_bytes.insert(full_key, v);
-                }
+            candidate.get_or_insert(rec_i.meta);
+            for (key, bytes) in rec_i.step_bytes {
+                cand_bytes.insert(format!("{}{key}", qe.prefix), bytes);
             }
         }
-        let sub_ref = LogitsRecording::new(
-            full_ref.meta.model.clone(),
-            full_ref.meta.manifest_sha256.clone(),
-            full_ref.meta.prompt_tokens.clone(),
-            full_ref.meta.teacher_tokens.clone(),
-            full_ref.meta.vocab_size,
-            full_ref.meta.dtype,
-            sub_ref_bytes,
-        )
-        .map_err(|e| e.to_string())?;
-        let cand_rec = LogitsRecording::new(
-            engine.manifest().model.clone(),
+        let meta = candidate.ok_or("logits recording contains no selected prompts")?;
+        LogitsRecording::new(
+            meta.model,
             None,
-            full_ref.meta.prompt_tokens,
-            full_ref.meta.teacher_tokens,
-            vocab_size,
-            dtype,
+            meta.prompt_tokens,
+            meta.teacher_tokens,
+            meta.vocab_size,
+            meta.dtype,
             cand_bytes,
         )
-        .map_err(|e| e.to_string())?;
-        kaze_edge_test::evaluate_e2e_logits_recordings_with_thresholds(&sub_ref, &cand_rec, thresholds)
-            .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?
     } else {
         let (prompt_tokens, teacher_tokens, raw_steps) = resolve_logits_check_inputs(
             &opts.ref_dir,
@@ -1076,31 +1016,10 @@ pub fn run_logits_check(opts: TestLogitsCheckOpts) -> Result<i32, String> {
             opts.logits_buffer.as_deref(),
             opts.seed,
         )?;
-        if opts.rows.is_some() && opts.ref_dir.join(LOGITS_RECORDING_META_FILE).is_file() {
-            let full_ref = read_logits_recording(&opts.ref_dir).map_err(|e| e.to_string())?;
-            let sub_ref_bytes: BTreeMap<String, Vec<u8>> = recording
-                .step_bytes
-                .keys()
-                .filter_map(|k| full_ref.step_bytes.get(k).map(|v| (k.clone(), v.clone())))
-                .collect();
-            let sub_ref = LogitsRecording::new(
-                full_ref.meta.model,
-                full_ref.meta.manifest_sha256,
-                full_ref.meta.prompt_tokens,
-                full_ref.meta.teacher_tokens,
-                full_ref.meta.vocab_size,
-                full_ref.meta.dtype,
-                sub_ref_bytes,
-            )
-            .map_err(|e| e.to_string())?;
-            kaze_edge_test::evaluate_e2e_logits_recordings_with_thresholds(&sub_ref, &recording, thresholds)
-                .map_err(|e| e.to_string())?
-        } else {
-            evaluate_e2e_logits_gate_in_memory_with_thresholds(&opts.ref_dir, &recording, thresholds)
-                .map_err(|e| e.to_string())?
-        }
+        recording
     };
-
+    let rep = evaluate_e2e_logits_gate_in_memory_filtered(&opts.ref_dir, &recording, thresholds, &include)
+        .map_err(|e| e.to_string())?;
     let pass = rep.pass;
     println!("{}", format_json_output(&rep, opts.json)?);
     Ok(if pass { 0 } else { 1 })
@@ -2223,6 +2142,25 @@ fn compute_overflow_probe_budget(manifest: &Manifest, engine: &Engine) -> Option
 mod tests {
     use super::*;
     use kaze_edge_manifest::DType;
+    use kaze_edge_test::evaluate_e2e_logits_gate_in_memory_with_thresholds;
+
+    #[test]
+    fn logits_rows_cap_keeps_prefill_and_selected_decode_steps_per_prompt() {
+        let q = [QuestionRecordEntry {
+            prefix: "q0_".into(),
+            prompt_tokens: vec![1],
+            teacher_tokens: vec![2, 3],
+            steps: 2,
+        }];
+        for (prefix, questions) in [("", None), ("q0_", Some(q.as_slice()))] {
+            let selected = |key: &str, rows| selected_logit_step(&format!("{prefix}{key}"), questions, Some(rows));
+            assert!(selected("prefill_last_logits", 0));
+            assert!(!selected("step_0_logits", 0));
+            assert!(selected("step_0_logits", 1));
+            assert!(!selected("step_1_logits", 1));
+        }
+        assert!(!selected_logit_step("q1_prefill_last_logits", Some(&q), Some(1)));
+    }
 
     #[test]
     fn overflow_probe_budget_preserves_mandatory_ram_and_triggers_spill() {

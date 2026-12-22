@@ -877,18 +877,20 @@ fn compare_recording_with<F>(
     ref_label: String,
     cand_label: String,
     thresholds: LogitsGateThresholds,
+    include: &dyn Fn(&str) -> bool,
     mut get_cand: F,
 ) -> Result<E2eLogitsGateReport, TestError>
 where
     F: FnMut(&str, usize) -> Result<Option<Vec<f64>>, TestError>,
 {
-    let keys: Vec<String> = if ref_rec.meta.steps.is_empty() {
+    let mut keys: Vec<String> = if ref_rec.meta.steps.is_empty() {
         canonical_step_order(ref_rec.step_bytes.keys())
     } else {
         ref_rec.meta.steps.iter().map(|s| s.name.clone()).collect()
     };
+    keys.retain(|name| include(name));
     if keys.is_empty() {
-        return Err(TestError::Invalid("logits recording contains no steps".into()));
+        return Err(TestError::Invalid("logits recording contains no selected steps".into()));
     }
 
     let mut per_step = BTreeMap::new();
@@ -917,6 +919,7 @@ fn evaluate_e2e_logits_against<F>(
     ref_dir: &Path,
     cand_label: String,
     thresholds: LogitsGateThresholds,
+    include: &dyn Fn(&str) -> bool,
     mut load_cand: F,
 ) -> Result<E2eLogitsGateReport, TestError>
 where
@@ -924,7 +927,14 @@ where
 {
     if ref_dir.join(LOGITS_RECORDING_META_FILE).is_file() {
         let recording = read_logits_recording(ref_dir)?;
-        return compare_recording_with(&recording, ref_dir.display().to_string(), cand_label, thresholds, load_cand);
+        return compare_recording_with(
+            &recording,
+            ref_dir.display().to_string(),
+            cand_label,
+            thresholds,
+            include,
+            load_cand,
+        );
     }
 
     // Discover all logits keys in ref_dir (`prefill_last_logits` + `step_0_logits`, `step_1_logits`, ...).
@@ -952,6 +962,7 @@ where
             }
         }
     }
+    keys.retain(|name| include(name));
     if keys.is_empty() {
         return Err(TestError::Invalid(format!(
             "no logits tensors (`prefill_last_logits` / `step_*_logits`) found in `{}`",
@@ -989,13 +1000,23 @@ pub fn evaluate_e2e_logits_gate_with_thresholds(
     cand_dir: &Path,
     thresholds: LogitsGateThresholds,
 ) -> Result<E2eLogitsGateReport, TestError> {
+    evaluate_e2e_logits_gate_filtered(ref_dir, cand_dir, thresholds, &|_| true)
+}
+
+/// Select steps from the reference before loading matching candidate tensors.
+pub fn evaluate_e2e_logits_gate_filtered(
+    ref_dir: &Path,
+    cand_dir: &Path,
+    thresholds: LogitsGateThresholds,
+    include: &dyn Fn(&str) -> bool,
+) -> Result<E2eLogitsGateReport, TestError> {
     if cand_dir.join(LOGITS_RECORDING_META_FILE).is_file() {
         let cand_rec = read_logits_recording(cand_dir)?;
-        return evaluate_e2e_logits_against(ref_dir, cand_dir.display().to_string(), thresholds, |name, _| {
+        return evaluate_e2e_logits_against(ref_dir, cand_dir.display().to_string(), thresholds, include, |name, _| {
             decode_recording_step_checked(&cand_rec, name)
         });
     }
-    evaluate_e2e_logits_against(ref_dir, cand_dir.display().to_string(), thresholds, |name, expected_len| {
+    evaluate_e2e_logits_against(ref_dir, cand_dir.display().to_string(), thresholds, include, |name, expected_len| {
         load_named_tensor_f64(cand_dir, name, Some(expected_len))
     })
 }
@@ -1020,7 +1041,17 @@ pub fn evaluate_e2e_logits_gate_in_memory_with_thresholds(
     cand: &LogitsRecording,
     thresholds: LogitsGateThresholds,
 ) -> Result<E2eLogitsGateReport, TestError> {
-    evaluate_e2e_logits_against(ref_dir, format!("recording:{}", cand.meta.model), thresholds, |name, _| {
+    evaluate_e2e_logits_gate_in_memory_filtered(ref_dir, cand, thresholds, &|_| true)
+}
+
+/// Compare selected reference steps to a live capture. Missing selected steps fail the gate.
+pub fn evaluate_e2e_logits_gate_in_memory_filtered(
+    ref_dir: &Path,
+    cand: &LogitsRecording,
+    thresholds: LogitsGateThresholds,
+    include: &dyn Fn(&str) -> bool,
+) -> Result<E2eLogitsGateReport, TestError> {
+    evaluate_e2e_logits_against(ref_dir, format!("recording:{}", cand.meta.model), thresholds, include, |name, _| {
         decode_recording_step_checked(cand, name)
     })
 }
@@ -1052,6 +1083,7 @@ pub fn evaluate_e2e_logits_recordings_with_thresholds(
         format!("recording:{}", ref_rec.meta.model),
         format!("recording:{}", cand_rec.meta.model),
         thresholds,
+        &|_| true,
         |name, _| decode_recording_step_checked(cand_rec, name),
     )
 }
@@ -1382,6 +1414,7 @@ pub fn check_logits_recording_with_thresholds(
         format!("recording:{}", recording.meta.model),
         "candidate".to_string(),
         thresholds,
+        &|_| true,
         |key, _| Ok(cand_logits.get(key).cloned()),
     )
 }
