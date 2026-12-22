@@ -385,7 +385,7 @@ enum IoJob {
 enum IoCompletion {
     WriteThrough { session_id: String, result: Result<(), ServeError> },
     Spill { session_id: String, result: Result<u64, ServeError> },
-    Promote { session_id: String, result: Result<(), ServeError> },
+    Promote { session_id: String, then_promote_dram: Option<(u64, u64)>, result: Result<(), ServeError> },
     Release { session_id: String },
 }
 
@@ -425,6 +425,9 @@ impl AsyncIoWorker {
                             let _ = done_tx.send(IoCompletion::Spill { session_id, result });
                         }
                         IoJob::PromoteFromNvme { session_id, path, total_bytes, binding, then_promote_dram } => {
+                            // Perform ONLY blocking NVMe -> DRAM restore on the background I/O thread;
+                            // `BindSession` + `PromoteToVram` execute back on the scheduler actor thread
+                            // using a fresh live `SessionPhysicalBinding` (never a stale pre-I/O copy).
                             let res = backend
                                 .transfer_session(SessionTransferOp::RestoreFromNvme {
                                     session_id: &session_id,
@@ -432,28 +435,8 @@ impl AsyncIoWorker {
                                     total_bytes,
                                     binding: binding.as_ref(),
                                 })
-                                .and_then(|_| {
-                                    if let Some((kv_bytes, gdn_bytes)) = then_promote_dram {
-                                        if let Some(ref b) = binding {
-                                            backend.apply_physical_op(PhysicalLayoutOp::BindSession {
-                                                session_id: &session_id,
-                                                binding: b,
-                                                cow_copies: &[],
-                                            })?;
-                                        }
-                                        backend
-                                            .transfer_session(SessionTransferOp::PromoteToVram {
-                                                session_id: &session_id,
-                                                kv_bytes,
-                                                gdn_bytes,
-                                                binding: binding.as_ref(),
-                                            })
-                                            .map(|_| ())
-                                    } else {
-                                        Ok(())
-                                    }
-                                });
-                            let _ = done_tx.send(IoCompletion::Promote { session_id, result: res });
+                                .map(|_| ());
+                            let _ = done_tx.send(IoCompletion::Promote { session_id, then_promote_dram, result: res });
                         }
                         IoJob::ReleaseSession { session_id } => {
                             let _ = backend.session_control(SessionControlOp::Release { session_id: &session_id });
@@ -758,10 +741,51 @@ impl SchedulerActor {
                         self.stats.pool_action_errors += 1;
                     }
                 }
-                IoCompletion::Promote { session_id, result } => {
+                IoCompletion::Promote { session_id, then_promote_dram, result } => {
                     self.dec_pending_io(&session_id);
                     self.sessions_awaiting_promote.remove(&session_id);
-                    match result {
+                    let final_res = match result {
+                        Ok(()) => {
+                            let prefill_cancelled = self
+                                .prefill_reqs
+                                .get(&session_id)
+                                .is_some_and(|req| req.cancel.load(Ordering::Relaxed) || req.stream_tx.is_closed());
+                            if !prefill_cancelled {
+                                if let Some((kv_bytes, gdn_bytes)) = then_promote_dram {
+                                    if self.pool.session(&session_id).is_some() {
+                                        let live_binding = self.pool.session_binding(&session_id);
+                                        let bind_res = if let Some(ref b) = live_binding {
+                                            self.backend.apply_physical_op(PhysicalLayoutOp::BindSession {
+                                                session_id: &session_id,
+                                                binding: b,
+                                                cow_copies: &[],
+                                            })
+                                        } else {
+                                            Ok(())
+                                        };
+                                        bind_res.and_then(|()| {
+                                            self.backend
+                                                .transfer_session(SessionTransferOp::PromoteToVram {
+                                                    session_id: &session_id,
+                                                    kv_bytes,
+                                                    gdn_bytes,
+                                                    binding: live_binding.as_ref(),
+                                                })
+                                                .map(|_| ())
+                                        })
+                                    } else {
+                                        Ok(())
+                                    }
+                                } else {
+                                    Ok(())
+                                }
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        Err(e) => Err(e),
+                    };
+                    match final_res {
                         Ok(()) => {
                             self.on_promote_complete(&session_id, now);
                         }
@@ -1319,6 +1343,7 @@ impl SchedulerActor {
             return Err(e);
         }
 
+        let _ = self.backend.apply_vmm_op(VmmBackendOp::SetExternalVramReserved { reserved_bytes: reserve_bytes });
         let policy = self.sync_offload_policy_if_changed()?;
         let residency = self.pool.vmm().expert_residency_ratio(self.desc.total_routed_expert_bytes);
 
@@ -1452,7 +1477,11 @@ impl SchedulerActor {
         };
 
         let default_spec = self.desc.default_speculative_draft_tokens.max(1);
-        let eff_spec_draft = if cmd.speculative_draft_tokens <= 1 || default_spec <= 1 { 1 } else { default_spec };
+        let eff_spec_draft = if cmd.speculative_draft_tokens <= 1 || default_spec <= 1 {
+            1
+        } else {
+            cmd.speculative_draft_tokens.min(default_spec)
+        };
 
         let arrival_seq = self.next_arrival_seq;
         self.next_arrival_seq += 1;
@@ -1554,6 +1583,11 @@ impl SchedulerActor {
 
         if !req.media_attachments.is_empty() {
             let vis = self.backend.encode_vision(&req.session_id, &req.media_attachments)?;
+            if let Some(ref sink) = self.trace_sink {
+                while let Some(sample) = self.backend.take_last_step_trace() {
+                    sink.record_step(&sample);
+                }
+            }
             self.backend.session_control(SessionControlOp::SetPositions3d {
                 session_id: &req.session_id,
                 positions_3d: vis.positions_3d,
@@ -1867,7 +1901,7 @@ impl SchedulerActor {
         self.stats.prefill_chunks_executed += 1;
         self.stats.prefill_tokens_processed += processed as u64;
         if let Some(ref sink) = self.trace_sink {
-            if let Some(sample) = self.backend.take_last_step_trace() {
+            while let Some(sample) = self.backend.take_last_step_trace() {
                 sink.record_step(&sample);
             }
         }

@@ -588,14 +588,22 @@ impl SpecDecodeStep {
         let raw_cnts = read_int_buffer(manifest, engine.memory(), &self.accepted_count_buf)?;
         let all_toks = read_int_buffer(manifest, engine.memory(), &self.output_tokens_buf)?;
         let mut per_seq_accepted = Vec::with_capacity(batch_b);
-        for (s, entry) in entries.iter().enumerate() {
+        for (s, _entry) in entries.iter().enumerate() {
             let raw_cnt = raw_cnts.get(s).copied().unwrap_or(1);
             let n_acc = raw_cnt.clamp(1, self.block_k as i64) as usize;
             let row_base = s * self.block_k;
-            let end = row_base.saturating_add(n_acc).min(all_toks.len());
-            let accepted: Vec<i64> =
-                if row_base < end { all_toks[row_base..end].to_vec() } else { vec![entry.seed_token] };
-            per_seq_accepted.push(accepted);
+            let end = row_base.saturating_add(n_acc);
+            if end > all_toks.len() {
+                return Err(format!(
+                    "spec_decode `{}` output_tokens buffer `{}` too short for seq {s}: need [{}..{}), got {} elements",
+                    self.spec_prog,
+                    self.output_tokens_buf,
+                    row_base,
+                    end,
+                    all_toks.len()
+                ));
+            }
+            per_seq_accepted.push(all_toks[row_base..end].to_vec());
         }
 
         Ok(SpecBatchRoundResult { per_seq_accepted })

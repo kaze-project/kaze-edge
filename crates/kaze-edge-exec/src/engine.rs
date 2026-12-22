@@ -623,17 +623,34 @@ fn compute_readonly_input_buffers(
 
 /// RAII guard guaranteeing every transient VMM state borrowed via [`ElasticVmmLedger`] shrinks
 /// back to its `min_bytes` (`0`) and any shrunk donor (`expert_cache`) re-grows to its exact
-/// pre-borrow footprint on normal return, error, or panic unwind.
+/// pre-borrow footprint on normal return, error, or panic unwind, marking `state_capacity` and
+/// preserved-cache dirty flags so subsequent runs stay coherent even after an unwind.
 struct TransientVmmGuard {
     memory: SharedExecMemory,
     reclaim_actions: Vec<VmmResizeAction>,
     state_atoms: BTreeMap<String, Arc<AtomicU64>>,
+    state_capacity_dirty_flag: Arc<AtomicBool>,
+    preserved_cache_dirty_flag: Arc<AtomicBool>,
+    donor_byte_pool_shrunk: bool,
     reclaimed: bool,
 }
 
 impl TransientVmmGuard {
-    fn new(memory: SharedExecMemory, state_atoms: BTreeMap<String, Arc<AtomicU64>>) -> Self {
-        Self { memory, reclaim_actions: Vec::new(), state_atoms, reclaimed: false }
+    fn new(
+        memory: SharedExecMemory,
+        state_atoms: BTreeMap<String, Arc<AtomicU64>>,
+        state_capacity_dirty_flag: Arc<AtomicBool>,
+        preserved_cache_dirty_flag: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            memory,
+            reclaim_actions: Vec::new(),
+            state_atoms,
+            state_capacity_dirty_flag,
+            preserved_cache_dirty_flag,
+            donor_byte_pool_shrunk: false,
+            reclaimed: false,
+        }
     }
 }
 
@@ -642,18 +659,28 @@ impl Drop for TransientVmmGuard {
         if self.reclaimed {
             return;
         }
+        let mut touched_any = false;
         for act in self.reclaim_actions.drain(..) {
             match act {
                 VmmResizeAction::ShrinkState { state_name, target_bytes, .. }
                 | VmmResizeAction::GrowState { state_name, target_bytes, .. } => {
+                    touched_any = true;
                     if let Ok(actual) = self.memory.set_state_active_bytes(&state_name, target_bytes) {
                         if let Some(a) = self.state_atoms.get(&state_name) {
                             a.store(actual, Ordering::Release);
                         }
                     }
                 }
-                VmmResizeAction::UpdateStateCapacityScalar { .. } => {}
+                VmmResizeAction::UpdateStateCapacityScalar { .. } => {
+                    touched_any = true;
+                }
             }
+        }
+        if touched_any {
+            self.state_capacity_dirty_flag.store(true, Ordering::Release);
+        }
+        if self.donor_byte_pool_shrunk {
+            self.preserved_cache_dirty_flag.store(true, Ordering::Release);
         }
     }
 }
@@ -998,6 +1025,9 @@ pub struct Engine {
     offload_policy: [u32; 2],
     offload_policy_dirty: bool,
     state_capacity_dirty: bool,
+    state_capacity_dirty_flag: Arc<AtomicBool>,
+    preserved_cache_dirty_flag: Arc<AtomicBool>,
+    external_vram_reserved_bytes: u64,
     memory_mut_touched: bool,
     derive_executed: bool,
     transient_vmm_free_headroom_override: Option<u64>,
@@ -1392,6 +1422,9 @@ impl Engine {
             offload_policy,
             offload_policy_dirty: true,
             state_capacity_dirty: true,
+            state_capacity_dirty_flag: Arc::new(AtomicBool::new(false)),
+            preserved_cache_dirty_flag: Arc::new(AtomicBool::new(false)),
+            external_vram_reserved_bytes: 0,
             memory_mut_touched: false,
             derive_executed: false,
             transient_vmm_free_headroom_override: None,
@@ -1459,6 +1492,10 @@ impl Engine {
         self.worker_pre_snap = vec![WorkerPreSnap::default(); self.worker_list.len()];
         self.workers = workers;
         self.aux_reactor_cores = aux_reactor_cores;
+        // Lesson #5: drop any pre-derive `direct_cpu_pool` created before auxiliary DMA/NVMe
+        // reactors were spawned so subsequent direct `cpu_cabi` ops recreate it excluding
+        // `self.aux_reactor_cores`.
+        self.direct_cpu_pool = None;
         Ok(())
     }
 
@@ -2287,6 +2324,104 @@ impl Engine {
         Ok(())
     }
 
+    /// Invalidates ONLY preserved expert-cache metadata (`BufferKind::Carry` buffers and
+    /// `init: true` calls marked `preserve_on_reset: true`) without disturbing live KV/GDN
+    /// sequence states. Called after a transient VMM borrow shrinks and regrows a `BytePool`
+    /// donor (`zero_on_grow = false`) whose newly mapped tail frames hold uninitialized VRAM.
+    fn invalidate_preserved_cache_metadata(&mut self) -> Result<(), ExecError> {
+        let preserved_carry_bufs: BTreeSet<String> = if let Some(proto) = &self.protocol {
+            proto.preserved_carry_buffers.clone()
+        } else {
+            self.verified
+                .manifest()
+                .buffers
+                .iter()
+                .filter(|(_, b)| b.kind == BufferKind::Carry && b.preserve_on_reset)
+                .map(|(n, _)| n.clone())
+                .collect()
+        };
+
+        let init_prog_names: Vec<String> = if let Some(proto) = &self.protocol {
+            proto.init_programs.clone()
+        } else {
+            self.verified.manifest().programs.iter().filter(|(_, p)| p.init).map(|(n, _)| n.clone()).collect()
+        };
+        let preserved_init_progs: Vec<(String, ProgramSpec)> = init_prog_names
+            .into_iter()
+            .filter_map(|pname| {
+                let pspec = self.verified.manifest().programs.get(&pname)?;
+                let filtered = filter_init_program_for_preserved_cache_only(pspec);
+                (!filtered.calls.is_empty()).then_some((pname, filtered))
+            })
+            .collect();
+
+        if preserved_carry_bufs.is_empty() && preserved_init_progs.is_empty() {
+            return Ok(());
+        }
+
+        self.ctx.bind()?;
+        let drv = self.ctx.driver();
+        let stream0 = self.lanes[0].stream;
+        self.sync_all_lanes()?;
+
+        for bname in &preserved_carry_bufs {
+            let Some(bspec) = self.verified.manifest().buffers.get(bname) else {
+                continue;
+            };
+            let Some(addr) = self.memory.buffer(bname) else {
+                continue;
+            };
+            if addr.bytes == 0 {
+                continue;
+            }
+            if addr.host_ptr.is_some() {
+                self.memory.zero_buffer(bname)?;
+            } else if addr.dev_ptr != 0 {
+                let len = usize::try_from(addr.bytes).map_err(|_| {
+                    ExecError::InvalidArg(format!(
+                        "preserved carry buffer `{bname}` byte size {} exceeds usize",
+                        addr.bytes
+                    ))
+                })?;
+                let buf_dev = self
+                    .memory
+                    .buffer_device(bname)
+                    .or_else(|| self.verified.manifest().arenas.get(&bspec.arena).and_then(Arena::device))
+                    .unwrap_or(self.primary_device);
+                if let Some(sec) = self.secondary_devices.get(&buf_dev) {
+                    let _g = sec.ctx.make_current_guard()?;
+                    let sec_stream = sec.lanes[0].stream;
+                    // SAFETY: `addr.dev_ptr` is valid for `len` bytes on `sec.ctx`.
+                    let rc = unsafe { (drv.cuMemsetD8Async)(addr.dev_ptr, 0, len, sec_stream) };
+                    drv.check(rc, &format!("cuMemsetD8Async(preserved carry {bname} dev {buf_dev})"))?;
+                } else {
+                    // SAFETY: `addr.dev_ptr` is valid for `len` bytes on `stream0`.
+                    let rc = unsafe { (drv.cuMemsetD8Async)(addr.dev_ptr, 0, len, stream0) };
+                    drv.check(rc, &format!("cuMemsetD8Async(preserved carry {bname})"))?;
+                }
+            }
+        }
+
+        // SAFETY: `stream0` is a valid stream on the bound CUDA context.
+        let rc = unsafe { (drv.cuStreamSynchronize)(stream0) };
+        drv.check(rc, "cuStreamSynchronize(after preserved carry invalidation)")?;
+        for (&dev_id, sec) in &self.secondary_devices {
+            let _g = sec.ctx.make_current_guard()?;
+            // SAFETY: `sec.lanes[0].stream` is a valid stream on `sec.ctx`.
+            let rc_sec = unsafe { (drv.cuStreamSynchronize)(sec.lanes[0].stream) };
+            drv.check(rc_sec, &format!("cuStreamSynchronize(dev {dev_id} after preserved carry invalidation)"))?;
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+
+        if !preserved_init_progs.is_empty() {
+            let init_vars = default_init_vars(self.verified.manifest(), self.protocol.as_ref());
+            for (pname, filtered_prog) in preserved_init_progs {
+                self.run_adhoc_eager_program(&format!("invalidate_cache:{pname}"), &filtered_prog, &init_vars)?;
+            }
+        }
+        Ok(())
+    }
+
     fn run_adhoc_eager_program(
         &mut self,
         label: &str,
@@ -2381,11 +2516,24 @@ impl Engine {
 
         self.auto_pin_required_state_backings(prog_id, vars)?;
 
+        if self.state_capacity_dirty_flag.swap(false, Ordering::AcqRel) {
+            self.state_capacity_dirty = true;
+            self.refresh_state_active_bytes_from_memory();
+        }
+        if self.preserved_cache_dirty_flag.swap(false, Ordering::AcqRel) {
+            self.invalidate_preserved_cache_metadata()?;
+        }
+
         if prog.transient_vmm_states.is_empty() {
             return self.run_program_with_hook_inner(t0, program_name, prog_id, &prog, vars, eager_hook, use_graph);
         }
 
-        let mut transient_guard = TransientVmmGuard::new(self.memory.clone(), self.state_active_bytes.clone());
+        let mut transient_guard = TransientVmmGuard::new(
+            self.memory.clone(),
+            self.state_active_bytes.clone(),
+            Arc::clone(&self.state_capacity_dirty_flag),
+            Arc::clone(&self.preserved_cache_dirty_flag),
+        );
         let borrow_res = self.borrow_transient_vmm_states(&prog.transient_vmm_states, &mut transient_guard);
         let body_res = match borrow_res {
             Ok(()) => self.run_program_with_hook_inner(t0, program_name, prog_id, &prog, vars, eager_hook, use_graph),
@@ -2401,6 +2549,12 @@ impl Engine {
     /// transient VMM states; useful for deterministic tight-VRAM testing).
     pub fn set_transient_vmm_free_headroom_override(&mut self, bytes: Option<u64>) {
         self.transient_vmm_free_headroom_override = bytes;
+    }
+
+    /// Updates externally reserved VRAM bytes (e.g. via `POST /v1/vram {"reserve_mib": N}`) so
+    /// transient VMM borrow planning never consumes VRAM reserved for external workloads.
+    pub fn set_external_vram_reserved_bytes(&mut self, bytes: u64) {
+        self.external_vram_reserved_bytes = bytes;
     }
 
     fn build_transient_vmm_ledger(&self, requests: &[TransientStateRequest]) -> Result<ElasticVmmLedger, ExecError> {
@@ -2499,30 +2653,6 @@ impl Engine {
         let total_grow_needed: u64 =
             requests.iter().map(|r| r.target_bytes.saturating_sub(r.current_bytes)).fold(0u64, u64::saturating_add);
 
-        let chunk_bytes = if let Some(ref ename) = expert_state_name {
-            let manifest_chunk = manifest
-                .states
-                .get(ename)
-                .and_then(|st| manifest.arenas.get(st.arena()))
-                .and_then(|a| match a {
-                    Arena::VramVmm { chunk_mib, .. } => Some((*chunk_mib).saturating_mul(1024 * 1024)),
-                    _ => None,
-                })
-                .unwrap_or(gran);
-            let aligned_mc = align_up(manifest_chunk.max(gran), gran).unwrap_or(gran);
-            if expert_active >= aligned_mc
-                && expert_active % aligned_mc == 0
-                && expert_min % aligned_mc == 0
-                && current_transient % aligned_mc == 0
-            {
-                aligned_mc
-            } else {
-                gran
-            }
-        } else {
-            gran
-        };
-
         let live_vmm_used = kv_active
             .saturating_add(gdn_active)
             .saturating_add(secondary_fixed)
@@ -2532,14 +2662,44 @@ impl Engine {
             Some(v) => v,
             None => match self.ctx.mem_info() {
                 Ok((free, _)) => {
+                    let net_free = free.saturating_sub(self.external_vram_reserved_bytes);
                     if expert_state_name.is_some() && expert_active > expert_min {
-                        free.saturating_sub(TRANSIENT_VRAM_SAFETY_RESERVE_BYTES)
+                        net_free.saturating_sub(TRANSIENT_VRAM_SAFETY_RESERVE_BYTES)
                     } else {
-                        free
+                        net_free
                     }
                 }
                 Err(_) => total_grow_needed,
             },
+        };
+        // Only engage donor chunk alignment when free headroom alone cannot satisfy the borrow;
+        // when donor shrinking IS required, honor the actual `VramVmmPool::chunk_bytes()` of the
+        // donor pool so `shrink_tail_to` always unmaps complete physical VMM handles.
+        let chunk_bytes = if total_grow_needed > usable_free {
+            if let Some(ref ename) = expert_state_name {
+                let pool_chunk = self
+                    .memory
+                    .state_vmm_chunk_bytes(ename)
+                    .or_else(|| {
+                        manifest.states.get(ename).and_then(|st| manifest.arenas.get(st.arena())).and_then(
+                            |a| match a {
+                                Arena::VramVmm { chunk_mib, .. } => Some((*chunk_mib).saturating_mul(1024 * 1024)),
+                                _ => None,
+                            },
+                        )
+                    })
+                    .unwrap_or(gran);
+                let aligned_mc = align_up(pool_chunk.max(gran), gran).unwrap_or(gran);
+                if expert_active >= aligned_mc {
+                    aligned_mc
+                } else {
+                    gran
+                }
+            } else {
+                gran
+            }
+        } else {
+            gran
         };
         let total_vmm_bytes = live_vmm_used.saturating_add(usable_free).max(chunk_bytes);
 
@@ -2570,8 +2730,16 @@ impl Engine {
     fn apply_vmm_resize_actions(&mut self, actions: &[VmmResizeAction]) -> Result<(), ExecError> {
         for act in actions {
             match act {
-                VmmResizeAction::ShrinkState { state_name, target_bytes, .. }
-                | VmmResizeAction::GrowState { state_name, target_bytes, .. } => {
+                VmmResizeAction::ShrinkState { state_name, target_bytes, .. } => {
+                    let actual = self.set_state_active_bytes(state_name, *target_bytes)?;
+                    if actual > *target_bytes {
+                        return Err(ExecError::InvalidArg(format!(
+                            "transient VMM shrink of `{state_name}` to {target_bytes} B only reached {actual} B \
+                             (pool chunk granularity mismatch)"
+                        )));
+                    }
+                }
+                VmmResizeAction::GrowState { state_name, target_bytes, .. } => {
                     let _ = self.set_state_active_bytes(state_name, *target_bytes)?;
                 }
                 VmmResizeAction::UpdateStateCapacityScalar { .. } => {
@@ -2608,7 +2776,15 @@ impl Engine {
         let plan = ledger
             .plan_transient_borrow(&requests)
             .map_err(|e| ExecError::InvalidArg(format!("transient VMM borrow rejected by ElasticVmmLedger: {e}")))?;
+        let donor_shrunk = plan.borrow_actions.iter().any(|act| match act {
+            VmmResizeAction::ShrinkState { state_name, from_bytes, target_bytes, .. } => {
+                target_bytes < from_bytes
+                    && matches!(self.verified.manifest().states.get(state_name), Some(StateSpec::BytePool { .. }))
+            }
+            _ => false,
+        });
         guard.reclaim_actions = plan.reclaim_actions;
+        guard.donor_byte_pool_shrunk = donor_shrunk;
         self.apply_vmm_resize_actions(&plan.borrow_actions)?;
         if self.state_capacity_dirty && !self.state_capacity_targets.is_empty() {
             self.sync_state_capacity_buffers()?;
@@ -2618,6 +2794,7 @@ impl Engine {
 
     fn reclaim_transient_vmm_states(&mut self, guard: &mut TransientVmmGuard) -> Result<(), ExecError> {
         guard.reclaimed = true;
+        let donor_shrunk = guard.donor_byte_pool_shrunk;
         let actions = std::mem::take(&mut guard.reclaim_actions);
         let mut first_err: Option<ExecError> = None;
         for act in actions {
@@ -2637,6 +2814,16 @@ impl Engine {
         }
         if self.state_capacity_dirty && !self.state_capacity_targets.is_empty() {
             if let Err(e) = self.sync_state_capacity_buffers().and_then(|()| self.flush_staged_fills()) {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+        // When a `BytePool` donor (`expert_cache`, `zero_on_grow = false`) was shrunk and regrown,
+        // newly mapped tail frames hold uninitialized VRAM; invalidate preserved cache metadata so
+        // subsequent decode steps never read stale entries from uninitialized tail frames.
+        if donor_shrunk {
+            if let Err(e) = self.invalidate_preserved_cache_metadata() {
                 if first_err.is_none() {
                     first_err = Some(e);
                 }
@@ -6281,6 +6468,38 @@ fn get_capturing_graph(drv: &CudaDriver, stream: CUstream) -> Result<CUgraph, Ex
         return Err(ExecError::GraphCapture("stream is not actively capturing a CUDA Graph".to_string()));
     }
     Ok(graph)
+}
+
+/// Filters an `init: true` program to retain ONLY `preserve_on_reset: true` calls (preserving
+/// transitive `after` ordering across skipped non-preserved calls), used to re-initialize
+/// preserved expert-cache metadata after a transient VMM borrow shrinks and regrows `expert_cache`.
+fn filter_init_program_for_preserved_cache_only(pspec: &ProgramSpec) -> ProgramSpec {
+    let mut old_to_new: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut skipped_retained_deps: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); pspec.calls.len()];
+    let mut new_calls = Vec::new();
+    for (old_idx, call) in pspec.calls.iter().enumerate() {
+        let mut resolved_deps = BTreeSet::new();
+        for &dep in &call.after {
+            if let Some(&new_dep) = old_to_new.get(&dep) {
+                resolved_deps.insert(new_dep);
+            } else if dep < old_idx {
+                resolved_deps.extend(skipped_retained_deps[dep].iter().copied());
+            }
+        }
+        if !call.preserve_on_reset {
+            skipped_retained_deps[old_idx] = resolved_deps;
+            continue;
+        }
+        let new_idx = new_calls.len();
+        old_to_new.insert(old_idx, new_idx);
+        let mut cloned = call.clone();
+        cloned.after = resolved_deps.into_iter().collect();
+        new_calls.push(cloned);
+    }
+    let mut out = pspec.clone();
+    out.graph = false;
+    out.calls = new_calls;
+    out
 }
 
 /// Filters an `init: true` program for `reset_sequence_state`, preserving transitive `after`

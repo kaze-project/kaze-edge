@@ -11,8 +11,9 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
 
+use kaze_edge_manifest::ArenaTier;
 use kaze_edge_mem::cuda_driver::{CUdevice, CUdeviceptr, CUstream, CudaContext, CudaDriver};
-use kaze_edge_mem::{os, MemError, MemoryManager, NvmeGatherHandle};
+use kaze_edge_mem::{os, MemError, MemoryManager, NvmeGatherHandle, StateBackingOdirectHandle};
 pub use kaze_edge_mem::{BufferAddr, NvmeGatherStats, StateRegion, TierBytesBreakdown};
 
 use crate::ExecError;
@@ -303,6 +304,24 @@ pub trait ExecMemory: Send + Sync {
     }
 
     /// Zero-double-buffer `O_DIRECT` restore of a byte slice inside a state's `host_pinned` backing pool.
+    /// Clones a lock-free [`StateBackingOdirectHandle`] for `state_name`'s `host_pinned` backing
+    /// pool so wrappers (e.g. `SharedExec`) can drop global locks before blocking `O_DIRECT` spill.
+    fn state_backing_odirect_handle(&self, state_name: &str) -> Option<Result<StateBackingOdirectHandle, ExecError>> {
+        let _ = state_name;
+        None
+    }
+
+    /// Prepares a lock-free [`StateBackingOdirectHandle`] for `O_DIRECT` restore (pinning lazy
+    /// backing upfront when `logical_bytes > 0`) so wrappers can drop global locks before disk I/O.
+    fn prepare_state_backing_restore_handle(
+        &mut self,
+        state_name: &str,
+        logical_bytes: u64,
+    ) -> Option<Result<StateBackingOdirectHandle, ExecError>> {
+        let _ = (state_name, logical_bytes);
+        None
+    }
+
     fn restore_state_backing_slice_odirect(
         &mut self,
         state_name: &str,
@@ -484,6 +503,18 @@ impl<T: ExecMemory + ?Sized> ExecMemory for Box<T> {
     ) -> Result<NvmeGatherStats, ExecError> {
         // SAFETY: Caller guarantees `dst_host_ptr` has room for `byte_offsets.len() * row_bytes` writable bytes.
         unsafe { (**self).nvme_gather_fixed(buf_name, byte_offsets, row_bytes, dst_host_ptr, cancel) }
+    }
+
+    fn state_backing_odirect_handle(&self, state_name: &str) -> Option<Result<StateBackingOdirectHandle, ExecError>> {
+        (**self).state_backing_odirect_handle(state_name)
+    }
+
+    fn prepare_state_backing_restore_handle(
+        &mut self,
+        state_name: &str,
+        logical_bytes: u64,
+    ) -> Option<Result<StateBackingOdirectHandle, ExecError>> {
+        (**self).prepare_state_backing_restore_handle(state_name, logical_bytes)
     }
 
     fn spill_state_backing_odirect(&self, state_name: &str, path: &Path) -> Result<u64, ExecError> {
@@ -733,11 +764,47 @@ impl<T: ExecMemory + ?Sized> ExecMemory for SharedExec<T> {
         unsafe { guard.nvme_gather_fixed(buf_name, byte_offsets, row_bytes, dst_host_ptr, cancel) }
     }
 
+    fn state_backing_odirect_handle(&self, state_name: &str) -> Option<Result<StateBackingOdirectHandle, ExecError>> {
+        self.0.read().expect("SharedExec lock poisoned").state_backing_odirect_handle(state_name)
+    }
+
+    fn prepare_state_backing_restore_handle(
+        &mut self,
+        state_name: &str,
+        logical_bytes: u64,
+    ) -> Option<Result<StateBackingOdirectHandle, ExecError>> {
+        self.0
+            .write()
+            .expect("SharedExec lock poisoned")
+            .prepare_state_backing_restore_handle(state_name, logical_bytes)
+    }
+
     fn spill_state_backing_odirect(&self, state_name: &str, path: &Path) -> Result<u64, ExecError> {
+        // Clone the lock-free backing handle under a brief read lock and drop `SharedExec`'s
+        // `RwLock` BEFORE blocking `O_DIRECT` disk I/O so concurrent VMM/state ops never stall.
+        let handle = {
+            let guard = self.0.read().expect("SharedExec lock poisoned");
+            guard.state_backing_odirect_handle(state_name)
+        };
+        if let Some(res) = handle {
+            let h = res?;
+            return Ok(h.spill_slice(state_name, 0, h.cap_bytes(), path)?);
+        }
         self.0.read().expect("SharedExec lock poisoned").spill_state_backing_odirect(state_name, path)
     }
 
     fn restore_state_backing_odirect(&mut self, state_name: &str, path: &Path) -> Result<u64, ExecError> {
+        // Prepare + pin under a brief write lock, then drop `SharedExec`'s `RwLock` BEFORE
+        // blocking `O_DIRECT` disk I/O so concurrent readers/workers are never stalled.
+        let handle = {
+            let mut guard = self.0.write().expect("SharedExec lock poisoned");
+            let cap = guard.state(state_name).map_or(0, |s| s.backing_bytes);
+            guard.prepare_state_backing_restore_handle(state_name, cap)
+        };
+        if let Some(res) = handle {
+            let h = res?;
+            return Ok(h.restore_slice(state_name, 0, h.cap_bytes(), path)?);
+        }
         self.0.write().expect("SharedExec lock poisoned").restore_state_backing_odirect(state_name, path)
     }
 
@@ -748,6 +815,14 @@ impl<T: ExecMemory + ?Sized> ExecMemory for SharedExec<T> {
         logical_bytes: u64,
         path: &Path,
     ) -> Result<u64, ExecError> {
+        let handle = {
+            let guard = self.0.read().expect("SharedExec lock poisoned");
+            guard.state_backing_odirect_handle(state_name)
+        };
+        if let Some(res) = handle {
+            let h = res?;
+            return Ok(h.spill_slice(state_name, byte_offset, logical_bytes, path)?);
+        }
         self.0.read().expect("SharedExec lock poisoned").spill_state_backing_slice_odirect(
             state_name,
             byte_offset,
@@ -763,6 +838,14 @@ impl<T: ExecMemory + ?Sized> ExecMemory for SharedExec<T> {
         logical_bytes: u64,
         path: &Path,
     ) -> Result<u64, ExecError> {
+        let handle = {
+            let mut guard = self.0.write().expect("SharedExec lock poisoned");
+            guard.prepare_state_backing_restore_handle(state_name, logical_bytes)
+        };
+        if let Some(res) = handle {
+            let h = res?;
+            return Ok(h.restore_slice(state_name, byte_offset, logical_bytes, path)?);
+        }
         self.0.write().expect("SharedExec lock poisoned").restore_state_backing_slice_odirect(
             state_name,
             byte_offset,
@@ -806,7 +889,7 @@ impl ExecMemory for MemoryManager {
         if data.is_empty() {
             return Ok(());
         }
-        if addr.host_ptr.is_some() || stream.is_null() {
+        if (addr.host_ptr.is_some() && addr.tier != ArenaTier::VramStatic) || stream.is_null() {
             return Ok(MemoryManager::copy_to_buffer(self, buf_name, data)?);
         }
         if addr.dev_ptr == 0 {
@@ -976,6 +1059,18 @@ impl ExecMemory for MemoryManager {
     ) -> Result<NvmeGatherStats, ExecError> {
         // SAFETY: Caller guarantees `dst_host_ptr` has room for `byte_offsets.len() * row_bytes` writable bytes.
         Ok(unsafe { MemoryManager::nvme_gather_fixed(self, buf_name, byte_offsets, row_bytes, dst_host_ptr, cancel)? })
+    }
+
+    fn state_backing_odirect_handle(&self, state_name: &str) -> Option<Result<StateBackingOdirectHandle, ExecError>> {
+        Some(MemoryManager::state_backing_odirect_handle(self, state_name).map_err(Into::into))
+    }
+
+    fn prepare_state_backing_restore_handle(
+        &mut self,
+        state_name: &str,
+        logical_bytes: u64,
+    ) -> Option<Result<StateBackingOdirectHandle, ExecError>> {
+        Some(MemoryManager::prepare_state_backing_restore_handle(self, state_name, logical_bytes).map_err(Into::into))
     }
 
     fn spill_state_backing_odirect(&self, state_name: &str, path: &Path) -> Result<u64, ExecError> {

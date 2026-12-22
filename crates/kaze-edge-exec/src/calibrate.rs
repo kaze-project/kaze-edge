@@ -364,7 +364,7 @@ pub fn calibrate_machine(gpu_index: u32, nvme_dir: Option<&Path>) -> Result<Mach
     let dram_gpu_local_gbps = bench_dram_bandwidth_gbps(&same_socket_cores, None, topo);
     let dram_all_numa_gbps = bench_dram_bandwidth_gbps(&all_phys_cores, None, topo);
     let (pcie_h2d_solo_gbps, pcie_active) = bench_pcie_h2d_solo_gbps(drv, gpu_numa_opt, &bdf)?;
-    let (pcie_gen, pcie_lanes) = (pcie_active.gen, pcie_active.width);
+    let (pcie_gen, pcie_lanes) = if integrated { (0, 0) } else { (pcie_active.gen, pcie_active.width) };
     let (pcie_h2d_overlap_gbps, cpu_moe_overlap_gbps) = bench_pcie_cpu_overlap_gbps(drv, gpu_numa_opt, overlap_cores)?;
 
     // 4. Optional NVMe O_DIRECT benchmark (QD >= 32 via NvmeDirectEngine on incompressible data).
@@ -373,17 +373,25 @@ pub fn calibrate_machine(gpu_index: u32, nvme_dir: Option<&Path>) -> Result<Mach
         None => (0.0, 0.0),
     };
 
-    // 5. Emit hardware-measured initial calib recommendations via typed CalibRole & canonical keys
-    let denom = pcie_h2d_overlap_gbps + cpu_moe_overlap_gbps;
-    let frac_q16 = if denom > 0.0 {
-        ((65536.0 * (pcie_h2d_overlap_gbps / denom)).round() as u64).clamp(1024, 65536)
+    // 5. Emit hardware-measured initial calib recommendations via typed CalibRole & canonical keys.
+    //    On integrated UMA hosts (e.g. LPDDR5X unified memory), CPU and GPU share one physical
+    //    memory controller and `uma_fold: true` removes PCIe hops, so keep routed work on GPU
+    //    (`offload_frac_q16 = 65536`, `prefill_cpu_threshold = 16`) rather than splitting 50/50.
+    let (frac_q16, prefill_cpu_threshold) = if integrated {
+        (65536u64, 16u64)
     } else {
-        16384
-    };
-    let prefill_cpu_threshold = if pcie_h2d_overlap_gbps > 0.0 && cpu_moe_overlap_gbps > 0.0 {
-        ((64.0 * (cpu_moe_overlap_gbps / pcie_h2d_overlap_gbps)).round() as u64).clamp(16, 512)
-    } else {
-        64
+        let denom = pcie_h2d_overlap_gbps + cpu_moe_overlap_gbps;
+        let frac = if denom > 0.0 {
+            ((65536.0 * (pcie_h2d_overlap_gbps / denom)).round() as u64).clamp(1024, 65536)
+        } else {
+            16384
+        };
+        let prefill_thr = if pcie_h2d_overlap_gbps > 0.0 && cpu_moe_overlap_gbps > 0.0 {
+            ((64.0 * (cpu_moe_overlap_gbps / pcie_h2d_overlap_gbps)).round() as u64).clamp(16, 512)
+        } else {
+            64
+        };
+        (frac, prefill_thr)
     };
 
     let mut calib = BTreeMap::new();
@@ -754,24 +762,33 @@ fn bench_dram_bandwidth_gbps(cores: &[u32], mbind_node: Option<u32>, topo: &os::
     if cores.is_empty() {
         return 0.0;
     }
+    const PER_THREAD_BYTES: usize = 64 * 1024 * 1024;
+    const SUB_CHUNK_BYTES: usize = 256 * 1024;
+    const SUB_CHUNK_U64S: usize = SUB_CHUNK_BYTES / 8;
+    const WINDOW_MS: u64 = 400;
+
     let n_threads = cores.len();
-    let per_thread_bytes: usize = 64 * 1024 * 1024;
-    let total_bytes = per_thread_bytes * n_threads;
+    let total_bytes = PER_THREAD_BYTES * n_threads;
     // Allocate UNTOUCHED anonymous pages so parallel worker threads perform true local NUMA first-touch.
     let Ok(buf) = NumaHostGuard::alloc_untouched(total_bytes, mbind_node) else {
         return 0.0;
     };
     let base_addr = buf.ptr as usize;
-    let passes = 6usize;
     let start_barrier = Barrier::new(n_threads + 1);
-    let end_barrier = Barrier::new(n_threads + 1);
+    let stop = AtomicBool::new(false);
+    let bytes_read = AtomicU64::new(0);
+    let stop_ref = &stop;
+    let bytes_ref = &bytes_read;
 
+    // Use a fixed time window (~400 ms) with 256 KiB sub-chunk accounting instead of a fixed-pass
+    // `end_barrier` so heterogeneous big.LITTLE / P+E cores never skew aggregate bandwidth downward
+    // by stalling fast cores behind the slowest E-core.
     let elapsed = thread::scope(|s| {
+        let _stop_guard = StopOnDrop(stop_ref);
         for (ti, &core) in cores.iter().enumerate() {
-            let ptr = base_addr + ti * per_thread_bytes;
+            let ptr = base_addr + ti * PER_THREAD_BYTES;
             let local_node = mbind_node.or_else(|| core_numa_node(topo, core));
             let sb = &start_barrier;
-            let eb = &end_barrier;
             s.spawn(move || {
                 pin_current_thread_to_cpu(core);
                 // Bind each worker's page-aligned slice to its own core's NUMA node when `mbind_node` is `None`
@@ -779,20 +796,20 @@ fn bench_dram_bandwidth_gbps(cores: &[u32], mbind_node: Option<u32>, topo: &os::
                 if mbind_node.is_none() {
                     if let Some(node) = local_node {
                         if node < 64 {
-                            // SAFETY: `[ptr, +per_thread_bytes)` is a disjoint 64 MiB page-aligned sub-region of `buf`.
+                            // SAFETY: `[ptr, +PER_THREAD_BYTES)` is a disjoint 64 MiB page-aligned sub-region of `buf`.
                             let _ = unsafe {
-                                os::mbind_pages(ptr as *mut u8, per_thread_bytes, os::NumaBindTarget::SingleNode(node))
+                                os::mbind_pages(ptr as *mut u8, PER_THREAD_BYTES, os::NumaBindTarget::SingleNode(node))
                             };
                         }
                     }
                 }
                 // Parallel first-touch faulting physical pages onto this worker's local NUMA node.
-                // SAFETY: Each thread owns its disjoint `[ptr, +per_thread_bytes)` slice until join.
+                // SAFETY: Each thread owns its disjoint `[ptr, +PER_THREAD_BYTES)` slice until join.
                 unsafe {
-                    std::ptr::write_bytes(ptr as *mut u8, (ti as u8).wrapping_add(1), per_thread_bytes);
+                    std::ptr::write_bytes(ptr as *mut u8, (ti as u8).wrapping_add(1), PER_THREAD_BYTES);
                 }
-                // SAFETY: `[ptr, +per_thread_bytes)` is 64 MiB aligned and initialized above.
-                let slice = unsafe { std::slice::from_raw_parts(ptr as *const u64, per_thread_bytes / 8) };
+                // SAFETY: `[ptr, +PER_THREAD_BYTES)` is 64 MiB aligned and initialized above.
+                let slice = unsafe { std::slice::from_raw_parts(ptr as *const u64, PER_THREAD_BYTES / 8) };
                 // Warmup read pass (warms TLB, prefetcher, and core turbo clocks before `t0`).
                 let mut warm = 0u64;
                 let mut wi = 0;
@@ -807,29 +824,35 @@ fn bench_dram_bandwidth_gbps(cores: &[u32], mbind_node: Option<u32>, topo: &os::
                 let mut acc1 = 0u64;
                 let mut acc2 = 0u64;
                 let mut acc3 = 0u64;
-                for _ in 0..passes {
-                    let mut i = 0;
-                    while i + 4 <= slice.len() {
+                let mut local_bytes = 0u64;
+                let mut off = 0usize;
+                while !stop_ref.load(Ordering::Relaxed) {
+                    let end = (off + SUB_CHUNK_U64S).min(slice.len());
+                    let mut i = off;
+                    while i + 4 <= end {
                         acc0 = acc0.wrapping_add(slice[i]);
                         acc1 = acc1.wrapping_add(slice[i + 1]);
                         acc2 = acc2.wrapping_add(slice[i + 2]);
                         acc3 = acc3.wrapping_add(slice[i + 3]);
                         i += 4;
                     }
+                    local_bytes = local_bytes.saturating_add(((end - off) * 8) as u64);
+                    off = if end >= slice.len() { 0 } else { end };
                 }
                 std::hint::black_box(acc0 ^ acc1 ^ acc2 ^ acc3);
-                eb.wait();
+                bytes_ref.fetch_add(local_bytes, Ordering::Relaxed);
             });
         }
 
         // Exclude thread spawn, pinning, first-touch, warmup, and join from `t0`.
         start_barrier.wait();
         let t0 = Instant::now();
-        end_barrier.wait();
+        thread::sleep(Duration::from_millis(WINDOW_MS));
+        stop_ref.store(true, Ordering::Release);
         t0.elapsed().as_secs_f64()
     });
 
-    let total_gb = ((total_bytes as f64) * (passes as f64)) / 1e9;
+    let total_gb = (bytes_read.load(Ordering::Acquire) as f64) / 1e9;
     if elapsed > 0.0 {
         total_gb / elapsed
     } else {

@@ -306,8 +306,8 @@ pub struct EngineServeBackend {
     gpu: Mutex<GpuExecState>,
     /// Zero-cost trace toggle (`1 branch` when false).
     trace_enabled: bool,
-    /// Last recorded prefill/vision [`StepTraceSample`] when `trace_enabled == true`.
-    last_step_trace: Mutex<Option<StepTraceSample>>,
+    /// Bounded FIFO queue of prefill/vision [`StepTraceSample`]s when `trace_enabled == true`.
+    pending_step_traces: Mutex<std::collections::VecDeque<StepTraceSample>>,
 }
 
 impl EngineServeBackend {
@@ -561,8 +561,18 @@ impl EngineServeBackend {
                 batch_ngram_tails: Vec::new(),
             }),
             trace_enabled: cfg.trace_enabled,
-            last_step_trace: Mutex::new(None),
+            pending_step_traces: Mutex::new(std::collections::VecDeque::new()),
         })
+    }
+
+    fn push_pending_step_trace(&self, sample: StepTraceSample) {
+        const MAX_PENDING_STEP_TRACES: usize = 256;
+        if let Ok(mut q) = self.pending_step_traces.lock() {
+            if q.len() >= MAX_PENDING_STEP_TRACES {
+                let _ = q.pop_front();
+            }
+            q.push_back(sample);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -579,6 +589,34 @@ impl EngineServeBackend {
         accept_len: i32,
     ) -> StepTraceSample {
         use std::fmt::Write;
+        struct StackFmt<const N: usize> {
+            buf: [u8; N],
+            len: usize,
+        }
+        impl<const N: usize> StackFmt<N> {
+            fn new() -> Self {
+                Self { buf: [0u8; N], len: 0 }
+            }
+            fn as_str(&self) -> &str {
+                std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+            }
+        }
+        impl<const N: usize> Write for StackFmt<N> {
+            fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                let rem = N.saturating_sub(self.len);
+                if rem == 0 {
+                    return Ok(());
+                }
+                let mut take = s.len().min(rem);
+                while take > 0 && !s.is_char_boundary(take) {
+                    take -= 1;
+                }
+                self.buf[self.len..self.len + take].copy_from_slice(&s.as_bytes()[..take]);
+                self.len += take;
+                Ok(())
+            }
+        }
+
         let mut s = StepTraceSample {
             kv: kv_tokens.min(i64::MAX as u64) as i64,
             graph: graph_used,
@@ -588,17 +626,17 @@ impl EngineServeBackend {
             ..StepTraceSample::default()
         };
         s.set_program(program);
-        let mut shape_buf = String::with_capacity(32);
+        let mut shape_buf = StackFmt::<64>::new();
         let _ = write!(&mut shape_buf, "rows={rows_per_seq},seqs={seqs}");
-        s.set_shape(&shape_buf);
-        let mut vars_buf = String::with_capacity(64);
+        s.set_shape(shape_buf.as_str());
+        let mut vars_buf = StackFmt::<128>::new();
         for (i, (k, v)) in vars.iter().enumerate() {
             if i > 0 {
-                vars_buf.push(',');
+                let _ = vars_buf.write_str(",");
             }
             let _ = write!(&mut vars_buf, "{k}={v}");
         }
-        s.set_vars(&vars_buf);
+        s.set_vars(vars_buf.as_str());
 
         let kv_bytes =
             self.vmm_kv_state_name.as_deref().and_then(|n| engine.memory().state(n)).map_or(0, |st| st.active_bytes);
@@ -1406,9 +1444,7 @@ impl EngineServeBackend {
                     dur_ns,
                     0,
                 );
-                if let Ok(mut slot) = self.last_step_trace.lock() {
-                    *slot = Some(sample);
-                }
+                self.push_pending_step_trace(sample);
             }
 
             last_chunk_len = slice.len();
@@ -2416,6 +2452,11 @@ impl ServeBackend for EngineServeBackend {
                 gpu.engine.sync_offload_policy_buffers().map_err(|e| ServeError::Backend(e.to_string()))?;
                 Ok(0)
             }
+            VmmBackendOp::SetExternalVramReserved { reserved_bytes } => {
+                let mut gpu = self.lock_gpu()?;
+                gpu.engine.set_external_vram_reserved_bytes(reserved_bytes);
+                Ok(0)
+            }
             VmmBackendOp::SyncStateCapacity { .. } => {
                 let mut gpu = self.lock_gpu()?;
                 gpu.engine.sync_state_capacity_buffers().map_err(|e| ServeError::Backend(e.to_string()))?;
@@ -2650,7 +2691,9 @@ impl ServeBackend for EngineServeBackend {
                         cat.record_nvme_spill(session_id, &existing, path.to_path_buf());
                         Some(existing)
                     } else if cat.active_slots.get(session_id).is_some_and(|s| s.in_prefill || s.has_pending) {
-                        return Ok(0);
+                        return Err(ServeError::Conflict(format!(
+                            "cannot spill active session `{session_id}` to NVMe while prefill or pending output is in flight"
+                        )));
                     } else {
                         None
                     }
@@ -2854,8 +2897,29 @@ impl ServeBackend for EngineServeBackend {
                 attachments.len() as u64,
                 media_tokens as u64,
             );
+            let (trace_t0, graph_before) = if self.trace_enabled {
+                (Some(Instant::now()), gpu_ref.engine.stats().graph_launches)
+            } else {
+                (None, 0)
+            };
             gpu_ref.engine.reset_cancel();
             gpu_ref.engine.run_program(vision_prog, &vision_vars).map_err(|e| ServeError::Backend(e.to_string()))?;
+            if let Some(t0) = trace_t0 {
+                let dur_ns = t0.elapsed().as_nanos().min(i64::MAX as u128) as i64;
+                let graph_used = gpu_ref.engine.stats().graph_launches > graph_before;
+                let sample = self.capture_step_trace(
+                    &gpu_ref.engine,
+                    vision_prog,
+                    media_tokens as u64,
+                    attachments.len() as u64,
+                    0,
+                    &vision_vars,
+                    graph_used,
+                    dur_ns,
+                    0,
+                );
+                self.push_pending_step_trace(sample);
+            }
             (media_tokens, positions_3d)
         };
 
@@ -3909,7 +3973,7 @@ impl ServeBackend for EngineServeBackend {
         if !self.trace_enabled {
             return None;
         }
-        self.last_step_trace.lock().ok().and_then(|mut slot| slot.take())
+        self.pending_step_traces.lock().ok().and_then(|mut q| q.pop_front())
     }
 }
 

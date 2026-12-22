@@ -360,9 +360,24 @@ pub enum SessionTransferOp<'a> {
 /// Elastic VMM resize / scalar sync / dynamic offload operation executed by [`ServeBackend::apply_vmm_op`].
 #[derive(Debug, Clone, Copy)]
 pub enum VmmBackendOp<'a> {
-    ResizeState { state_name: &'a str, target_bytes: u64, shrink_tail_first: bool },
-    SyncStateCapacity { state_name: &'a str, active_bytes: u64 },
-    SetOffloadPolicy { frac_q16: u32, promote_min_k: u32 },
+    ResizeState {
+        state_name: &'a str,
+        target_bytes: u64,
+        shrink_tail_first: bool,
+    },
+    SyncStateCapacity {
+        state_name: &'a str,
+        active_bytes: u64,
+    },
+    SetOffloadPolicy {
+        frac_q16: u32,
+        promote_min_k: u32,
+    },
+    /// Updates externally reserved VRAM bytes (from `POST /v1/vram {"reserve_mib": N}`) so
+    /// transient VMM borrow planning never consumes VRAM reserved for external workloads.
+    SetExternalVramReserved {
+        reserved_bytes: u64,
+    },
 }
 
 /// Physical slot & KV page-table layout operation executed by [`ServeBackend::apply_physical_op`].
@@ -384,7 +399,7 @@ pub enum SessionControlOp<'a> {
     SetPositions3d { session_id: &'a str, positions_3d: Option<Vec<[i32; 3]>> },
 }
 
-/// Minimal 12-method execution, transfer, and VMM seam driven by the central `kaze-edge-serve`
+/// Minimal 13-method execution, transfer, VMM, and trace seam driven by the central `kaze-edge-serve`
 /// scheduler actor (`kaze-edge-pool::SessionPoolManager` is the single source of truth for slot
 /// ownership, prefix reuse, and host DRAM cache budgeting).
 pub trait ServeBackend: Send + Sync {
@@ -442,7 +457,7 @@ pub trait ServeBackend: Send + Sync {
         Err(ServeError::Backend("vision encoding unsupported".into()))
     }
 
-    /// Consumes the last recorded prefill/vision [`StepTraceSample`] when online tracing is active.
+    /// Pops the next queued prefill/vision [`StepTraceSample`] (FIFO) when online tracing is active.
     fn take_last_step_trace(&self) -> Option<StepTraceSample> {
         None
     }
@@ -737,6 +752,7 @@ impl ServeBackend for SimBackend {
                 self.trace.lock().expect("trace mutex").offload_policies.push((frac_q16, promote_min_k));
                 Ok(0)
             }
+            VmmBackendOp::SetExternalVramReserved { .. } => Ok(0),
         }
     }
 

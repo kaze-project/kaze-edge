@@ -1256,13 +1256,15 @@ impl SnapshotCatalog {
                 )));
             }
         }
-        self.spill_files.unregister(session_id, path);
-        let _ = self.nvme_spills.remove(session_id);
-        if !self.insert_dram_snapshot(session_id, snap) {
+        // Reserve DRAM capacity BEFORE removing/unregistering the `.spill` metadata so a DRAM
+        // capacity rejection never leaks or orphans the on-disk `.spill` file.
+        if !self.insert_dram_snapshot_inner(session_id, snap, false) {
             return Err(ServeError::Capacity(format!(
                 "restored spill snapshot for session `{session_id}` exceeds DRAM budget"
             )));
         }
+        self.spill_files.unregister(session_id, path);
+        let _ = self.nvme_spills.remove(session_id);
         Ok(true)
     }
 
@@ -1513,13 +1515,18 @@ impl SnapshotCatalog {
     }
 
     /// Inserts a complete per-session [`DramSessionSnapshot`] into budgeted Host DRAM with LRU eviction.
-    pub(crate) fn insert_dram_snapshot(&mut self, session_id: &str, mut snap: DramSessionSnapshot) -> bool {
+    pub(crate) fn insert_dram_snapshot(&mut self, session_id: &str, snap: DramSessionSnapshot) -> bool {
+        self.insert_dram_snapshot_inner(session_id, snap, true)
+    }
+
+    fn insert_dram_snapshot_inner(
+        &mut self,
+        session_id: &str,
+        mut snap: DramSessionSnapshot,
+        unlink_stale_spill: bool,
+    ) -> bool {
         if let Some(old) = self.remove_snapshot(session_id) {
             self.recycle_snapshot(old);
-        }
-        if let Some(stale_spill) = self.remove_nvme_spill(session_id) {
-            self.spill_files.unregister(session_id, &stale_spill.spill_path);
-            let _ = std::fs::remove_file(&stale_spill.spill_path);
         }
         snap.trim_checkpoints_to_fit(self.dram_budget_bytes);
         if let Some(ref ledger) = self.ram_budget {
@@ -1531,6 +1538,12 @@ impl SnapshotCatalog {
         let Some(budget_guard) = self.reserve_dram_for_allocation(needed, true) else {
             return false;
         };
+        if unlink_stale_spill {
+            if let Some(stale_spill) = self.remove_nvme_spill(session_id) {
+                self.spill_files.unregister(session_id, &stale_spill.spill_path);
+                let _ = std::fs::remove_file(&stale_spill.spill_path);
+            }
+        }
         let lru_seq = self.next_lru_seq();
         snap.bytes = needed;
         snap.last_used_seq = lru_seq;

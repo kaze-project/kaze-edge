@@ -1092,15 +1092,32 @@ pub fn probe_cpu_isa() -> String {
     probe_cpu_isa_from_cpuinfo(&cpuinfo)
 }
 
-/// Parses the highest supported host CPU SIMD ISA tier from raw `/proc/cpuinfo` text.
-#[cfg(target_arch = "x86_64")]
-pub fn probe_cpu_isa_from_cpuinfo(cpuinfo: &str) -> String {
-    let flags_line = cpuinfo
-        .lines()
-        .find(|l| l.starts_with("flags"))
-        .and_then(|l| l.split_once(':').map(|(_, rhs)| rhs))
-        .unwrap_or("");
-    let has = |f: &str| flags_line.split_whitespace().any(|tok| tok == f);
+/// Parses the intersection of CPU feature tokens across every matching `prefix` line
+/// (`flags` on `x86_64`, `Features` on `aarch64`) in `/proc/cpuinfo` so hybrid P+E / big.LITTLE
+/// hosts never advertise an instruction set missing from any core.
+fn intersect_cpuinfo_features<'a>(cpuinfo: &'a str, prefix: &str) -> std::collections::BTreeSet<&'a str> {
+    let mut common: Option<std::collections::BTreeSet<&'a str>> = None;
+    for line in cpuinfo.lines() {
+        let trimmed = line.trim_start();
+        let Some((lhs, rhs)) = trimmed.split_once(':') else {
+            continue;
+        };
+        if lhs.trim() != prefix {
+            continue;
+        }
+        let toks: std::collections::BTreeSet<&'a str> = rhs.split_whitespace().collect();
+        common = Some(match common {
+            None => toks,
+            Some(prev) => prev.intersection(&toks).copied().collect(),
+        });
+    }
+    common.unwrap_or_default()
+}
+
+#[cfg(any(target_arch = "x86_64", test))]
+pub(crate) fn probe_cpu_isa_from_cpuinfo_x86_64(cpuinfo: &str) -> String {
+    let feats = intersect_cpuinfo_features(cpuinfo, "flags");
+    let has = |f: &str| feats.contains(f);
     if has("amx_tile") && has("amx_bf16") {
         "amx".to_string()
     } else if has("avx512_bf16") {
@@ -1118,15 +1135,10 @@ pub fn probe_cpu_isa_from_cpuinfo(cpuinfo: &str) -> String {
     }
 }
 
-/// Parses the highest supported host CPU SIMD ISA tier from raw `/proc/cpuinfo` text.
-#[cfg(target_arch = "aarch64")]
-pub fn probe_cpu_isa_from_cpuinfo(cpuinfo: &str) -> String {
-    let features_line = cpuinfo
-        .lines()
-        .find(|l| l.starts_with("Features"))
-        .and_then(|l| l.split_once(':').map(|(_, rhs)| rhs))
-        .unwrap_or("");
-    let has = |f: &str| features_line.split_whitespace().any(|tok| tok == f);
+#[cfg(any(target_arch = "aarch64", test))]
+pub(crate) fn probe_cpu_isa_from_cpuinfo_aarch64(cpuinfo: &str) -> String {
+    let feats = intersect_cpuinfo_features(cpuinfo, "Features");
+    let has = |f: &str| feats.contains(f);
     if has("sve2") {
         "sve2".to_string()
     } else if has("sve") {
@@ -1135,6 +1147,8 @@ pub fn probe_cpu_isa_from_cpuinfo(cpuinfo: &str) -> String {
         "i8mm".to_string()
     } else if has("bf16") {
         "bf16".to_string()
+    } else if has("asimddp") {
+        "dotprod".to_string()
     } else if has("asimd") || has("neon") {
         "neon".to_string()
     } else {
@@ -1143,7 +1157,54 @@ pub fn probe_cpu_isa_from_cpuinfo(cpuinfo: &str) -> String {
 }
 
 /// Parses the highest supported host CPU SIMD ISA tier from raw `/proc/cpuinfo` text.
+#[cfg(target_arch = "x86_64")]
+pub fn probe_cpu_isa_from_cpuinfo(cpuinfo: &str) -> String {
+    probe_cpu_isa_from_cpuinfo_x86_64(cpuinfo)
+}
+
+/// Parses the highest supported host CPU SIMD ISA tier from raw `/proc/cpuinfo` text.
+#[cfg(target_arch = "aarch64")]
+pub fn probe_cpu_isa_from_cpuinfo(cpuinfo: &str) -> String {
+    probe_cpu_isa_from_cpuinfo_aarch64(cpuinfo)
+}
+
+/// Parses the highest supported host CPU SIMD ISA tier from raw `/proc/cpuinfo` text.
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub fn probe_cpu_isa_from_cpuinfo(_cpuinfo: &str) -> String {
     "scalar".to_string()
+}
+
+#[cfg(test)]
+mod cpu_isa_tests {
+    use super::*;
+
+    #[test]
+    fn x86_hybrid_intersects_across_all_cores() {
+        let cpuinfo = "\
+processor\t: 0
+flags\t\t: fpu avx2 avx512f avx512_vnni avx512_bf16
+processor\t: 1
+flags\t\t: fpu avx2 avx_vnni
+";
+        assert_eq!(probe_cpu_isa_from_cpuinfo_x86_64(cpuinfo), "avx2");
+    }
+
+    #[test]
+    fn aarch64_hybrid_intersects_and_recognizes_dotprod() {
+        let gb10 = "\
+processor\t: 0
+Features\t: fp asimd asimddp bf16 i8mm sve sve2
+processor\t: 1
+Features\t: fp asimd asimddp bf16 i8mm sve sve2
+";
+        assert_eq!(probe_cpu_isa_from_cpuinfo_aarch64(gb10), "sve2");
+
+        let hybrid_dotprod = "\
+processor\t: 0
+Features\t: fp asimd asimddp bf16 i8mm
+processor\t: 1
+Features\t: fp asimd asimddp
+";
+        assert_eq!(probe_cpu_isa_from_cpuinfo_aarch64(hybrid_dotprod), "dotprod");
+    }
 }

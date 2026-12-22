@@ -982,11 +982,10 @@ struct GemmTnSpec<'a> {
 impl Drop for CublasLtStreamCtx {
     fn drop(&mut self) {
         // Destroy all cached descriptors/layouts BEFORE freeing workspace VRAM and destroying handle.
-        if let Ok(inner) = self.cache.get_mut() {
-            for (_, mut plan) in std::mem::take(&mut inner.plans) {
-                // SAFETY: `self` is dropping exclusively and each plan owns its cuBLASLt descriptors.
-                unsafe { plan.destroy(self.lib) };
-            }
+        let inner = self.cache.get_mut().unwrap_or_else(|e| e.into_inner());
+        for (_, mut plan) in std::mem::take(&mut inner.plans) {
+            // SAFETY: `self` is dropping exclusively and each plan owns its cuBLASLt descriptors.
+            unsafe { plan.destroy(self.lib) };
         }
         // SAFETY: Frees owned workspace VRAM and cuBLASLt handle once on drop.
         unsafe {

@@ -28,7 +28,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::time::Instant;
 
 static SPILL_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -731,13 +731,70 @@ enum StateGeometry {
     BytePool,
 }
 
+/// Cloneable lock-free handle for zero-double-buffer `O_DIRECT` spill/restore of a state's
+/// `host_pinned` backing pool, allowing callers (e.g. `SharedExec`) to drop global `MemoryManager`
+/// locks before performing blocking disk I/O while keeping the backing mapping safely pinned.
+#[derive(Clone)]
+pub struct StateBackingOdirectHandle {
+    engine: Arc<NvmeDirectEngine>,
+    backing: Arc<RwLock<HostPinnedRegion>>,
+    cap_bytes: u64,
+}
+
+impl StateBackingOdirectHandle {
+    /// Total logical byte capacity of the underlying `host_pinned` state backing pool.
+    pub fn cap_bytes(&self) -> u64 {
+        self.cap_bytes
+    }
+
+    /// Zero-double-buffer `O_DIRECT` spill of `[byte_offset, byte_offset + logical_bytes)` to `path`.
+    pub fn spill_slice(
+        &self,
+        state_name: &str,
+        byte_offset: u64,
+        logical_bytes: u64,
+        path: &Path,
+    ) -> Result<u64, MemError> {
+        if byte_offset.checked_add(logical_bytes).is_none_or(|e| e > self.cap_bytes) {
+            return Err(MemError::InvalidArgument(format!(
+                "spill slice [{byte_offset}, +{logical_bytes}) exceeds state `{state_name}` backing ({} B)",
+                self.cap_bytes
+            )));
+        }
+        let hreg = self.backing.read().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: Bounds check above verifies `[byte_offset, +logical_bytes) <= cap_bytes`, and
+        // holding the read guard prevents concurrent mutation or drop of `hreg`.
+        unsafe { spill_region_odirect(&self.engine, path, hreg.host_ptr().add(byte_offset as usize), logical_bytes) }
+    }
+
+    /// Zero-double-buffer `O_DIRECT` restore from `path` directly into `[byte_offset, +logical_bytes)`.
+    pub fn restore_slice(
+        &self,
+        state_name: &str,
+        byte_offset: u64,
+        logical_bytes: u64,
+        path: &Path,
+    ) -> Result<u64, MemError> {
+        if byte_offset.checked_add(logical_bytes).is_none_or(|e| e > self.cap_bytes) {
+            return Err(MemError::InvalidArgument(format!(
+                "restore slice [{byte_offset}, +{logical_bytes}) exceeds state `{state_name}` backing ({} B)",
+                self.cap_bytes
+            )));
+        }
+        let hreg = self.backing.write().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: Bounds check above verifies `[byte_offset, +logical_bytes) <= cap_bytes`, and
+        // holding the write guard grants exclusive mutable access to `hreg`'s host memory.
+        unsafe { restore_region_odirect(&self.engine, path, hreg.host_ptr().add(byte_offset as usize), logical_bytes) }
+    }
+}
+
 struct OwnedState {
     region: StateRegion,
     device: u32,
     min_bytes: u64,
     geometry: StateGeometry,
     primary: StateBacking,
-    host_backing: Option<HostPinnedRegion>,
+    host_backing: Option<Arc<RwLock<HostPinnedRegion>>>,
     byte_pool_meta: Option<BytePoolMeta>,
 }
 
@@ -773,7 +830,8 @@ fn allocated_uma_used_bytes(allocated: &AllocatedBuffers, states: &BTreeMap<Stri
     }
     for os in states.values() {
         total = total.saturating_add(os.region.active_bytes);
-        if let Some(ref hb) = os.host_backing {
+        if let Some(ref hb_lock) = os.host_backing {
+            let hb = hb_lock.read().unwrap_or_else(|e| e.into_inner());
             if !hb.is_readonly() {
                 total = total.saturating_add(hb.logical_bytes() as u64);
             }
@@ -792,7 +850,8 @@ fn allocated_unfaulted_host_pinned_bytes(allocated: &AllocatedBuffers, states: &
         }
     }
     for os in states.values() {
-        if let Some(ref hb) = os.host_backing {
+        if let Some(ref hb_lock) = os.host_backing {
+            let hb = hb_lock.read().unwrap_or_else(|e| e.into_inner());
             if !hb.is_pinned() && !hb.is_readonly() {
                 total = total.saturating_add(hb.logical_bytes() as u64);
             }
@@ -1487,7 +1546,12 @@ impl MemoryManager {
                     })?;
                     let fold = *uma_fold && (dev_ctx.is_integrated() || uma_unified_budget.is_some());
                     let vbuf = if fold {
-                        VramBuffer::alloc_uma_folded_zeroed(Arc::clone(dev_ctx), bl.bytes, bl.align)?
+                        VramBuffer::alloc_uma_folded_zeroed_with_numa(
+                            Arc::clone(dev_ctx),
+                            bl.bytes,
+                            bl.align,
+                            gpu_numa_node,
+                        )?
                     } else {
                         VramBuffer::alloc_zeroed(Arc::clone(dev_ctx), bl.bytes)?
                     };
@@ -2308,7 +2372,12 @@ impl MemoryManager {
             }
             Arena::VramStatic { uma_fold, .. } => {
                 let vbuf = if uma_fold_active && *uma_fold {
-                    VramBuffer::alloc_uma_folded_zeroed(Arc::clone(ctx), initial_bytes, page_size() as u64)?
+                    VramBuffer::alloc_uma_folded_zeroed_with_numa(
+                        Arc::clone(ctx),
+                        initial_bytes,
+                        page_size() as u64,
+                        gpu_numa_node,
+                    )?
                 } else {
                     VramBuffer::alloc_zeroed(Arc::clone(ctx), initial_bytes)?
                 };
@@ -2360,7 +2429,7 @@ impl MemoryManager {
                     let hp = hreg.host_ptr();
                     let dp = hreg.dev_ptr().unwrap_or(0);
                     let bb = hreg.logical_bytes() as u64;
-                    (Some(hreg), Some(hp), dp, bb)
+                    (Some(Arc::new(RwLock::new(hreg))), Some(hp), dp, bb)
                 }
                 Some(other) => {
                     return Err(MemError::InvalidArgument(format!(
@@ -2443,7 +2512,8 @@ impl MemoryManager {
         }
         for os in self.states.values() {
             total = total.saturating_add(os.region.active_bytes);
-            if let Some(ref hb) = os.host_backing {
+            if let Some(ref hb_lock) = os.host_backing {
+                let hb = hb_lock.read().unwrap_or_else(|e| e.into_inner());
                 if !hb.is_readonly() {
                     total = total.saturating_add(hb.logical_bytes() as u64);
                 }
@@ -2470,7 +2540,8 @@ impl MemoryManager {
             }
         }
         for os in self.states.values() {
-            if let Some(ref hb) = os.host_backing {
+            if let Some(ref hb_lock) = os.host_backing {
+                let hb = hb_lock.read().unwrap_or_else(|e| e.into_inner());
                 if !hb.is_pinned() && !hb.is_readonly() {
                     total = total.saturating_add(hb.logical_bytes() as u64);
                 }
@@ -2747,16 +2818,44 @@ impl MemoryManager {
         })
     }
 
+    /// Clones a lock-free [`StateBackingOdirectHandle`] for `state_name`'s `host_pinned` backing
+    /// pool so callers (such as `SharedExec`) can release outer `MemoryManager` locks before
+    /// performing blocking `O_DIRECT` spill I/O.
+    pub fn state_backing_odirect_handle(&self, state_name: &str) -> Result<StateBackingOdirectHandle, MemError> {
+        let owned = self
+            .states
+            .get(state_name)
+            .ok_or_else(|| MemError::InvalidArgument(format!("unknown state `{state_name}`")))?;
+        let backing = owned.host_backing.as_ref().ok_or_else(|| {
+            MemError::InvalidArgument(format!("state `{state_name}` has no host_pinned backing pool allocated"))
+        })?;
+        Ok(StateBackingOdirectHandle {
+            engine: Arc::clone(&self.default_nvme_engine),
+            backing: Arc::clone(backing),
+            cap_bytes: owned.region.backing_bytes,
+        })
+    }
+
+    /// Prepares a lock-free [`StateBackingOdirectHandle`] for `O_DIRECT` restore, lazily pinning
+    /// `state_name`'s `host_backing` upfront when `logical_bytes > 0` so callers can drop any outer
+    /// `MemoryManager` write lock before performing blocking disk I/O.
+    pub fn prepare_state_backing_restore_handle(
+        &mut self,
+        state_name: &str,
+        logical_bytes: u64,
+    ) -> Result<StateBackingOdirectHandle, MemError> {
+        let handle = self.state_backing_odirect_handle(state_name)?;
+        if logical_bytes > 0 {
+            let _ = self.ensure_state_backing_pinned(state_name)?;
+        }
+        Ok(handle)
+    }
+
     /// Zero-double-buffer `O_DIRECT` spill of a state's entire `host_pinned` backing pool
     /// (`backing_bytes`) to `path` in 16 MiB chunks. Returns aligned `disk_bytes` written.
     pub fn spill_state_backing_odirect(&self, state_name: &str, path: &Path) -> Result<u64, MemError> {
-        let backing_bytes = self
-            .states
-            .get(state_name)
-            .ok_or_else(|| MemError::InvalidArgument(format!("unknown state `{state_name}`")))?
-            .region
-            .backing_bytes;
-        self.spill_state_backing_slice_odirect(state_name, 0, backing_bytes, path)
+        let handle = self.state_backing_odirect_handle(state_name)?;
+        handle.spill_slice(state_name, 0, handle.cap_bytes(), path)
     }
 
     /// Zero-double-buffer `O_DIRECT` spill of a per-session byte slice
@@ -2768,28 +2867,8 @@ impl MemoryManager {
         logical_bytes: u64,
         path: &Path,
     ) -> Result<u64, MemError> {
-        let owned = self
-            .states
-            .get(state_name)
-            .ok_or_else(|| MemError::InvalidArgument(format!("unknown state `{state_name}`")))?;
-        let hreg = owned.host_backing.as_ref().ok_or_else(|| {
-            MemError::InvalidArgument(format!("state `{state_name}` has no host_pinned backing pool allocated"))
-        })?;
-        let cap = owned.region.backing_bytes;
-        if byte_offset.checked_add(logical_bytes).is_none_or(|e| e > cap) {
-            return Err(MemError::InvalidArgument(format!(
-                "spill slice [{byte_offset}, +{logical_bytes}) exceeds state `{state_name}` backing ({cap} B)"
-            )));
-        }
-        // SAFETY: Bounds check above verifies `[byte_offset, byte_offset + logical_bytes) <= cap`.
-        unsafe {
-            spill_region_odirect(
-                &self.default_nvme_engine,
-                path,
-                hreg.host_ptr().add(byte_offset as usize),
-                logical_bytes,
-            )
-        }
+        let handle = self.state_backing_odirect_handle(state_name)?;
+        handle.spill_slice(state_name, byte_offset, logical_bytes, path)
     }
 
     /// Zero-double-buffer `O_DIRECT` restore from `path` directly into a state's entire
@@ -2814,37 +2893,8 @@ impl MemoryManager {
         logical_bytes: u64,
         path: &Path,
     ) -> Result<u64, MemError> {
-        let cap = {
-            let owned = self
-                .states
-                .get(state_name)
-                .ok_or_else(|| MemError::InvalidArgument(format!("unknown state `{state_name}`")))?;
-            if owned.host_backing.is_none() {
-                return Err(MemError::InvalidArgument(format!(
-                    "state `{state_name}` has no host_pinned backing pool allocated"
-                )));
-            }
-            owned.region.backing_bytes
-        };
-        if byte_offset.checked_add(logical_bytes).is_none_or(|e| e > cap) {
-            return Err(MemError::InvalidArgument(format!(
-                "restore slice [{byte_offset}, +{logical_bytes}) exceeds state `{state_name}` backing ({cap} B)"
-            )));
-        }
-        if logical_bytes > 0 {
-            let _ = self.ensure_state_backing_pinned(state_name)?;
-        }
-        let owned = self.states.get_mut(state_name).expect("state validated above");
-        let hreg = owned.host_backing.as_mut().expect("host_backing validated above");
-        // SAFETY: `&mut self` grants exclusive host access and bounds check verifies `[byte_offset, +logical_bytes) <= cap`.
-        unsafe {
-            restore_region_odirect(
-                &self.default_nvme_engine,
-                path,
-                hreg.host_ptr().add(byte_offset as usize),
-                logical_bytes,
-            )
-        }
+        let handle = self.prepare_state_backing_restore_handle(state_name, logical_bytes)?;
+        handle.restore_slice(state_name, byte_offset, logical_bytes, path)
     }
 
     /// Typed physical memory breakdown across GPU static/VMM and host pinned/unpinned/mmap/mapped
@@ -2863,7 +2913,8 @@ impl MemoryManager {
                     out.vram_vmm = out.vram_vmm.saturating_add(pool.active_bytes());
                 }
             }
-            if let Some(ref hb) = os.host_backing {
+            if let Some(ref hb_lock) = os.host_backing {
+                let hb = hb_lock.read().unwrap_or_else(|e| e.into_inner());
                 let bytes = hb.logical_bytes() as u64;
                 if hb.is_readonly() {
                     out.host_file_mmap = out.host_file_mmap.saturating_add(bytes);
@@ -2992,8 +3043,8 @@ impl MemoryManager {
     pub fn zero_state_backing(&mut self, name: &str) -> Result<(), MemError> {
         let owned =
             self.states.get_mut(name).ok_or_else(|| MemError::InvalidArgument(format!("unknown state `{name}`")))?;
-        if let Some(hreg) = owned.host_backing.as_mut() {
-            hreg.reset_zero()?;
+        if let Some(ref hreg_lock) = owned.host_backing {
+            hreg_lock.write().unwrap_or_else(|e| e.into_inner()).reset_zero()?;
         }
         Ok(())
     }
@@ -3007,14 +3058,16 @@ impl MemoryManager {
     pub fn ensure_state_backing_pinned(&mut self, name: &str) -> Result<bool, MemError> {
         let owned =
             self.states.get_mut(name).ok_or_else(|| MemError::InvalidArgument(format!("unknown state `{name}`")))?;
-        let Some(hreg) = owned.host_backing.as_mut() else {
+        let Some(ref hreg_lock) = owned.host_backing else {
             return Ok(false);
         };
+        let mut hreg = hreg_lock.write().unwrap_or_else(|e| e.into_inner());
         if !hreg.allows_pin() || hreg.is_pinned() {
             return Ok(false);
         }
         hreg.touch_pages_zero();
         let dp = hreg.pin()?;
+        drop(hreg);
         owned.region.backing_dev_ptr = dp;
         if let Some(sr) = self.state_regions.get_mut(name) {
             sr.backing_dev_ptr = dp;
@@ -4617,7 +4670,8 @@ impl MemoryManager {
         )?;
 
         if let Some(owned) = self.states.get_mut(state_name) {
-            if let Some(ref mut hreg) = owned.host_backing {
+            if let Some(ref hreg_lock) = owned.host_backing {
+                let mut hreg = hreg_lock.write().unwrap_or_else(|e| e.into_inner());
                 let cap = hreg.logical_bytes() as u64;
                 if start < cap {
                     let start_usize = usize::try_from(start).map_err(|_| {
@@ -4665,7 +4719,8 @@ impl MemoryManager {
         }
         let st = &owned.region;
         let active_pages = if st.base_dev_ptr != 0 { st.active_bytes / page_bytes } else { 0 };
-        let backing_slice = owned.host_backing.as_ref().map(HostPinnedRegion::as_slice);
+        let backing_guard = owned.host_backing.as_ref().map(|lk| lk.read().unwrap_or_else(|e| e.into_inner()));
+        let backing_slice = backing_guard.as_deref().map(HostPinnedRegion::as_slice);
         let backing_bytes = backing_slice.map_or(0u64, |s| s.len() as u64);
         let backing_pages = backing_bytes / page_bytes;
         let total_pages = active_pages.saturating_add(backing_pages);
@@ -4772,7 +4827,10 @@ impl MemoryManager {
             if page_bytes == 0 {
                 return Err(MemError::InvalidArgument(format!("state `{state_name}` has zero page_bytes")));
             }
-            let backing_bytes = owned.host_backing.as_ref().map_or(0u64, |h| h.logical_bytes() as u64);
+            let backing_bytes = owned
+                .host_backing
+                .as_ref()
+                .map_or(0u64, |lk| lk.read().unwrap_or_else(|e| e.into_inner()).logical_bytes() as u64);
             (owned.device, owned.region, page_bytes, backing_bytes)
         };
         let expected_len = (page_ids.len() as u64)
@@ -4840,7 +4898,12 @@ impl MemoryManager {
         if needs_host {
             let _ = self.ensure_state_backing_pinned(state_name)?;
             let owned = self.states.get_mut(state_name).expect("state validated above");
-            let hreg = owned.host_backing.as_mut().expect("backing validated above");
+            let mut hreg = owned
+                .host_backing
+                .as_ref()
+                .expect("backing validated above")
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
             let hslice = hreg.try_as_mut_slice()?;
             let mut i = 0usize;
             while i < page_ids.len() {
@@ -5010,7 +5073,8 @@ impl MemoryManager {
             // `PagedTokens` `host_backing` stores overflow pages (`active_pages..`), NOT a mirror
             // of VRAM `[0..active_bytes)` — mirroring VRAM copies there would corrupt live overflow pages.
             if !matches!(owned.geometry, StateGeometry::PagedTokens { .. }) {
-                if let Some(ref mut hreg) = owned.host_backing {
+                if let Some(ref hreg_lock) = owned.host_backing {
+                    let mut hreg = hreg_lock.write().unwrap_or_else(|e| e.into_inner());
                     let cap = hreg.logical_bytes() as u64;
                     let has_covered = copies.iter().any(|&(src_off, dst_off, len)| {
                         len > 0 && src_off != dst_off && src_off + len <= cap && dst_off + len <= cap
@@ -5052,7 +5116,10 @@ impl MemoryManager {
             if page_bytes == 0 {
                 return Err(MemError::InvalidArgument(format!("state `{state_name}` has zero page_bytes")));
             }
-            let backing_bytes = owned.host_backing.as_ref().map_or(0u64, |h| h.logical_bytes() as u64);
+            let backing_bytes = owned
+                .host_backing
+                .as_ref()
+                .map_or(0u64, |lk| lk.read().unwrap_or_else(|e| e.into_inner()).logical_bytes() as u64);
             (owned.device, owned.region, page_bytes, backing_bytes)
         };
         if page_moves.is_empty() {
@@ -5116,7 +5183,13 @@ impl MemoryManager {
             None => None,
         };
         let owned = self.states.get_mut(state_name).expect("state validated above");
-        let hslice = owned.host_backing.as_mut().expect("overflow backing validated above").try_as_mut_slice()?;
+        let mut hreg = owned
+            .host_backing
+            .as_ref()
+            .expect("overflow backing validated above")
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let hslice = hreg.try_as_mut_slice()?;
 
         let mut gpu_pending = false;
         for &(src_page, dst_page) in page_moves {

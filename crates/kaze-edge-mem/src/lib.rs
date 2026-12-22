@@ -27,7 +27,8 @@ pub use kew::{
 };
 pub use manager::{
     peek_kew_derive_completed, plan_staged_derive_deferred_weights, AllocateOptions, BufferAddr, LoadOptions,
-    MemoryManager, NvmeGatherHandle, StateRegion, TierBytesBreakdown, WeightLoadFilter, WeightLoadStats,
+    MemoryManager, NvmeGatherHandle, StateBackingOdirectHandle, StateRegion, TierBytesBreakdown, WeightLoadFilter,
+    WeightLoadStats,
 };
 pub use numa::{
     advise_hugepage, advise_random, cached_numa_topology, detect_gpu_numa_node, detect_numa_topology, fadvise_dontneed,

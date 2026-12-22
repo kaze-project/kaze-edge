@@ -5060,7 +5060,18 @@ fn verify_rule1_to_7_programs(ctx: &mut VerifyCtx<'_>) {
                         && b.domain.as_ref().and_then(|d| d.capacity_of.as_deref()) == Some(st_name.as_str())
                 });
                 let can_shrink_to_zero = match st_spec {
-                    StateSpec::BytePool { min_bytes, .. } => *min_bytes == 0,
+                    StateSpec::BytePool { min_bytes, max_bytes, .. } => {
+                        if max_bytes.is_none() {
+                            ctx.report.push(
+                                "E01_TRANSIENT_VMM_STATE",
+                                &tloc,
+                                format!(
+                                    "transient VMM byte_pool state `{st_name}` must declare `max_bytes` so its borrow footprint is bounded"
+                                ),
+                            );
+                        }
+                        *min_bytes == 0
+                    }
                     StateSpec::PagedTokens { min_pages, initial_pages, .. } => match min_pages {
                         Some(mp) => mp.eval(&env_min) == Ok(0) && mp.eval(&env_max) == Ok(0),
                         None => initial_pages.is_none() || has_state_cap,

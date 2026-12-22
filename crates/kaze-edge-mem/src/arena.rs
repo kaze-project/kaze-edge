@@ -213,10 +213,22 @@ impl VramBuffer {
     }
 
     /// Allocates zero-copy UMA-folded device-mapped host memory via Pin-After-Fill (`mmap` +
-    /// parallel first-touch + `cuMemHostRegister_v2(DEVICEMAP | PORTABLE)` +
-    /// `cuMemHostGetDevicePointer_v2`), exposing both `host_ptr` and `dev_ptr` aligned to `align`
-    /// with a single zeroing pass.
+    /// optional NUMA `mbind` + single-fault parallel first-touch +
+    /// `cuMemHostRegister_v2(DEVICEMAP | PORTABLE)` + `cuMemHostGetDevicePointer_v2`), exposing
+    /// both `host_ptr` and `dev_ptr` aligned to `align` with a single zeroing pass.
     pub fn alloc_uma_folded(ctx: Arc<CudaContext>, bytes: u64, align: u64) -> Result<Self, MemError> {
+        let numa_node = ctx.numa_node();
+        Self::alloc_uma_folded_with_numa(ctx, bytes, align, numa_node)
+    }
+
+    /// Allocates zero-copy UMA-folded device-mapped host memory with explicit NUMA `mbind`
+    /// placement (when `numa_node >= 0` on multi-node hosts) before parallel first-touch.
+    pub fn alloc_uma_folded_with_numa(
+        ctx: Arc<CudaContext>,
+        bytes: u64,
+        align: u64,
+        numa_node: i32,
+    ) -> Result<Self, MemError> {
         let req_align = align.max(1);
         if !req_align.is_power_of_two() {
             return Err(MemError::InvalidAlignment { tier: ArenaTier::VramStatic, align: req_align });
@@ -229,9 +241,16 @@ impl VramBuffer {
         let (host_ptr, mapped_len) = mmap_anonymous_aligned(base_bytes, align_usize, ArenaTier::VramStatic)?;
         // SAFETY: `(host_ptr, mapped_len)` is a fresh page-aligned anonymous mapping.
         unsafe { advise_hugepage(host_ptr, mapped_len) };
-        // Single zeroing pass via multi-threaded page-fault first-touch on fresh zero anonymous pages.
-        // SAFETY: `(host_ptr, mapped_len)` is exclusively owned writable anonymous memory.
-        unsafe { touch_pages_zero_range(host_ptr, mapped_len) };
+        let topo = cached_numa_topology();
+        let effective_node = if numa_node >= 0 { numa_node } else { ctx.numa_node() };
+        if effective_node >= 0 && topo.num_nodes > 1 {
+            let target = NumaBindTarget::from_policy_and_topology(NumaPolicy::GpuLocal, effective_node, topo);
+            // SAFETY: `(host_ptr, mapped_len)` is a fresh page-aligned anonymous mapping prior to first touch.
+            let _ = unsafe { mbind_pages(host_ptr, mapped_len, target) };
+        }
+        // Single zeroing pass via multi-threaded single-fault first-touch on fresh zero anonymous pages.
+        // SAFETY: `(host_ptr, mapped_len)` is a brand-new exclusively owned zero anonymous mapping.
+        unsafe { touch_pages_range(host_ptr, mapped_len, true) };
 
         let dev_ptr = match HostPinnedRegion::register_raw_range(&ctx, host_ptr, mapped_len) {
             Ok(dp) => dp,
@@ -259,6 +278,16 @@ impl VramBuffer {
         // Fresh anonymous `mmap` + `touch_pages_zero_range` inside `alloc_uma_folded` already
         // yields zero-filled physical pages in a single pass without redundant `memset`.
         Self::alloc_uma_folded(ctx, bytes, align)
+    }
+
+    /// Allocates zero-copy UMA-folded memory zeroed in a single pass with explicit NUMA placement.
+    pub fn alloc_uma_folded_zeroed_with_numa(
+        ctx: Arc<CudaContext>,
+        bytes: u64,
+        align: u64,
+        numa_node: i32,
+    ) -> Result<Self, MemError> {
+        Self::alloc_uma_folded_with_numa(ctx, bytes, align, numa_node)
     }
 
     pub fn dev_ptr(&self) -> u64 {
@@ -303,8 +332,8 @@ impl VramBuffer {
         )
     }
 
-    /// Zeroes this buffer exclusively (`&mut self`), using direct host `write_bytes` for
-    /// UMA-folded buffers to avoid GPU memset overhead.
+    /// Zeroes this buffer exclusively (`&mut self`), synchronizing legacy stream 0 before direct
+    /// host `write_bytes` for UMA-folded buffers so ordering matches [`VramBacking::Device`].
     pub fn zero_mut(&mut self) -> Result<(), MemError> {
         match self.backing {
             VramBacking::Device => self.zero(),
@@ -312,7 +341,15 @@ impl VramBuffer {
                 if self.bytes > 0 {
                     let len = usize::try_from(self.bytes)
                         .map_err(|_| MemError::InvalidArgument("UMA-folded zero len exceeds usize".into()))?;
-                    // SAFETY: `&mut self` grants exclusive writable access to `[host_ptr, +len)`.
+                    let _guard = self.ctx.make_current_guard()?;
+                    let drv = self.ctx.driver();
+                    drv.check(
+                        // SAFETY: Context is bound above and `null_mut()` denotes legacy stream 0.
+                        unsafe { (drv.cuStreamSynchronize)(std::ptr::null_mut()) },
+                        "cuStreamSynchronize(uma_zero_mut)",
+                    )?;
+                    // SAFETY: `&mut self` grants exclusive writable access to `[host_ptr, +len)`
+                    // and legacy stream 0 has been drained above.
                     unsafe {
                         std::ptr::write_bytes(host_ptr, 0, len);
                     }
@@ -336,8 +373,15 @@ impl VramBuffer {
             return Ok(());
         }
         if let VramBacking::UmaFolded { host_ptr, .. } = self.backing {
-            // SAFETY: Bounds check above verifies `[offset, end) <= self.bytes`, and `host_ptr`
-            // is a live writable unified host mapping owned by `self` disjoint from `src`.
+            let _guard = self.ctx.make_current_guard()?;
+            let drv = self.ctx.driver();
+            drv.check(
+                // SAFETY: Context is bound above and `null_mut()` denotes legacy stream 0.
+                unsafe { (drv.cuStreamSynchronize)(std::ptr::null_mut()) },
+                "cuStreamSynchronize(uma_h2d)",
+            )?;
+            // SAFETY: Bounds check above verifies `[offset, end) <= self.bytes`, legacy stream 0 is
+            // drained, and `host_ptr` is a live writable unified host mapping disjoint from `src`.
             unsafe {
                 std::ptr::copy_nonoverlapping(src.as_ptr(), host_ptr.add(offset as usize), src.len());
             }
@@ -374,8 +418,15 @@ impl VramBuffer {
             return Ok(());
         }
         if let VramBacking::UmaFolded { host_ptr, .. } = self.backing {
-            // SAFETY: Bounds check above verifies `[offset, end) <= self.bytes`, and `host_ptr`
-            // is a live host-accessible mapping owned by `self` disjoint from `dst`.
+            let _guard = self.ctx.make_current_guard()?;
+            let drv = self.ctx.driver();
+            drv.check(
+                // SAFETY: Context is bound above and `null_mut()` denotes legacy stream 0.
+                unsafe { (drv.cuStreamSynchronize)(std::ptr::null_mut()) },
+                "cuStreamSynchronize(uma_d2h)",
+            )?;
+            // SAFETY: Bounds check above verifies `[offset, end) <= self.bytes`, legacy stream 0 is
+            // drained, and `host_ptr` is a live host-accessible mapping disjoint from `dst`.
             unsafe {
                 std::ptr::copy_nonoverlapping(host_ptr.add(offset as usize), dst.as_mut_ptr(), dst.len());
             }
@@ -392,6 +443,9 @@ impl VramBuffer {
 
     /// Asynchronous host-to-device copy on `stream`.
     ///
+    /// For `UmaFolded` buffers, non-null streams enqueue `cuMemcpyHtoDAsync_v2` so the write stays
+    /// strictly ordered behind prior GPU kernels on `stream` (never racing active device reads).
+    ///
     /// # Safety
     /// `stream` must be a valid `CUstream` (or null) and `src` must remain valid until `stream` completes.
     pub unsafe fn copy_from_host_async(&self, offset: u64, src: &[u8], stream: CUstream) -> Result<(), MemError> {
@@ -407,13 +461,22 @@ impl VramBuffer {
         if src.is_empty() {
             return Ok(());
         }
-        if let VramBacking::UmaFolded { host_ptr, .. } = self.backing {
-            // SAFETY: Bounds check above verifies `[offset, end) <= self.bytes`, and `host_ptr`
-            // is a live writable unified host mapping owned by `self` disjoint from `src`.
-            unsafe {
-                std::ptr::copy_nonoverlapping(src.as_ptr(), host_ptr.add(offset as usize), src.len());
+        if stream.is_null() {
+            if let VramBacking::UmaFolded { host_ptr, .. } = self.backing {
+                let _guard = self.ctx.make_current_guard()?;
+                let drv = self.ctx.driver();
+                drv.check(
+                    // SAFETY: Context is bound above and `null_mut()` denotes legacy stream 0.
+                    unsafe { (drv.cuStreamSynchronize)(std::ptr::null_mut()) },
+                    "cuStreamSynchronize(uma_h2d_async_null)",
+                )?;
+                // SAFETY: Bounds check above verifies `[offset, end) <= self.bytes`, legacy stream 0
+                // is drained, and `host_ptr` is a live writable unified host mapping disjoint from `src`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src.as_ptr(), host_ptr.add(offset as usize), src.len());
+                }
+                return Ok(());
             }
-            return Ok(());
         }
         let _guard = self.ctx.make_current_guard()?;
         let drv = self.ctx.driver();
@@ -788,13 +851,18 @@ impl Drop for VramVmmPool {
     }
 }
 
-/// Faults all mapped pages (one volatile read-modify-write per 4 KiB page) so the Linux kernel
-/// allocates zeroed physical frames across the range. Uses multi-threaded page faulting for
-/// mappings `>= 16 MiB` to cut multi-GiB startup faulting latency by ~8-10x.
+/// Faults all mapped pages so the Linux kernel allocates physical frames across the range.
+///
+/// - `fresh_zero == true`: caller guarantees the range is a freshly `mmap`'d zero anonymous
+///   mapping; writes `0` via a single `write_volatile` per page (half the page faults of RMW).
+/// - `fresh_zero == false`: preserves any previously written non-zero bytes in the mapping via
+///   volatile read-modify-write (required when lazily pinning partially populated `host_backing`).
+///
+/// Uses multi-threaded page faulting for mappings `>= 16 MiB` to cut multi-GiB startup latency.
 ///
 /// # Safety
 /// Caller must hold exclusive writable access to `[base, base + mapped_len)`.
-unsafe fn touch_pages_zero_range(base: *mut u8, mapped_len: usize) {
+unsafe fn touch_pages_range(base: *mut u8, mapped_len: usize, fresh_zero: bool) {
     if mapped_len == 0 {
         return;
     }
@@ -808,8 +876,12 @@ unsafe fn touch_pages_zero_range(base: *mut u8, mapped_len: usize) {
             // SAFETY: Caller grants exclusive writable access to `[base, +mapped_len)`.
             unsafe {
                 let p = base.add(off);
-                let v = std::ptr::read_volatile(p);
-                std::ptr::write_volatile(p, v);
+                if fresh_zero {
+                    std::ptr::write_volatile(p, 0);
+                } else {
+                    let v = std::ptr::read_volatile(p);
+                    std::ptr::write_volatile(p, v);
+                }
             }
             off += ps;
         }
@@ -838,8 +910,12 @@ unsafe fn touch_pages_zero_range(base: *mut u8, mapped_len: usize) {
                     // `[0, mapped_len)` of the caller's exclusively owned writable mapping.
                     unsafe {
                         let p = ptr.add(off);
-                        let v = std::ptr::read_volatile(p);
-                        std::ptr::write_volatile(p, v);
+                        if fresh_zero {
+                            std::ptr::write_volatile(p, 0);
+                        } else {
+                            let v = std::ptr::read_volatile(p);
+                            std::ptr::write_volatile(p, v);
+                        }
                     }
                     off += ps;
                 }
@@ -1105,13 +1181,17 @@ impl HostPinnedRegion {
         budget: Option<&Arc<RamBudgetLedger>>,
     ) -> Result<Self, MemError> {
         let mut reg = Self::alloc_unpinned_aligned(ctx, logical_bytes, align, numa_policy, gpu_numa_node, budget)?;
-        reg.touch_pages_zero();
+        // Freshly mmap'd anonymous region: safe to single-fault zero-write without RMW.
+        if reg.backing == HostPinnedBacking::Mmap && reg.mapped_len > 0 {
+            // SAFETY: `reg` exclusively owns the freshly mmap'd anonymous range.
+            unsafe { touch_pages_range(reg.host_ptr, reg.mapped_len, true) };
+        }
         reg.pin()?;
         Ok(reg)
     }
 
-    /// Faults all mapped pages (one volatile write per 4 KiB page) so the Linux kernel
-    /// allocates zeroed physical frames on the `mbind`ed NUMA node before pinning.
+    /// Faults all mapped pages (preserving any bytes already written) so the Linux kernel
+    /// allocates physical frames on the `mbind`ed NUMA node before pinning.
     ///
     /// Uses multi-threaded page faulting for mappings `>= 16 MiB` to cut multi-GiB eager
     /// backing / workspace startup faulting latency by ~8-10x.
@@ -1120,7 +1200,7 @@ impl HostPinnedRegion {
             return;
         }
         // SAFETY: `&mut self` grants exclusive writable access to `[self.host_ptr, +self.mapped_len)`.
-        unsafe { touch_pages_zero_range(self.host_ptr, self.mapped_len) };
+        unsafe { touch_pages_range(self.host_ptr, self.mapped_len, false) };
     }
 
     /// Replaces an untouched, unpinned mapping (`pin_strategy: "none"`) with a lazy read-only
