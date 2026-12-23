@@ -1851,7 +1851,7 @@ impl EngineServeBackend {
                             1,
                             kv_now,
                         );
-                        self.capture_step_trace(
+                        let mut sample = self.capture_step_trace(
                             &gpu_ref.engine,
                             &spec_step.spec_prog,
                             spec_step.block_k as u64,
@@ -1860,8 +1860,10 @@ impl EngineServeBackend {
                             &spec_vars,
                             graph_used,
                             dur_ns,
-                            r.accepted_tokens.len().max(1) as i32,
-                        )
+                            0,
+                        );
+                        sample.set_spec_acceptance(std::iter::once(r.accepted_tokens.len()));
+                        sample
                     });
                     (r, st)
                 }
@@ -3334,9 +3336,7 @@ impl ServeBackend for EngineServeBackend {
                                     batch_b as u64,
                                     max_kv,
                                 );
-                                let avg_acc = (r.per_seq_accepted.iter().map(|v| v.len().max(1)).sum::<usize>()
-                                    / batch_b.max(1)) as i32;
-                                self.capture_step_trace(
+                                let mut sample = self.capture_step_trace(
                                     &gpu_ref.engine,
                                     &spec_step.spec_prog,
                                     spec_step.block_k as u64,
@@ -3345,8 +3345,10 @@ impl ServeBackend for EngineServeBackend {
                                     &spec_vars,
                                     graph_used,
                                     dur_ns,
-                                    avg_acc.max(1),
-                                )
+                                    0,
+                                );
+                                sample.set_spec_acceptance(r.per_seq_accepted.iter().map(Vec::len));
+                                sample
                             });
                             (r, st)
                         }

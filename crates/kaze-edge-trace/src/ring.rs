@@ -14,15 +14,15 @@ pub const STEP_ROW_BYTES: usize = STEP_ROW_WORDS * 8;
 
 /// Maximum UTF-8 byte length for inline `program` label (`[u8; 32]`).
 pub const MAX_PROGRAM_LEN: usize = 32;
-/// Maximum UTF-8 byte length for inline `shape` label (`[u8; 48]`).
-pub const MAX_SHAPE_LEN: usize = 48;
+/// `rows=<u32>,seqs=<u32>` fits in 31 bytes.
+pub const MAX_SHAPE_LEN: usize = 32;
 /// Maximum UTF-8 byte length for inline `vars` label (`[u8; 88]`).
 pub const MAX_VARS_LEN: usize = 88;
 
 /// Fixed-size `Copy` step trace row passed over the lock-free SPSC ring (zero heap allocations).
 ///
 /// Exact layout fits in 256 bytes:
-/// - `program` (32 B) + `shape` (48 B) + `vars` (88 B) + lengths/flags (4 B) + `accept_len` (4 B) = 176 B
+/// - `program` (32 B) + `shape` (32 B) + acceptance (16 B) + `vars` (88 B) + lengths/flags (4 B) + `accept_len` (4 B) = 176 B
 /// - `seq` (8 B) + `kv` (8 B) + `start_ns` (8 B) + `end_ns` (8 B) = 32 B
 /// - `pcie_h2d_bytes` (8 B) + `nvme_read_bytes` (8 B) = 16 B
 /// - `vmm_kv_mib` (4 B) + `vmm_expert_mib` (4 B) + `expert_cache_hit_permille` (4 B) = 12 B
@@ -43,6 +43,8 @@ pub struct StepTraceRow {
     pub start_ns: i64,
     pub end_ns: i64,
     pub accept_len: i32,
+    pub accepted_total: i64,
+    pub accept_lengths: [u8; 8],
     pub vmm_kv_mib: f32,
     pub vmm_expert_mib: f32,
     pub expert_cache_hit_permille: i32,
@@ -71,6 +73,8 @@ impl Default for StepTraceRow {
             start_ns: 0,
             end_ns: 0,
             accept_len: 0,
+            accepted_total: 0,
+            accept_lengths: [0; 8],
             vmm_kv_mib: 0.0,
             vmm_expert_mib: 0.0,
             expert_cache_hit_permille: 0,
@@ -115,7 +119,9 @@ impl StepTraceRow {
     fn encode_words(&self) -> [u64; STEP_ROW_WORDS] {
         let mut bytes = [0u8; STEP_ROW_BYTES];
         bytes[0..32].copy_from_slice(&self.program);
-        bytes[32..80].copy_from_slice(&self.shape);
+        bytes[32..64].copy_from_slice(&self.shape);
+        bytes[64..72].copy_from_slice(&self.accepted_total.to_le_bytes());
+        bytes[72..80].copy_from_slice(&self.accept_lengths);
         bytes[80..168].copy_from_slice(&self.vars);
         bytes[168] = self.program_len;
         bytes[169] = self.shape_len;
@@ -152,7 +158,9 @@ impl StepTraceRow {
         let mut program = [0u8; MAX_PROGRAM_LEN];
         program.copy_from_slice(&bytes[0..32]);
         let mut shape = [0u8; MAX_SHAPE_LEN];
-        shape.copy_from_slice(&bytes[32..80]);
+        shape.copy_from_slice(&bytes[32..64]);
+        let mut accept_lengths = [0u8; 8];
+        accept_lengths.copy_from_slice(&bytes[72..80]);
         let mut vars = [0u8; MAX_VARS_LEN];
         vars.copy_from_slice(&bytes[80..168]);
         let i32_at = |o: usize| i32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
@@ -179,6 +187,8 @@ impl StepTraceRow {
             vars_len: bytes[170],
             graph: bytes[171] != 0,
             accept_len: i32_at(172),
+            accepted_total: i64_at(64),
+            accept_lengths,
             seq: i64_at(176),
             kv: i64_at(184),
             start_ns: i64_at(192),

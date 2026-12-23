@@ -85,6 +85,8 @@ impl StepTraceSink for OnlineTraceSinkAdapter {
             start_ns: start_rel,
             end_ns: end_rel,
             accept_len: sample.accept_len,
+            accepted_total: sample.accepted_total,
+            accept_lengths: sample.accept_lengths,
             vmm_kv_mib: sample.vmm_kv_mib,
             vmm_expert_mib: sample.vmm_expert_mib,
             expert_cache_hit_permille: sample.expert_cache_hit_permille,

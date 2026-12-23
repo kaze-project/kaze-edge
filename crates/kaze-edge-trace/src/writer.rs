@@ -341,6 +341,14 @@ fn row_to_step_record(r: &StepTraceRow) -> StepRecord {
         start_ns: r.start_ns,
         end_ns: r.end_ns,
         accept_len: r.accept_len,
+        accepted_total: r.accepted_total,
+        accept_lengths: r
+            .accept_lengths
+            .iter()
+            .take_while(|&&v| v != 0)
+            .map(u8::to_string)
+            .collect::<Vec<_>>()
+            .join(","),
         vmm_kv_mib: r.vmm_kv_mib,
         vmm_expert_mib: r.vmm_expert_mib,
         expert_cache_hit_permille: r.expert_cache_hit_permille,

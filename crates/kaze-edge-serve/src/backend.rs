@@ -129,7 +129,7 @@ pub struct BatchDecodeItem {
 pub struct StepTraceSample {
     pub program: [u8; 32],
     pub program_len: u8,
-    pub shape: [u8; 48],
+    pub shape: [u8; 32],
     pub shape_len: u8,
     pub vars: [u8; 88],
     pub vars_len: u8,
@@ -138,6 +138,10 @@ pub struct StepTraceSample {
     pub start_mono_ns: i64,
     pub end_mono_ns: i64,
     pub accept_len: i32,
+    /// Exact sum across all sequences, even when the legacy integer mean rounds down.
+    pub accepted_total: i64,
+    /// Complete per-sequence counts for small batches, or all zeros if they do not fit.
+    pub accept_lengths: [u8; 8],
     pub vmm_kv_mib: f32,
     pub vmm_expert_mib: f32,
     pub expert_cache_hit_permille: i32,
@@ -155,7 +159,7 @@ impl Default for StepTraceSample {
         Self {
             program: [0u8; 32],
             program_len: 0,
-            shape: [0u8; 48],
+            shape: [0u8; 32],
             shape_len: 0,
             vars: [0u8; 88],
             vars_len: 0,
@@ -164,6 +168,8 @@ impl Default for StepTraceSample {
             start_mono_ns: 0,
             end_mono_ns: 0,
             accept_len: 0,
+            accepted_total: 0,
+            accept_lengths: [0; 8],
             vmm_kv_mib: 0.0,
             vmm_expert_mib: 0.0,
             expert_cache_hit_permille: 0,
@@ -179,6 +185,24 @@ impl Default for StepTraceSample {
 }
 
 impl StepTraceSample {
+    pub fn set_spec_acceptance(&mut self, counts: impl ExactSizeIterator<Item = usize>) {
+        let n = counts.len();
+        self.accept_lengths.fill(0);
+        self.accepted_total = 0;
+        let mut fits = n <= self.accept_lengths.len();
+        for (i, count) in counts.enumerate() {
+            self.accepted_total += count as i64;
+            fits &= (1..=usize::from(u8::MAX)).contains(&count);
+            if fits {
+                self.accept_lengths[i] = count as u8;
+            }
+        }
+        if !fits {
+            self.accept_lengths.fill(0);
+        }
+        self.accept_len = (self.accepted_total / n.max(1) as i64) as i32;
+    }
+
     pub fn set_program(&mut self, s: &str) {
         (self.program, self.program_len) = copy_utf8_truncated(s);
     }
@@ -989,4 +1013,18 @@ impl SimBackend {
 
         Ok(DecodeStepOutput { token_id, text, finish_reason, logprob })
     }
+}
+
+#[test]
+fn spec_trace_preserves_totals_without_truncating_large_batches() {
+    let mut sample = StepTraceSample::default();
+    sample.set_spec_acceptance([4, 1].into_iter());
+    assert_eq!(sample.accepted_total, 5);
+    assert_eq!(sample.accept_lengths, [4, 1, 0, 0, 0, 0, 0, 0]);
+    sample.set_spec_acceptance([2; 9].into_iter());
+    assert_eq!(sample.accepted_total, 18);
+    assert_eq!(sample.accept_lengths, [0; 8]);
+    sample.set_spec_acceptance([1, 256].into_iter());
+    assert_eq!(sample.accepted_total, 257);
+    assert_eq!(sample.accept_lengths, [0; 8]);
 }

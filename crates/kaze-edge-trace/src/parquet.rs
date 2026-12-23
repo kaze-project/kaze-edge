@@ -79,8 +79,8 @@ impl TraceFileMetadata {
 /// Decoded step row from `<dir>/date=YYYY-MM-DD/rank=0/HHMMSS.steps.parquet`.
 ///
 /// Shares `kaze-core`'s 8 core columns (`seq`, `program`, `shape`, `vars`, `kv`, `graph`,
-/// `start_ns`, `end_ns`) and appends 6 edge 5-tier scalar columns (`accept_len`, `vmm_kv_mib`,
-/// `vmm_expert_mib`, `expert_cache_hit_permille`, `pcie_h2d_bytes`, `nvme_read_bytes`).
+/// `start_ns`, `end_ns`). Edge adds optional acceptance, residency and transfer counters.
+/// Older files can contain just the integer batch mean (`accept_len`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct StepRecord {
     pub seq: i64,
@@ -92,6 +92,10 @@ pub struct StepRecord {
     pub start_ns: i64,
     pub end_ns: i64,
     pub accept_len: i32,
+    /// Sum for the whole verification batch. Zero means no exact measurement.
+    pub accepted_total: i64,
+    /// Comma-separated accepted counts in sequence order. Empty if unavailable.
+    pub accept_lengths: String,
     pub vmm_kv_mib: f32,
     pub vmm_expert_mib: f32,
     pub expert_cache_hit_permille: i32,
@@ -485,7 +489,7 @@ fn write_columns_atomic(
     write_res
 }
 
-/// Atomically writes `steps.parquet` (14 columns: 8 `kaze-core` + 6 edge 5-tier scalars) via `.part` rename.
+/// Preserve the original fourteen column positions, then append exact acceptance measurements.
 pub fn write_steps_parquet(path: &Path, rows: &[StepRecord], meta: &TraceFileMetadata) -> Result<(), String> {
     let n = rows.len();
     let cols = vec![
@@ -506,6 +510,11 @@ pub fn write_steps_parquet(path: &Path, rows: &[StepRecord], meta: &TraceFileMet
         },
         ColumnSpec { name: "pcie_h2d_bytes", data: ColumnData::I64(rows.iter().map(|r| r.pcie_h2d_bytes).collect()) },
         ColumnSpec { name: "nvme_read_bytes", data: ColumnData::I64(rows.iter().map(|r| r.nvme_read_bytes).collect()) },
+        ColumnSpec { name: "accepted_total", data: ColumnData::I64(rows.iter().map(|r| r.accepted_total).collect()) },
+        ColumnSpec {
+            name: "accept_lengths",
+            data: ColumnData::Utf8(rows.iter().map(|r| r.accept_lengths.clone()).collect()),
+        },
     ];
     write_columns_atomic(path, n, &cols, meta)
 }
@@ -1174,6 +1183,8 @@ pub fn read_steps_parquet(path: &Path) -> Result<(TraceFileMetadata, Vec<StepRec
     let start_ns = get_i64("start_ns")?;
     let end_ns = get_i64("end_ns")?;
     let accept_len = get_i32_opt("accept_len");
+    let accepted_total = cols.contains_key("accepted_total").then(|| get_i64("accepted_total")).transpose()?;
+    let accept_lengths = cols.contains_key("accept_lengths").then(|| get_utf8("accept_lengths")).transpose()?;
     let vmm_kv_mib = get_f32_opt("vmm_kv_mib");
     let vmm_expert_mib = get_f32_opt("vmm_expert_mib");
     let hit_pm = get_i32_opt("expert_cache_hit_permille");
@@ -1192,6 +1203,8 @@ pub fn read_steps_parquet(path: &Path) -> Result<(TraceFileMetadata, Vec<StepRec
             start_ns: start_ns[i],
             end_ns: end_ns[i],
             accept_len: accept_len.map_or(0, |v| v[i]),
+            accepted_total: accepted_total.map_or(0, |v| v[i]),
+            accept_lengths: accept_lengths.map_or_else(String::new, |v| v[i].clone()),
             vmm_kv_mib: vmm_kv_mib.map_or(0.0, |v| v[i]),
             vmm_expert_mib: vmm_expert_mib.map_or(0.0, |v| v[i]),
             expert_cache_hit_permille: hit_pm.map_or(0, |v| v[i]),
@@ -1239,4 +1252,40 @@ pub fn read_spans_parquet(path: &Path) -> Result<(TraceFileMetadata, Vec<SpanRec
         });
     }
     Ok((meta, out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_step_files_without_exact_counts_remain_readable() {
+        let path = std::env::temp_dir().join(format!("kaze-legacy-{}.steps.parquet", std::process::id()));
+        let mut cols = vec![
+            ColumnSpec { name: "seq", data: ColumnData::I64(vec![0]) },
+            ColumnSpec { name: "program", data: ColumnData::Utf8(vec!["verify".into()]) },
+            ColumnSpec { name: "shape", data: ColumnData::Utf8(vec!["rows=4,seqs=1".into()]) },
+            ColumnSpec { name: "vars", data: ColumnData::Utf8(vec![String::new()]) },
+            ColumnSpec { name: "kv", data: ColumnData::I64(vec![32]) },
+            ColumnSpec { name: "graph", data: ColumnData::Bool(vec![false]) },
+            ColumnSpec { name: "start_ns", data: ColumnData::I64(vec![0]) },
+            ColumnSpec { name: "end_ns", data: ColumnData::I64(vec![1]) },
+            ColumnSpec { name: "accept_len", data: ColumnData::I32(vec![3]) },
+        ];
+        let write = |cols: &[ColumnSpec]| {
+            write_columns_atomic(&path, 1, cols, &TraceFileMetadata::default()).unwrap();
+            let result = read_steps_parquet(&path);
+            std::fs::remove_file(&path).unwrap();
+            result
+        };
+        let (_, rows) = write(&cols).unwrap();
+        assert_eq!(rows[0].accept_len, 3);
+        assert_eq!(rows[0].accepted_total, 0);
+        assert!(rows[0].accept_lengths.is_empty());
+        for name in ["accepted_total", "accept_lengths"] {
+            cols.push(ColumnSpec { name, data: ColumnData::Bool(vec![false]) });
+            assert!(write(&cols).unwrap_err().contains(name));
+            cols.pop();
+        }
+    }
 }
