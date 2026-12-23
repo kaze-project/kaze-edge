@@ -12,6 +12,10 @@ pub struct WorkloadOpts<'a> {
     pub machine: Option<&'a Path>,
     pub gpu_ordinals: &'a [u32],
     pub spec_tokens: Option<&'a Path>,
+    pub spec_acceptance: Option<kaze_edge_trace::SpecAcceptance>,
+    pub mean_accept_length: Option<f64>,
+    pub accept_length_probs: Option<&'a [f64]>,
+    pub acceptance_seed: Option<u32>,
     pub trace: &'a Path,
     pub out: &'a Path,
     pub json: bool,
@@ -38,6 +42,10 @@ pub fn run(opts: WorkloadOpts<'_>) -> Result<i32, String> {
             machine_path: opts.machine,
             gpu_ordinals: opts.gpu_ordinals,
             spec_tokens: tokens.as_deref(),
+            spec_acceptance: opts.spec_acceptance,
+            mean_accept_length: opts.mean_accept_length,
+            accept_length_probs: opts.accept_length_probs,
+            acceptance_seed: opts.acceptance_seed,
         },
     )?;
     println!("{}", format_json_output(&report, opts.json)?);

@@ -14,6 +14,7 @@ use kaze_edge_manifest::{
 use serde::{Deserialize, Serialize};
 
 use crate::parquet::{read_steps_parquet, StepRecord};
+use crate::{ForcedAcceptance, SpecAcceptance};
 
 /// JSON output contract emitted by `kaze-edge workload --manifest <m> --trace <dir> --out <p> --json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -43,6 +44,7 @@ struct BucketAccum {
     context: u64,
     count: u64,
     fidelity_sum: f64,
+    acceptance: AcceptanceStats,
 }
 
 #[derive(Debug, Clone)]
@@ -54,6 +56,63 @@ struct CompiledScenario {
     context: u64,
     weight: u64,
     fidelity: f64,
+    forced: Option<ForcedAcceptance>,
+}
+
+#[derive(Debug, Default, Clone)]
+struct AcceptanceStats {
+    accepted: u64,
+    sequences: u64,
+    histogram: BTreeMap<u64, u64>,
+}
+
+impl AcceptanceStats {
+    fn observe(&mut self, step: &StepRecord, k: u64, seqs: u64) -> Result<(), String> {
+        let total =
+            if step.accepted_total == 0 && seqs == 1 { i64::from(step.accept_len) } else { step.accepted_total };
+        let total = u64::try_from(total).map_err(|_| "negative accepted_total")?;
+        if total < seqs || total > k.saturating_mul(seqs) {
+            return Err(format!(
+                "spec_decode {} needs a valid accepted_total for B={seqs}, K={k}. Recalibrate with --mean-accept-length, supply --spec-tokens, or use --spec-acceptance raw_verify",
+                step.program
+            ));
+        }
+        if !step.accept_lengths.is_empty() {
+            let mut n = 0;
+            let mut sum = 0u64;
+            for raw in step.accept_lengths.split(',') {
+                let len = raw.parse::<u64>().map_err(|_| "invalid accept_lengths")?;
+                if !(1..=k).contains(&len) {
+                    return Err(format!("accept_lengths entry {len} outside 1..={k}"));
+                }
+                n += 1;
+                sum = sum.checked_add(len).ok_or("accept_lengths sum overflow")?;
+                *self.histogram.entry(len).or_default() += 1;
+            }
+            if n != seqs || sum != total {
+                return Err("accept_lengths disagrees with batch size or accepted_total".into());
+            }
+        } else if seqs == 1 {
+            *self.histogram.entry(total).or_default() += 1;
+        }
+        self.sequences = self.sequences.checked_add(seqs).ok_or("sequence count overflow")?;
+        self.accepted = self.accepted.checked_add(total).ok_or("accepted count overflow")?;
+        Ok(())
+    }
+
+    fn calibration(&self, k: u64) -> Result<ForcedAcceptance, String> {
+        if self.sequences == 0 {
+            return Err("no speculative acceptance observations".into());
+        }
+        if k <= u64::from(u8::MAX) && self.histogram.values().sum::<u64>() == self.sequences {
+            let probabilities = (1..=k)
+                .map(|n| self.histogram.get(&n).copied().unwrap_or_default() as f64 / self.sequences as f64)
+                .collect::<Vec<_>>();
+            ForcedAcceptance::new(k, None, Some(&probabilities))
+        } else {
+            ForcedAcceptance::new(k, Some(self.accepted as f64 / self.sequences as f64), None)
+        }
+    }
 }
 
 fn collect_steps_parquet_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
@@ -236,23 +295,46 @@ pub fn compile_trace_to_workload_with_machine(
     )
 }
 
-/// Workload compilation never records live user prompts. Speculative scenarios
-/// require an explicit representative token stream chosen by the benchmark owner.
+/// Default to trace-calibrated replay unless an explicit prompt requests natural acceptance.
 #[derive(Default)]
 pub struct WorkloadCompileOptions<'a> {
     pub machine_path: Option<&'a Path>,
     pub gpu_ordinals: &'a [u32],
     pub spec_tokens: Option<&'a [u32]>,
+    pub spec_acceptance: Option<SpecAcceptance>,
+    pub mean_accept_length: Option<f64>,
+    pub accept_length_probs: Option<&'a [f64]>,
+    pub acceptance_seed: Option<u32>,
 }
 
-/// Bind each speculative bucket to an exact, replayable prefix before writing any output.
+/// Resolve and validate every speculative bucket before replacing the workload.
 pub fn compile_trace_to_workload_with_options(
     manifest_path: &Path,
     trace_dir: &Path,
     out_path: &Path,
     opts: WorkloadCompileOptions<'_>,
 ) -> Result<WorkloadCompileReport, String> {
-    let WorkloadCompileOptions { machine_path, gpu_ordinals, spec_tokens } = opts;
+    let WorkloadCompileOptions {
+        machine_path,
+        gpu_ordinals,
+        spec_tokens,
+        spec_acceptance,
+        mean_accept_length,
+        accept_length_probs,
+        acceptance_seed,
+    } = opts;
+    let mode =
+        spec_acceptance.unwrap_or(if spec_tokens.is_some() { SpecAcceptance::Natural } else { SpecAcceptance::Forced });
+    let calibrated = mean_accept_length.is_some() || accept_length_probs.is_some();
+    if spec_tokens.is_some() != (mode == SpecAcceptance::Natural) || spec_tokens.is_some_and(<[u32]>::is_empty) {
+        return Err("--spec-tokens is required for natural acceptance and forbidden in other modes".into());
+    }
+    if mode != SpecAcceptance::Forced && (calibrated || acceptance_seed.is_some()) {
+        return Err("only forced acceptance supports calibration and seed options".into());
+    }
+    if mean_accept_length.is_some() && accept_length_probs.is_some() {
+        return Err("choose only one of --mean-accept-length and --accept-length-probs".into());
+    }
     let manifest_bytes =
         std::fs::read(manifest_path).map_err(|e| format!("read manifest `{}`: {e}", manifest_path.display()))?;
     let expected_sha = sha256_hex(&manifest_bytes);
@@ -364,7 +446,11 @@ pub fn compile_trace_to_workload_with_options(
                 context: kv_bucket,
                 count: 0,
                 fidelity_sum: 0.0,
+                acceptance: AcceptanceStats::default(),
             });
+            if phase == "spec_decode" && mode == SpecAcceptance::Forced && !calibrated {
+                entry.acceptance.observe(&step, rows_per_seq, raw_seqs)?;
+            }
             entry.count += 1;
             entry.fidelity_sum += step_fidelity;
         }
@@ -375,6 +461,10 @@ pub fn compile_trace_to_workload_with_options(
             "trace `{}` produced 0 valid workload buckets (total_steps={total_steps}, dropped={dropped})",
             trace_dir.display()
         ));
+    }
+
+    if (calibrated || acceptance_seed.is_some()) && !buckets.values().any(|b| b.phase == "spec_decode") {
+        return Err("forced calibration or seed supplied but the trace contains no speculative steps".into());
     }
 
     let mut scenarios: Vec<CompiledScenario> = Vec::with_capacity(buckets.len());
@@ -411,6 +501,15 @@ pub fn compile_trace_to_workload_with_options(
             context: acc.context,
             weight: acc.count,
             fidelity: mean_fid,
+            forced: if acc.phase == "spec_decode" && mode == SpecAcceptance::Forced {
+                Some(if calibrated {
+                    ForcedAcceptance::new(acc.rows, mean_accept_length, accept_length_probs)?
+                } else {
+                    acc.acceptance.calibration(acc.rows)?
+                })
+            } else {
+                None
+            },
         });
     }
 
@@ -446,6 +545,17 @@ pub fn compile_trace_to_workload_with_options(
         toml_out.push_str(&format!("seqs = {}\n", sc.seqs));
         toml_out.push_str(&format!("context = {}\n", sc.context));
         if sc.phase == "spec_decode" {
+            toml_out.push_str(&format!("acceptance = \"{}\"\n", mode.as_str()));
+        }
+        if let Some(calibration) = &sc.forced {
+            match calibration {
+                ForcedAcceptance::Mean(m) => toml_out.push_str(&format!("mean_accept_length = {m:?}\n")),
+                ForcedAcceptance::Probabilities(p) => toml_out.push_str(&format!("accept_length_probs = {p:?}\n")),
+            }
+            if let Some(seed) = acceptance_seed {
+                toml_out.push_str(&format!("acceptance_seed = {seed}\n"));
+            }
+        } else if sc.phase == "spec_decode" && mode == SpecAcceptance::Natural {
             let needed = sc.context.saturating_sub(sc.rows).max(1);
             let ids = spec_tokens.unwrap_or_default();
             if (ids.len() as u64) < needed {
@@ -480,4 +590,50 @@ pub fn compile_trace_to_workload_with_options(
         worst_bucket,
         out: out_path.display().to_string(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(total: i64, lengths: &str) -> StepRecord {
+        StepRecord {
+            seq: 0,
+            program: "verify".into(),
+            shape: String::new(),
+            vars: String::new(),
+            kv: 0,
+            graph: false,
+            start_ns: 0,
+            end_ns: 1,
+            accept_len: 2,
+            accepted_total: total,
+            accept_lengths: lengths.into(),
+            vmm_kv_mib: 0.0,
+            vmm_expert_mib: 0.0,
+            expert_cache_hit_permille: 0,
+            pcie_h2d_bytes: 0,
+            nvme_read_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn partial_histograms_fall_back_to_exact_sequence_weighted_means() {
+        let mut stats = AcceptanceStats::default();
+        stats.observe(&record(5, "4,1"), 4, 2).unwrap();
+        stats.observe(&record(23, ""), 4, 9).unwrap();
+        assert_eq!(stats.calibration(4).unwrap(), ForcedAcceptance::Mean(28.0 / 11.0));
+        let mut legacy = AcceptanceStats::default();
+        legacy.observe(&record(0, ""), 4, 1).unwrap();
+        assert_eq!(legacy.calibration(4).unwrap(), ForcedAcceptance::Probabilities(vec![0.0, 1.0, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn invalid_totals_and_incomplete_lengths_cannot_calibrate_a_bucket() {
+        for (total, lengths) in
+            [(-1, ""), (0, ""), (1, ""), (9, ""), (4, "4,1"), (5, "4"), (5, "4,0,1"), (5, "x,1"), (6, "5,1")]
+        {
+            assert!(AcceptanceStats::default().observe(&record(total, lengths), 4, 2).is_err());
+        }
+    }
 }

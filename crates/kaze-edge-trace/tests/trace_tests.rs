@@ -247,8 +247,14 @@ fn online_trace_session_rotates_and_workload_compiler_verifies_sha_and_sorts_mon
         scs.iter().map(|sc| sc["context"].as_integer().unwrap() * sc["seqs"].as_integer().unwrap()).collect();
     assert_eq!(footprints, vec![512, 2048, 4096, 16384], "must be monotonically sorted: {footprints:?}");
 
-    // Speculative traces have shape and timing only. A missing or short fixture must
-    // leave the last usable workload untouched.
+    let unused = WorkloadCompileOptions { mean_accept_length: Some(2.0), ..Default::default() };
+    assert!(compile_trace_to_workload_with_options(&manifest_path, &trace_dir, &out_toml, unused)
+        .unwrap_err()
+        .contains("no speculative steps"));
+    assert_eq!(std::fs::read_to_string(&out_toml).unwrap(), wl_text);
+
+    // A legacy rounded B>1 mean cannot recover the actual total. A missing or short
+    // fixture must leave the last usable workload untouched.
     let cfg = TraceWriterConfig::new(trace_dir.clone(), "trace-workload-test".into(), manifest_sha.clone());
     let session = OnlineTraceSession::start(cfg).unwrap();
     let mut row = StepTraceRow { kv: 500, accept_len: 2, ..Default::default() };
@@ -275,6 +281,50 @@ fn online_trace_session_rotates_and_workload_compiler_verifies_sha_and_sorts_mon
     let spec = scs.iter().find(|s| s["phase"].as_str() == Some("spec_decode")).unwrap();
     assert_eq!(spec["tokens"].as_array().unwrap().len(), 508);
     assert_eq!(scs.iter().filter(|s| s.get("tokens").is_some()).count(), 1);
+
+    assert_eq!(spec["acceptance"].as_str(), Some("natural"));
+
+    let exact_dir = dir.join("exact");
+    let cfg = TraceWriterConfig::new(exact_dir.clone(), "test".into(), manifest_sha.clone());
+    let session = OnlineTraceSession::start(cfg).unwrap();
+    row.accepted_total = 5;
+    row.accept_lengths[..2].copy_from_slice(&[4, 1]);
+    assert!(session.push_step(row, true));
+    session.rotate_now().unwrap();
+    session.shutdown();
+    let replay = |opts: WorkloadCompileOptions<'_>| {
+        compile_trace_to_workload_with_options(&manifest_path, &exact_dir, &out_toml, opts)?;
+        let text = std::fs::read_to_string(&out_toml).unwrap();
+        let doc: toml::Value = toml::from_str(&text).unwrap();
+        Ok::<_, String>(doc["scenarios"][0].clone())
+    };
+    let forced = replay(Default::default()).unwrap();
+    assert_eq!(forced["acceptance"].as_str(), Some("forced"));
+    assert!(forced.get("tokens").is_none());
+    let p = forced["accept_length_probs"].as_array().unwrap();
+    assert_eq!(p.iter().map(|v| v.as_float().unwrap()).collect::<Vec<_>>(), [0.5, 0.0, 0.0, 0.5]);
+    let mean = replay(WorkloadCompileOptions {
+        mean_accept_length: Some(2.75),
+        acceptance_seed: Some(7),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(mean["mean_accept_length"].as_float(), Some(2.75));
+    assert_eq!(mean["acceptance_seed"].as_integer(), Some(7));
+    let raw = replay(WorkloadCompileOptions { spec_acceptance: Some(SpecAcceptance::RawVerify), ..Default::default() })
+        .unwrap();
+    assert_eq!(raw["acceptance"].as_str(), Some("raw_verify"));
+    assert!(raw.get("accept_length_probs").is_none());
+    let before = std::fs::read(&out_toml).unwrap();
+    for opts in [
+        WorkloadCompileOptions { mean_accept_length: Some(5.0), ..Default::default() },
+        WorkloadCompileOptions { accept_length_probs: Some(&[1.0]), ..Default::default() },
+        WorkloadCompileOptions { spec_acceptance: Some(SpecAcceptance::Natural), ..Default::default() },
+        WorkloadCompileOptions { spec_tokens: Some(&ids), acceptance_seed: Some(42), ..Default::default() },
+    ] {
+        assert!(replay(opts).is_err());
+        assert_eq!(before, std::fs::read(&out_toml).unwrap());
+    }
 
     // Fail closed when target manifest SHA-256 differs from trace metadata!
     let other_manifest = dir.join("other_manifest.json");

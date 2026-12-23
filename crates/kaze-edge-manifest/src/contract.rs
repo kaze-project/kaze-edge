@@ -95,7 +95,7 @@ Single-page machine-verified contract for `kaze-edge` (`schema_version: "{sv}"`,
 | `test span` | `kaze-edge test span --ref <mA> --cand <mB> --kernels <kA> --cand-kernels <kB> --gpu <g> [--machine <m>] --weights <w> [--draft-weights <d>] --json` | `0` pass, `1` fail, `2` inconclusive |
 | `test logits` | `kaze-edge test logits {{record\|check}} ... --json` | `0` pass, `1` fail |
 | `bench` | `kaze-edge bench --manifest <mA> --kernels <kA> --compare <mB> --compare-kernels <kB> --workload <wl> --gpu <g> --abba-rounds <N> [--machine <m>] --weights <w> [--draft-weights <d>] [--screen-first --screen-min-delta-pct <f64>] [--fail-on-dropped] [--watchdog-secs <u64>] --json` | `0` ok, `1` error |
-| `serve` / `workload` | `kaze-edge serve --trace --trace-dir <dir> [--trace-port <p>] [--trace-spans] [--trace-gpu-kernels]` / `kaze-edge workload --manifest <m> [--machine <m>] [--gpu <g>] [--spec-tokens <ids.json>] --trace <dir> --out <workloads/serve.toml> --json` | `0` ok, `1` error |
+| `serve` / `workload` | `kaze-edge serve --trace --trace-dir <dir> [--trace-port <p>] [--trace-spans] [--trace-gpu-kernels]` / `kaze-edge workload --manifest <m> [--machine <m>] [--gpu <g>] [--spec-acceptance <mode>] [--mean-accept-length <n> \| --accept-length-probs <p1,...,pK>] [--acceptance-seed <u32>] [--spec-tokens <ids.json>] --trace <dir> --out <workloads/serve.toml> --json` | `0` ok, `1` error |
 
 ## JSON Schemas & ABI Notes
 
@@ -111,6 +111,7 @@ Single-page machine-verified contract for `kaze-edge` (`schema_version: "{sv}"`,
   `{{"pass": bool, "reason": "ok", "logits": {{"mean_kl": f64, "median_kl": f64, "p99_kl": f64, "max_kl": f64, "flips": u64, "regret_gt_1": u64, "max_regret": f64, "noise_floor": f64}}}}`
 - **`bench --compare --json`**:
   `{{"mode": "abba_compare", "screen_rejected": bool, "consistent_pairs": bool, "delta_pct": f64, "ref": {{"weighted": f64, "effective_context": u64, "effective_seqs": u64, "dropped": u64, "vram_static_mib": f64, "rss_mib": f64, "load_ms": f64}}, "cand": {{...}}, "scenarios": [...], "passes": [...]}}`
+- Each `spec_decode` scenario reports `acceptance` and `verify_tok_s`. `forced` echoes `acceptance_seed` and the selected `mean_accept_length` or `accept_length_probs`. It reports `mean_forced_tokens` and `simulated_tok_s` for `timing_scope = "draft_verify"`. `natural` adds `mean_accepted_tokens` and `effective_tok_s`. `raw_verify` measures only verification. Comparisons prefix both sides' metrics with `ref_` and `cand_`.
 - **`workload --trace --json`** (`[[scenarios]]` sorted in monotonically non-decreasing `context * seqs` order):
   `{{"pass": true, "steps": u64, "buckets": u64, "dropped": u64, "fidelity_pct": f64, "worst_bucket": "...", "out": "workloads/serve.toml"}}`
 - **HTTP Serving (`kaze-edge serve`)**:

@@ -583,7 +583,19 @@ enum Command {
     },
     /// Compile rotated `steps.parquet` serving traces into a monotonically sorted `workload.toml`.
     Workload {
-        /// JSON file containing a representative token ID array for spec_decode buckets.
+        /// Replay speculative rounds using forced (default), natural or raw_verify acceptance.
+        #[arg(long)]
+        spec_acceptance: Option<kaze_edge_trace::SpecAcceptance>,
+        /// Override trace calibration with the total tokens emitted per sequence in each round.
+        #[arg(long, conflicts_with = "accept_length_probs")]
+        mean_accept_length: Option<f64>,
+        /// Comma-separated probabilities of emitting 1 through K tokens per round.
+        #[arg(long, value_delimiter = ',')]
+        accept_length_probs: Option<Vec<f64>>,
+        /// Deterministic seed for forced replay on both sides of a comparison.
+        #[arg(long)]
+        acceptance_seed: Option<u32>,
+        /// Representative unsigned token ID array. Supplying this file selects natural acceptance.
         #[arg(long)]
         spec_tokens: Option<PathBuf>,
         /// Ordered physical GPU ordinals used to verify the manifest against machine.toml.
@@ -1264,13 +1276,29 @@ fn dispatch(cli: Cli) -> Result<i32, String> {
             })?;
             Ok(0)
         }
-        Command::Workload { manifest, machine, trace, out, gpu, spec_tokens, json } => {
+        Command::Workload {
+            manifest,
+            machine,
+            trace,
+            out,
+            gpu,
+            spec_tokens,
+            spec_acceptance,
+            mean_accept_length,
+            accept_length_probs,
+            acceptance_seed,
+            json,
+        } => {
             let manifest_path = require_path(manifest, target_cfg.manifest, "--manifest")?;
             let machine_path = machine.or(target_cfg.machine);
             let gpu_ordinals = gpu.map(|g| g.0).unwrap_or_else(|| target_cfg.gpu.into_iter().collect());
             cmd_workload::run(WorkloadOpts {
                 gpu_ordinals: &gpu_ordinals,
                 spec_tokens: spec_tokens.as_deref(),
+                spec_acceptance,
+                mean_accept_length,
+                accept_length_probs: accept_length_probs.as_deref(),
+                acceptance_seed,
                 manifest: &manifest_path,
                 machine: machine_path.as_deref(),
                 trace: &trace,
@@ -1916,7 +1944,7 @@ ram_budget = "48G"
         ])
         .expect("parse workload --trace");
         match wl.command {
-            Command::Workload { manifest, machine, trace, out, gpu, spec_tokens, json } => {
+            Command::Workload { manifest, machine, trace, out, gpu, spec_tokens, json, .. } => {
                 assert_eq!(manifest.as_deref(), Some(Path::new("m.json")));
                 assert_eq!(machine.as_deref(), Some(Path::new("machine.toml")));
                 assert_eq!(spec_tokens.as_deref(), Some(Path::new("ids.json")));
