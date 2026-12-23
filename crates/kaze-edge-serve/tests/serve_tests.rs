@@ -5909,8 +5909,7 @@ fn http_models_expose_max_model_len_and_post_tokenize_supports_vllm_and_llamacpp
 
 #[test]
 fn async_nvme_promote_preemption_and_blur_conflict_never_clobber_vram_or_leak_dram() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Condvar;
+    use std::sync::mpsc;
 
     // Backend whose `RestoreFromNvme` blocks on a gate so we can test deterministic races:
     // (1) `POST /v1/kv/blur` while async `PromoteFromNvme` is in flight -> 409 Conflict;
@@ -5919,9 +5918,8 @@ fn async_nvme_promote_preemption_and_blur_conflict_never_clobber_vram_or_leak_dr
     //     (never clobbers another active session's live VRAM slot/KV pages!).
     struct GatedNvmeBackend {
         base: SimBackend,
-        in_restore: Arc<(Mutex<bool>, Condvar)>,
-        release_restore: Arc<(Mutex<bool>, Condvar)>,
-        gate_enabled: Arc<AtomicBool>,
+        in_restore: mpsc::Sender<String>,
+        release_restore: Mutex<mpsc::Receiver<()>>,
     }
     impl ServeBackend for GatedNvmeBackend {
         fn descriptor(&self) -> BackendDescriptor {
@@ -5940,18 +5938,13 @@ fn async_nvme_promote_preemption_and_blur_conflict_never_clobber_vram_or_leak_dr
             self.base.apply_physical_op(op)
         }
         fn transfer_session(&self, op: SessionTransferOp<'_>) -> Result<u64, ServeError> {
-            if matches!(op, SessionTransferOp::RestoreFromNvme { .. }) && self.gate_enabled.load(Ordering::Acquire) {
-                {
-                    let (lock, cvar) = &*self.in_restore;
-                    let mut entered = lock.lock().unwrap();
-                    *entered = true;
-                    cvar.notify_all();
-                }
-                let (lock, cvar) = &*self.release_restore;
-                let mut go = lock.lock().unwrap();
-                while !*go {
-                    go = cvar.wait(go).unwrap();
-                }
+            if let SessionTransferOp::RestoreFromNvme { session_id, .. } = op {
+                self.in_restore.send(session_id.to_owned()).map_err(|e| ServeError::Backend(e.to_string()))?;
+                self.release_restore
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .map_err(|e| ServeError::Backend(e.to_string()))?;
             }
             self.base.transfer_session(op)
         }
@@ -5969,13 +5962,11 @@ fn async_nvme_promote_preemption_and_blur_conflict_never_clobber_vram_or_leak_dr
         }
     }
 
-    let in_restore = Arc::new((Mutex::new(false), Condvar::new()));
-    let release_restore = Arc::new((Mutex::new(false), Condvar::new()));
-    let gate_enabled = Arc::new(AtomicBool::new(true));
+    let (in_restore, entered) = mpsc::channel();
+    let (release, release_restore) = mpsc::channel();
 
     let mut cfg = test_cfg();
-    // Force SpillToNvme via DRAM budget fitting 1 session (~128 MiB) so the 2nd session spills
-    // `sess_nvme` to NVMe, plus tiny warming TTL so `on_tick` demotes `Warming` -> `DramCold`!
+    // Only one cold session (~128 MiB) fits. Expire the warmed session while its restore is blocked.
     cfg.lifecycle_config.dram_budget_bytes = 200 * MIB;
     cfg.lifecycle_config.spill_policy = SpillPolicy::Always;
     cfg.lifecycle_config.spill_dir = std::env::temp_dir()
@@ -5987,15 +5978,14 @@ fn async_nvme_promote_preemption_and_blur_conflict_never_clobber_vram_or_leak_dr
 
     let backend = Arc::new(GatedNvmeBackend {
         base: SimBackend::new("async-race-model").with_default_reply_tokens(2),
-        in_restore: Arc::clone(&in_restore),
-        release_restore: Arc::clone(&release_restore),
-        gate_enabled: Arc::clone(&gate_enabled),
+        in_restore,
+        release_restore: Mutex::new(release_restore),
     });
     let server = ServeHandle::start(cfg, Arc::clone(&backend) as Arc<dyn ServeBackend>).expect("start server");
     let addr = server.local_addr();
 
-    // 1. Run two sessions to spill `sess_nvme` to NVMe.
-    for sid in ["sess_nvme", "sess_filler"] {
+    let sessions = ["sess_b", "sess_a"];
+    for sid in sessions {
         let (st, _) = http_json(
             addr,
             "POST",
@@ -6010,86 +6000,70 @@ fn async_nvme_promote_preemption_and_blur_conflict_never_clobber_vram_or_leak_dr
         );
         assert_eq!(st, 200);
     }
-    // Poll briefly until `sess_nvme` is NvmeSpilled (spills run on async I/O thread).
+    // Demotions in the same millisecond tie-break by ID. Follow the actual spill victim.
     let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        let (_, ps) = http_json(addr, "GET", "/v1/pool/status", &[], None);
-        let is_spilled = ps["sessions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|s| s["session_id"] == "sess_nvme" && s["state"]["kind"] == "nvme_spilled");
-        if is_spilled {
-            break;
+    let sid = loop {
+        let (st, ps) = http_json(addr, "GET", "/v1/pool/status", &[], None);
+        assert_eq!(st, 200, "pool status failed: {ps}");
+        let entries = ps["sessions"].as_array().expect("pool sessions");
+        if let Some(spilled) = entries.iter().find(|s| s["state"]["kind"] == "nvme_spilled") {
+            let sid = spilled["session_id"].as_str().expect("spilled session ID");
+            assert!(sessions.contains(&sid), "unexpected spill victim: {ps}");
+            break sid.to_owned();
         }
-        assert!(Instant::now() < deadline, "sess_nvme never reached nvme_spilled: {ps}");
+        assert!(Instant::now() < deadline, "neither session reached nvme_spilled: {ps}");
         thread::sleep(Duration::from_millis(15));
-    }
+    };
 
-    // 2. Trigger `POST /v1/kv/warm` for `sess_nvme` -> enters gated `RestoreFromNvme` on async I/O thread.
-    let (st, warm_resp) = http_json(addr, "POST", "/v1/kv/warm", &[], Some(json!({ "session_id": "sess_nvme" })));
+    // Take the baseline before expiry so an erroneous demotion during the restore is visible.
+    let before = backend.base.trace_snapshot();
+    let body = json!({ "session_id": sid });
+    let (st, warm_resp) = http_json(addr, "POST", "/v1/kv/warm", &[], Some(body.clone()));
     assert_eq!(st, 200, "warm failed: {warm_resp}");
+    assert_eq!(entered.recv_timeout(Duration::from_secs(3)).expect("async RestoreFromNvme"), sid);
 
-    {
-        let (lock, cvar) = &*in_restore;
-        let mut entered = lock.lock().unwrap();
-        while !*entered {
-            let (g, res) = cvar.wait_timeout(entered, Duration::from_secs(3)).unwrap();
-            entered = g;
-            assert!(!res.timed_out(), "timed out waiting for async RestoreFromNvme");
-        }
-    }
-
-    // 3. `POST /v1/kv/blur` while async `PromoteFromNvme` is in flight MUST return 409 Conflict!
-    let (blur_st, blur_resp) = http_json(addr, "POST", "/v1/kv/blur", &[], Some(json!({ "session_id": "sess_nvme" })));
+    let (blur_st, blur_resp) = http_json(addr, "POST", "/v1/kv/blur", &[], Some(body.clone()));
     assert_eq!(blur_st, 409, "blur during in-flight async promote must return 409: {blur_resp}");
 
-    // 4. Wait past `warming_ttl_ms` (80ms) so `on_tick` expires `sess_nvme` from `Warming` -> `DramCold`
-    //    while `RestoreFromNvme` is STILL blocked!
+    // Let the warming TTL expire while the I/O worker is still blocked.
     let exp_deadline = Instant::now() + Duration::from_secs(3);
     loop {
-        let (_, ps) = http_json(addr, "GET", "/v1/pool/status", &[], None);
+        let (st, ps) = http_json(addr, "GET", "/v1/pool/status", &[], None);
+        assert_eq!(st, 200, "pool status failed: {ps}");
         let is_dram_cold = ps["sessions"]
             .as_array()
             .into_iter()
             .flatten()
-            .any(|s| s["session_id"] == "sess_nvme" && s["state"]["kind"] == "dram_cold");
+            .any(|s| s["session_id"] == sid && s["state"]["kind"] == "dram_cold");
         if is_dram_cold {
             break;
         }
-        assert!(Instant::now() < exp_deadline, "sess_nvme never expired to dram_cold: {ps}");
+        assert!(Instant::now() < exp_deadline, "{sid} never expired to dram_cold: {ps}");
         thread::sleep(Duration::from_millis(15));
     }
 
-    // Record promotes & demotes BEFORE releasing RestoreFromNvme.
-    let trace_before = backend.base.trace_snapshot();
-    let promotes_before = trace_before.promotes.iter().filter(|p| p.0 == "sess_nvme").count();
-    let demotes_before = trace_before.demotes.iter().filter(|d| d.0 == "sess_nvme").count();
-
-    // 5. Release `RestoreFromNvme` and let actor drain `IoCompletion::Promote`.
-    {
-        let (lock, cvar) = &*release_restore;
-        *lock.lock().unwrap() = true;
-        cvar.notify_all();
+    // Blur is a no-op on DramCold and returns 409 until the actor consumes the restore completion.
+    release.send(()).expect("release RestoreFromNvme");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let (st, resp) = http_json(addr, "POST", "/v1/kv/blur", &[], Some(body.clone()));
+        if st == 200 {
+            assert_eq!(resp["state"]["kind"], "dram_cold", "{resp}");
+            assert_eq!(resp["actions"], json!([]), "{resp}");
+            break;
+        }
+        assert_eq!(st, 409, "unexpected blur response: {resp}");
+        assert!(Instant::now() < deadline, "restore completion never drained for {sid}: {resp}");
+        thread::sleep(Duration::from_millis(15));
     }
-    thread::sleep(Duration::from_millis(60));
-    let (_, _ps_after) = http_json(addr, "GET", "/v1/pool/status", &[], None);
 
-    let trace_after = backend.base.trace_snapshot();
-    let promotes_after = trace_after.promotes.iter().filter(|p| p.0 == "sess_nvme").count();
-    let demotes_after = trace_after.demotes.iter().filter(|d| d.0 == "sess_nvme").count();
-    assert_eq!(
-        promotes_after, promotes_before,
-        "expired/preempted Warming session MUST NOT execute PromoteToVram after RestoreFromNvme finishes!"
-    );
-    assert_eq!(
-        demotes_after, demotes_before,
-        "DemoteToDram must be skipped while session is awaiting async RestoreFromNvme"
-    );
-    assert!(
-        !trace_after.released_sessions.iter().any(|s| s == "sess_nvme"),
-        "expired Warming -> DramCold session must preserve its restored DRAM snapshot!"
-    );
+    let after = backend.base.trace_snapshot();
+    assert_eq!(after.nvme_restores.len(), 1);
+    assert_eq!(after.nvme_restores[0].0, sid);
+    assert_eq!(after.physical_bindings.len(), before.physical_bindings.len(), "expired session rebound");
+    assert_eq!(after.promotes, before.promotes, "expired session uploaded to VRAM");
+    assert_eq!(after.demotes, before.demotes, "empty VRAM copied over the cold snapshot");
+    assert!(!after.released_sessions.contains(&sid), "restored DRAM snapshot released");
 
     server.shutdown();
 }
