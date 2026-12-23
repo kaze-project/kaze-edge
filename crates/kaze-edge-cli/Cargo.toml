@@ -9,6 +9,10 @@ license.workspace = true
 name = "kaze-edge"
 path = "src/main.rs"
 
+[features]
+default = ["cuda-tests"]
+cuda-tests = []
+
 [dependencies]
 kaze-edge-manifest.workspace = true
 kaze-edge-mem.workspace = true

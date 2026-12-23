@@ -78,7 +78,7 @@ python3 examples/minimal_offload/build.py && python3 examples/minimal_offload/ve
 # Hosted Linux CI without a CUDA driver. CUDA tests still compile and report as ignored.
 cargo test --workspace --no-default-features -- --test-threads=1
 
-# Full suite on a CUDA host with nvcc. cuda-tests is enabled by default in mem and exec.
+# Full suite on a CUDA host with nvcc. cuda-tests is enabled by default in mem, exec and cli.
 cargo test --workspace -- --test-threads=1
 ```
 
@@ -136,7 +136,7 @@ Pure-CPU core crates (`manifest`, `pool`, `test`, `serve`), `runtime`, and the `
 | [CPU Kernel C-ABI](docs/cpu-abi.md) | `KazeCpuCtx` layout, `parallel_steal`, NUMA callbacks, build hygiene |
 | [Runtime & Five-Tier Memory](docs/runtime.md) | Physical arenas, multi-GPU, UMA folding, VMM, `.kew` caching, 4-engine telemetry |
 | [Elastic Pool & Edge Scheduler](docs/pool.md) | Elastic VMM accounting, CoW paging, Radix prefix tree, concurrency & spilling |
-| [CLI, Testing & Benchmarking](docs/cli-and-testing.md) | 10 CLI subcommands, `kaze-edge.toml`, `test {span, logits, invariants}`, ABBA `bench`, `workload` |
+| [CLI, Testing & Benchmarking](docs/cli-and-testing.md) | 10 CLI subcommands, `kaze-edge.toml`, `test {span, logits, invariants}`, ABBA `bench`, [speculative trace replay](docs/cli-and-testing.md#replaying-speculative-traces) |
 | [Local Agent Serving](docs/serve.md) | OpenAI/Anthropic APIs, multimodal VLM, tool/reasoning parsers, `/v1/kv/*` & `/v1/vram` |
 | [Hardware & Runtime Lessons](docs/lessons.md) | CUDA Graph, VMM, NUMA, and concurrency invariants |
 | [Scope & Roadmap](docs/roadmap.md) | Completed `edge-1` capabilities, planned extensions, explicit non-goals |
