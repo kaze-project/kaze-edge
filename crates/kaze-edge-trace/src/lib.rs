@@ -10,12 +10,14 @@
 
 #![cfg_attr(not(feature = "cupti"), forbid(unsafe_code))]
 
+pub mod acceptance;
 pub mod cupti;
 pub mod parquet;
 pub mod ring;
 pub mod workload;
 pub mod writer;
 
+pub use acceptance::{ForcedAcceptance, SpecAcceptance};
 pub use cupti::{probe_cupti, CuptiProbeStatus};
 pub use parquet::{
     read_spans_parquet, read_steps_parquet, write_spans_parquet, write_steps_parquet, SpanRecord, StepRecord,

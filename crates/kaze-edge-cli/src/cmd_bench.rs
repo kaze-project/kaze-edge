@@ -9,7 +9,10 @@ use kaze_edge_exec::{Engine, StepTelemetry};
 use kaze_edge_manifest::{CalibRole, Fill, LogitsLayout, Manifest, Protocol, VarRole};
 use kaze_edge_serve::EdgeTokenizer;
 use kaze_edge_test::{compute_median, compute_percentile};
+use kaze_edge_trace::{ForcedAcceptance, SpecAcceptance};
 use serde::Deserialize;
+
+mod forced;
 
 use crate::config::CliPinMode;
 use kaze_edge_runtime::{
@@ -120,9 +123,85 @@ struct ScenarioSpec {
     iters: Option<usize>,
     #[serde(default)]
     prompt: Option<String>,
+    #[serde(default)]
+    acceptance: Option<SpecAcceptance>,
+    #[serde(default)]
+    mean_accept_length: Option<f64>,
+    #[serde(default)]
+    accept_length_probs: Option<Vec<f64>>,
+    #[serde(default)]
+    acceptance_seed: Option<u32>,
 }
 
 impl ScenarioSpec {
+    fn calibration(&self) -> Result<ForcedAcceptance, String> {
+        ForcedAcceptance::new(
+            self.rows.unwrap_or_default(),
+            self.mean_accept_length,
+            self.accept_length_probs.as_deref(),
+        )
+        .map_err(|e| format!("scenario `{}`: {e}", self.name))
+    }
+
+    fn report_forced_controls(&self, row: &mut serde_json::Value) {
+        row["timing_scope"] = serde_json::json!("draft_verify");
+        row["acceptance_seed"] = serde_json::json!(self.acceptance_seed.unwrap_or_default());
+        if let Some(m) = self.mean_accept_length {
+            row["mean_accept_length"] = serde_json::json!(m);
+        }
+        if let Some(p) = &self.accept_length_probs {
+            row["accept_length_probs"] = serde_json::json!(p);
+        }
+    }
+
+    fn has_prompt(&self) -> bool {
+        self.prompt.is_some() || matches!(self.tokens, Some(ScenarioTokensField::TokenIds(_)))
+    }
+
+    fn check_acceptance(&self) -> Result<(), String> {
+        let calibrated =
+            self.mean_accept_length.is_some() || self.accept_length_probs.is_some() || self.acceptance_seed.is_some();
+        if self.phase != ScenarioPhase::SpecDecode {
+            if self.acceptance.is_some() || calibrated {
+                return Err(format!("scenario `{}`: acceptance requires spec_decode", self.name));
+            }
+            return Ok(());
+        }
+        if self.requested_rows().is_some_and(|k| k < 2 || k > self.declared_context()) {
+            return Err(format!("scenario `{}`: spec_decode requires 1 < rows <= context", self.name));
+        }
+        if matches!(self.acceptance, Some(SpecAcceptance::Forced | SpecAcceptance::RawVerify)) && self.has_prompt() {
+            return Err(format!("scenario `{}`: only natural acceptance takes prompt tokens", self.name));
+        }
+        if self.acceptance == Some(SpecAcceptance::Forced) {
+            self.calibration()?;
+        } else if calibrated {
+            return Err(format!("scenario `{}`: calibration and seed require forced acceptance", self.name));
+        }
+        Ok(())
+    }
+
+    fn bind_acceptance(&mut self, opts: &BenchOpts) -> Result<(), String> {
+        if self.phase != ScenarioPhase::SpecDecode {
+            return Ok(());
+        }
+        let cli_input = opts.tokens.is_some() || opts.prompt.is_some();
+        let has_prompt = self.has_prompt() || cli_input;
+        let mode = self.acceptance.unwrap_or(if !has_prompt && opts.synthetic_verify {
+            SpecAcceptance::RawVerify
+        } else {
+            SpecAcceptance::Natural
+        });
+        if has_prompt != (mode == SpecAcceptance::Natural) {
+            return Err(format!("scenario `{}`: natural acceptance requires a prompt or tokens. For synthetic inputs use forced calibration or --synthetic-verify", self.name));
+        }
+        if opts.synthetic_verify && mode != SpecAcceptance::RawVerify {
+            return Err(format!("scenario `{}`: --synthetic-verify conflicts with {}", self.name, mode.as_str()));
+        }
+        self.acceptance = Some(mode);
+        Ok(())
+    }
+
     fn requested_rows(&self) -> Option<u64> {
         let tok_rows = match self.tokens {
             Some(ScenarioTokensField::RowCount(r)) => Some(r),
@@ -182,7 +261,7 @@ struct ScenarioRun {
     mean_accepted_tokens: Option<f64>,
     verify_tok_s: Option<f64>,
     effective_tok_s: Option<f64>,
-    synthetic_verify: bool,
+    acceptance: Option<SpecAcceptance>,
     /// Unrounded paired telemetry snapshot from the median-latency iteration.
     telemetry_raw: StepTelemetry,
     /// Display-rounded telemetry derived from `telemetry_raw` (GB/s computed before rounding).
@@ -291,6 +370,7 @@ fn parse_and_validate_workload_str(raw: &str, label: &str) -> Result<Vec<Scenari
                 ));
             }
         }
+        sc.check_acceptance()?;
         if sc.phase == ScenarioPhase::SpecDecode && sc.prompt.as_ref().is_some_and(|p| p.trim().is_empty()) {
             return Err(format!("bench scenario `{}` in `{label}` has a blank speculative prompt", sc.name));
         }
@@ -322,14 +402,21 @@ fn load_and_validate_workload(path: &Path) -> Result<Vec<ScenarioSpec>, String> 
 
 pub fn run(opts: BenchOpts) -> Result<i32, String> {
     let bench_start = std::time::Instant::now();
-    let scenarios = load_and_validate_workload(&opts.workload)?;
+    let load = |path: &Path| {
+        let mut scenarios = load_and_validate_workload(path)?;
+        for sc in &mut scenarios {
+            sc.bind_acceptance(&opts)?;
+        }
+        Ok::<_, String>(scenarios)
+    };
+    let scenarios = load(&opts.workload)?;
 
     if let Some(ref cand_manifest) = opts.compare {
         if opts.abba_rounds == 0 {
             return Err("`--abba-rounds` must be >= 1".to_string());
         }
         let cand_scenarios = match opts.compare_workload.as_deref() {
-            Some(cw) => Some(load_and_validate_workload(cw)?),
+            Some(cw) => Some(load(cw)?),
             None => None,
         };
         let (report, has_dropped) = run_compare_abba(
@@ -436,7 +523,26 @@ fn validate_compare_workloads(ref_scenarios: &[ScenarioSpec], cand_scenarios: &[
                 rsc.weight, csc.weight
             ));
         }
+        if rsc.phase != csc.phase
+            && [rsc.acceptance, csc.acceptance]
+                .iter()
+                .any(|a| matches!(a, Some(SpecAcceptance::Forced | SpecAcceptance::RawVerify)))
+        {
+            return Err(format!("scenario `{name}` requires the same phase for forced or raw comparisons"));
+        }
         if rsc.phase == ScenarioPhase::SpecDecode && csc.phase == ScenarioPhase::SpecDecode {
+            if rsc.acceptance.unwrap_or(SpecAcceptance::Natural) != csc.acceptance.unwrap_or(SpecAcceptance::Natural) {
+                return Err(format!("scenario `{name}` acceptance mode mismatch"));
+            }
+            if rsc.acceptance == Some(SpecAcceptance::Forced)
+                && (rsc.rows != csc.rows
+                    || rsc.calibration()? != csc.calibration()?
+                    || rsc.acceptance_seed.unwrap_or_default() != csc.acceptance_seed.unwrap_or_default()
+                    || rsc.iters != csc.iters
+                    || rsc.warmup != csc.warmup)
+            {
+                return Err(format!("scenario `{name}` forced replay schedule mismatch"));
+            }
             fn ids(sc: &ScenarioSpec) -> Option<&[i64]> {
                 match sc.tokens.as_ref() {
                     Some(ScenarioTokensField::TokenIds(ids)) => Some(ids),
@@ -652,8 +758,10 @@ fn run_compare_abba(
         let cand_accs: Vec<f64> = c_list.iter().filter_map(|s| s.mean_accepted_tokens).collect();
         let ref_mean_acc = (!ref_accs.is_empty()).then(|| compute_median(&ref_accs));
         let cand_mean_acc = (!cand_accs.is_empty()).then(|| compute_median(&cand_accs));
-        let synthetic = ref_first.is_some_and(|s| s.synthetic_verify);
-        if synthetic != cand_first.is_some_and(|s| s.synthetic_verify) {
+        let ref_mode = ref_first.and_then(|s| s.acceptance);
+        let cand_mode = cand_first.and_then(|s| s.acceptance);
+        let synthetic = ref_mode == Some(SpecAcceptance::RawVerify);
+        if synthetic != (cand_mode == Some(SpecAcceptance::RawVerify)) {
             return Err(format!("scenario `{name}` mixes real and synthetic verification"));
         }
         let ref_seqs = ref_first.map_or(1, |s| s.seqs) as f64;
@@ -661,8 +769,13 @@ fn run_compare_abba(
         let ref_rows = ref_first.map_or(1, |s| s.total_rows) as f64;
         let cand_rows = cand_first.map_or(1, |s| s.total_rows) as f64;
 
-        // Effective tok/s: for `spec_decode`, use real `mean_accepted_tokens * seqs / median_s`
-        // (NEVER raw `K * seqs / median_s`).
+        // Score emitted tokens in natural and forced runs, verified rows only in raw diagnostics.
+        if ref_mode == Some(SpecAcceptance::Forced)
+            && cand_mode == ref_mode
+            && (ref_mean_acc != cand_mean_acc || ref_seqs != cand_seqs || ref_rows != cand_rows)
+        {
+            return Err(format!("scenario `{name}` forced replay geometry or counts differ across sides"));
+        }
         let ref_eff_tokens = ref_mean_acc.map_or(ref_rows, |ma| ma * ref_seqs);
         let cand_eff_tokens = cand_mean_acc.map_or(cand_rows, |ma| ma * cand_seqs);
         let ref_tps = if ref_med_us > 0.0 { ref_eff_tokens / (ref_med_us * 1e-6) } else { 0.0 };
@@ -711,6 +824,14 @@ fn run_compare_abba(
             "ref_telemetry": ref_tel,
             "cand_telemetry": cand_tel,
         });
+        if let Some(mode) = ref_mode.or(cand_mode) {
+            entry["acceptance"] = serde_json::json!(mode);
+            entry["ref_acceptance"] = serde_json::json!(ref_mode);
+            entry["cand_acceptance"] = serde_json::json!(cand_mode);
+            if mode == SpecAcceptance::Forced {
+                sc.report_forced_controls(&mut entry);
+            }
+        }
         if synthetic {
             entry["synthetic_verify"] = serde_json::json!(true);
             entry["ref_verify_tok_s"] = serde_json::json!(round2(ref_tps));
@@ -718,15 +839,31 @@ fn run_compare_abba(
         }
         if let Some(rma) = ref_mean_acc {
             let ref_verify = if ref_med_us > 0.0 { ref_rows / (ref_med_us * 1e-6) } else { 0.0 };
-            entry["ref_mean_accepted_tokens"] = serde_json::json!(round3(rma));
+            entry[if ref_mode == Some(SpecAcceptance::Forced) {
+                "ref_mean_forced_tokens"
+            } else {
+                "ref_mean_accepted_tokens"
+            }] = serde_json::json!(round3(rma));
             entry["ref_verify_tok_s"] = serde_json::json!(round2(ref_verify));
-            entry["ref_effective_tok_s"] = serde_json::json!(round2(ref_tps));
+            entry[if ref_mode == Some(SpecAcceptance::Forced) {
+                "ref_simulated_tok_s"
+            } else {
+                "ref_effective_tok_s"
+            }] = serde_json::json!(round2(ref_tps));
         }
         if let Some(cma) = cand_mean_acc {
             let cand_verify = if cand_med_us > 0.0 { cand_rows / (cand_med_us * 1e-6) } else { 0.0 };
-            entry["cand_mean_accepted_tokens"] = serde_json::json!(round3(cma));
+            entry[if cand_mode == Some(SpecAcceptance::Forced) {
+                "cand_mean_forced_tokens"
+            } else {
+                "cand_mean_accepted_tokens"
+            }] = serde_json::json!(round3(cma));
             entry["cand_verify_tok_s"] = serde_json::json!(round2(cand_verify));
-            entry["cand_effective_tok_s"] = serde_json::json!(round2(cand_tps));
+            entry[if cand_mode == Some(SpecAcceptance::Forced) {
+                "cand_simulated_tok_s"
+            } else {
+                "cand_effective_tok_s"
+            }] = serde_json::json!(round2(cand_tps));
         }
         if let (Some(rf), Some(cf)) = (ref_first, cand_first) {
             if rf.phase != cf.phase || rf.rows != cf.rows || rf.total_rows != cf.total_rows {
@@ -878,7 +1015,8 @@ fn run_single_manifest(
 
     let results: Vec<serde_json::Value> = sc_runs
         .iter()
-        .map(|s| {
+        .zip(side.scenarios)
+        .map(|(s, sc)| {
             let mut obj = serde_json::json!({
                 "name": s.name,
                 "phase": s.phase,
@@ -906,17 +1044,22 @@ fn run_single_manifest(
                 "vmm_expert_mib": round2(s.vmm_expert_mib),
                 "offload_frac_q16": s.offload_frac_q16,
             });
+            let forced = s.acceptance == Some(SpecAcceptance::Forced);
             if let Some(ma) = s.mean_accepted_tokens {
-                obj["mean_accepted_tokens"] = serde_json::json!(round3(ma));
+                obj[if forced { "mean_forced_tokens" } else { "mean_accepted_tokens" }] = serde_json::json!(round3(ma));
             }
             if let Some(vt) = s.verify_tok_s {
                 obj["verify_tok_s"] = serde_json::json!(round2(vt));
             }
             if let Some(et) = s.effective_tok_s {
-                obj["effective_tok_s"] = serde_json::json!(round2(et));
+                obj[if forced { "simulated_tok_s" } else { "effective_tok_s" }] = serde_json::json!(round2(et));
             }
-            if s.phase == "spec_decode" {
-                obj["synthetic_verify"] = serde_json::json!(s.synthetic_verify);
+            if let Some(mode) = s.acceptance {
+                obj["acceptance"] = serde_json::json!(mode);
+                obj["synthetic_verify"] = serde_json::json!(mode == SpecAcceptance::RawVerify);
+                if forced {
+                    sc.report_forced_controls(&mut obj);
+                }
             }
             obj
         })
@@ -1065,7 +1208,10 @@ fn decode_step_window(
 
 #[inline]
 fn synthetic_token_at(pos: u64, seq: u64, vocab_size: u64) -> i64 {
-    let v = vocab_size.max(2);
+    if vocab_size <= 1 {
+        return 0;
+    }
+    let v = vocab_size;
     // Keep synthetic tokens strictly in `[1, vocab_size)` so `Fill::NgramIds` is never all zeros.
     ((((pos.wrapping_add(seq.wrapping_mul(31))).wrapping_mul(7919).wrapping_add(42)) % (v - 1)) + 1) as i64
 }
@@ -1399,13 +1545,24 @@ fn execute_scenarios(
         .unwrap_or(1);
     let max_tokens_var = max_total_tokens(&manifest, protocol.as_ref()).map(|v| v as u64).unwrap_or(4096);
     let max_context_var = max_context_limit(&manifest, protocol.as_ref()).map(|v| v as u64);
-    let vocab_size =
-        manifest_vocab_size(&manifest, protocol.as_ref(), &engine.resolved_calib).unwrap_or(65_536).max(1) as u64;
-
-    let needs_tok = opts.prompt.is_some() || opts.tokenizer.is_some() || scenarios.iter().any(|sc| sc.prompt.is_some());
-    let tokenizer = if needs_tok { load_tokenizer_and_chat(opts.tokenizer.as_deref(), side_weights)?.0 } else { None };
-
     let mut fill_plan = StepFillPlan::from_engine(engine);
+    let logits_vocab = manifest_vocab_size(&manifest, protocol.as_ref(), &engine.resolved_calib);
+    let needs_forced_vocab = logits_vocab.is_none()
+        && fill_plan.has_fill(Fill::InputTokens)
+        && scenarios.iter().any(|sc| sc.acceptance == Some(SpecAcceptance::Forced));
+    let needs_tok = needs_forced_vocab
+        || opts.prompt.is_some()
+        || opts.tokenizer.is_some()
+        || scenarios.iter().any(|sc| sc.prompt.is_some());
+    let tokenizer = if needs_tok { load_tokenizer_and_chat(opts.tokenizer.as_deref(), side_weights)?.0 } else { None };
+    let known_vocab = logits_vocab.or_else(|| tokenizer.as_ref().map(|t| t.vocab_size())).filter(|n| *n > 0);
+    if needs_forced_vocab && known_vocab.is_none() {
+        return Err(
+            "forced replay needs a logits width or a tokenizer from --weights or --tokenizer to generate valid IDs"
+                .into(),
+        );
+    }
+    let vocab_size = known_vocab.unwrap_or(65_536) as u64;
 
     let mut runs = Vec::new();
     let mut weighted_log_sum = 0.0f64;
@@ -1492,7 +1649,7 @@ fn execute_scenarios(
         let mut latencies_us = Vec::with_capacity(sc_iters);
         let mut telemetries = Vec::with_capacity(sc_iters);
         let mut accepted_counts: Vec<usize> = Vec::new();
-        let mut used_synthetic_verify = false;
+        let used_synthetic_verify = sc.acceptance == Some(SpecAcceptance::RawVerify);
 
         let (executed_rows_per_seq, actual_total_rows, effective_context) = if phase == "prefill" {
             let batch = SyntheticBatch::new(&fill_plan, seqs, prefill_eff_ctx, vocab_size)?;
@@ -1554,17 +1711,6 @@ fn execute_scenarios(
             }
             (prefill_rows, prefill_rows.saturating_mul(seqs), prefill_eff_ctx)
         } else if phase == "spec_decode" {
-            // Execute `draft_prog` + `spec_prog` via canonical `SpecDecodeStep`, read real
-            // `Fill::AcceptedCount`, and fail closed without real prompt inputs unless `--synthetic-verify`.
-            let scenario_prompt = resolve_scenario_prompt_tokens(sc, opts, tokenizer.as_deref())?;
-            let has_real_prompt = scenario_prompt.is_some();
-            if !has_real_prompt && !opts.synthetic_verify {
-                return Err(format!(
-                    "bench scenario `{name}` (`phase = \"spec_decode\"`) requires real prompt inputs (`--prompt`, `--tokens`, or scenario `tokens`) to measure genuine acceptance via `Fill::AcceptedCount`, or pass `--synthetic-verify` to benchmark synthetic verification throughput"
-                ));
-            }
-            used_synthetic_verify = !has_real_prompt;
-
             let block_k = program_tokens_per_seq(&manifest, &prog_name) as u64;
             let total_rows = block_k.saturating_mul(seqs);
             let total_steps = sc_warmup.saturating_add(sc_iters);
@@ -1573,7 +1719,35 @@ fn execute_scenarios(
             if context < block_k || eff_ctx < block_k || total_rows > max_tokens_var {
                 return Err(format!("scenario `{name}` cannot execute K={block_k}, B={seqs}, context={context}"));
             }
-            if let Some(prompt) = scenario_prompt {
+            if sc.acceptance == Some(SpecAcceptance::Forced) {
+                let checked = protocol.as_ref().ok_or("forced replay requires a checked protocol")?;
+                let step = SpecDecodeStep::for_program(&manifest, Some(checked), &prog_name)?;
+                if !step.supports_ragged_batch(&manifest, Some(checked), engine.memory(), seqs as usize) {
+                    return Err(format!("scenario `{name}` cannot force {seqs} independent sequences"));
+                }
+                let replay = forced::Replay::new(
+                    sc,
+                    &fill_plan,
+                    seqs as usize,
+                    eff_ctx as usize,
+                    step.block_k,
+                    vocab_size,
+                    sc_warmup,
+                    sc_iters,
+                )?;
+                for i in 0..total_steps {
+                    check_watchdog(bench_start, opts.watchdog_secs, name)?;
+                    let (us, telemetry, emitted) =
+                        replay.round(i, engine, &manifest, checked, &mut fill_plan, &step)?;
+                    if i >= sc_warmup {
+                        latencies_us.push(us);
+                        telemetries.push(telemetry);
+                        accepted_counts.extend(emitted);
+                    }
+                }
+            } else if !used_synthetic_verify {
+                let prompt = resolve_scenario_prompt_tokens(sc, opts, tokenizer.as_deref())?
+                    .ok_or("natural acceptance needs a prompt")?;
                 let spec_step = SpecDecodeStep::for_program(&manifest, protocol.as_ref(), &prog_name)
                     .map_err(|e| format!("bench scenario `{name}`: {e}"))?;
                 let batch = seqs as usize;
@@ -1759,7 +1933,7 @@ fn execute_scenarios(
             mean_accepted_tokens,
             verify_tok_s,
             effective_tok_s,
-            synthetic_verify: used_synthetic_verify,
+            acceptance: sc.acceptance,
             telemetry_raw,
             telemetry_median,
             graph_captures: st_after.graph_captures.saturating_sub(st_before.graph_captures),
@@ -2000,6 +2174,16 @@ mod tests {
     }
 
     #[test]
+    fn synthetic_replay_respects_even_a_single_token_vocabulary() {
+        for size in [1, 2, 37, 1024] {
+            for pos in 0..64 {
+                let id = synthetic_token_at(pos, 17, size);
+                assert!((0..size as i64).contains(&id));
+            }
+        }
+    }
+
+    #[test]
     fn speculative_inputs_are_unambiguous_and_in_range() {
         let parse = |fields: &str| {
             parse_and_validate_workload_str(
@@ -2028,6 +2212,59 @@ mod tests {
         assert_eq!(resolve_scenario_prompt_tokens(&sc, &opts, None).unwrap(), Some(vec![0, u32::MAX as i64]));
         opts.prompt = Some("x".into());
         assert!(resolve_scenario_prompt_tokens(&sc, &opts, None).is_err());
+    }
+
+    #[test]
+    fn speculative_modes_reject_invalid_mixes_and_mismatched_abba_schedules() {
+        let parse = |fields: &str| {
+            parse_and_validate_workload_str(
+                &format!("[[scenarios]]\nname='s'\nphase='spec_decode'\nrows=4\ncontext=8\n{fields}"),
+                "inline",
+            )
+        };
+        let forced = |fields: &str| parse(&format!("acceptance='forced'\n{fields}"));
+        let baseline = forced("mean_accept_length=2.5").unwrap();
+        assert!(forced("mean_accept_length=2").is_ok());
+        assert!(forced("accept_length_probs=[0,0,1,0]").is_ok());
+        for bad in [
+            "",
+            "mean_accept_length=5.0",
+            "mean_accept_length=nan",
+            "accept_length_probs=[0.5,0.5]",
+            "mean_accept_length=2.5\naccept_length_probs=[0.0,0.5,0.5,0.0]",
+            "mean_accept_length=2.5\ntokens=[1,2,3,4]",
+            "mean_accept_length=2.5\nprompt='x'",
+            "acceptance_seed=-1\nmean_accept_length=2.5",
+        ] {
+            assert!(forced(bad).is_err(), "accepted {bad}");
+        }
+        for alt in [
+            "mean_accept_length=2.25",
+            "mean_accept_length=2.5\nacceptance_seed=7",
+            "accept_length_probs=[0.5,0.0,0.0,0.5]",
+            "mean_accept_length=2.5\niters=1",
+        ] {
+            assert!(validate_compare_workloads(&baseline, &forced(alt).unwrap()).is_err(), "accepted {alt}");
+        }
+        assert!(parse("acceptance='natural'\nmean_accept_length=3.0").is_err());
+        assert!(parse("acceptance='raw_verify'\ntokens=[1]").is_err());
+        let raw = parse("acceptance='raw_verify'").unwrap();
+        assert!(validate_compare_workloads(&baseline, &raw).is_err());
+        let decode =
+            parse_and_validate_workload_str("[[scenarios]]\nname='s'\nphase='decode'\ncontext=8", "inline").unwrap();
+        for other in [&baseline, &raw] {
+            assert!(validate_compare_workloads(&decode, other).is_err());
+            assert!(validate_compare_workloads(other, &decode).is_err());
+        }
+        let opts = test_bench_opts();
+        let mut no_input = parse("").unwrap();
+        assert!(no_input[0].bind_acceptance(&opts).is_err());
+        let mut opts = opts;
+        opts.synthetic_verify = true;
+        no_input[0].bind_acceptance(&opts).unwrap();
+        assert_eq!(no_input[0].acceptance, Some(SpecAcceptance::RawVerify));
+        assert!(baseline[0].clone().bind_acceptance(&opts).is_err());
+        assert!(parse("prompt='natural'").unwrap()[0].bind_acceptance(&opts).is_err());
     }
 
     #[test]
